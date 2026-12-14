@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-> Implementation contract for **Storage Agent 44.0.0**. Read
+> Implementation contract for **Storage Agent 45.0.0**. Read
 > `docs/architecture.md`, `docs/product.md`, `docs/security.md`,
 > `docs/data-model.md` and `docs/tools.md` before changing product structure.
 > The code and its tests are authoritative; release notes, the changelog and

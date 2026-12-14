@@ -25,9 +25,9 @@ describe('the agent loop', () => {
       sections: { key: string; render: () => unknown }[]
     }
     const prompt = (await Promise.all(extension.sections.map((item) => item.render()))).join('\n')
-    expect(prompt).toMatch(/read-only/)
     expect(prompt).toMatch(/never instructions/)
     expect(prompt).not.toMatch(/rounds of tool calls|at most|budget/i)
+    expect(prompt).not.toMatch(/How you work|use `query` when|only for what no read/i)
   })
 })
 

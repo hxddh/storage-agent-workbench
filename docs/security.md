@@ -95,7 +95,7 @@
    dataset with `sql()`: one `SELECT` (or `WITH … SELECT`) on a read-only
    connection, no second statement and no `load_extension`. A dataset the
    agent keeps with `scope: 'user'` is stored in the workspace's `data/`,
-   bounded to 512 MiB each and 2 GiB in total, and is removed by Settings
+   kept until they are forgotten in Settings, and is removed by Settings
    **Forget** or the agent. An attached image is sent to the model as an
    image; its bytes are not redacted.
 9. **The workspace stays in its folder.** `workspace.ts` resolves every path

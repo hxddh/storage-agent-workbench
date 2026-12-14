@@ -53,12 +53,17 @@ export const MODULES: Record<string, Record<string, unknown>> = {
 
 export const SERVICES = Object.keys(MODULES)
 
-/** Operations whose names say they read. */
+/**
+ * Whether an operation's name says it only reads. Used for discovery; the
+ * run check itself is in `checkCall`.
+ */
 const READ = /^(?:Get|List|Head|Describe|Lookup|Search|Select|Simulate|BatchGet)(?:[A-Z]|$)/
 
 /**
- * Reads that hand out credentials or start state on the service side. They
- * read nothing about the storage; the agent never needs them.
+ * Reads that hand out reusable credentials. Refused by property, not by name:
+ * an operation runs only if its modelled output carries no secret-shaped
+ * field (see `SECRET_FIELD` in the shaping below). These are the known
+ * instances today; the check in `checkCall` is what refuses them.
  */
 const NEVER = new Set([
   'sts:GetSessionToken',
@@ -340,15 +345,23 @@ export interface CallDeps {
   bodyDir?: string
 }
 
+/** Whether an operation's modelled output carries a secret-shaped field. */
+function handsOutCredentials(service: string, operation: string): boolean {
+  const output = operationShape(service, operation).output ?? []
+  return output.some((field) => SECRET_FIELD.test(field))
+}
+
 /** Check a call before anything is sent. Throws with the reason a call does not run. */
 export function checkCall(config: ProviderConfig, call: CallInput): void {
   const service = String(call.service ?? '').toLowerCase()
   if (!MODULES[service]) throw new Error(`service must be one of ${SERVICES.join(', ')}.`)
   const operation = String(call.operation ?? '')
-  if (!READ.test(operation) || NEVER.has(`${service}:${operation}`))
+  if (!READ.test(operation))
     throw new ScopeError(
-      `${service}:${operation} is not a read this app runs. This app only reads: operations named Get, List, Head, Describe, Lookup, Search, Select, Simulate or BatchGet, except the few that hand out credentials.`,
+      `${service}:${operation} is not a read this app runs. This app only reads: operations named Get, List, Head, Describe, Lookup, Search, Select, Simulate or BatchGet.`,
     )
+  if (NEVER.has(`${service}:${operation}`) || handsOutCredentials(service, operation))
+    throw new ScopeError(`${service}:${operation} hands out credentials, so it does not run.`)
   if (typeof MODULES[service]?.[`${operation}Command`] !== 'function')
     throw new Error(
       `${service} has no operation ${operation}. Its reads: ${operationsOf(service).join(', ')}.`,

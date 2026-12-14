@@ -8,7 +8,7 @@ changes that run only when you approve them. A **task** is one conversation:
 your messages and, between them, every tool call the agent made and what it
 returned. The agent never changes storage itself.
 
-Version in this tree: **44.0.0**.
+Version in this tree: **45.0.0**.
 
 ![A conversation in Storage Agent](docs/screenshot.png)
 

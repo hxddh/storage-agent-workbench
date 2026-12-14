@@ -1,8 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createModels, createProvider, type Model } from '@earendil-works/pi-ai'
-import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy'
-import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
-import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy'
+import { getApiProvider } from '@earendil-works/pi-ai/compat'
 import type { ModelInput, ThinkingLevel } from '@shared/contract'
 import { contextFor, thinkingFor } from '../model-catalog'
 import type { Vault } from '../security/vault'
@@ -34,16 +32,22 @@ export function createModelSet() {
 }
 
 /**
- * The API each provider speaks. OpenAI uses the Responses API, which carries
- * reasoning models and their effort; any other OpenAI-compatible endpoint
- * (Ollama, LM Studio, vLLM, OpenRouter) uses Chat Completions.
+ * The API a saved model speaks, resolved from pi-ai's registry by id when the
+ * config names one (`api`), else by provider: Anthropic → anthropic-messages,
+ * OpenAI → openai-responses, anything else (compatible endpoints, custom
+ * ids) → openai-completions. A new API id in pi-ai needs no change here.
  */
-function apiOf(stored: StoredModel) {
-  if (stored.provider === 'anthropic')
-    return { api: 'anthropic-messages' as const, streams: anthropicMessagesApi() }
-  if (stored.provider === 'openai')
-    return { api: 'openai-responses' as const, streams: openAIResponsesApi() }
-  return { api: 'openai-completions' as const, streams: openAICompletionsApi() }
+function apiOf(stored: StoredModel & { api?: string }) {
+  const wanted =
+    stored.api ??
+    (stored.provider === 'anthropic'
+      ? 'anthropic-messages'
+      : stored.provider === 'openai'
+        ? 'openai-responses'
+        : 'openai-completions')
+  const found = getApiProvider(wanted as never)
+  if (!found) throw new Error(`No model API named ${wanted}.`)
+  return { api: wanted, streams: found }
 }
 
 function baseUrlOf(stored: StoredModel): string {

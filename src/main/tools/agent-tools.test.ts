@@ -97,10 +97,10 @@ describe('workspace', () => {
       ).toBe(true)
     const attach = await run(workspaceTool(deps), {
       action: 'sql',
-      sql: "ATTACH DATABASE '/tmp/other.sqlite' AS other",
+      sql: "ATTACH DATABASE '/tmp/other.sqlite' AS other; SELECT 1",
     })
     expect(attach.isError).toBe(true)
-    expect(attach.text).toMatch(/ATTACH/)
+    expect(attach.text).toMatch(/one statement/)
     await run(workspaceTool(deps), {
       action: 'sql',
       sql: 'CREATE TABLE seen (bucket TEXT, at TEXT)',

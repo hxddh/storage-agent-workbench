@@ -446,6 +446,8 @@ export interface AppSettings {
   openAtLogin: boolean
   /** External MCP servers the agent may call tools on, through the same audit/redaction layer as its own tools. */
   mcpServers: McpServerConfig[]
+  /** Which of this app's tools its MCP server offers; empty means all window-free tools. */
+  mcpServeTools: string[]
 }
 
 /** One external MCP server, spoken to over stdio. */

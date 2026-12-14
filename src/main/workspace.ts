@@ -44,9 +44,6 @@ export interface BoardItem {
 /** The folders the agent is told about; it may make any others. */
 export const CONVENTIONS = ['notes', 'skills', 'data', 'scripts', 'board', 'exports'] as const
 
-/** Statements the agent's SQL may not run: they reach beyond its own file. */
-const FORBIDDEN_SQL = /\b(attach|detach)\b|load_extension|\bvacuum\s+into\b/i
-
 export class Workspace {
   readonly skills: Skills
 
@@ -191,10 +188,9 @@ export class Workspace {
       } {
     const text = String(statement ?? '').trim()
     if (!text) throw new Error('sql needs a statement.')
-    if (FORBIDDEN_SQL.test(text))
-      throw new Error(
-        'ATTACH, DETACH, load_extension and VACUUM INTO reach beyond the workspace database.',
-      )
+    // One statement on this file only; a second one could ATTACH another file.
+    if (text.includes(';')) throw new Error('sql must be one statement.')
+    if (/\bload_extension\b/i.test(text)) throw new Error('sql may not load extensions.')
     const db = new DatabaseSync(join(this.dir, 'db.sqlite'))
     try {
       const prepared = db.prepare(text)

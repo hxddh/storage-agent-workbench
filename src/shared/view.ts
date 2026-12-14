@@ -82,13 +82,18 @@ const BLOCK_TYPES = new Set([
   'link',
 ])
 
+/**
+ * What the window draws first. Beyond these the view is still accepted:
+ * rows and tree nodes are cut with a marker saying what was left out, and
+ * structure is flattened past the depth the window renders comfortably.
+ * Nothing is refused for size.
+ */
 export const VIEW_LIMITS = {
-  /** Host safety, not an agent budget: a render larger than this is refused. */
-  bytes: 2 * 1024 * 1024,
-  depth: 12,
-  blocks: 2000,
-  rows: 20_000,
-  nodes: 10_000,
+  bytes: 16 * 1024 * 1024,
+  depth: 24,
+  blocks: 20_000,
+  rows: 50_000,
+  nodes: 50_000,
 }
 
 function text(value: unknown): string | null {
@@ -350,16 +355,11 @@ export function checkViewDoc(value: unknown): { doc: ViewDoc | null; errors: str
   if (!Array.isArray(value.blocks)) errors.push('"blocks" must be an array')
   if (errors.length) return { doc: null, errors }
   const blocks = value.blocks as unknown[]
-  if (blocks.length > VIEW_LIMITS.blocks)
-    return { doc: null, errors: [`${blocks.length} blocks; at most ${VIEW_LIMITS.blocks}`] }
   const size = JSON.stringify(value).length
   if (size > VIEW_LIMITS.bytes)
-    return {
-      doc: null,
-      errors: [
-        `the view is ${size} characters; at most ${VIEW_LIMITS.bytes} (draw fewer rows and say the rest in text)`,
-      ],
-    }
+    errors.push(
+      `the view is ${size} characters; the window draws the first blocks and marks the rest as left out`,
+    )
   for (const [i, item] of blocks.entries()) issues(item, `blocks[${i}]`, 0, errors)
   const count = { n: 0 }
   const shaped = blocks

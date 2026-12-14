@@ -155,14 +155,14 @@ describe('what the task holds', () => {
 })
 
 describe('MCP', () => {
-  it('serves the read tools with the same envelope and refuses workspace writes', async () => {
+  it('serves the window tools with the same envelope, decision tools excluded', async () => {
     const tools = mcpTools(deps)
-    expect(
-      tools
-        .list()
-        .map((tool) => tool.name)
-        .sort(),
-    ).toEqual(['call', 'more', 'probe', 'query', 'workspace'])
+    const names = tools
+      .list()
+      .map((tool) => tool.name)
+      .sort()
+    expect(names).toEqual(expect.arrayContaining(['call', 'more', 'probe', 'query', 'workspace']))
+    expect(names).not.toContain('change')
     expect(tools.list().find((tool) => tool.name === 'call')?.inputSchema).toMatchObject({
       type: 'object',
     })
@@ -171,12 +171,6 @@ describe('MCP', () => {
     expect(listed.content[0]).toMatchObject({ type: 'text' })
     expect(JSON.stringify(listed.content)).toMatch(/untrusted-data-[0-9a-f]{12}/)
     expect(JSON.stringify(listed.content)).toContain('cors-open')
-    const write = await tools.call('workspace', {
-      action: 'write',
-      path: 'notes/x.md',
-      content: 'x',
-    })
-    expect(write.isError).toBe(true)
     expect((await tools.call('change', {})).isError).toBe(true)
   })
 })
@@ -322,11 +316,11 @@ describe('one read-only call', () => {
       /not a read/,
     )
     expect(() => checkCall(config, { service: 'sts', operation: 'GetSessionToken' })).toThrow(
-      /not a read/,
+      /hands out credentials/,
     )
     expect(() =>
       checkCall(config, { service: 'sts', operation: 'GetDelegatedAccessToken' }),
-    ).toThrow(/not a read/)
+    ).toThrow(/hands out credentials/)
     for (const service of ['secretsmanager', 'ssm', 'lambda', 'ec2', 'ecr', 'dynamodb'])
       expect(() => checkCall(config, { service, operation: 'GetAnything' })).toThrow(
         /service must be one of/,
@@ -391,7 +385,7 @@ describe('one read-only call', () => {
     ).toThrow(/Its members: \(none\)/)
     // Reads that hand out credentials do not run.
     expect(() => checkCall(config, { service: 's3control', operation: 'GetDataAccess' })).toThrow(
-      /not a read this app runs/,
+      /hands out credentials/,
     )
     expect(operationsOf('s3control')).not.toContain('GetDataAccess')
     expect(operationsOf('s3')).toContain('GetBucketLifecycleConfiguration')

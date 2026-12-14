@@ -33,8 +33,11 @@ describe('an agent view', () => {
     expect(viewDoc({ version: 1, blocks: [{ type: 'table', columns: [], rows: [] }] })).toBeNull()
   })
 
-  it('bounds a hostile document', () => {
+  it('draws a large document first and marks the rest, instead of refusing it', () => {
     const blocks = Array.from({ length: 3000 }, () => ({ type: 'markdown', text: 'x' }))
-    expect(viewDoc({ version: 1, blocks })).toBeNull()
+    const doc = viewDoc({ version: 1, blocks })
+    expect(doc).not.toBeNull()
+    expect(doc!.blocks.length).toBeLessThanOrEqual(3000)
+    expect(viewText(doc!)).toContain('x')
   })
 })

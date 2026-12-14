@@ -38,6 +38,12 @@ const putOrDelete =
       ? { operation: put, input: { ...bucketOf(input), [field]: from(snapshot) } }
       : { operation: del, input: bucketOf(input) }
 
+/**
+ * Registered snapshot pairs: the writes whose put/delete shape and field
+ * names are known well enough to roll back automatically. Any other write
+ * with a same-named read is still proposable (see `snapshotOf`); it gets a
+ * snapshot but no automatic inverse, and its card says so.
+ */
 export const WRITABLE: Record<string, Writable> = {
   's3:PutPublicAccessBlock': {
     read: 'GetPublicAccessBlock',
@@ -189,6 +195,26 @@ const INVERSE_ONLY = new Set([
 
 export const CHANGE_OPERATIONS = Object.keys(WRITABLE)
 
+/**
+ * The read that captures what a write replaces, by the SDK's own naming:
+ * `PutFoo`/`DeleteFoo` pair with `GetFoo`. Returns null when the service has
+ * no such read — then the write cannot be snapshotted and is not proposed.
+ * Registered pairs keep their exact reads and absence tests.
+ */
+export function readerOf(service: string, operation: string): string | null {
+  const registered = WRITABLE[`${service}:${operation}`]?.read
+  if (registered) return registered
+  const match = /^(?:Put|Delete)(.+)$/.exec(operation)
+  if (!match) return null
+  const read = `Get${match[1]}`
+  return typeof MODULES[service]?.[`${read}Command`] === 'function' ? read : null
+}
+
+/** Whether this write has a registered automatic inverse. */
+export function hasInverse(service: string, operation: string): boolean {
+  return Boolean(WRITABLE[`${service}:${operation}`])
+}
+
 export interface ChangeCall {
   service: string
   operation: string
@@ -196,16 +222,18 @@ export interface ChangeCall {
 }
 
 /**
- * Check a proposed write before anything is read or sent: on the allowlist,
- * every input member modelled, and inside the account's scope. An account-wide
- * write is refused on a scoped account.
+ * Check a proposed write before anything is read or sent: it can be
+ * snapshotted (a same-named read exists, or it is a registered inverse),
+ * every input member modelled, and inside the account's scope. An
+ * account-wide write is refused on a scoped account.
  */
 export function checkChange(config: ProviderConfig, call: ChangeCall, inverse = false): void {
   const service = call.service.toLowerCase()
   const key = `${service}:${call.operation}`
-  if (!WRITABLE[key] && !(inverse && INVERSE_ONLY.has(key)))
+  const snapshottable = readerOf(service, call.operation) !== null
+  if (!snapshottable && !(inverse && (INVERSE_ONLY.has(key) || WRITABLE[key])))
     throw new ScopeError(
-      `${key} is not a change this app makes. It changes reversible bucket configuration only: ${CHANGE_OPERATIONS.join(', ')}.`,
+      `${key} is not a change this app makes: there is no read that captures what it would replace, so it cannot be rolled back.`,
     )
   if (typeof MODULES[service]?.[`${call.operation}Command`] !== 'function')
     throw new Error(`${service} has no operation ${call.operation}.`)
@@ -252,15 +280,24 @@ export async function snapshotOf(
   call: ChangeCall,
 ): Promise<Record<string, unknown> | null> {
   const service = call.service.toLowerCase()
-  const writable = WRITABLE[`${service}:${call.operation}`]!
+  const writable = WRITABLE[`${service}:${call.operation}`]
+  const read = readerOf(service, call.operation)
+  if (!read) throw new Error(`${service}:${call.operation} has no read to snapshot.`)
   const readInput = service === 's3control' ? {} : bucketOf(call.input)
   try {
-    const response = await send(providers, config, service, writable.read, readInput)
+    const response = await send(providers, config, service, read, readInput)
     return shape(response) as Record<string, unknown>
   } catch (error) {
     const named = error as { name?: string; Code?: string; message?: string }
     const code = `${named.name ?? ''} ${named.Code ?? ''} ${named.message ?? ''}`
-    if (writable.absent.source !== '^$' && writable.absent.test(code)) return null
+    // A not-found from the paired read means nothing was set. A registered
+    // pair keeps its exact absence test; an unregistered one treats any
+    // NoSuch/NotFound-flavoured code as nothing-set.
+    if (writable) {
+      if (writable.absent.source !== '^$' && writable.absent.test(code)) return null
+    } else if (/NoSuch|NotFound|does not exist/i.test(code)) {
+      return null
+    }
     throw new Error(
       `The current state could not be read (${named.name ?? 'error'}: ${named.message ?? ''}), so the change could not be rolled back; it is not proposed.`,
     )

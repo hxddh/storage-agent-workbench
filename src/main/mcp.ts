@@ -1,13 +1,13 @@
 /**
  * Storage Agent as an MCP server: other agents (Claude Code, an editor, a CI
- * job) read the user's storage through the same tools, with the same
- * boundaries — read-only calls, the account's scope, redaction, the
- * untrusted-data envelope and the audit log. It runs in the Electron binary
- * (`storage-agent --mcp`) so the vault opens the account keys as the window
- * does; it opens no window and no model.
+ * job) work through the same tools, with the same boundaries — the account's
+ * scope, redaction, the untrusted-data envelope and the audit log. It runs in
+ * the Electron binary (`storage-agent --mcp`) so the vault opens the account
+ * keys as the window does; it opens no window and no model.
  *
- * Served: call, query, probe, more, and the workspace's read actions. Changes,
- * schedules and notifications stay in the window, where a person sees them.
+ * What is served is what Settings enables (see `serveTools`): the same tools
+ * the window offers the agent, minus the ones that need the window itself
+ * (`ask`, `tool_search`, and the decision tools whose approval lives there).
  */
 import { join } from 'node:path'
 import type { ToolRegistration } from '@earendil-works/pi-durable'
@@ -22,10 +22,30 @@ import { createTools } from './tools'
 import type { ToolDeps } from './tools/policy'
 import { Workspace } from './workspace'
 
-export const SERVED = ['call', 'query', 'probe', 'more', 'workspace'] as const
+/**
+ * Tools that need the window and cannot honestly run headless: asking the
+ * user, searching the catalogue, and the two that end a turn awaiting a
+ * decision only the window can give. Everything else is served when the
+ * user enables it in Settings.
+ */
+export const WINDOW_ONLY = new Set(['ask', 'tool_search', 'change', 'self'])
 
-/** Workspace actions another agent may use: reading only. */
-const WORKSPACE_READS = new Set(['list', 'read', 'search'])
+/** Settings key holding which tools this server offers. */
+export const SERVE_KEY = 'mcpServeTools'
+
+/**
+ * The tools this server offers: registered tools minus the window-only ones,
+ * narrowed by the user's Settings selection when one is saved.
+ */
+export function serveTools(
+  registered: readonly { name: string }[],
+  selected: readonly string[] | undefined,
+): string[] {
+  const offered = registered.map((tool) => tool.name).filter((name) => !WINDOW_ONLY.has(name))
+  if (!selected?.length) return offered
+  const wanted = new Set(selected)
+  return offered.filter((name) => wanted.has(name))
+}
 
 interface Executable {
   name: string
@@ -36,8 +56,12 @@ interface Executable {
 
 /** The tools as MCP lists them, and one call as MCP answers it. */
 export function mcpTools(deps: ToolDeps) {
+  const selected = (
+    deps.settings as unknown as { get?: () => { mcpServeTools?: string[] } }
+  )?.get?.()?.mcpServeTools
+  const offered = new Set(serveTools(createTools(deps), selected))
   const tools = (createTools(deps) as unknown as Executable[]).filter((tool) =>
-    (SERVED as readonly string[]).includes(tool.name),
+    offered.has(tool.name),
   )
   let calls = 0
   const session = `mcp-${Date.now().toString(36)}`
@@ -45,23 +69,13 @@ export function mcpTools(deps: ToolDeps) {
     list: () =>
       tools.map((tool) => ({
         name: tool.name,
-        description:
-          tool.name === 'workspace'
-            ? `${tool.description} Over MCP only list, read and search run.`
-            : tool.description,
+        description: tool.description,
         inputSchema: tool.parameters as Record<string, unknown>,
       })),
     call: async (name: string, args: Record<string, unknown>) => {
       const tool = tools.find((item) => item.name === name)
       if (!tool)
         return { content: [{ type: 'text', text: `No tool named ${name}.` }], isError: true }
-      if (name === 'workspace' && !WORKSPACE_READS.has(String(args.action)))
-        return {
-          content: [
-            { type: 'text', text: 'Over MCP the workspace is read-only: list, read or search.' },
-          ],
-          isError: true,
-        }
       const controller = new AbortController()
       const result = (await tool.execute(
         args as never,

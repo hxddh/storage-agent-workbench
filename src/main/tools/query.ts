@@ -13,7 +13,7 @@
 import { randomUUID } from 'node:crypto'
 import { createWriteStream, existsSync, readdirSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { tmpdir, totalmem } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream/promises'
@@ -41,9 +41,20 @@ import { agentTool, providerParam, type ToolDeps } from './policy'
 
 /**
  * What the sandbox may take of this machine unless the script asks for more.
- * These protect the user's computer, not the storage or the agent's reach.
+ * Sized to the machine it runs on, not to a fixed number.
  */
-export const SANDBOX = { memoryMb: 1024, viewRows: 10_000 }
+export const SANDBOX = {
+  memoryMb: Math.max(256, Math.min(4096, Math.round(totalMemory() / (1024 * 1024) / 8))),
+  viewRows: 10_000,
+}
+
+function totalMemory(): number {
+  try {
+    return totalmem()
+  } catch {
+    return 16 * 1024 * 1024 * 1024
+  }
+}
 
 /** The primitives as the model sees them, in the tool description. */
 export const QUERY_API = `Primitives (all async; storage is only read — workspace() writes only to your workspace):
@@ -187,8 +198,6 @@ export function sandboxPrimitives(ctx: SandboxContext): CodemodeTool[] {
       input,
     )
   }
-  const MAX_KEPT_BYTES = 512 * 1024 * 1024
-  const MAX_KEPT_TOTAL = 2 * 1024 * 1024 * 1024
   const register = async (
     name: string,
     source: string,
@@ -199,21 +208,6 @@ export function sandboxPrimitives(ctx: SandboxContext): CodemodeTool[] {
     const owner = scope === 'user' ? 'user' : ctx.conversationId
     const bytes = datasetBytes(path)
     const previous = await deps.db.datasetByOwner(owner, name)
-    if (scope === 'user') {
-      if (bytes > MAX_KEPT_BYTES) {
-        await rm(path, { force: true }).catch(() => undefined)
-        throw new Error(
-          `A kept dataset may be at most ${MAX_KEPT_BYTES / 1024 / 1024} MiB; split it into smaller datasets.`,
-        )
-      }
-      const total = (await deps.db.userDatasetBytes()) - (previous?.bytes ?? 0) + bytes
-      if (total > MAX_KEPT_TOTAL) {
-        await rm(path, { force: true }).catch(() => undefined)
-        throw new Error(
-          `Kept datasets may total ${MAX_KEPT_TOTAL / 1024 / 1024 / 1024} GiB; forget one or split this one.`,
-        )
-      }
-    }
     if (previous && previous.path !== path)
       await rm(previous.path, { force: true }).catch(() => undefined)
     ctx.datasets.set(name, { format: result.format, path, rows: result.rows })
@@ -434,8 +428,6 @@ export function sandboxPrimitives(ctx: SandboxContext): CodemodeTool[] {
         // Rows the script already has: a listing, a policy set, an inventory.
         if (Array.isArray(a.rows)) {
           if (!named) throw new Error('dataset({rows}) needs a name.')
-          if (a.rows.length > 500_000)
-            throw new Error('dataset({rows}) takes at most 500,000 rows; split it into parts.')
           const path = datasetPath(scope)
           const result = importRows(a.rows as Record<string, unknown>[], path, 'agent rows')
           return register(named, 'agent rows', path, result, scope)

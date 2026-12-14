@@ -21,7 +21,8 @@ import { useFocusTrap } from './lib/focus'
 import { humanBytes } from './Views'
 
 type Provider = ModelProvider
-export type SettingsPane = 'model' | 'accounts' | 'workspace' | 'appearance'
+/** A settings pane id; panes register their sections, no closed list. */
+export type SettingsPane = string
 
 /** A loopback endpoint: the provider needs a key value, but the user does not. */
 function localEndpoint(baseUrl: string): boolean {

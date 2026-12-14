@@ -31,6 +31,8 @@ export interface StoredSettings {
   lastTaskId: string | null
   /** External MCP servers; tools are discovered on connect, never trusted blind. */
   mcpServers: McpServerConfig[]
+  /** Which tools this app's MCP server offers; empty means all window-free tools. */
+  mcpServeTools: string[]
 }
 
 /** An endpoint as configured: the base URL without a trailing slash; empty means the provider's own. */
@@ -57,6 +59,7 @@ const DEFAULTS: StoredSettings = {
   models: [],
   lastTaskId: null,
   mcpServers: [],
+  mcpServeTools: [],
 }
 
 const THINKING = new Set<ThinkingLevel>(['off', 'low', 'medium', 'high'])
@@ -112,6 +115,7 @@ export class Settings {
       notify: this.value.notify,
       openAtLogin: this.value.openAtLogin,
       mcpServers: this.value.mcpServers.map((server) => ({ ...server })),
+      mcpServeTools: [...this.value.mcpServeTools],
     }
   }
 
@@ -127,6 +131,10 @@ export class Settings {
     if (typeof patch.notify === 'boolean') this.value.notify = patch.notify
     if (typeof patch.openAtLogin === 'boolean') this.value.openAtLogin = patch.openAtLogin
     if (Array.isArray(patch.mcpServers)) this.value.mcpServers = cleanMcpServers(patch.mcpServers)
+    if (Array.isArray(patch.mcpServeTools))
+      this.value.mcpServeTools = patch.mcpServeTools.filter(
+        (name): name is string => typeof name === 'string',
+      )
     this.save()
   }
 
@@ -192,6 +200,9 @@ export class Settings {
         models,
         lastTaskId: typeof raw.lastTaskId === 'string' ? raw.lastTaskId : null,
         mcpServers: cleanMcpServers(raw.mcpServers),
+        mcpServeTools: Array.isArray(raw.mcpServeTools)
+          ? raw.mcpServeTools.filter((name): name is string => typeof name === 'string')
+          : [],
       }
     } catch {
       return { ...DEFAULTS }

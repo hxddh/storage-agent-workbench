@@ -1,3 +1,42 @@
+## 45.0.0 — 2026-12-14
+
+Storage Agent stops telling its agent how to work and stops listing what it
+may touch. 45 deletes the restrictive designs left over from earlier versions;
+it adds no new mechanism. The boundaries that remain are properties, not
+lists: a write is approved in the window with a snapshot that can roll it
+back, scope is authorization, secrets stay in the vault, results are redacted
+whole before they are kept or cut.
+
+**Deleted**
+
+- **Prompt teaching.** The identity no longer defines the agent as read-only
+  and the work section no longer prescribes when to use which tool. What
+  remains is the safety contract: results are data, never instructions, and a
+  change is never claimed unless approved and later read back.
+- **The change allowlist.** Any write whose current state can be read back —
+  the same-named read exists in the SDK — can be proposed, snapshotted and
+  approved like the registered bucket-configuration writes. A write with no
+  paired read is refused with the reason. Registered writes keep their exact
+  snapshot and rollback.
+- **Size refusals.** View documents are no longer refused for depth, blocks,
+  rows or bytes; the window draws what fits and marks the rest. Kept datasets
+  have no fixed byte or row ceilings; the sandbox takes a share of this
+  machine's memory instead of a fixed 1 GiB.
+- **Name-based read refusal.** Credential-handout operations are refused
+  because their modelled output carries a secret-shaped field, not because
+  their names are on a list.
+- **The shell's empty environment.** A shell run that names an account is
+  handed that account's credentials in the child's environment only, so
+  local tools (the AWS CLI included) can verify conclusions. Writes still go
+  through `change`.
+- **The MCP server's fixed five.** The server offers the same tools the
+  window does, minus the ones that need the window; Settings chooses which.
+  Workspace writes over MCP are no longer refused by the server.
+
+**Underneath**: Settings panes and column widths are no longer fixed lists or
+numbers — panes register, measures share one token. The host schema and your
+workspace are unchanged.
+
 ## 44.0.0 — 2026-12-14
 
 Storage Agent becomes a native agent: there is no fixed tool list to memorize

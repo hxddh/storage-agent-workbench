@@ -1,6 +1,6 @@
 # Documentation
 
-These pages describe the **44.0.0** tree. They are not a roadmap and not a
+These pages describe the **45.0.0** tree. They are not a roadmap and not a
 substitute for the code.
 
 | File | What it is |

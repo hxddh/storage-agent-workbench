@@ -6,17 +6,23 @@ const config = (buckets: string[] = []) =>
   ({ id: 'p', name: 'Prod', scope: { buckets }, allowChanges: true }) as unknown as ProviderConfig
 
 describe('approved changes', () => {
-  it('allows only reversible bucket configuration', () => {
+  it('proposes any write whose current state can be snapshotted', () => {
     expect(CHANGE_OPERATIONS).toContain('s3:PutPublicAccessBlock')
+    // Registered pairs and same-named-read writes are proposable.
+    for (const [service, operation, input] of [
+      ['s3', 'PutBucketPolicy', { Bucket: 'b', Policy: '{}' }],
+      ['s3', 'PutObject', { Bucket: 'b', Key: 'k' }],
+      ['s3', 'PutBucketWebsite', { Bucket: 'b' }],
+    ] as const)
+      expect(() => checkChange(config(), { service, operation, input })).not.toThrow()
+    // No same-named read: nothing to snapshot, so nothing to roll back.
     for (const [service, operation] of [
-      ['s3', 'PutObject'],
-      ['s3', 'DeleteObject'],
       ['s3', 'DeleteBucket'],
       ['iam', 'CreateAccessKey'],
       ['s3', 'GetBucketPolicy'],
     ] as const)
       expect(() => checkChange(config(), { service, operation, input: { Bucket: 'b' } })).toThrow(
-        /not a change this app makes/,
+        /no read that captures/,
       )
   })
 
@@ -76,13 +82,14 @@ describe('approved changes', () => {
     expect(inverseOf(block, null).operation).toBe('DeletePublicAccessBlock')
     // The inverse of a change is itself checked, deletes allowed only as inverses.
     expect(() => checkChange(config(), inverseOf(put, null), true)).not.toThrow()
+    // A delete with a registered inverse is proposable on its own now.
     expect(() =>
       checkChange(config(), {
         service: 's3',
         operation: 'DeleteBucketEncryption',
         input: { Bucket: 'b' },
       }),
-    ).toThrow(/not a change/)
+    ).not.toThrow()
   })
 
   it('takes a policy as an object and sends it as JSON text', () => {

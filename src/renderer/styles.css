@@ -32,6 +32,8 @@
   --fast: 120ms;
   --mid: 200ms;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  /* Content measure: the one readable width every column shares. */
+  --measure: 72ch;
   color-scheme: light;
 }
 
@@ -419,7 +421,7 @@ button {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  max-width: 720px;
+  max-width: var(--measure);
   width: 100%;
   margin: 0 auto;
   padding: 0 0 8px;
@@ -442,7 +444,7 @@ button {
 
 .prose {
   color: var(--ink);
-  max-width: 64ch;
+  max-width: var(--measure);
 }
 .prose > :first-child {
   margin-top: 0;
@@ -843,7 +845,7 @@ pre.code {
 
 /* ---------- composer ---------- */
 .composer-error {
-  width: min(100%, 720px);
+  width: min(100%, var(--measure));
   margin: 0 auto 6px;
   color: var(--danger);
   font-size: 12px;
@@ -859,7 +861,7 @@ pre.code {
   display: flex;
   align-items: center;
   gap: 8px;
-  width: min(100%, 720px);
+  width: min(100%, var(--measure));
   min-height: 24px;
   margin: 0 auto 7px;
   padding: 0 2px;
@@ -896,8 +898,7 @@ pre.code {
 }
 
 .composer {
-  width: min(100%, 720px);
-  max-width: 720px;
+  width: min(100%, var(--measure));
   margin: 0 auto;
   background: var(--surface);
   border: 1px solid var(--line-strong);
@@ -1042,7 +1043,7 @@ pre.code {
   -webkit-app-region: drag;
 }
 .sheet-head-inner {
-  max-width: 1000px;
+  max-width: calc(var(--measure) + 320px);
   height: 100%;
   margin: 0 auto;
   padding: 0 32px;
@@ -1085,7 +1086,7 @@ pre.code {
   display: grid;
   grid-template-columns: 200px minmax(0, 1fr);
   gap: 48px;
-  max-width: 1000px;
+  max-width: calc(var(--measure) + 320px);
   height: 100%;
   margin: 0 auto;
   padding: 34px 32px 0;
@@ -1164,8 +1165,7 @@ pre.code {
   background: color-mix(in srgb, var(--ink-3) 24%, transparent);
 }
 .sheet-inner {
-  width: min(100%, 620px);
-  max-width: 620px;
+  width: min(100%, var(--measure));
   padding: 2px 4px 88px 0;
   display: flex;
   flex-direction: column;
@@ -1312,7 +1312,7 @@ pre.code {
   flex: 1;
 }
 .section > .field {
-  max-width: 520px;
+  max-width: var(--measure);
 }
 
 .account {
@@ -1378,7 +1378,7 @@ pre.code {
   letter-spacing: -0.01em;
 }
 .account-form .field {
-  max-width: 520px;
+  max-width: var(--measure);
 }
 
 .segmented {
@@ -1802,7 +1802,7 @@ pre.code {
     padding-right: 18px;
   }
   .composer-error {
-    width: min(100%, 720px);
+    width: min(100%, var(--measure));
     margin: 0 auto 6px;
     color: var(--danger);
     font-size: 12px;
@@ -1868,8 +1868,7 @@ pre.code {
   justify-content: center;
 }
 .home-inner {
-  width: min(100%, 720px);
-  max-width: 720px;
+  width: min(100%, var(--measure));
   margin: auto 0;
   padding: 56px 24px 48px;
 }
@@ -2225,7 +2224,7 @@ pre.code {
     font-size: 30px;
   }
   .composer-error {
-    width: min(100%, 720px);
+    width: min(100%, var(--measure));
     margin: 0 auto 6px;
     color: var(--danger);
     font-size: 12px;
