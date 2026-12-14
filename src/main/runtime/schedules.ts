@@ -15,8 +15,12 @@ import type { AppDb, ScheduleRecord } from '../db'
 
 const DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
 
-/** The shortest gap between two runs of one schedule. */
-export const MIN_INTERVAL_MINUTES = 5
+/**
+ * The shortest gap between two runs of one schedule. No floor beyond the
+ * model's own reach: a schedule the agent watches closely may run every
+ * minute. The budget, not a cadence number, bounds an unattended run.
+ */
+export const MIN_INTERVAL_MINUTES = 1
 
 /** A run's token budget when the schedule names none. */
 export const DEFAULT_BUDGET_TOKENS = 100_000
@@ -169,8 +173,8 @@ export function newSchedule(input: {
   const next = nextRun(cadence, input.now)
   if (next === null) throw new Error('That time has passed.')
   const budget = input.budgetTokens ?? null
-  if (budget !== null && (!Number.isInteger(budget) || budget < 1_000))
-    throw new Error('A run budget is a whole number of tokens, at least 1,000.')
+  if (budget !== null && (!Number.isInteger(budget) || budget < 1))
+    throw new Error('A run budget is a whole number of tokens, at least 1.')
   return {
     id: randomUUID(),
     name,

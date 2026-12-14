@@ -193,9 +193,9 @@ approves it in the window; the turn ends on the proposal.
 
 `when` is `at <ISO time>` (once), `every <n>m`, `every <n>h`, `daily HH:MM` or
 `weekly <day> HH:MM`, in the user's local time (`parseCadence` in
-`runtime/schedules.ts`). A schedule runs at most every 5 minutes. A name is 2
+`runtime/schedules.ts`). A schedule runs at most every minute. A name is 2
 to 60 letters, digits, spaces, dots, dashes or underscores, unique among
-schedules. `budget_tokens` is at least 1,000; without one a run may use
+schedules. `budget_tokens` is any positive whole number; without one a run may use
 100,000 tokens.
 
 Each run is a turn in the schedule's own task, `Scheduled: <name>`, which the

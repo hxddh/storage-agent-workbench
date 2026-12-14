@@ -90,7 +90,7 @@ Script aliases: `npm run e2e`, `npm run e2e:audit`, `npm run eval`,
 - the prompt (the hard rules, no hook that blocks a call, the accounts and
   what the workspace holds by folder in the digest, no file content), the task
   model (its own key and window, a key only for the endpoint it was saved for,
-  a window under 16,384 tokens refused, compaction and pieces sized to the
+  a window too small to hold the prompt refused, compaction and pieces sized to the
   window), the output budget, redaction (including PEM keys, key pairs and
   ini, YAML and env secrets), AWS profiles, the model catalog and the localized
   dictionaries.

@@ -35,6 +35,7 @@ const api: AgentApi = {
   rollbackChange: (id) => ipcRenderer.invoke('agent:rollbackChange', id),
   inbox: () => ipcRenderer.invoke('agent:inbox'),
   markInboxRead: (id) => ipcRenderer.invoke('agent:markInboxRead', id),
+  mcpServers: () => ipcRenderer.invoke('agent:mcpServers'),
   schedules: () => ipcRenderer.invoke('agent:schedules'),
   cancelSchedule: (name) => ipcRenderer.invoke('agent:cancelSchedule', name),
   saveText: (input) => ipcRenderer.invoke('agent:saveText', input),

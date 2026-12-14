@@ -228,6 +228,8 @@ export function registerIpc(app: App): void {
       electronApp.setLoginItemSettings({ openAtLogin: patch.openAtLogin, args: ['--background'] })
   })
 
+  ipcMain.handle('agent:mcpServers', () => app.runtime.mcp?.status() ?? [])
+
   ipcMain.handle('agent:datasets', () => app.tasks.datasetRows())
 
   ipcMain.handle('agent:deleteDataset', (_event, id: string) => app.tasks.deleteDataset(id))

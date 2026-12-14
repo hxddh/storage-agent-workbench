@@ -90,7 +90,7 @@ ask.
   every model saved in Settings — each keeps its own key and context window —
   and the models running on this machine, which need no key and run with the
   window their server reports (4,096 tokens unless the model is loaded with
-  more). A model whose window is under 16,384 tokens is refused with how to
+  more). A model whose window is too small to hold the prompt is refused with how to
   load it with more. A model with a small window gets smaller result pieces
   and earlier compaction.
 - The conversation's header shows the tokens the task has spent, its child
@@ -131,7 +131,7 @@ in [tools.md](tools.md).
   or pin its task, and propose an account's scope or allowing changes.
 - **`schedule`**: a prompt that runs on its own, once or on a cadence, in its
   own task, within a token budget.
-- **`notify`**: a system notification and an inbox entry, once per run.
+- **`notify`**: a system notification and an inbox entry.
 - **`change`**: propose one reversible bucket-configuration write for the user
   to approve.
 - **`delegate`**: give a self-contained investigation to a child agent with the

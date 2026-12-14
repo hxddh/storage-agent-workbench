@@ -10,6 +10,7 @@ import { probeTool } from './probe'
 import { queryTool } from './query'
 import { scheduleTool } from './schedule'
 import { selfTool } from './self'
+import { shellTool } from './shell'
 import { workspaceTool } from './workspace'
 
 export function createTools(deps: ToolDeps): ToolRegistration[] {
@@ -23,6 +24,7 @@ export function createTools(deps: ToolDeps): ToolRegistration[] {
     scheduleTool(deps),
     notifyTool(deps),
     changeTool(deps),
+    shellTool(deps),
     delegateTool(deps),
     // Asking the user is the one tool that does not read storage.
     askTool(),

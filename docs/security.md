@@ -118,8 +118,8 @@
     HTML or code. The window renders each block with React and never evaluates
     it. A board file that is not a valid view is not on the board.
 12. **Unattended work is bounded.** A scheduled run stops at its token budget
-    (the schedule's own, at least 1,000, else 100,000) unless the user opens
-    its task. A schedule runs at most every 5 minutes. A run may notify the
+    (the schedule's own, any positive number, else 100,000) unless the user opens
+    its task. A schedule runs at most every minute. A run may notify the
     user once; a second `notify` before the user's next message is refused.
     Notifications respect the Settings switch, which the agent cannot change.
     A scheduled run may propose a change, but nothing runs until a person
@@ -194,7 +194,7 @@
   can be rolled back. The user can open, edit or delete anything in the
   workspace from Settings.
 - **A runaway schedule** is bounded by its token budget, the 5-minute minimum
-  interval and one notification per run; it appears on Home with **Cancel**,
+  interval; it appears on Home with **Cancel**,
   and its runs are an ordinary task the user can open and stop.
 - **`probe`** sends one unsigned HEAD, GET or OPTIONS — what an anonymous
   internet user gets — to any public host: the account endpoint, a bucket's

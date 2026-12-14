@@ -6,6 +6,8 @@ import type {
   KeptDatasetRow,
   Lang,
   LocalModel,
+  McpServerConfig,
+  McpServerStatus,
   ModelProvider,
   SkillRow,
   Theme,
@@ -122,6 +124,11 @@ export function Settings({
   const [datasets, setDatasets] = useState<KeptDatasetRow[]>([])
   const [skills, setSkills] = useState<SkillRow[]>([])
   const [openAtLogin, setOpenAtLogin] = useState(boot.settings.openAtLogin)
+  const [mcpStatus, setMcpStatus] = useState<McpServerStatus[]>([])
+  const [mcpName, setMcpName] = useState('')
+  const [mcpCommand, setMcpCommand] = useState('')
+  const [mcpArgs, setMcpArgs] = useState('')
+  const [mcpEnv, setMcpEnv] = useState('')
   const trap = useFocusTrap<HTMLDivElement>(onClose, '[data-active-tab="true"]')
 
   useEffect(() => {
@@ -130,6 +137,10 @@ export function Settings({
     void window.agent.skills().then(setSkills)
     void window.agent.awsProfiles().then(setProfiles)
     void window.agent.localModels().then(setLocalModels)
+    void window.agent
+      .mcpServers()
+      .then(setMcpStatus)
+      .catch(() => undefined)
   }, [])
 
   const chooseLocal = (model: LocalModel) => {
@@ -338,6 +349,50 @@ export function Settings({
   const setNotify = async (notify: boolean) => {
     await window.agent.saveSettings({ notify })
     await onChanged()
+  }
+
+  const saveMcpServers = async (servers: McpServerConfig[]) => {
+    await window.agent.saveSettings({ mcpServers: servers })
+    await onChanged()
+    setMcpStatus(await window.agent.mcpServers().catch(() => []))
+  }
+
+  const addMcpServer = async () => {
+    const name = mcpName.trim()
+    const command = mcpCommand.trim()
+    if (!name || !command) return
+    const env: Record<string, string> = {}
+    for (const line of mcpEnv.split('\n')) {
+      const at = line.indexOf('=')
+      if (at > 0) env[line.slice(0, at).trim()] = line.slice(at + 1)
+    }
+    const server: McpServerConfig = {
+      name,
+      command,
+      args: mcpArgs
+        .split('\n')
+        .map((arg) => arg.trim())
+        .filter(Boolean),
+      env,
+      enabled: true,
+    }
+    await saveMcpServers([...boot.settings.mcpServers.filter((item) => item.name !== name), server])
+    setMcpName('')
+    setMcpCommand('')
+    setMcpArgs('')
+    setMcpEnv('')
+  }
+
+  const toggleMcpServer = async (server: McpServerConfig, enabled: boolean) => {
+    await saveMcpServers(
+      boot.settings.mcpServers.map((item) =>
+        item.name === server.name ? { ...item, enabled } : item,
+      ),
+    )
+  }
+
+  const removeMcpServer = async (server: McpServerConfig) => {
+    await saveMcpServers(boot.settings.mcpServers.filter((item) => item.name !== server.name))
   }
 
   useEffect(() => {
@@ -1021,6 +1076,101 @@ export function Settings({
                   <span className="check-box" aria-hidden="true" />
                   <span>{t.openAtLogin}</span>
                 </label>
+
+                <h3 className="settings-subhead">{t.mcpServers}</h3>
+                <p className="hint">{t.mcpServersHint}</p>
+                {boot.settings.mcpServers.length === 0 ? (
+                  <p className="hint">{t.mcpServersHint}</p>
+                ) : (
+                  <div className="memory-list">
+                    {boot.settings.mcpServers.map((server) => {
+                      const status = mcpStatus.find((item) => item.name === server.name)
+                      return (
+                        <div className="memory-row" key={server.name}>
+                          <div className="memory-head">
+                            <span className="method-name mono">{server.name}</span>
+                            <span className="hint">
+                              {status?.state === 'connected'
+                                ? `${t.mcpConnected} · ${status.tools.length} ${t.mcpTools}`
+                                : status?.state === 'error'
+                                  ? `${t.mcpError}${status.detail ? ` — ${status.detail}` : ''}`
+                                  : status?.state === 'disabled'
+                                    ? t.mcpDisabled
+                                    : t.mcpStopped}
+                            </span>
+                          </div>
+                          <div className="memory-actions">
+                            <label className="check-field">
+                              <input
+                                type="checkbox"
+                                checked={server.enabled}
+                                onChange={(event) =>
+                                  void toggleMcpServer(server, event.target.checked)
+                                }
+                              />
+                              <span className="check-box" aria-hidden="true" />
+                              <span>{t.mcpEnabled}</span>
+                            </label>
+                            <button
+                              className="text-action"
+                              type="button"
+                              onClick={() => void removeMcpServer(server)}
+                            >
+                              {t.mcpRemove}
+                            </button>
+                          </div>
+                          {status?.state === 'connected' && status.tools.length > 0 ? (
+                            <p className="hint mono">{status.tools.join(', ')}</p>
+                          ) : null}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+                <div className="field">
+                  <span className="field-label">{t.mcpName}</span>
+                  <input
+                    className="text-field"
+                    value={mcpName}
+                    onChange={(event) => setMcpName(event.target.value)}
+                    placeholder="e.g. browser"
+                  />
+                </div>
+                <div className="field">
+                  <span className="field-label">{t.mcpCommand}</span>
+                  <input
+                    className="text-field"
+                    value={mcpCommand}
+                    onChange={(event) => setMcpCommand(event.target.value)}
+                    placeholder="npx -y @modelcontextprotocol/server-memory"
+                  />
+                </div>
+                <div className="field">
+                  <span className="field-label">{t.mcpArgs}</span>
+                  <textarea
+                    className="text-field"
+                    value={mcpArgs}
+                    onChange={(event) => setMcpArgs(event.target.value)}
+                    rows={2}
+                  />
+                </div>
+                <div className="field">
+                  <span className="field-label">{t.mcpEnv}</span>
+                  <textarea
+                    className="text-field"
+                    value={mcpEnv}
+                    onChange={(event) => setMcpEnv(event.target.value)}
+                    rows={2}
+                  />
+                </div>
+                <button
+                  className="text-action"
+                  type="button"
+                  disabled={!mcpName.trim() || !mcpCommand.trim()}
+                  onClick={() => void addMcpServer()}
+                >
+                  <Plus size={13} strokeWidth={1.8} aria-hidden="true" /> {t.mcpAdd}
+                </button>
               </section>
             </div>
           </div>

@@ -10,6 +10,7 @@ import type { ProviderConfig, Providers } from '../providers'
 import { describeError } from '../s3/api'
 import { bound, redact, redactView, wrapUntrusted } from '../security/redact'
 import { assertInScope, ScopeError } from '../security/scope'
+import type { Settings } from '../settings'
 import type { Workspace } from '../workspace'
 
 /** A proposal as the conversation shows it. */
@@ -90,6 +91,8 @@ export interface ToolDeps {
   /** The registered tools, as each describes itself; `discover` lists them. */
   catalog?: { name: string; description: string }[]
   lang: () => string
+  /** Configured external MCP servers; absent headless and in tests. */
+  settings?: Settings
 }
 
 export interface ToolRun {
@@ -116,17 +119,22 @@ function argsSummary(args: unknown): string | null {
   }
 }
 
-/** Characters of one result the model gets in one piece; `more` reads the rest. */
+/**
+ * Characters of one result the model gets in one piece when its window is
+ * unknown. With a window, the piece is sized to it (see `pieceFor`); `more`
+ * reads the rest either way. Not a cap: the window decides.
+ */
 export const PIECE = 24_000
 
 /**
  * A piece fits the model: about a fifth of its window (four characters a
- * token), at most `PIECE`. A small local model gets small pieces instead of a
- * prompt its server silently cuts.
+ * token), with no fixed ceiling, so a large window receives large pieces
+ * instead of being throttled to an arbitrary size. A small local model gets
+ * small pieces instead of a prompt its server silently cuts.
  */
 export function pieceFor(contextWindow: number | undefined): number {
   if (!contextWindow || contextWindow <= 0) return PIECE
-  return Math.max(1_000, Math.min(PIECE, Math.floor(contextWindow * 4 * 0.2)))
+  return Math.max(1_000, Math.floor(contextWindow * 4 * 0.2))
 }
 
 /** The result's path, kept whole when the model got only its first piece. */
@@ -156,10 +164,45 @@ export function envelope(text: string, evidenceId?: string): string {
   return wrapUntrusted('storage', text, evidenceId)
 }
 
+/**
+ * An external tool's result, prepared the way the app's own results are: the
+ * whole text is redacted first, kept for `more`, cut into one piece that fits
+ * the model's window, and wrapped in the untrusted envelope. Images ride
+ * along for models that take them.
+ */
+export async function wrapExternal(
+  deps: ToolDeps,
+  conversationId: string,
+  evidenceId: string | undefined,
+  text: string,
+  images: { data: string; mimeType: string }[],
+): Promise<{
+  output: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]
+}> {
+  const whole = redact(text)
+  const piece = await fitPiece(deps, conversationId, evidenceId, whole)
+  return {
+    output: [
+      { type: 'text' as const, text: wrapUntrusted('external', piece, evidenceId) },
+      ...images.map((image) => ({
+        type: 'image' as const,
+        data: image.data,
+        mimeType: image.mimeType,
+      })),
+    ],
+  }
+}
+
 export interface ToolDefinition<T extends Schema> {
   name: ToolName
   description: string
   parameters: T
+  /**
+   * Offered to the model only after `tool_search` loads it (or the task
+   * selects it). Set for the less everyday tools, so a small window is not
+   * spent describing what this question does not need.
+   */
+  deferred?: true
   target: (args: Static<T>) => string
   run: (
     args: Static<T>,
@@ -184,6 +227,7 @@ export function agentTool<T extends Schema>(
     name: def.name,
     description: def.description,
     parameters: def.parameters,
+    ...(def.deferred ? { deferred: true as const } : {}),
     execute: async (args, api, context) => {
       const started = Date.now()
       let target = ''

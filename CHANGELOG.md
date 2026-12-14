@@ -1,3 +1,50 @@
+## 44.0.0 — 2026-12-14
+
+Storage Agent becomes a native agent: there is no fixed tool list to memorize
+or wait for. Tools the agent does not need this turn stay out of its prompt;
+it finds them with `tool_search` when the work calls for them, and the same
+path serves tools from MCP servers you connect. Mechanical limits that stood
+in for judgment are gone — what bounds the agent now is the shape of the work
+and your approvals, not numbers in the code.
+
+**The tool surface opens**
+
+- **`tool_search`** — deferred tools are discovered on demand. The everyday
+  tools are offered up front on a large window; on a small one they (and the
+  less-used ones on any window: `probe`, `self`, `schedule`, `notify`,
+  `change`, `shell`) load only when the model searches. A tool nobody needs
+  costs no context.
+- **External MCP servers** (Settings → Appearance) — connect a server by
+  command, and its tools join the same registry as deferred tools. Every call
+  goes through the audit, redaction and untrusted-envelope layer like the
+  app's own tools; turning a server off stops it. Connection failures are
+  reported in Settings, with the tools on offer.
+- **`shell`** — one command in the task's sandbox folder, for local checks the
+  other tools cannot do. It runs with no account or model keys in its
+  environment, its output is kept whole for `more`, and Stop ends it. Storage
+  reads and changes still go through `call` and `change`.
+
+**Limits replaced by judgment**
+
+- **Schedules**: the shortest cadence is now one minute (was five), and a run
+  budget may be any positive number; the budget, visible in the task, is the
+  bound — not a cadence floor.
+- **`notify`**: no longer once per run. Gather what matters into as few
+  messages as the news warrants; your notification setting and quiet hours
+  still apply.
+- **Models**: the window floor is now what the prompt itself needs (4,096
+  tokens), not a policy 16,384. Compaction, reply ceiling and result pieces
+  are sized to the window you actually have, with no fixed caps on a large
+  one.
+- **`delegate`**: the child keeps every tool except the two that decide for
+  the user (proposing a change, changing settings). With `background: true` a
+  child keeps working after you reply; where its answer lands is part of the
+  request you give it.
+
+**Underneath**: pi 1.5.2 → 1.10 (with the AWS SDK alongside); the audit gate
+is green again (`ws`, `cross-spawn`). The host schema and your workspace are
+unchanged; tasks and accounts survive.
+
 ## 43.0.0 — 2026-11-22
 
 Storage Agent stops being a question-and-answer tool and becomes an agent that

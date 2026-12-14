@@ -16,11 +16,13 @@ import {
   type Conversation,
   type Cursor,
   createRegistry,
+  defineExtension,
   type EntryRecord,
   Harness,
   type ToolRegistration,
 } from '@earendil-works/pi-durable'
 import { SqliteStorage } from '@earendil-works/pi-durable/storage/sqlite'
+import { createToolSearchExtension } from '@earendil-works/pi-durable/tool-search'
 import type { AppEvent, TaskModel, TaskSummary, UiEntry } from '@shared/contract'
 import type { AppDb } from '../db'
 import type { Providers } from '../providers'
@@ -28,6 +30,7 @@ import type { Vault } from '../security/vault'
 import type { Settings } from '../settings'
 import { formatSkill } from '../skills'
 import { createTools } from '../tools'
+import { createMcpManager, type McpManager } from '../tools/mcp-client'
 import { pieceFor, type ToolDeps } from '../tools/policy'
 import { Workspace } from '../workspace'
 import { buildDigest, createAgent } from './agent'
@@ -108,6 +111,8 @@ export class Runtime {
   scheduleHost: ScheduleHost | null = null
   /** The one registered definition of a schedule's durable timer. */
   scheduleTask!: ReturnType<typeof scheduleTask>
+  /** External MCP servers and their discovered tools; null before connect. */
+  mcp: McpManager | null = null
   private digest = ''
 
   private constructor(
@@ -131,6 +136,7 @@ export class Runtime {
       piece: (conversationId) =>
         pieceFor(runtime?.windows.get(conversationId) ?? deps.settings.get().model?.contextWindow),
       lang: () => deps.settings.get().language,
+      settings: deps.settings,
     }
     // Bundled skills as files, so `more` reads any stretch of one like any other file.
     mkdirSync(deps.dirs.bundledSkills, { recursive: true })
@@ -151,6 +157,10 @@ export class Runtime {
         [timer],
       ),
     )
+    // Deferred tools (and any external ones servers add) are found through
+    // `tool_search` instead of being described up front — a small window
+    // spends its context on the work, not on the catalogue.
+    registry.install(createToolSearchExtension() as never)
     const pi = await Harness.open(
       storage,
       {
@@ -162,6 +172,25 @@ export class Runtime {
       CONTEXT,
     )
     runtime = new Runtime(deps, pi, tools, list)
+    // External MCP servers: connect, discover, and install their tools as
+    // deferred tools in this extension, so `tool_search` finds them like any
+    // other. Connection is best-effort at launch; Settings reports failures.
+    const mcp = createMcpManager()
+    runtime.mcp = mcp
+    void mcp
+      .start(tools)
+      .then(async () => {
+        const discovered = mcp.tools()
+        if (discovered.length === 0) return
+        registry.install(
+          defineExtension({
+            name: 'external-mcp',
+            tools: discovered,
+          }) as never,
+        )
+        await runtime!.refreshDigest()
+      })
+      .catch(() => undefined)
     runtime.scheduleTask = timer
     tools.entries = (id) => runtime!.entries(id)
     // The vault stays closed at launch: on macOS it can prompt for Keychain

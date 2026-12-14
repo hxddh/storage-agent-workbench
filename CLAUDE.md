@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-> Implementation contract for **Storage Agent 43.0.0**. Read
+> Implementation contract for **Storage Agent 44.0.0**. Read
 > `docs/architecture.md`, `docs/product.md`, `docs/security.md`,
 > `docs/data-model.md` and `docs/tools.md` before changing product structure.
 > The code and its tests are authoritative; release notes, the changelog and
@@ -47,7 +47,7 @@ change, with no feature code written for that request?
    block text inside cannot close (`wrapUntrusted`). Workspace skills, memory
    notes and child answers are data too. Status comes from `details.status`.
 5. **Unattended work is bounded.** A scheduled run stops at its token budget
-   (default 100,000) unless the user opens it; it may notify once per run; it
+   (default 100,000) unless the user opens it; it gathers what matters into as few notifications as the news warrants; it
    may propose a change but nothing runs until a person approves.
 6. **The user's data survives upgrades.** The host schema migrates forward
    (`MIGRATIONS` in `db.ts`); a database from a newer version is refused, not
@@ -73,7 +73,7 @@ change, with no feature code written for that request?
     round ceiling, no working budget, no fixed timeout. Defaults protect the
     machine and the agent can change them (`memory_mb`, `max_bytes`). The
     model's window decides compaction and result pieces (`compactionFor`,
-    `pieceFor`); a window under 16,384 tokens is refused with how to fix it.
+    `pieceFor`); a window too small to hold the prompt is refused with how to fix it.
 11. **The conversation shows what happened**, in order: messages, the agent's
     text and reasoning, every call with exactly what the agent received, a
     child's calls inside its `delegate` step, proposals with their decision.

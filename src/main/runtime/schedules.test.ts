@@ -7,7 +7,7 @@ describe('schedules', () => {
     expect(parseCadence('every 30 minutes')).toBe('every 30m')
     expect(parseCadence('daily 9:05')).toBe('daily 09:05')
     expect(parseCadence('weekly Mon 18:00')).toBe('weekly monday 18:00')
-    expect(() => parseCadence('every 1m')).toThrow(/at most every 5 minutes/)
+    expect(parseCadence('every 1m')).toBe('every 1m')
     expect(() => parseCadence('sometimes')).toThrow(/daily HH:MM/)
   })
 
@@ -35,6 +35,6 @@ describe('schedules', () => {
     expect(newSchedule(base).next_at).toBeTruthy()
     expect(() => newSchedule({ ...base, prompt: ' ' })).toThrow(/prompt/)
     expect(() => newSchedule({ ...base, cadence: 'at 2020-01-01T00:00' })).toThrow(/passed/)
-    expect(() => newSchedule({ ...base, budgetTokens: 10 })).toThrow(/at least 1,000/)
+    expect(() => newSchedule({ ...base, budgetTokens: 0 })).toThrow(/at least 1\./)
   })
 })

@@ -91,7 +91,7 @@ Nothing is guessed. A reply may then use at most a quarter of the window
 (`outputCap`, at least 1,024 tokens), so the context always has room. A reply
 that stops at the limit gets a `cut` notice. The context window is what the
 provider's model list states (`statedContext`), else the catalog's figure,
-else 128k; Settings can set it. A window under 16,384 tokens is refused before
+else 128k; Settings can set it. A window too small to hold the prompt is refused before
 the turn starts, with how to load the model with more (`windowRefusal`).
 Compaction is sized to the window (`compactionFor`: reserve a fifth of it and
 keep the latest three tenths, each between 2,048 tokens and pi's defaults).

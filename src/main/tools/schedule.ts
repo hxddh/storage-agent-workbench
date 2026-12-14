@@ -5,6 +5,7 @@ import { agentTool, type ToolDeps } from './policy'
 export function scheduleTool(deps: ToolDeps) {
   return agentTool(deps, {
     name: 'schedule',
+    deferred: true,
     description:
       "Schedule work for later. `create` a schedule: a name, the prompt each run starts with (write it so it stands alone: what to read, what to compare with your workspace notes, when to notify), and when — `at <ISO time>` once, or `every <n>m`, `every <n>h`, `daily HH:MM`, `weekly <day> HH:MM` in the user's local time. Each run is a turn in the schedule's own task, which the user can open. Nobody watches a run: it stops at its token budget (budget_tokens, default 100,000) and should tell the user with `notify` only when something needs them. `list` shows schedules; `cancel` removes one.",
     parameters: obj({

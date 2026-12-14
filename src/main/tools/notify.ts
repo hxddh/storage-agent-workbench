@@ -5,8 +5,9 @@ import { agentTool, type ToolDeps } from './policy'
 export function notifyTool(deps: ToolDeps) {
   return agentTool(deps, {
     name: 'notify',
+    deferred: true,
     description:
-      "Tell the user something now, when they may not be looking: a system notification and an entry in the window's inbox that opens this task. Use it when a scheduled run finds something they need to know or act on; do not notify that nothing changed. One notification per run: put everything in it. The user's notification setting can turn it off; then it says so.",
+      "Tell the user something now, when they may not be looking: a system notification and an entry in the window's inbox that opens this task. Use it when a scheduled run finds something they need to know or act on; do not notify that nothing changed. Gather what matters into as few notifications as the news warrants. The user's notification setting can turn it off; then it says so.",
     parameters: obj({
       title: str({
         minLength: 1,

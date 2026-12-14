@@ -1,5 +1,5 @@
 import { configure, defineTool } from '@earendil-works/pi-durable'
-import { obj, opt, str } from '@earendil-works/pi-schema'
+import { bool, obj, opt, str } from '@earendil-works/pi-schema'
 import type { ToolDetails, ToolView } from '@shared/contract'
 import { describeError } from '../s3/api'
 import { redact, wrapUntrusted } from '../security/redact'
@@ -12,17 +12,29 @@ import type { ToolDeps } from './policy'
  * the delegate step while it works, and its answer — or the question it would
  * ask the user — comes back as the step's result.
  */
-/** What a child agent does not get: acting for the user stays with the parent. */
-export const CHILD_DENIED = new Set(['change', 'schedule', 'notify', 'self', 'delegate'])
+/**
+ * What a child agent does not get. Only deciding for the user stays with the
+ * parent: proposing a storage change, and changing account settings or the
+ * task itself (`self` also carries the approval proposals). Everything else
+ * — reads, workspace, schedule, notify, and delegating further — a child may
+ * use on its own; a background child lives by them.
+ */
+export const CHILD_DENIED = new Set(['change', 'self'])
 
 export function delegateTool(deps: ToolDeps) {
   return defineTool({
     name: 'delegate',
     description:
-      "Give a self-contained investigation to a child agent and get its answer back. The child reads with the same tools and account scope, and shares this task's attachments, results, datasets and your workspace; it cannot propose changes, schedule, notify or act on the task — that stays with you. Several delegate calls in one turn run at the same time. If the child needs something only the user can say, its question comes back to you to ask or to answer from what you know.",
+      "Give a self-contained investigation to a child agent and get its answer back. The child reads with the same tools and account scope, and shares this task's attachments, results, datasets and your workspace; it cannot propose a storage change or change account settings — deciding for the user stays with you. Several delegate calls in one turn run at the same time. If the child needs something only the user can say, its question comes back to you to ask or to answer from what you know. With `background: true` the child keeps working after you reply: you get its task back at once, and where its answer lands is yours to arrange with the child (its own notify, a workspace note, your next turn).",
     parameters: obj({
       task: str({ description: 'A complete, self-contained request for the child.' }),
       title: opt(str({ description: 'A short label for the step.' })),
+      background: opt(
+        bool({
+          description:
+            'Keep the child working after you reply and return its task at once, instead of waiting for its answer.',
+        }),
+      ),
     }),
     execute: async (args, api, context) => {
       const started = Date.now()
@@ -85,6 +97,40 @@ export function delegateTool(deps: ToolDeps) {
           },
           context,
         )
+        if (args.background) {
+          // Fire and forget: the child answers in its own conversation, which
+          // stays visible (and stoppable) from this delegate step. Its result
+          // reaches the user through its own notify or workspace, arranged by
+          // the request itself — not back through this call.
+          void submission.wait(context).catch(() => undefined)
+          await deps.db.audit({
+            conversationId: root,
+            tool: 'delegate',
+            target,
+            outcome: 'ok',
+          })
+          return {
+            output: [
+              {
+                type: 'text' as const,
+                text: wrapUntrusted(
+                  'delegate',
+                  `The child agent is working on it in the background (task ${String(child)}). Its steps show inside this delegate step, live. When it finishes it says so according to your request — through its own notify, a workspace note, or wherever you told it to put the answer.`,
+                  evidenceId,
+                ),
+              },
+            ],
+            details: {
+              target,
+              note: 'working in the background',
+              args: callArgs,
+              view: view('running', '', 0),
+              ms: Date.now() - started,
+              status: 'done',
+              ...(evidenceId ? { evidenceId } : {}),
+            } as never,
+          }
+        }
         // Stop is the user's control: stopping the parent stops the child too.
         const signal = (context as { abortSignal?: AbortSignal }).abortSignal
         const stopChild = () => void conversation.abort(context).catch(() => undefined)

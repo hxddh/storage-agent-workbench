@@ -99,16 +99,18 @@ export function installModel(
 }
 
 /**
- * The smallest window the agent can work in: its prompt and tool schemas take
- * about 4,000 tokens before the user says anything, and a turn needs room for
- * results and a reply on top.
+ * The smallest window the agent can work in at all (its prompt alone is about
+ * 4,000 tokens). Below this the model cannot even see its instructions, so it
+ * is refused with how to fix it. This is a property check, not a policy floor:
+ * everything above it runs, sized to what it has (see `compactionFor`,
+ * `outputCap` and the result-piece sizing in the policy layer).
  */
-export const MIN_CONTEXT = 16_384
+export const MIN_CONTEXT = 4_096
 
-/** Why a model's window is too small, with what to do about it; null when it is large enough. */
+/** Why a model's window is too small to hold the prompt, with what to do about it; null when it fits. */
 export function windowRefusal(stored: { modelId: string; contextWindow: number }): string | null {
   if (stored.contextWindow >= MIN_CONTEXT) return null
-  return `${stored.modelId} runs with a ${stored.contextWindow.toLocaleString('en-US')}-token context window; Storage Agent needs at least ${MIN_CONTEXT.toLocaleString('en-US')} (its prompt and tools alone take about 4,000). Load the model with a larger context (Ollama: OLLAMA_CONTEXT_LENGTH or num_ctx; LM Studio: the context length when loading), or set the window in Settings → Model → Advanced if the server already uses more.`
+  return `${stored.modelId} runs with a ${stored.contextWindow.toLocaleString('en-US')}-token context window, which cannot hold Storage Agent's prompt (about 4,000 tokens). Load the model with a larger context (Ollama: OLLAMA_CONTEXT_LENGTH or num_ctx; LM Studio: the context length when loading), or set the window in Settings → Model → Advanced if the server already uses more.`
 }
 
 /**
@@ -130,9 +132,15 @@ export function compactionFor(contextWindow: number): {
   }
 }
 
-/** One reply may use at most a quarter of the window, so the context always has room. */
+/**
+ * One reply's ceiling: the learned provider maximum, and no more than the
+ * window minus what a turn needs to keep (prompt, recent results). Sized to
+ * the window rather than a fixed fraction, so a large window is not
+ * artificially throttled and a small one still leaves room to think.
+ */
 export function outputCap(contextWindow: number, learnedLimit: number): number {
-  return Math.min(learnedLimit, Math.max(1_024, Math.floor(contextWindow / 4)))
+  const room = Math.max(512, contextWindow - 8_192)
+  return Math.min(learnedLimit, room)
 }
 
 /** pi's thinking level for a stored setting; `off` when the model does not reason. */

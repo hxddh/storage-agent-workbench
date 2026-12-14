@@ -6,6 +6,7 @@ import { agentTool, providerParam, type ToolDeps } from './policy'
 export function changeTool(deps: ToolDeps) {
   return agentTool(deps, {
     name: 'change',
+    deferred: true,
     description: `Propose one change to the account's storage for the user to approve. You never make a change: the window shows the user the exact call, what it replaces and your reason, with Approve and Reject; only their approval runs it, and the result comes back to you as their next message — then read again to verify. Before proposing, the app reads the current state so the change can be rolled back; a change whose current state cannot be read is not proposed. Only reversible bucket configuration can be changed: ${CHANGE_OPERATIONS.join(', ')}. The account must allow changes (Settings → Storage accounts); if it does not, say so or propose allow_changes with self. Propose one change at a time; your turn ends until the user decides.`,
     parameters: obj({
       provider_id: providerParam,

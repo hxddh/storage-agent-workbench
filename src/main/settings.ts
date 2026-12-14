@@ -1,6 +1,13 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { AppSettings, Lang, ModelProvider, Theme, ThinkingLevel } from '@shared/contract'
+import type {
+  AppSettings,
+  Lang,
+  McpServerConfig,
+  ModelProvider,
+  Theme,
+  ThinkingLevel,
+} from '@shared/contract'
 
 export type { ModelProvider }
 
@@ -22,6 +29,8 @@ export interface StoredSettings {
   /** Every model saved, each with its own key; the default is one of them. */
   models: StoredModel[]
   lastTaskId: string | null
+  /** External MCP servers; tools are discovered on connect, never trusted blind. */
+  mcpServers: McpServerConfig[]
 }
 
 /** An endpoint as configured: the base URL without a trailing slash; empty means the provider's own. */
@@ -47,9 +56,41 @@ const DEFAULTS: StoredSettings = {
   model: null,
   models: [],
   lastTaskId: null,
+  mcpServers: [],
 }
 
 const THINKING = new Set<ThinkingLevel>(['off', 'low', 'medium', 'high'])
+
+/** A server config worth keeping: a name, a command, string args and env. */
+function cleanMcpServers(raw: unknown): McpServerConfig[] {
+  if (!Array.isArray(raw)) return []
+  const servers: McpServerConfig[] = []
+  for (const item of raw) {
+    const row = item as Partial<McpServerConfig> | null
+    if (!row || typeof row.name !== 'string' || typeof row.command !== 'string') continue
+    const name = row.name.trim()
+    const command = row.command.trim()
+    if (!name || !command) continue
+    if (servers.some((server) => server.name === name)) continue
+    servers.push({
+      name,
+      command,
+      args: Array.isArray(row.args)
+        ? row.args.filter((arg): arg is string => typeof arg === 'string')
+        : [],
+      env:
+        row.env && typeof row.env === 'object' && !Array.isArray(row.env)
+          ? Object.fromEntries(
+              Object.entries(row.env).filter(
+                (entry): entry is [string, string] => typeof entry[1] === 'string',
+              ),
+            )
+          : {},
+      enabled: row.enabled === true,
+    })
+  }
+  return servers
+}
 
 export class Settings {
   private value: StoredSettings
@@ -70,7 +111,13 @@ export class Settings {
       theme: this.value.theme,
       notify: this.value.notify,
       openAtLogin: this.value.openAtLogin,
+      mcpServers: this.value.mcpServers.map((server) => ({ ...server })),
     }
+  }
+
+  /** The configured external MCP servers, enabled or not. */
+  mcpServers(): McpServerConfig[] {
+    return this.value.mcpServers.map((server) => ({ ...server }))
   }
 
   patch(patch: Partial<AppSettings>): void {
@@ -79,6 +126,7 @@ export class Settings {
       this.value.theme = patch.theme
     if (typeof patch.notify === 'boolean') this.value.notify = patch.notify
     if (typeof patch.openAtLogin === 'boolean') this.value.openAtLogin = patch.openAtLogin
+    if (Array.isArray(patch.mcpServers)) this.value.mcpServers = cleanMcpServers(patch.mcpServers)
     this.save()
   }
 
@@ -143,6 +191,7 @@ export class Settings {
         model,
         models,
         lastTaskId: typeof raw.lastTaskId === 'string' ? raw.lastTaskId : null,
+        mcpServers: cleanMcpServers(raw.mcpServers),
       }
     } catch {
       return { ...DEFAULTS }

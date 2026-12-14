@@ -104,8 +104,6 @@ export class App {
 
   /** What the app does for the agent's `self`, `schedule` and `notify` tools. */
   private agentHost(): AgentHost {
-    // The input a run answered when it last notified, per task: one notification per run.
-    const notified = new Map<string, string>()
     return {
       self: async (conversationId) => {
         const taskId = await this.db.rootConversation(conversationId)
@@ -158,14 +156,6 @@ export class App {
       },
       notify: async (conversationId, title, body) => {
         const taskId = await this.db.rootConversation(conversationId)
-        const entries = await this.runtime.entries(taskId)
-        const lastInput = entries.findLast((entry) => entry.kind === 'user')?.id ?? 'none'
-        if (notified.get(taskId) === lastInput)
-          return {
-            shown: false,
-            reason: 'This run already notified the user; put everything in one notification.',
-          }
-        notified.set(taskId, lastInput)
         await this.db.addInbox({ conversationId: taskId, title, body })
         this.hooks.emit({ type: 'inbox' })
         if (!this.settings.get().notify)

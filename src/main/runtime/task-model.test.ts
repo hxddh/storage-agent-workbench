@@ -81,10 +81,11 @@ describe('a task model', () => {
     expect(loaded.model.contextWindow).toBe(32768)
   })
 
-  it('refuses a window the prompt cannot fit, and sizes compaction to the window', () => {
-    expect(windowRefusal({ modelId: 'qwen3:8b', contextWindow: 4096 })).toMatch(
-      /at least 16,384.*OLLAMA_CONTEXT_LENGTH/,
+  it('refuses only a window too small to hold the prompt, and sizes to the window', () => {
+    expect(windowRefusal({ modelId: 'qwen3:8b', contextWindow: 2048 })).toMatch(
+      /cannot hold.*prompt.*OLLAMA_CONTEXT_LENGTH/,
     )
+    expect(windowRefusal({ modelId: 'x', contextWindow: 4096 })).toBeNull()
     expect(windowRefusal({ modelId: 'x', contextWindow: 32768 })).toBeNull()
     const small = compactionFor(16_384)
     expect(small.reserveTokens + small.keepRecentTokens).toBeLessThan(16_384)
@@ -93,8 +94,8 @@ describe('a task model', () => {
       keepRecentTokens: 20_000,
       backgroundTokens: 20_000,
     })
-    expect(outputCap(16_384, 128_000)).toBe(4_096)
-    expect(outputCap(200_000, 64_000)).toBe(50_000)
+    expect(outputCap(16_384, 128_000)).toBe(8_192)
+    expect(outputCap(200_000, 64_000)).toBe(64_000)
   })
 
   it('says what to do for a model of another provider that has no saved key', () => {
@@ -131,7 +132,7 @@ describe('a saved key', () => {
 describe('pieces that fit the model', () => {
   it('gives a small window small pieces and caps a large one', () => {
     expect(pieceFor(4096)).toBe(3276)
-    expect(pieceFor(200_000)).toBe(PIECE)
+    expect(pieceFor(200_000)).toBe(160_000)
     expect(pieceFor(undefined)).toBe(PIECE)
   })
 })

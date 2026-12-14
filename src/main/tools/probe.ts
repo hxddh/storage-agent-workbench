@@ -142,6 +142,7 @@ async function probe(
 export function probeTool(deps: ToolDeps) {
   return agentTool(deps, {
     name: 'probe',
+    deferred: true,
     description:
       "Send one unsigned HEAD, GET or OPTIONS — what an anonymous user on the internet gets — to the account's endpoint, a bucket's virtual host or website endpoint, a CloudFront domain or any other public host, with any request headers you choose (an Origin and Access-Control-Request-Method for a CORS preflight, a Range, a Host). You get the resolved addresses, HTTP status, headers, the TLS certificate, timing and, for a GET, the first 4 KB of the body. It carries no credentials (Authorization, Cookie, X-Amz-Security-Token and the like are refused), follows no redirect, and reaches a private network address only when it is the account's own endpoint.",
     parameters: obj({

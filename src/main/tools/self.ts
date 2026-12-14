@@ -5,6 +5,7 @@ import { agentTool, type ToolDeps } from './policy'
 export function selfTool(deps: ToolDeps) {
   return agentTool(deps, {
     name: 'self',
+    deferred: true,
     description:
       "Know yourself and act on your own task. `read`: the model you run on (and its context window), what this task has spent, the storage accounts (name, id, endpoint, region, how it signs in, scope, whether changes are allowed — never a key), your schedules, the app version, your workspace's path, today's date, and the services you can call. `title`: rename this task. `pin`: pin or unpin it in the user's list. `propose`: ask the user to change an account's scope or to allow approved changes on it; it applies only when they approve, and your turn ends until they decide.",
     parameters: obj({

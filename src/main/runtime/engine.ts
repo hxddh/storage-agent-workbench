@@ -162,6 +162,10 @@ export class Engine {
       await learnOutputLimit(this.deps.models, effective, vault, directKey),
     )
     const model = installModel(this.deps.models, effective, vault, directKey, undefined, limit)
+    // Deferred tools are described up front when the window can afford the
+    // catalogue; on a small window they stay hidden until `tool_search`
+    // loads them, so the context goes to the work.
+    const offerCatalogue = effective.contextWindow >= 65_536
     await this.runtime.pi.commit(
       (tx) =>
         configure(tx, conversation.id, {
@@ -169,6 +173,14 @@ export class Engine {
           thinkingLevel: chosen?.thinking ?? stored.thinking ?? 'off',
           // Delegated children inherit it with the rest of the agent.
           compaction: compactionFor(effective.contextWindow),
+          ...(offerCatalogue
+            ? {
+                modelTools: [
+                  ...this.runtime.registry.map((tool) => tool.name),
+                  'tool_search',
+                ] as never,
+              }
+            : {}),
         }),
       CONTEXT,
     )

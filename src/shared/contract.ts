@@ -35,6 +35,8 @@ export type ToolName =
   | 'schedule'
   | 'notify'
   | 'change'
+  | 'shell'
+  | 'tool_search'
 
 export type TaskState = 'ready' | 'working' | 'queued' | 'attention' | 'failed'
 
@@ -442,6 +444,25 @@ export interface AppSettings {
   notify: boolean
   /** Start at login in the background, so schedules run without opening the window. */
   openAtLogin: boolean
+  /** External MCP servers the agent may call tools on, through the same audit/redaction layer as its own tools. */
+  mcpServers: McpServerConfig[]
+}
+
+/** One external MCP server, spoken to over stdio. */
+export interface McpServerConfig {
+  name: string
+  command: string
+  args: string[]
+  env: Record<string, string>
+  enabled: boolean
+}
+
+/** What Settings shows about a configured MCP server: connection and tools. */
+export interface McpServerStatus {
+  name: string
+  state: 'connected' | 'error' | 'stopped' | 'disabled'
+  detail?: string
+  tools: string[]
 }
 
 export type UpdateState =
@@ -543,6 +564,8 @@ export interface AgentApi {
   rollbackChange(id: string): Promise<ChangeItem>
   inbox(): Promise<InboxItem[]>
   markInboxRead(id?: string): Promise<void>
+  /** External MCP servers and their discovered tools, for Settings. */
+  mcpServers(): Promise<McpServerStatus[]>
   schedules(): Promise<ScheduleItem[]>
   cancelSchedule(name: string): Promise<void>
   saveText(input: {

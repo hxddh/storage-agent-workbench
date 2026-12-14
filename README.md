@@ -8,7 +8,7 @@ changes that run only when you approve them. A **task** is one conversation:
 your messages and, between them, every tool call the agent made and what it
 returned. The agent never changes storage itself.
 
-Version in this tree: **43.0.0**.
+Version in this tree: **44.0.0**.
 
 ![A conversation in Storage Agent](docs/screenshot.png)
 
@@ -40,7 +40,7 @@ Version in this tree: **43.0.0**.
   every few minutes or hours, daily or weekly — each run a turn in the
   schedule's own task, stopped at a token budget when nobody is watching.
   `notify` tells you what you need to know: a system notification and an
-  entry in Home's inbox, once per run.
+  entry in Home's inbox.
 - **Proposes changes you approve.** On an account that allows changes,
   `change` proposes one reversible bucket-configuration write (public access
   blocks, policy, ownership, encryption, versioning, lifecycle, CORS, logging,
@@ -185,7 +185,7 @@ a real model. See [docs/development.md](docs/development.md) and
   listed as untrusted data and never replace a bundled one.
 - Every model saved in Settings keeps its own key; a task can run with any of
   them, or with a model on this machine, whose real context window is used. A
-  window under 16,384 tokens is refused with how to load more. The
+  window too small to hold the prompt (about 4,096 tokens) is refused with how to load more. The
   conversation shows the tokens a task spent, child agents included.
 - A denied or unsupported call comes back as the service's error. The call
   stays in the conversation; saying what could not be read is the agent's.
