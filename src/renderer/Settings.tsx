@@ -1079,9 +1079,7 @@ export function Settings({
 
                 <h3 className="settings-subhead">{t.mcpServers}</h3>
                 <p className="hint">{t.mcpServersHint}</p>
-                {boot.settings.mcpServers.length === 0 ? (
-                  <p className="hint">{t.mcpServersHint}</p>
-                ) : (
+                {boot.settings.mcpServers.length > 0 ? (
                   <div className="memory-list">
                     {boot.settings.mcpServers.map((server) => {
                       const status = mcpStatus.find((item) => item.name === server.name)
@@ -1126,7 +1124,7 @@ export function Settings({
                       )
                     })}
                   </div>
-                )}
+                ) : null}
                 <div className="field">
                   <span className="field-label">{t.mcpName}</span>
                   <input
