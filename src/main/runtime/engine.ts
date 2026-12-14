@@ -175,10 +175,9 @@ export class Engine {
           compaction: compactionFor(effective.contextWindow),
           ...(offerCatalogue
             ? {
-                modelTools: [
-                  ...this.runtime.registry.map((tool) => tool.name),
-                  'tool_search',
-                ] as never,
+                modelTools: this.runtime.registry.filter(
+                  (tool) => typeof tool.name === 'string' && tool.name.length > 0,
+                ) as never,
               }
             : {}),
         }),
