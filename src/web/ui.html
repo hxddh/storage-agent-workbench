@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Storage Agent — Frontier Object Storage Agent</title>
+<style>
+  :root { --bg:#090d16; --panel:#101726; --panel2:#172033; --bdr:#24314a; --fg:#e6edf7; --mut:#8fa0bd; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; --mono:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.55 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); height:100vh; display:flex; }
+  aside { width:240px; border-right:1px solid var(--bdr); background:var(--panel); display:flex; flex-direction:column; padding:12px; gap:10px; }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  header { padding:10px 16px; border-bottom:1px solid var(--bdr); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .stream { flex:1; overflow-y:auto; padding:18px; display:flex; flex-direction:column; gap:12px; max-width:920px; width:100%; margin:0 auto; }
+  .composer { border-top:1px solid var(--bdr); padding:12px 16px; background:var(--panel); display:flex; gap:8px; max-width:920px; width:100%; margin:0 auto; }
+  input, textarea, select { background:var(--panel2); color:var(--fg); border:1px solid var(--bdr); border-radius:8px; padding:8px 10px; font:inherit; }
+  textarea { flex:1; resize:vertical; min-height:42px; }
+  button { background:var(--panel2); color:var(--fg); border:1px solid var(--bdr); border-radius:8px; padding:7px 12px; cursor:pointer; font:inherit; font-size:12.5px; }
+  button:hover { border-color:var(--acc); }
+  button.primary { background:var(--acc); color:#06121d; border-color:var(--acc); font-weight:600; }
+  button.ok { background:var(--ok); color:#052016; border-color:var(--ok); font-weight:600; }
+  button.danger { border-color:var(--err); color:var(--err); }
+  button:disabled { opacity:0.45; cursor:not-allowed; }
+  .pill { font:11px var(--mono); padding:2px 7px; border-radius:999px; border:1px solid var(--bdr); color:var(--mut); }
+  .pill.ok { color:var(--ok); border-color:rgba(52,211,153,.4); }
+  .pill.warn { color:var(--warn); border-color:rgba(251,191,36,.4); }
+  .pill.err { color:var(--err); border-color:rgba(248,113,113,.4); }
+  .msg-user { align-self:flex-end; background:#153252; border:1px solid #235080; padding:9px 13px; border-radius:12px; max-width:85%; white-space:pre-wrap; }
+  .msg-asst { background:var(--panel); border:1px solid var(--bdr); padding:12px 14px; border-radius:10px; white-space:pre-wrap; word-break:break-word; }
+  .tool-card { font:12px var(--mono); background:var(--panel2); border-left:3px solid var(--acc); padding:7px 10px; border-radius:6px; }
+  .tool-card.ok { border-left-color:var(--ok); }
+  .tool-card.err { border-left-color:var(--err); }
+  .perm-card { background:#1d160c; border:1.5px solid var(--warn); border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:8px; }
+  .perm-card.destructive { background:#230f13; border-color:var(--err); }
+  pre { margin:6px 0 0; padding:8px; background:#070b12; border-radius:6px; overflow-x:auto; font:12px var(--mono); max-height:220px; }
+  .sess-btn { width:100%; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sess-btn.active { border-color:var(--acc); background:#13233a; }
+  .think { font:12px var(--mono); color:var(--mut); border-left:2px solid var(--bdr); padding-left:10px; white-space:pre-wrap; }
+  .gate { margin:auto; max-width:420px; background:var(--panel); border:1px solid var(--bdr); border-radius:12px; padding:20px; }
+  @media (max-width:760px) { aside { display:none; } }
+</style>
+</head>
+<body>
+<div id="app" style="display:flex;width:100%;height:100%;"></div>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+const state = {
+  token: (() => {
+    const h = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const t = h.get('token');
+    if (t) { localStorage.setItem('sagent_tok', t); history.replaceState(null, '', location.pathname); return t; }
+    return localStorage.getItem('sagent_tok') || '';
+  })(),
+  connected: false,
+  mode: 'default',
+  model: '',
+  env: null,
+  sessions: [],
+  sessionId: null,
+  items: [],
+  running: false,
+  pendingPerm: null,
+  error: '',
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}`, ...(opts.headers || {}) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { const e = new Error(data.error || `HTTP ${res.status}`); e.status = res.status; throw e; }
+  return data;
+}
+
+async function refresh() {
+  if (!state.token) return render();
+  try {
+    const s = await api('/api/state');
+    state.connected = true;
+    state.mode = s.mode;
+    state.model = s.model || '(no API key)';
+    state.env = s.env;
+    state.sessions = s.sessions || [];
+    state.error = '';
+  } catch (e) {
+    if (e.status === 401 || !state.connected) state.connected = false;
+    state.error = e.message;
+  }
+  render();
+}
+
+async function openSession(id) {
+  state.sessionId = id;
+  const d = await api(`/api/sessions/${encodeURIComponent(id)}`);
+  state.items = (d.messages || []).filter((m) => m.role === 'user' || m.role === 'assistant').map((m) => ({
+    kind: m.role,
+    text: typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n') : '',
+  })).filter((x) => x.text.trim());
+  render();
+}
+
+async function newSession() {
+  const d = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ title: 'New Session' }) });
+  state.sessionId = d.session.id;
+  state.items = [];
+  await refresh();
+}
+
+async function decidePerm(id, decision) {
+  await api(`/api/approve/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ decision }) });
+  state.pendingPerm = null;
+  render();
+}
+
+async function sendPrompt(rawText) {
+  const text = (rawText ?? ($('#prompt')?.value || '')).trim();
+  if (!text) return;
+  if ($('#prompt')) $('#prompt').value = '';
+
+  if (state.running && state.sessionId) {
+    await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/steer`, { method: 'POST', body: JSON.stringify({ note: text }) });
+    state.items.push({ kind: 'system', text: `[Steer sent] ${text}` });
+    return render();
+  }
+
+  if (!state.sessionId) await newSession();
+  const sid = state.sessionId;
+  state.items.push({ kind: 'user', text });
+  state.running = true;
+  state.error = '';
+  const liveAsst = { kind: 'assistant', text: '', thinking: '' };
+  state.items.push(liveAsst);
+  render();
+
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/turn`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+      body: JSON.stringify({ prompt: text }),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const frames = buf.split('\n\n');
+      buf = frames.pop() || '';
+      for (const f of frames) {
+        const line = f.split('\n').find((l) => l.startsWith('data:'));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(5).trim());
+        if (ev.type === 'thinking') liveAsst.thinking += ev.delta;
+        else if (ev.type === 'text') liveAsst.text += ev.delta;
+        else if (ev.type === 'tool_start') {
+          const cmd = ev.input?.command ? ev.input.command : JSON.stringify(ev.input || '').slice(0, 120);
+          state.items.splice(state.items.length - 1, 0, { kind: 'tool', id: ev.callId, name: ev.name, cmd, out: '', status: 'running' });
+        } else if (ev.type === 'tool_output') {
+          const tc = state.items.find((x) => x.kind === 'tool' && x.id === ev.callId);
+          if (tc) tc.out = (tc.out + ev.chunk).slice(-1200);
+        } else if (ev.type === 'tool_end') {
+          const tc = state.items.find((x) => x.kind === 'tool' && x.id === ev.callId);
+          if (tc) { tc.status = ev.ok ? 'ok' : 'err'; tc.summary = ev.summary; }
+        } else if (ev.type === 'approval_request') {
+          state.pendingPerm = ev.request;
+        } else if (ev.type === 'error') {
+          state.error = ev.message;
+        }
+        render();
+      }
+    }
+  } catch (e) {
+    state.error = e.message;
+  } finally {
+    state.running = false;
+    state.pendingPerm = null;
+    if (!liveAsst.text.trim() && !liveAsst.thinking.trim()) state.items.pop();
+    await refresh();
+  }
+}
+
+function render() {
+  const root = $('#app');
+  if (!state.token || !state.connected) {
+    root.innerHTML = `<div class="gate">
+      <h2 style="margin-top:0">Storage Agent v53</h2>
+      <p style="color:var(--mut);font-size:13px">Paste the Bearer token printed by <code>sagent web</code>.</p>
+      ${state.error ? `<div class="pill err" style="display:block;margin-bottom:8px">${esc(state.error)}</div>` : ''}
+      <div style="display:flex;gap:8px">
+        <input id="tok" type="password" placeholder="Bearer token" style="flex:1" />
+        <button class="primary" id="connectBtn">Connect</button>
+      </div>
+    </div>`;
+    $('#connectBtn').onclick = () => { state.token = $('#tok').value.trim(); localStorage.setItem('sagent_tok', state.token); refresh(); };
+    return;
+  }
+
+  const envBadges = [];
+  if (state.env?.awsProfiles?.length || state.env?.awsEnvActive) envBadges.push('aws');
+  if (state.env?.gcpAdc) envBadges.push('gcp');
+  if (state.env?.azureCli) envBadges.push('azure');
+  if (state.env?.rcloneRemotes?.length) envBadges.push('rclone');
+  if (state.env?.tools?.includes('duckdb')) envBadges.push('duckdb');
+
+  root.innerHTML = `
+    <aside>
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>Storage Agent</strong><span class="pill ok">v53</span>
+      </div>
+      <button class="primary" id="newBtn">+ New Session</button>
+      <div style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:5px">
+        ${state.sessions.map((s) => `<button class="sess-btn ${s.id === state.sessionId ? 'active' : ''}" data-sid="${esc(s.id)}">${esc(s.title)}</button>`).join('')}
+      </div>
+      <div style="font-size:11px;color:var(--mut);font-family:var(--mono)">${esc(state.env?.cwd || '')}</div>
+    </aside>
+    <main>
+      <header>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="pill">${esc(state.model)}</span>
+          ${envBadges.map((b) => `<span class="pill ok">${esc(b)}</span>`).join('')}
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <select id="modeSel">
+            ${['default','plan','auto-edit','yolo'].map((m) => `<option value="${m}" ${m === state.mode ? 'selected' : ''}>mode: ${m}</option>`).join('')}
+          </select>
+          ${state.sessionId ? `<button id="compactBtn">/compact</button><button id="learnBtn">/learn</button>` : ''}
+        </div>
+      </header>
+      <div class="stream" id="stream">
+        ${state.error ? `<div class="pill err" style="padding:8px 10px">${esc(state.error)}</div>` : ''}
+        ${state.items.length === 0 ? `<div style="margin:auto;text-align:center;max-width:520px;color:var(--mut)">
+          <h2 style="color:var(--fg)">Code-as-Action Object Storage Agent</h2>
+          <p>Ask anything about S3, R2, GCS, Azure Blob, MinIO, 403 AccessDenied, Iceberg/Delta tables, or lifecycle costs. Read-only commands auto-run; mutations pause for your approval.</p>
+        </div>` : ''}
+        ${state.items.map((it) => {
+          if (it.kind === 'user') return `<div class="msg-user">${esc(it.text)}</div>`;
+          if (it.kind === 'system') return `<div class="pill">${esc(it.text)}</div>`;
+          if (it.kind === 'tool') return `<div class="tool-card ${it.status === 'ok' ? 'ok' : it.status === 'err' ? 'err' : ''}">
+            <strong>${it.status === 'ok' ? '✓' : it.status === 'err' ? '✗' : '▸'} ${esc(it.name)}</strong>: ${esc(it.cmd)}
+            ${it.out ? `<pre>${esc(it.out)}</pre>` : it.summary ? `<div style="color:var(--mut);margin-top:4px">${esc(it.summary)}</div>` : ''}
+          </div>`;
+          return `<div class="msg-asst">${it.thinking ? `<div class="think">thinking: ${esc(it.thinking.slice(-400))}</div>` : ''}${esc(it.text)}</div>`;
+        }).join('')}
+        ${state.pendingPerm ? `<div class="perm-card ${state.pendingPerm.risk === 'destructive' ? 'destructive' : ''}">
+          <div style="display:flex;justify-content:space-between">
+            <strong>PERMISSION REQUIRED [${esc(state.pendingPerm.risk.toUpperCase())} · ${esc(state.pendingPerm.category)}]</strong>
+          </div>
+          <div>${esc(state.pendingPerm.reason)}</div>
+          <pre>${esc(state.pendingPerm.preview)}</pre>
+          <div style="display:flex;gap:8px">
+            <button class="ok" id="allowOnce">Allow Once</button>
+            ${state.pendingPerm.risk !== 'destructive' ? `<button id="allowSess">Allow Category This Session</button>` : ''}
+            <button class="danger" id="denyPerm">Deny</button>
+          </div>
+        </div>` : ''}
+      </div>
+      <div class="composer">
+        <textarea id="prompt" rows="2" placeholder="${state.running ? 'Type a steering note mid-turn...' : 'Ask about buckets, 403s, Iceberg/Delta, costs, Terraform...'}"></textarea>
+        ${state.running
+          ? `<button class="primary" id="sendBtn">Steer</button><button class="danger" id="stopBtn">Stop</button>`
+          : `<button class="primary" id="sendBtn">Send</button>`}
+      </div>
+    </main>`;
+
+  $('#newBtn').onclick = () => newSession();
+  root.querySelectorAll('[data-sid]').forEach((el) => { el.onclick = () => openSession(el.dataset.sid); });
+  $('#modeSel').onchange = async (e) => { await api('/api/config', { method: 'POST', body: JSON.stringify({ mode: e.target.value }) }); refresh(); };
+  if ($('#compactBtn')) $('#compactBtn').onclick = async () => { const r = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/compact`, { method: 'POST' }); state.items.push({ kind: 'system', text: `Compacted: ${r.before} -> ${r.after} msgs` }); render(); };
+  if ($('#learnBtn')) $('#learnBtn').onclick = async () => { const r = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/learn`, { method: 'POST' }); state.items.push({ kind: 'system', text: `Saved Skill "${r.skill.name}" -> ${r.skill.path}` }); render(); };
+  if ($('#allowOnce')) $('#allowOnce').onclick = () => decidePerm(state.pendingPerm.id, 'allow-once');
+  if ($('#allowSess')) $('#allowSess').onclick = () => decidePerm(state.pendingPerm.id, 'allow-session');
+  if ($('#denyPerm')) $('#denyPerm').onclick = () => decidePerm(state.pendingPerm.id, 'deny');
+  if ($('#stopBtn')) $('#stopBtn').onclick = () => api(`/api/sessions/${encodeURIComponent(state.sessionId)}/abort`, { method: 'POST' });
+  $('#sendBtn').onclick = () => sendPrompt();
+  $('#prompt').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); } };
+  const s = $('#stream'); if (s) s.scrollTop = s.scrollHeight;
+}
+
+refresh();
+</script>
+</body>
+</html>

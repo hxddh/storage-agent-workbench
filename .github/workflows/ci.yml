@@ -2,46 +2,24 @@ name: CI
 
 on:
   push:
-    branches: [main, rewrite/v2]
+    branches: [main]
   pull_request:
-    branches: [main, rewrite/v2]
 
 jobs:
   verify:
-    name: Build, Typecheck, Lint, Test & Storage-Bench
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
         with:
-          version: 12
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+          version: 12.21.0
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build all packages
-        run: pnpm build
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Lint (Biome)
-        run: pnpm lint
-
-      - name: Unit & Security Tests (Vitest)
-        run: pnpm test
-
-      - name: Storage-Bench Evaluation Suite
-        run: pnpm bench
-
-      - name: Native ESM CLI Smoke Test (sagent doctor)
-        run: SAGENT_DATA_DIR=/tmp/ci-sagent-doctor node packages/cli/dist/index.js doctor
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: SAGENT_HOME=/tmp/sagent-ci node dist/index.js env

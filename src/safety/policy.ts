@@ -1,0 +1,424 @@
+/**
+ * Semantic Object-Storage Permission Gate & Compound Shell Analyzer.
+ *
+ * Parses compound chains (`&&`, `||`, `;`, `|`, `$()`, backticks, redirects) and classifies
+ * AWS, GCS, Azure, rclone, MinIO `mc`, DuckDB, Terraform, and OS commands into:
+ *   - `read`        : auto-allowed in default mode
+ *   - `write`       : prompts human (can be allowed per-category for the session)
+ *   - `destructive` : highlighted danger prompt, NEVER auto-approved by session grants
+ */
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+export type RiskLevel = 'read' | 'write' | 'destructive'
+export type SafetyMode = 'default' | 'plan' | 'auto-edit' | 'yolo'
+export type ApprovalDecision = 'allow-once' | 'allow-session' | 'deny'
+
+export interface PolicyClassification {
+  risk: RiskLevel
+  reason: string
+  category: string
+  commandPreview: string
+}
+
+export interface PolicyFileConfig {
+  allow?: string[]
+  ask?: string[]
+  deny?: string[]
+}
+
+export interface ApprovalRequest {
+  id: string
+  tool: string
+  risk: RiskLevel
+  category: string
+  reason: string
+  preview: string
+}
+
+export type ApprovalPrompter = (req: ApprovalRequest) => Promise<ApprovalDecision>
+
+const RISK_RANK: Record<RiskLevel, number> = { read: 0, write: 1, destructive: 2 }
+
+const READ_POSIX = new Set([
+  'ls',
+  'll',
+  'pwd',
+  'cat',
+  'head',
+  'tail',
+  'wc',
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'jq',
+  'yq',
+  'cut',
+  'sort',
+  'uniq',
+  'tr',
+  'awk',
+  'stat',
+  'file',
+  'du',
+  'df',
+  'which',
+  'type',
+  'echo',
+  'printf',
+  'date',
+  'uname',
+  'whoami',
+  'id',
+  'dig',
+  'nslookup',
+  'host',
+  'openssl',
+  'base64',
+  'sha256sum',
+  'shasum',
+  'md5sum',
+  'diff',
+  'tree',
+  'true',
+  'false',
+  'test',
+])
+
+const mk = (risk: RiskLevel, category: string, reason: string) => ({ risk, category, reason })
+
+/** Split compound shell command into executable segments while honoring quotes. */
+export function splitShellSegments(raw: string): { segments: string[]; hasRedirect: boolean } {
+  const segments: string[] = []
+  let cur = ''
+  let quote: '"' | "'" | null = null
+  let hasRedirect = false
+  const push = () => {
+    if (cur.trim()) segments.push(cur.trim())
+    cur = ''
+  }
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    const next = raw[i + 1]
+    if (quote) {
+      if (ch === '\\' && quote === '"' && next) {
+        cur += ch + next
+        i++
+        continue
+      }
+      if (ch === quote) quote = null
+      cur += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === '\\' && next) {
+      cur += ch + next
+      i++
+      continue
+    }
+    if (ch === ';' || ch === '\n' || ch === '|') {
+      push()
+      if (ch === '|' && next === '|') i++
+      continue
+    }
+    if (ch === '&' && next === '&') {
+      push()
+      i++
+      continue
+    }
+    if (ch === '>' && raw[i - 1] !== '2') {
+      const after = raw.slice(i + 1).trimStart()
+      if (!after.startsWith('&') && !after.startsWith('/dev/null')) hasRedirect = true
+    }
+    cur += ch
+  }
+  push()
+
+  for (const re of [/\$\(([^)]+)\)/g, /`([^`]+)`/g]) {
+    for (const m of raw.matchAll(re)) {
+      if (m[1]?.trim()) segments.push(...splitShellSegments(m[1]).segments)
+    }
+  }
+  return { segments, hasRedirect }
+}
+
+function tokenizeSegment(segment: string): string[] {
+  const raw = segment.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []
+  let i = 0
+  while (i < raw.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(raw[i]!)) i++
+  return raw.slice(i).map((t) => t.replace(/^["']|["']$/g, ''))
+}
+
+function classifySingleSegment(segment: string) {
+  const tokens = tokenizeSegment(segment)
+  if (tokens.length === 0) return mk('read', 'noop', 'Empty segment')
+  const bin = tokens[0]!.split('/').pop()!
+  const [, sub1 = '', sub2 = '', sub3 = ''] = tokens
+  const joined = tokens.join(' ')
+
+  if (bin === 'aws') {
+    const pos: string[] = []
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i]!
+      if (t.startsWith('--')) {
+        if (!t.includes('=') && tokens[i + 1] && !tokens[i + 1]!.startsWith('-')) i++
+        continue
+      }
+      if (!t.startsWith('-')) pos.push(t)
+    }
+    const [svc = '', op = ''] = pos
+    if (svc === 's3') {
+      if (op === 'ls' || op === 'presign') return mk('read', 'aws-s3', `Read-only aws s3 ${op}`)
+      if (op === 'rm' || op === 'rb') return mk('destructive', 'aws-s3', `Destructive aws s3 ${op}`)
+      if (op === 'sync' && tokens.includes('--delete'))
+        return mk('destructive', 'aws-s3', 'aws s3 sync --delete removes target objects')
+      if ((op === 'cp' || op === 'sync') && tokens.includes('--dryrun'))
+        return mk('read', 'aws-s3', `Dry-run aws s3 ${op}`)
+      return mk('write', 'aws-s3', `Mutating aws s3 ${op || 'command'}`)
+    }
+    if (/^(get|list|head|describe|lookup|simulate|validate|test)-/i.test(op))
+      return mk('read', `aws-${svc}`, `Read-only aws ${svc} ${op}`)
+    if (
+      /^(delete|remove|purge|terminate|destroy|abort|revoke)-/i.test(op) ||
+      /object-lock/i.test(op)
+    ) {
+      return mk('destructive', `aws-${svc}`, `Destructive aws ${svc} ${op}`)
+    }
+    return mk('write', `aws-${svc || 'cli'}`, `Mutating aws ${svc} ${op}`)
+  }
+
+  if (bin === 'gcloud' && sub1 === 'storage') {
+    if (
+      ['ls', 'cat', 'du', 'hash'].includes(sub2) ||
+      ['describe', 'list', 'get-iam-policy'].includes(sub3)
+    ) {
+      return mk('read', 'gcs', `Read-only gcloud storage ${sub2} ${sub3}`.trim())
+    }
+    if (
+      sub2 === 'rm' ||
+      sub3 === 'delete' ||
+      tokens.includes('--delete-unmatched-destination-objects')
+    ) {
+      return mk('destructive', 'gcs', `Destructive gcloud storage ${sub2} ${sub3}`.trim())
+    }
+    return mk('write', 'gcs', `Mutating gcloud storage ${sub2} ${sub3}`.trim())
+  }
+
+  if (bin === 'gsutil') {
+    if (['ls', 'cat', 'stat', 'du', 'hash'].includes(sub1) || sub2 === 'get')
+      return mk('read', 'gcs', `Read-only gsutil ${sub1}`)
+    if (sub1 === 'rm' || sub1 === 'rb')
+      return mk('destructive', 'gcs', `Destructive gsutil ${sub1}`)
+    return mk('write', 'gcs', `Mutating gsutil ${sub1}`)
+  }
+
+  if (bin === 'az' && sub1 === 'storage') {
+    const verb = tokens.find((t) =>
+      /^(list|show|exists|download|delete|remove|upload|copy|sync|set|create|update)$/i.test(t),
+    )
+    if (verb && /^(list|show|exists|download)$/i.test(verb))
+      return mk('read', 'azure-blob', `Read-only az storage ${verb}`)
+    if (verb && /^(delete|remove)$/i.test(verb))
+      return mk('destructive', 'azure-blob', `Destructive az storage ${verb}`)
+    return mk('write', 'azure-blob', 'Mutating az storage command')
+  }
+
+  if (bin === 'rclone') {
+    if (
+      [
+        'ls',
+        'lsf',
+        'lsl',
+        'lsd',
+        'lsjson',
+        'size',
+        'check',
+        'cryptcheck',
+        'tree',
+        'cat',
+        'about',
+        'listremotes',
+        'version',
+      ].includes(sub1) ||
+      (sub1 === 'config' && ['show', 'file', 'dump'].includes(sub2))
+    ) {
+      return mk('read', 'rclone', `Read-only rclone ${sub1}`)
+    }
+    if (tokens.includes('--dry-run')) return mk('read', 'rclone', `Dry-run rclone ${sub1}`)
+    if (['delete', 'deletefile', 'purge', 'rmdir', 'rmdirs', 'sync'].includes(sub1)) {
+      return mk('destructive', 'rclone', `Destructive rclone ${sub1}`)
+    }
+    return mk('write', 'rclone', `Mutating rclone ${sub1}`)
+  }
+
+  if (bin === 'mc') {
+    if (
+      ['ls', 'stat', 'cat', 'head', 'du', 'find', 'version'].includes(sub1) ||
+      ['list', 'ls', 'get', 'info', 'export'].includes(sub2)
+    ) {
+      return mk('read', 'minio', `Read-only mc ${sub1} ${sub2}`.trim())
+    }
+    if (sub1 === 'rm' || sub1 === 'rb' || (sub1 === 'mirror' && tokens.includes('--remove'))) {
+      return mk('destructive', 'minio', `Destructive mc ${sub1}`)
+    }
+    return mk('write', 'minio', `Mutating mc ${sub1}`)
+  }
+
+  if (bin === 'terraform' || bin === 'tofu') {
+    if (
+      ['plan', 'show', 'validate', 'fmt', 'output', 'providers', 'version', 'graph'].includes(sub1)
+    )
+      return mk('read', 'iac', `Read-only ${bin} ${sub1}`)
+    if (sub1 === 'destroy') return mk('destructive', 'iac', `Destructive ${bin} destroy`)
+    return mk('write', 'iac', `Mutating ${bin} ${sub1}`)
+  }
+
+  if (bin === 'duckdb') {
+    return /\b(COPY|ATTACH|DETACH|EXPORT|IMPORT|CREATE|DROP|ALTER|INSERT|UPDATE|DELETE)\b/i.test(
+      joined,
+    )
+      ? mk('write', 'duckdb', 'DuckDB write/DDL statement')
+      : mk('read', 'duckdb', 'Read-only DuckDB query')
+  }
+
+  if (
+    bin === 'node' &&
+    (joined.includes('eval-access.mjs') || joined.includes('inspect-table.mjs'))
+  ) {
+    return mk('read', 'skill-script', 'Bundled read-only diagnostic script')
+  }
+  if (['rm', 'rmdir', 'shred', 'dd', 'mkfs'].includes(bin))
+    return mk('destructive', 'filesystem', `Destructive OS command: ${bin}`)
+  if (bin === 'find') {
+    return tokens.some((t) => t === '-delete' || t === '-exec' || t === '-execdir')
+      ? mk('destructive', 'filesystem', 'find with -delete/-exec')
+      : mk('read', 'filesystem', 'Read-only find')
+  }
+  if (bin === 'sed') {
+    return tokens.some((t) => t === '-i' || t.startsWith('-i'))
+      ? mk('write', 'filesystem', 'In-place sed -i edit')
+      : mk('read', 'filesystem', 'Read-only sed')
+  }
+  if (bin === 'git') {
+    return ['status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'ls-files'].includes(sub1)
+      ? mk('read', 'git', `Read-only git ${sub1}`)
+      : mk('write', 'git', `Mutating git ${sub1}`)
+  }
+  if (bin === 'curl' || bin === 'wget') {
+    const mut = tokens.some(
+      (t) =>
+        /^(POST|PUT|DELETE|PATCH)$/i.test(t) || ['-d', '--data', '-T', '--upload-file'].includes(t),
+    )
+    return mut
+      ? mk('write', 'http', `Mutating HTTP via ${bin}`)
+      : mk('read', 'http', `Read-only HTTP via ${bin}`)
+  }
+  if (READ_POSIX.has(bin)) return mk('read', 'shell', `Read-only shell utility: ${bin}`)
+  return mk('write', bin, `Command "${bin}" may modify local or cloud state`)
+}
+
+export function classifyBashCommand(command: string): PolicyClassification {
+  const { segments, hasRedirect } = splitShellSegments(command)
+  let worst = mk('read', 'shell', 'Read-only command')
+  for (const seg of segments) {
+    const res = classifySingleSegment(seg)
+    if (RISK_RANK[res.risk] > RISK_RANK[worst.risk]) worst = res
+  }
+  if (hasRedirect && worst.risk === 'read') {
+    worst = mk('write', 'filesystem', 'Shell output redirection writes to disk')
+  }
+  return { ...worst, commandPreview: command.trim().slice(0, 400) }
+}
+
+function matchesAny(text: string, patterns?: string[]): boolean {
+  return Boolean(
+    patterns?.some((p) => {
+      try {
+        return new RegExp(p, 'i').test(text)
+      } catch {
+        return text.includes(p)
+      }
+    }),
+  )
+}
+
+export function loadPolicyFile(cwd: string): PolicyFileConfig {
+  const merged: PolicyFileConfig = { allow: [], ask: [], deny: [] }
+  for (const p of [
+    join(homedir(), '.sagent', 'policy.json'),
+    join(cwd, '.sagent', 'policy.json'),
+  ]) {
+    if (!existsSync(p)) continue
+    try {
+      const parsed = JSON.parse(readFileSync(p, 'utf8')) as PolicyFileConfig
+      if (Array.isArray(parsed.allow)) merged.allow!.push(...parsed.allow)
+      if (Array.isArray(parsed.ask)) merged.ask!.push(...parsed.ask)
+      if (Array.isArray(parsed.deny)) merged.deny!.push(...parsed.deny)
+    } catch {
+      /* ignore invalid policy file */
+    }
+  }
+  return merged
+}
+
+export class PermissionGate {
+  private readonly sessionAllowed = new Set<string>()
+  private readonly filePolicy: PolicyFileConfig
+
+  constructor(
+    readonly mode: SafetyMode,
+    cwd: string,
+    private readonly prompter?: ApprovalPrompter,
+  ) {
+    this.filePolicy = loadPolicyFile(cwd)
+  }
+
+  async check(params: {
+    tool: string
+    risk: RiskLevel
+    category: string
+    reason: string
+    preview: string
+  }): Promise<void> {
+    const target = `${params.tool}:${params.preview}`
+    if (matchesAny(target, this.filePolicy.deny)) {
+      throw new Error(`Blocked by .sagent/policy.json deny rule: ${params.preview.slice(0, 120)}`)
+    }
+    if (this.mode === 'plan' && params.risk !== 'read') {
+      throw new Error(`Blocked in plan-only (read-only) mode [${params.risk}]: ${params.reason}`)
+    }
+    if (params.risk === 'read' && !matchesAny(target, this.filePolicy.ask)) return
+    if (this.mode === 'yolo') return
+    if (
+      this.mode === 'auto-edit' &&
+      params.risk === 'write' &&
+      (params.tool === 'write_file' || params.tool === 'edit_file')
+    )
+      return
+    if (params.risk !== 'destructive' && matchesAny(target, this.filePolicy.allow)) return
+    if (params.risk === 'write' && this.sessionAllowed.has(`${params.tool}:${params.category}`))
+      return
+
+    if (!this.prompter) {
+      throw new Error(
+        `Approval required [${params.risk.toUpperCase()} / ${params.category}]: ${params.reason}. Command: ${params.preview.slice(0, 160)}`,
+      )
+    }
+    const decision = await this.prompter({
+      id: `perm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      ...params,
+    })
+    if (decision === 'deny')
+      throw new Error(`User denied [${params.risk}] ${params.tool}: ${params.reason}`)
+    if (decision === 'allow-session' && params.risk !== 'destructive') {
+      this.sessionAllowed.add(`${params.tool}:${params.category}`)
+    }
+  }
+}

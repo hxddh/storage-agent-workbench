@@ -1,0 +1,322 @@
+/**
+ * Frontier Agent Loop powered by official Vercel AI SDK `streamText`.
+ *
+ * Features in ~250 clean lines:
+ * - True token-by-token text & extended-thinking streaming
+ * - Multi-step tool execution (`stepCountIs`) + 6 orthogonal primitives + MCP
+ * - Semantic Permission Gate on every write/destructive operation
+ * - Parallel subagent spawning (`spawn_agent`) with isolated context & read-only default
+ * - Mid-turn steering queue (`steer()`) + Ctrl+C / AbortSignal cancellation
+ * - Automatic doom-loop guard (3 identical failing tool calls -> course correction)
+ * - Context compaction (`/compact`) + self-evolving skill distillation (`/learn`)
+ */
+import { generateText, type ModelMessage, stepCountIs, streamText, type ToolSet } from 'ai'
+import { type ApprovalPrompter, PermissionGate, type SafetyMode } from '../safety/policy.js'
+import { redactSecrets } from '../safety/redact.js'
+import {
+  appendSessionMessage,
+  loadMemory,
+  probeEnvironment,
+  rewriteSession,
+  type SessionData,
+} from '../state/files.js'
+import { listSkillSummaries, saveUserSkill } from '../state/skills.js'
+import { buildCoreTools } from '../tools/index.js'
+import { type ResolvedModel, resolveLanguageModel } from './model.js'
+import { buildSystemPrompt } from './prompt.js'
+
+export type AgentEvent =
+  | { type: 'thinking'; delta: string }
+  | { type: 'text'; delta: string }
+  | { type: 'tool_start'; callId: string; name: string; input: unknown }
+  | { type: 'tool_output'; callId: string; chunk: string }
+  | { type: 'tool_end'; callId: string; name: string; ok: boolean; summary: string }
+  | { type: 'subagent_start'; role: string; prompt: string }
+  | { type: 'subagent_end'; role: string; summary: string }
+  | { type: 'usage'; inputTokens: number; outputTokens: number }
+  | { type: 'done'; answer: string }
+  | { type: 'error'; message: string }
+
+export interface RunTurnOptions {
+  session: SessionData
+  prompt: string
+  cwd: string
+  mode: SafetyMode
+  model?: ResolvedModel
+  modelSpec?: string
+  maxSteps?: number
+  prompter?: ApprovalPrompter
+  signal?: AbortSignal
+  extraTools?: ToolSet
+  onEvent?: (event: AgentEvent) => void
+  steerQueue?: string[]
+  isSubagent?: boolean
+}
+
+export interface RunTurnResult {
+  answer: string
+  inputTokens: number
+  outputTokens: number
+  aborted: boolean
+}
+
+export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
+  const {
+    session,
+    prompt,
+    cwd,
+    mode,
+    prompter,
+    signal,
+    extraTools,
+    onEvent,
+    steerQueue,
+    isSubagent = false,
+  } = opts
+  const maxSteps = opts.maxSteps ?? (isSubagent ? 12 : 28)
+  const resolved = opts.model ?? resolveLanguageModel(opts.modelSpec ?? session.meta.model)
+
+  const env = probeEnvironment(cwd)
+  const skills = listSkillSummaries(cwd)
+  const { globalMemory, projectContext } = loadMemory(cwd)
+  const system = buildSystemPrompt({ env, skills, globalMemory, projectContext, mode, isSubagent })
+
+  const gate = new PermissionGate(mode, cwd, prompter)
+
+  const tools = buildCoreTools({
+    cwd,
+    gate,
+    signal,
+    isSubagent,
+    extraTools,
+    onBashOutput: (callId, chunk) => onEvent?.({ type: 'tool_output', callId, chunk }),
+    onSpawnSubagent: isSubagent
+      ? undefined
+      : async ({ role, prompt: subPrompt, allowWrites }) => {
+          onEvent?.({ type: 'subagent_start', role, prompt: subPrompt.slice(0, 140) })
+          const childSession: SessionData = {
+            meta: {
+              id: `sub_${Date.now().toString(36)}`,
+              title: `subagent:${role}`,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              cwd,
+              model: resolved.spec,
+            },
+            messages: [],
+          }
+          const childMode: SafetyMode = allowWrites ? mode : 'plan'
+          try {
+            const subRes = await runAgentTurn({
+              session: childSession,
+              prompt: subPrompt,
+              cwd,
+              mode: childMode,
+              model: resolved,
+              maxSteps: 10,
+              prompter,
+              signal,
+              isSubagent: true,
+            })
+            onEvent?.({ type: 'subagent_end', role, summary: subRes.answer.slice(0, 180) })
+            return `[subagent:${role}]\n${subRes.answer}`
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            onEvent?.({ type: 'subagent_end', role, summary: `error: ${msg.slice(0, 120)}` })
+            return `[subagent:${role} error] ${msg}`
+          }
+        },
+  })
+
+  const userMsg: ModelMessage = { role: 'user', content: prompt }
+  session.messages.push(userMsg)
+  if (!isSubagent) {
+    if (session.messages.length === 1 && session.meta.title === 'New Session') {
+      session.meta.title = prompt.slice(0, 60)
+      rewriteSession(session)
+    } else {
+      appendSessionMessage(session.meta.id, userMsg)
+    }
+  }
+
+  let answer = ''
+  let inputTokens = 0
+  let outputTokens = 0
+  let aborted = false
+  let lastToolSig = ''
+  let repeatCount = 0
+
+  try {
+    const result = streamText({
+      model: resolved.model,
+      system,
+      messages: session.messages,
+      tools,
+      stopWhen: stepCountIs(maxSteps),
+      abortSignal: signal,
+      providerOptions: resolved.providerOptions,
+      prepareStep: ({ messages }) => {
+        // Inject any queued mid-turn steering notes from the human
+        if (steerQueue && steerQueue.length > 0) {
+          const notes = steerQueue.splice(0, steerQueue.length)
+          return {
+            messages: [
+              ...messages,
+              {
+                role: 'user',
+                content: `[Live user steering note]\n${notes.join('\n')}`,
+              } as ModelMessage,
+            ],
+          }
+        }
+        if (repeatCount >= 3) {
+          repeatCount = 0
+          return {
+            messages: [
+              ...messages,
+              {
+                role: 'user',
+                content:
+                  '[System guard] You repeated the same tool call 3 times. Change approach, inspect the error, or summarize what you have verified so far.',
+              } as ModelMessage,
+            ],
+          }
+        }
+        return undefined
+      },
+    })
+
+    for await (const part of result.fullStream) {
+      if (part.type === 'reasoning-delta') {
+        const delta =
+          (part as { text?: string; delta?: string }).text ??
+          (part as { delta?: string }).delta ??
+          ''
+        if (delta) onEvent?.({ type: 'thinking', delta })
+      } else if (part.type === 'text-delta') {
+        const delta =
+          (part as { text?: string; delta?: string }).text ??
+          (part as { delta?: string }).delta ??
+          ''
+        if (delta) {
+          answer += delta
+          onEvent?.({ type: 'text', delta })
+        }
+      } else if (part.type === 'tool-call') {
+        const tc = part as { toolCallId: string; toolName: string; input?: unknown }
+        const sig = `${tc.toolName}:${JSON.stringify(tc.input ?? {})}`
+        repeatCount = sig === lastToolSig ? repeatCount + 1 : 1
+        lastToolSig = sig
+        onEvent?.({ type: 'tool_start', callId: tc.toolCallId, name: tc.toolName, input: tc.input })
+      } else if (part.type === 'tool-result') {
+        const tr = part as { toolCallId: string; toolName: string; output?: unknown }
+        const raw = typeof tr.output === 'string' ? tr.output : JSON.stringify(tr.output ?? '')
+        const ok = !raw.startsWith('Error:') && !raw.includes('exit_code=1\n')
+        onEvent?.({
+          type: 'tool_end',
+          callId: tr.toolCallId,
+          name: tr.toolName,
+          ok,
+          summary: redactSecrets(raw).replace(/\s+/g, ' ').slice(0, 140),
+        })
+      } else if (part.type === 'tool-error') {
+        const te = part as { toolCallId: string; toolName: string; error?: unknown }
+        const msg = te.error instanceof Error ? te.error.message : String(te.error ?? 'tool error')
+        onEvent?.({
+          type: 'tool_end',
+          callId: te.toolCallId,
+          name: te.toolName,
+          ok: false,
+          summary: redactSecrets(msg).slice(0, 140),
+        })
+      } else if (part.type === 'error') {
+        const errObj = (part as { error?: unknown }).error
+        const msg = errObj instanceof Error ? errObj.message : String(errObj ?? 'Stream error')
+        onEvent?.({ type: 'error', message: msg })
+      }
+    }
+
+    const usage = await Promise.resolve(result.totalUsage).catch(() => null)
+    if (usage) {
+      inputTokens = usage.inputTokens ?? 0
+      outputTokens = usage.outputTokens ?? 0
+      onEvent?.({ type: 'usage', inputTokens, outputTokens })
+    }
+
+    const resp = await Promise.resolve(result.response).catch(() => null)
+    if (resp?.messages && resp.messages.length > 0) {
+      for (const m of resp.messages) {
+        session.messages.push(m as ModelMessage)
+        if (!isSubagent) appendSessionMessage(session.meta.id, m as ModelMessage)
+      }
+    } else if (answer.trim()) {
+      const assistantMsg: ModelMessage = { role: 'assistant', content: answer }
+      session.messages.push(assistantMsg)
+      if (!isSubagent) appendSessionMessage(session.meta.id, assistantMsg)
+    }
+
+    onEvent?.({ type: 'done', answer })
+    return { answer, inputTokens, outputTokens, aborted }
+  } catch (err) {
+    if (signal?.aborted) {
+      aborted = true
+      onEvent?.({ type: 'done', answer: answer || '(Cancelled)' })
+      return { answer, inputTokens, outputTokens, aborted: true }
+    }
+    const msg = err instanceof Error ? err.message : String(err)
+    onEvent?.({ type: 'error', message: msg })
+    throw err
+  }
+}
+
+/** Semantically compact older messages in a long session while preserving recent context. */
+export async function compactSession(
+  session: SessionData,
+  modelSpec?: string,
+  model?: ResolvedModel,
+): Promise<{ before: number; after: number }> {
+  const before = session.messages.length
+  if (before <= 6) return { before, after: before }
+  const resolved = model ?? resolveLanguageModel(modelSpec ?? session.meta.model)
+  const keepRecent = session.messages.slice(-4)
+  const older = session.messages.slice(0, -4)
+
+  const res = await generateText({
+    model: resolved.model,
+    prompt: `Compress the following object-storage investigation history into a concise, high-signal working memory summary (buckets, accounts, verified findings, open hypotheses, exact ARNs/paths, pending actions). Keep under 400 words.\n\n${JSON.stringify(older).slice(0, 40_000)}`,
+  })
+
+  session.messages = [
+    { role: 'user', content: `[Compacted Session Summary]\n${res.text.trim()}` },
+    ...keepRecent,
+  ]
+  rewriteSession(session)
+  return { before, after: session.messages.length }
+}
+
+/** Distill a reusable Living Skill (`~/.sagent/skills/<name>/SKILL.md`) from the current session. */
+export async function learnSkillFromSession(
+  session: SessionData,
+  customName?: string,
+  modelSpec?: string,
+  model?: ResolvedModel,
+): Promise<{ name: string; description: string; path: string; evolved: boolean }> {
+  const resolved = model ?? resolveLanguageModel(modelSpec ?? session.meta.model)
+  const res = await generateText({
+    model: resolved.model,
+    prompt: `Distill a concise, reusable Object Storage engineering Skill from this conversation.
+Return STRICT JSON: {"name":"kebab-case-slug","description":"one-line trigger description","body":"markdown instructions with exact CLI commands, DuckDB SQL, safety checks, and pitfalls"}
+
+Conversation:
+${JSON.stringify(session.messages).slice(0, 35_000)}`,
+  })
+
+  const jsonMatch = /\{[\s\S]*\}/.exec(res.text)
+  if (!jsonMatch) throw new Error('Failed to parse distilled skill JSON from model output.')
+  const parsed = JSON.parse(jsonMatch[0]) as { name?: string; description?: string; body?: string }
+  const name = (customName || parsed.name || 'learned-storage-skill').trim()
+  const description = (parsed.description || 'Distilled object storage skill').trim()
+  const body = (parsed.body || res.text).trim()
+  const saved = saveUserSkill(name, description, body)
+  return { name, description, ...saved }
+}

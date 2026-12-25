@@ -11,8 +11,8 @@ permissions:
   packages: write
 
 jobs:
-  verify-and-pack-npm:
-    name: Verify Gates & Pack CLI/Core Tarballs
+  verify-and-pack:
+    name: Verify Gates & Pack npm Tarball
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,29 +24,28 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
       - run: pnpm build
       - run: pnpm typecheck
-      - run: pnpm lint
       - run: pnpm test
-      - run: pnpm bench
-      - name: Smoke-test compiled native ESM CLI binary
+      - name: Smoke-test CLI
         env:
-          SAGENT_DATA_DIR: /tmp/sagent-doctor
-        run: node packages/cli/dist/index.js doctor
-      - name: Pack npm tarballs
+          SAGENT_HOME: /tmp/sagent-smoke
+        run: node dist/index.js env
+      - name: Pack npm tarball
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
-          pnpm --filter @storage-agent/core pack --pack-destination "$GITHUB_WORKSPACE/release-artifacts"
-          pnpm --filter @storage-agent/cli pack --pack-destination "$GITHUB_WORKSPACE/release-artifacts"
-          ls -la "$GITHUB_WORKSPACE/release-artifacts"
+          pnpm pack --pack-destination "$GITHUB_WORKSPACE/release-artifacts"
+          ls -lh "$GITHUB_WORKSPACE/release-artifacts"
       - uses: actions/upload-artifact@v4
         with:
-          name: release-npm-tarballs
+          name: release-tarball
           path: release-artifacts/*.tgz
+          if-no-files-found: error
 
   docker:
     name: Build & Publish Docker Image (GHCR)
-    needs: verify-and-pack-npm
+    needs: verify-and-pack
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,147 +73,15 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  nsh-desktop:
-    name: Package NSH Desktop (${{ matrix.target }})
-    needs: verify-and-pack-npm
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: macos
-          - os: ubuntu-latest
-            target: linux
-          - os: windows-latest
-            target: windows
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12.21.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile && pnpm build
-      - name: Install Native Shell (nsh) CLI (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Install Native Shell (nsh) CLI (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          irm https://nsh.dev/install.ps1 | iex
-          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Type-check NSH Desktop App
-        working-directory: packages/desktop
-        run: nsh check
-      - name: Package Self-Contained NSH Desktop Bundle (Linux)
-        if: matrix.target == 'linux'
-        shell: bash
-        working-directory: packages/desktop
-        run: |
-          set -euo pipefail
-          nsh package --target linux -o "$GITHUB_WORKSPACE/nsh-raw"
-          mkdir -p "$GITHUB_WORKSPACE/nsh-out"
-          ls -la "$GITHUB_WORKSPACE/nsh-raw"
-          APP_DIR=""
-          if [ -d "$GITHUB_WORKSPACE/nsh-raw/Storage Agent" ]; then
-            APP_DIR="$GITHUB_WORKSPACE/nsh-raw/Storage Agent"
-          elif ls "$GITHUB_WORKSPACE/nsh-raw/"*.tar.gz 1>/dev/null 2>&1; then
-            mkdir -p "$GITHUB_WORKSPACE/nsh-unpacked"
-            tar -xzf "$GITHUB_WORKSPACE/nsh-raw/"*.tar.gz -C "$GITHUB_WORKSPACE/nsh-unpacked"
-            APP_DIR=$(find "$GITHUB_WORKSPACE/nsh-unpacked" -mindepth 1 -maxdepth 2 -type d | head -n 1)
-          else
-            APP_DIR=$(find "$GITHUB_WORKSPACE/nsh-raw" -mindepth 1 -maxdepth 2 -type d | head -n 1)
-          fi
-          if [ -z "$APP_DIR" ] || [ ! -d "$APP_DIR" ]; then
-            echo "ERROR: Could not locate packaged Linux app directory under nsh-raw" >&2
-            exit 1
-          fi
-          node "$GITHUB_WORKSPACE/scripts/bundle-desktop-runtime.mjs" --out "$APP_DIR/runtime"
-          SAGENT_DATA_DIR=/tmp/sagent-doctor "$APP_DIR/runtime/bin/node" "$APP_DIR/runtime/sagent/dist/index.js" doctor
-          tar -czf "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-linux-x86_64.tar.gz" -C "$(dirname "$APP_DIR")" "$(basename "$APP_DIR")"
-          ls -lh "$GITHUB_WORKSPACE/nsh-out"
-      - name: Package Self-Contained NSH Desktop Bundle (macOS)
-        if: matrix.target == 'macos'
-        shell: bash
-        working-directory: packages/desktop
-        run: |
-          set -euo pipefail
-          nsh package --target macos --sign - -o "$GITHUB_WORKSPACE/nsh-raw"
-          mkdir -p "$GITHUB_WORKSPACE/nsh-out"
-          ls -la "$GITHUB_WORKSPACE/nsh-raw"
-          APP_DIR=""
-          if [ -d "$GITHUB_WORKSPACE/nsh-raw/Storage Agent.app" ]; then
-            APP_DIR="$GITHUB_WORKSPACE/nsh-raw/Storage Agent.app"
-          elif ls "$GITHUB_WORKSPACE/nsh-raw/"*.tar.gz 1>/dev/null 2>&1; then
-            mkdir -p "$GITHUB_WORKSPACE/nsh-unpacked"
-            tar -xzf "$GITHUB_WORKSPACE/nsh-raw/"*.tar.gz -C "$GITHUB_WORKSPACE/nsh-unpacked"
-            APP_DIR=$(find "$GITHUB_WORKSPACE/nsh-unpacked" -maxdepth 2 -name "*.app" -type d | head -n 1)
-          fi
-          if [ -z "$APP_DIR" ] || [ ! -d "$APP_DIR" ]; then
-            echo "ERROR: Could not locate packaged macOS .app bundle under nsh-raw" >&2
-            exit 1
-          fi
-          node "$GITHUB_WORKSPACE/scripts/bundle-desktop-runtime.mjs" --out "$APP_DIR/Contents/Resources/runtime"
-          SAGENT_DATA_DIR=/tmp/sagent-doctor "$APP_DIR/Contents/Resources/runtime/bin/node" "$APP_DIR/Contents/Resources/runtime/sagent/dist/index.js" doctor
-          codesign --force --deep --sign - "$APP_DIR"
-          tar -czf "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-macos-arm64.tar.gz" -C "$(dirname "$APP_DIR")" "$(basename "$APP_DIR")"
-          ls -lh "$GITHUB_WORKSPACE/nsh-out"
-      - name: Package Self-Contained NSH Desktop Bundle (Windows)
-        if: matrix.target == 'windows'
-        shell: pwsh
-        working-directory: packages/desktop
-        run: |
-          $ErrorActionPreference = "Stop"
-          nsh package --target windows -o "$env:GITHUB_WORKSPACE\nsh-raw"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\nsh-out" | Out-Null
-          $appDir = Join-Path "$env:GITHUB_WORKSPACE\nsh-raw" "Storage Agent"
-          if (-not (Test-Path $appDir)) {
-            $zip = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\nsh-raw" -Filter "*.zip" | Select-Object -First 1
-            if ($zip) {
-              Expand-Archive -Path $zip.FullName -DestinationPath "$env:GITHUB_WORKSPACE\nsh-unpacked" -Force
-              $appDir = (Get-ChildItem -Path "$env:GITHUB_WORKSPACE\nsh-unpacked" -Directory | Select-Object -First 1).FullName
-            }
-          }
-          if (-not $appDir -or -not (Test-Path $appDir)) {
-            Write-Error "Could not locate packaged Windows app directory under nsh-raw"
-            exit 1
-          }
-          $rtDir = Join-Path $appDir "runtime"
-          node "$env:GITHUB_WORKSPACE\scripts\bundle-desktop-runtime.mjs" --out $rtDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:SAGENT_DATA_DIR = Join-Path $env:TEMP "sagent-doctor"
-          & (Join-Path $rtDir "node.exe") (Join-Path $rtDir "sagent\dist\index.js") doctor
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $parentDir = Split-Path $appDir -Parent
-          $leafDir = Split-Path $appDir -Leaf
-          tar.exe -a -c -f "$env:GITHUB_WORKSPACE\nsh-out\storage-agent-desktop-windows-x86_64.zip" -C $parentDir $leafDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem -Path "$env:GITHUB_WORKSPACE\nsh-out"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-nsh-desktop-${{ matrix.target }}
-          path: nsh-out/*
-          if-no-files-found: error
-
   github-release:
     name: Publish GitHub Release
-    needs: [verify-and-pack-npm, docker, nsh-desktop]
-    if: needs.verify-and-pack-npm.result == 'success' && needs.docker.result == 'success' && needs.nsh-desktop.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-and-pack, docker]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: 'release-*'
-          merge-multiple: true
+          name: release-tarball
           path: dist-release
       - name: Generate SHA256SUMS.txt
         working-directory: dist-release

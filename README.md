@@ -1,83 +1,53 @@
-# Storage Agent (`sagent`) — v52
+# Storage Agent (`sagent`)
 
-A **pure, zero-bloat, Agent-Native frontier specialist** engineered for **object storage** across **AWS S3, MinIO, Cloudflare R2, Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS), Azure Blob Storage**, and **Apache Iceberg / Delta Lake / Apache Hudi** lakehouses.
+A modern, frontier **Code-as-Action Object Storage Agent** built from first principles.
 
-**v52 Complete Purification & Hardening**: Radically purged >3,400 lines of legacy workbench, daemon, and rigid workflow bloat; isolated `sandbox_run` into a dedicated zero-credential OS child process with a pure Object Storage Specialist Stdlib (`storageCost`, `parsePresignedUrl`, `summarizeCloudTrail`); hardened multi-cloud DuckDB with per-query ephemeral `:memory:` instances and `LocalFileSystem` lock-out; persisted `render_view` Generative UI in SQLite with full Web Canvas replay & fork cloning; unified Web + NSH Desktop onto `@storage-agent/core/client`; and delivered fail-closed binary Iceberg/Delta/Hudi verification.
+Zero enterprise workbench bloat. Zero hand-rolled cloud account vaults. Zero SQLite daemon mud.
+Just a **< 2,500-line** Agent harness on top of official Vercel AI SDK + official MCP SDK + real local shell/CLIs + a semantic cloud safety gate + progressive-disclosure Object Storage Skills.
 
----
+## Core Design
 
-## Install & Run in 30 Seconds
+- **6 Truly Orthogonal Primitives** (`src/tools/index.ts`):
+  `bash` · `read_file` · `write_file` · `edit_file` · `load_skill` · `spawn_agent` (+ standard MCP client bridge from `~/.sagent/mcp.json` / `.sagent/mcp.json`)
+- **Zero-Config Ambient Cloud Awareness**: Automatically detects installed `aws`, `gcloud`, `az`, `rclone`, `mc`, `duckdb`, `python3`, `terraform`, and existing local cloud profiles/ADC/CLI logins — no duplicate credential forms or custom vaults.
+- **Semantic Object-Storage Permission Gate** (`src/safety/policy.ts`): Parses compound shell chains (`&&`, `||`, `;`, `|`, `$()`, redirects) and classifies AWS S3/IAM/KMS, GCS, Azure Blob, Cloudflare R2, `rclone`, MinIO `mc`, DuckDB, and Terraform into `read` (auto-run), `write` (interactive approval), and `destructive` (highlighted danger approval, never auto-approved by session grants). Honors `.sagent/policy.json`.
+- **Files-as-State** (`src/state/files.ts`):
+  - Sessions: `~/.sagent/sessions/<id>.jsonl`
+  - Memory: `~/.sagent/MEMORY.md` + project `./STORAGE.md`
+  - Skills: built-in `skills/*/SKILL.md` + `~/.sagent/skills/` (including `/learn`) + `./.sagent/skills/`
+  - Deterministic Skill Scripts: standalone zero-dep `eval-access.mjs` (9-layer AWS S3 403 evaluator) & `inspect-table.mjs` (Iceberg Avro OCF / Delta 7d tombstone / Hudi fail-closed inspector)
+- **Surfaces**:
+  - `sagent` — Modern **Ink 8** Rich Terminal UI (streaming thinking & text, live tool cards, inline Permission Gate hotkeys, mid-turn steering, Ctrl+C cancel, `/compact`, `/learn`, `/resume`)
+  - `sagent "<question>"` — One-shot streaming / `--json` mode for scripts & CI
+  - `sagent web` — Ultra-thin zero-build single-page Web Chat UI (`127.0.0.1` + Bearer token + live SSE approvals)
+  - `sagent mcp` — Strict read-only stdio MCP server for Claude Code / Cursor / Codex
 
-### 1. Zero-Dependency Native Desktop Shell (No Node.js Required)
-Download the latest self-contained bundle from [GitHub Releases](https://github.com/hxddh/storage-agent-workbench/releases/latest) — built on [`longbridge/nsh`](https://github.com/longbridge/nsh) (zero Electron / zero Chromium) with embedded portable Node 22 + DuckDB + `sagent` + Generative Web Canvas:
-- **macOS (Apple Silicon arm64)**: `storage-agent-desktop-macos-arm64.tar.gz`
-- **Windows (x86_64)**: `storage-agent-desktop-windows-x86_64.zip`
-- **Linux (x86_64)**: `storage-agent-desktop-linux-x86_64.tar.gz`
-
-### 2. One-Line CLI Installer
-```bash
-# macOS / Linux (POSIX sh)
-curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
-
-# Windows PowerShell
-irm https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.ps1 | iex
-```
-
-### 3. Docker (GHCR)
-```bash
-docker run -p 7420:7420 -v ~/.sagent:/data ghcr.io/hxddh/storage-agent-workbench:latest
-```
-
-### 4. Shift-Left GitHub Action (Pre-Merge Terraform / CloudFormation Gate)
-```yaml
-- uses: hxddh/storage-agent-workbench/.github/actions/storage-review@v52.0.0
-  with:
-    path: tfplan.json          # terraform show -json tfplan, .tf dir, or CFN template
-    fail-on: high              # critical | high | medium | low | none
-    sarif-output: sagent.sarif # Upload to GitHub Code Scanning
-```
-
----
-
-## Pure Agent-Native Architecture (`v52`)
-
-### 1. 7 Orthogonal Primitives + 3 Canvas/Harness Signals (Zero Rigid Workflows)
-- **`storage_read`**: Universal read-only multi-cloud API & parallel prefix listing across S3, MinIO, R2, Ceph, OSS, GCS, Azure Blob (strictly enforced by `CapabilityBroker` + bucket/prefix scope + credential-handout structural block).
-- **`sql_query`**: Hardened zero-copy multi-cloud DuckDB SQL over `s3://`, `gs://`, `az://` Parquet, CSV, JSONL, Access Logs, and S3 Inventory using per-query ephemeral `:memory:` isolation, scoped secrets, and locked-out local filesystem.
-- **`sandbox_run`**: OS-isolated child-process + VM realm-bridged JS runtime (3s CPU cap, 128 MiB heap cap, zero credentials, zero network) over session `#ev-*` evidence & workspace files, equipped with a pure **Object Storage Specialist Stdlib** (`storageCost` with 128 KiB trap & early-delete math, `parsePresignedUrl`, `summarizeCloudTrail`).
-- **`verify_truth`**: Strictly the 4 deterministic kernels LLMs must never hallucinate:
-  1. `access_graph` (9-Layer AWS S3/KMS/BPA/SCP/OAC/AccessPoint evaluator + live collector)
-  2. `iac_review` (Terraform Plan JSON / HCL / CloudFormation -> SARIF 2.1.0 + PR Markdown)
-  3. `table_health` (binary Apache Iceberg Avro OCF, Delta Lake `.checkpoint.parquet`, Apache Hudi `.hoodie/` lineage with fail-closed orphan guards)
-  4. `net_probe` (DNS-pinned SSRF-safe HTTP/CORS/TLS probe & SigV4 presigned URL decoder)
-- **`propose_change`**: Unified L2 reversible Control-Plane Change Plans (with Pre-Apply Access Graph Simulation, Terraform 1.5 `import {}` GitOps bundles, live read-after-write verification & reverse-order rollback) + L3 Data-Plane Dry-Run/Canary Batch Jobs (with cross-cloud streaming sync). Human out-of-band approval mandatory.
-- **`delegate`**: Unrestricted dynamic parallel read-only sub-agent swarm — no hardcoded role enums; the Agent freely invents any custom `role`, `objective`, and preloaded Living `skills[]`.
-- **`workspace`**: Unified `#ev-*` evidence slicing, workspace files, persistent **Topology Memory** (`memory_list`/`memory_set`/`memory_delete`, auto-injected into dynamic turn context; writes blocked over MCP and inside sub-agents), and autonomous Living Skills (`skill_list`/`skill_read`/`distill_skill`).
-- **`render_view`** + **`ask`** + **`update_plan`**: True Agent-Native **Generative UI** emitting live interactive `metrics`, `bar_chart`, `table`, `diff`, `access_graph`, and `timeline` views persisted in SQLite (`session_views`) and faithfully replayed on thread switch, reload, and session fork.
-
-### 2. Autonomous `/learn` Living Skill Evolution
-- `POST /v1/sessions/:id/learn` and CLI `/learn [name]` use the configured LLM (with deterministic offline fallback) to distill solved investigations into `<dataDir>/skills/<slug>/SKILL.md` — and **evolve/revise** existing skills when new root causes or verification steps emerge.
-
-### 3. Ultra-Thin, Purpose-Built Surfaces (Single `@storage-agent/core/client`)
-- **Generative Web Canvas (`@storage-agent/web`)**: Pure 2-column Agent Canvas (Thread & Approval Inbox rail | Infinite Stream with inline persisted `GenerativeView` cards, L2/L3 Approval + Verify/Rollback cards, mid-turn steering, and compact Runtime Settings modal).
-- **Ultra-Thin NSH Desktop Shell (`@storage-agent/desktop`)**: Zero-dependency embedded runtime supervisor, live `/v1/events` System Tray badge, Native Quick-Ask & 1-Click Approval HUD, and 1-click **`Open Full Canvas`**.
-- **Agent-First CLI (`@storage-agent/cli`)**:
-  - `sagent` / `sagent "<question>"` — Interactive Agent TUI (`/learn`, `/fork`, `/cost`, `/plan`, `/doctor`, `Ctrl+C` turn cancel) or direct one-shot ask
-  - `sagent serve [--host 127.0.0.1] [--port 7420]` — Local HTTP+SSE Agent Runtime & Generative Canvas
-  - `sagent mcp` — Policy-scoped read-only MCP server (`storage_read`, `sql_query`, `sandbox_run`, `verify_truth`, `workspace`)
-  - `sagent ci review <path>` — Shift-left IaC PR security gate
-  - `sagent approve [list|plan|job|simulate|reject|rollback|iac]` — Out-of-band human governance
-  - `sagent init [--auto]` / `sagent config` / `sagent doctor` — Day-0 auto-discovery, clouds, LLM/failover, skills, Vault key rotation & health check
-
----
-
-## Verification (`storage-bench v8`)
+## Quick Start
 
 ```bash
-pnpm install
-pnpm build
-pnpm typecheck
-pnpm lint
-pnpm test
-pnpm bench
+pnpm install && pnpm build
+
+# Set any LLM key (Anthropic, OpenAI, Gemini, or local Ollama via SAGENT_BASE_URL)
+export ANTHROPIC_API_KEY="sk-ant-..."
+
+# 1. Interactive Ink TUI
+node dist/index.js
+
+# 2. One-shot investigation
+node dist/index.js "Audit my S3 buckets for public exposure and 128 KiB IA traps"
+
+# 3. Ultra-thin single-page Web Chat UI
+node dist/index.js web --port 7420
+
+# 4. Read-only MCP Server
+node dist/index.js mcp
 ```
+
+## Safety Modes
+
+| Mode | Behavior |
+| :--- | :--- |
+| `--mode default` | Read-only commands auto-run; writes & deletes pause for human approval |
+| `--plan` (`--mode plan`) | Strict read-only; all writes & deletes are hard-blocked |
+| `--mode auto-edit` | Auto-allows local file edits; cloud mutations still prompt |
+| `--yolo` (`--mode yolo`) | Auto-approves non-denied commands (`.sagent/policy.json` `deny` still enforced) |
