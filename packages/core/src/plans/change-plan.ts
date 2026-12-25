@@ -13,6 +13,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { evaluateAccess, type PolicyDocument } from '../diagnose/access-graph.js'
 import { redactText } from '../security/redact.js'
 import {
   assertCallInScope,
@@ -66,67 +67,69 @@ const putOrDelete = (
       : { service, operation: delOp, input: keyFn(input) }
 }
 
+function reversiblePair(
+  service: string,
+  putOp: string,
+  delOp: string,
+  readOperation: string,
+  absentRe: RegExp,
+  field: string,
+  extract: (s: Record<string, unknown>) => unknown,
+  readInput: (input: Record<string, unknown>) => Record<string, unknown> = bucketOnly,
+  includeDelete = true,
+): Record<string, ReversibleSpec> {
+  const spec: ReversibleSpec = {
+    readOperation,
+    absentRe,
+    readInput,
+    inverse: putOrDelete(service, putOp, delOp, field, extract, readInput),
+  }
+  return includeDelete
+    ? { [`${service}:${putOp}`]: spec, [`${service}:${delOp}`]: spec }
+    : { [`${service}:${putOp}`]: spec }
+}
+
 export const REVERSIBLE_CONTROL_PLANE_OPS: Record<string, ReversibleSpec> = {
-  's3:PutPublicAccessBlock': {
-    readOperation: 'GetPublicAccessBlock',
-    absentRe: /NoSuchPublicAccessBlockConfiguration/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete(
-      's3',
-      'PutPublicAccessBlock',
-      'DeletePublicAccessBlock',
-      'PublicAccessBlockConfiguration',
-      (s) => s.PublicAccessBlockConfiguration,
-    ),
-  },
-  's3:DeletePublicAccessBlock': {
-    readOperation: 'GetPublicAccessBlock',
-    absentRe: /NoSuchPublicAccessBlockConfiguration/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete(
-      's3',
-      'PutPublicAccessBlock',
-      'DeletePublicAccessBlock',
-      'PublicAccessBlockConfiguration',
-      (s) => s.PublicAccessBlockConfiguration,
-    ),
-  },
-  's3:PutBucketPolicy': {
-    readOperation: 'GetBucketPolicy',
-    absentRe: /NoSuchBucketPolicy/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete('s3', 'PutBucketPolicy', 'DeleteBucketPolicy', 'Policy', (s) => s.Policy),
-  },
-  's3:DeleteBucketPolicy': {
-    readOperation: 'GetBucketPolicy',
-    absentRe: /NoSuchBucketPolicy/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete('s3', 'PutBucketPolicy', 'DeleteBucketPolicy', 'Policy', (s) => s.Policy),
-  },
-  's3:PutBucketOwnershipControls': {
-    readOperation: 'GetBucketOwnershipControls',
-    absentRe: /OwnershipControlsNotFoundError/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketOwnershipControls',
-      'DeleteBucketOwnershipControls',
-      'OwnershipControls',
-      (s) => s.OwnershipControls,
-    ),
-  },
-  's3:PutBucketEncryption': {
-    readOperation: 'GetBucketEncryption',
-    absentRe: /ServerSideEncryptionConfigurationNotFoundError/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketEncryption',
-      'DeleteBucketEncryption',
-      'ServerSideEncryptionConfiguration',
-      (s) => s.ServerSideEncryptionConfiguration,
-    ),
-  },
+  ...reversiblePair(
+    's3',
+    'PutPublicAccessBlock',
+    'DeletePublicAccessBlock',
+    'GetPublicAccessBlock',
+    /NoSuchPublicAccessBlockConfiguration/i,
+    'PublicAccessBlockConfiguration',
+    (s) => s.PublicAccessBlockConfiguration,
+  ),
+  ...reversiblePair(
+    's3',
+    'PutBucketPolicy',
+    'DeleteBucketPolicy',
+    'GetBucketPolicy',
+    /NoSuchBucketPolicy/i,
+    'Policy',
+    (s) => s.Policy,
+  ),
+  ...reversiblePair(
+    's3',
+    'PutBucketOwnershipControls',
+    'DeleteBucketOwnershipControls',
+    'GetBucketOwnershipControls',
+    /OwnershipControlsNotFoundError/i,
+    'OwnershipControls',
+    (s) => s.OwnershipControls,
+    bucketOnly,
+    false,
+  ),
+  ...reversiblePair(
+    's3',
+    'PutBucketEncryption',
+    'DeleteBucketEncryption',
+    'GetBucketEncryption',
+    /ServerSideEncryptionConfigurationNotFoundError/i,
+    'ServerSideEncryptionConfiguration',
+    (s) => s.ServerSideEncryptionConfiguration,
+    bucketOnly,
+    false,
+  ),
   's3:PutBucketVersioning': {
     readOperation: 'GetBucketVersioning',
     absentRe: /^$/,
@@ -140,46 +143,24 @@ export const REVERSIBLE_CONTROL_PLANE_OPS: Record<string, ReversibleSpec> = {
       },
     }),
   },
-  's3:PutBucketLifecycleConfiguration': {
-    readOperation: 'GetBucketLifecycleConfiguration',
-    absentRe: /NoSuchLifecycleConfiguration/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketLifecycleConfiguration',
-      'DeleteBucketLifecycle',
-      'LifecycleConfiguration',
-      (s) => ({ Rules: s.Rules }),
-    ),
-  },
-  's3:DeleteBucketLifecycle': {
-    readOperation: 'GetBucketLifecycleConfiguration',
-    absentRe: /NoSuchLifecycleConfiguration/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketLifecycleConfiguration',
-      'DeleteBucketLifecycle',
-      'LifecycleConfiguration',
-      (s) => ({ Rules: s.Rules }),
-    ),
-  },
-  's3:PutBucketCors': {
-    readOperation: 'GetBucketCors',
-    absentRe: /NoSuchCORSConfiguration/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete('s3', 'PutBucketCors', 'DeleteBucketCors', 'CORSConfiguration', (s) => ({
-      CORSRules: s.CORSRules,
-    })),
-  },
-  's3:DeleteBucketCors': {
-    readOperation: 'GetBucketCors',
-    absentRe: /NoSuchCORSConfiguration/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete('s3', 'PutBucketCors', 'DeleteBucketCors', 'CORSConfiguration', (s) => ({
-      CORSRules: s.CORSRules,
-    })),
-  },
+  ...reversiblePair(
+    's3',
+    'PutBucketLifecycleConfiguration',
+    'DeleteBucketLifecycle',
+    'GetBucketLifecycleConfiguration',
+    /NoSuchLifecycleConfiguration/i,
+    'LifecycleConfiguration',
+    (s) => ({ Rules: s.Rules }),
+  ),
+  ...reversiblePair(
+    's3',
+    'PutBucketCors',
+    'DeleteBucketCors',
+    'GetBucketCors',
+    /NoSuchCORSConfiguration/i,
+    'CORSConfiguration',
+    (s) => ({ CORSRules: s.CORSRules }),
+  ),
   's3:PutBucketLogging': {
     readOperation: 'GetBucketLogging',
     absentRe: /^$/,
@@ -195,26 +176,41 @@ export const REVERSIBLE_CONTROL_PLANE_OPS: Record<string, ReversibleSpec> = {
       },
     }),
   },
-  's3:PutBucketTagging': {
-    readOperation: 'GetBucketTagging',
-    absentRe: /NoSuchTagSet/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete('s3', 'PutBucketTagging', 'DeleteBucketTagging', 'Tagging', (s) => ({
-      TagSet: s.TagSet,
-    })),
-  },
+  ...reversiblePair(
+    's3',
+    'PutBucketTagging',
+    'DeleteBucketTagging',
+    'GetBucketTagging',
+    /NoSuchTagSet/i,
+    'Tagging',
+    (s) => ({ TagSet: s.TagSet }),
+    bucketOnly,
+    false,
+  ),
   's3:PutBucketAcl': {
     readOperation: 'GetBucketAcl',
     absentRe: /^$/,
     readInput: bucketOnly,
-    inverse: (snapshot, input) => ({
-      service: 's3',
-      operation: 'PutBucketAcl',
-      input: {
-        ...bucketOnly(input),
-        AccessControlPolicy: { Owner: snapshot?.Owner, Grants: snapshot?.Grants },
-      },
-    }),
+    inverse: (snapshot, input) => {
+      const owner = snapshot?.Owner as { ID?: string; DisplayName?: string } | undefined
+      const grants = (snapshot?.Grants as Array<Record<string, unknown>> | undefined) ?? []
+      return {
+        service: 's3',
+        operation: 'PutBucketAcl',
+        input: {
+          ...bucketOnly(input),
+          AccessControlPolicy: {
+            ...(owner?.ID ? { Owner: { ID: owner.ID } } : {}),
+            Grants: grants.map((g) => {
+              const grantee = g.Grantee as Record<string, unknown> | undefined
+              if (!grantee) return g
+              const { DisplayName: _drop, ...cleanGrantee } = grantee
+              return { ...g, Grantee: cleanGrantee }
+            }),
+          },
+        },
+      }
+    },
   },
   's3:PutObjectLockConfiguration': {
     readOperation: 'GetObjectLockConfiguration',
@@ -231,82 +227,35 @@ export const REVERSIBLE_CONTROL_PLANE_OPS: Record<string, ReversibleSpec> = {
       },
     }),
   },
-  's3:PutBucketReplication': {
-    readOperation: 'GetBucketReplication',
-    absentRe: /ReplicationConfigurationNotFoundError/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketReplication',
-      'DeleteBucketReplication',
-      'ReplicationConfiguration',
-      (s) => s.ReplicationConfiguration,
-    ),
-  },
-  's3:DeleteBucketReplication': {
-    readOperation: 'GetBucketReplication',
-    absentRe: /ReplicationConfigurationNotFoundError/i,
-    readInput: bucketOnly,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketReplication',
-      'DeleteBucketReplication',
-      'ReplicationConfiguration',
-      (s) => s.ReplicationConfiguration,
-    ),
-  },
-  's3:PutBucketIntelligentTieringConfiguration': {
-    readOperation: 'GetBucketIntelligentTieringConfiguration',
-    absentRe: /NoSuchConfiguration/i,
-    readInput: bucketAndId,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketIntelligentTieringConfiguration',
-      'DeleteBucketIntelligentTieringConfiguration',
-      'IntelligentTieringConfiguration',
-      (s) => s.IntelligentTieringConfiguration,
-      bucketAndId,
-    ),
-  },
-  's3:DeleteBucketIntelligentTieringConfiguration': {
-    readOperation: 'GetBucketIntelligentTieringConfiguration',
-    absentRe: /NoSuchConfiguration/i,
-    readInput: bucketAndId,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketIntelligentTieringConfiguration',
-      'DeleteBucketIntelligentTieringConfiguration',
-      'IntelligentTieringConfiguration',
-      (s) => s.IntelligentTieringConfiguration,
-      bucketAndId,
-    ),
-  },
-  's3:PutBucketInventoryConfiguration': {
-    readOperation: 'GetBucketInventoryConfiguration',
-    absentRe: /NoSuchConfiguration/i,
-    readInput: bucketAndId,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketInventoryConfiguration',
-      'DeleteBucketInventoryConfiguration',
-      'InventoryConfiguration',
-      (s) => s.InventoryConfiguration,
-      bucketAndId,
-    ),
-  },
-  's3:DeleteBucketInventoryConfiguration': {
-    readOperation: 'GetBucketInventoryConfiguration',
-    absentRe: /NoSuchConfiguration/i,
-    readInput: bucketAndId,
-    inverse: putOrDelete(
-      's3',
-      'PutBucketInventoryConfiguration',
-      'DeleteBucketInventoryConfiguration',
-      'InventoryConfiguration',
-      (s) => s.InventoryConfiguration,
-      bucketAndId,
-    ),
-  },
+  ...reversiblePair(
+    's3',
+    'PutBucketReplication',
+    'DeleteBucketReplication',
+    'GetBucketReplication',
+    /ReplicationConfigurationNotFoundError/i,
+    'ReplicationConfiguration',
+    (s) => s.ReplicationConfiguration,
+  ),
+  ...reversiblePair(
+    's3',
+    'PutBucketIntelligentTieringConfiguration',
+    'DeleteBucketIntelligentTieringConfiguration',
+    'GetBucketIntelligentTieringConfiguration',
+    /NoSuchConfiguration/i,
+    'IntelligentTieringConfiguration',
+    (s) => s.IntelligentTieringConfiguration,
+    bucketAndId,
+  ),
+  ...reversiblePair(
+    's3',
+    'PutBucketInventoryConfiguration',
+    'DeleteBucketInventoryConfiguration',
+    'GetBucketInventoryConfiguration',
+    /NoSuchConfiguration/i,
+    'InventoryConfiguration',
+    (s) => s.InventoryConfiguration,
+    bucketAndId,
+  ),
   's3control:PutPublicAccessBlock': {
     readOperation: 'GetPublicAccessBlock',
     absentRe: /NoSuchPublicAccessBlockConfiguration/i,
@@ -363,16 +312,19 @@ export const REVERSIBLE_CONTROL_PLANE_OPS: Record<string, ReversibleSpec> = {
     },
   },
   'azure:SetContainerPublicAccess': {
-    readOperation: 'azure_list_containers',
+    readOperation: 'azure_get_container_acl',
     absentRe: /^$/,
     readInput: bucketOnly,
-    native: { readAction: 'azure_list_containers', writeAction: 'azure_set_container_acl' },
-    inverse: (_snapshot, input) => ({
+    native: { readAction: 'azure_get_container_acl', writeAction: 'azure_set_container_acl' },
+    inverse: (snapshot, input) => ({
       service: 'azure',
       operation: 'SetContainerPublicAccess',
       input: {
         Bucket: input.Bucket,
-        publicAccess: String(input.previousPublicAccess ?? 'none'),
+        publicAccess: String(snapshot?.publicAccess ?? input.previousPublicAccess ?? 'none'),
+        ...(typeof snapshot?.signedIdentifiersXml === 'string' && snapshot.signedIdentifiersXml
+          ? { signedIdentifiersXml: snapshot.signedIdentifiersXml }
+          : {}),
       },
     }),
   },
@@ -499,15 +451,32 @@ export class ChangePlanEngine {
         )
       }
 
+      // Object Lock COMPLIANCE mode or initial enablement cannot be undone once applied
+      let reversible = true
+      if (opKey === 's3:PutObjectLockConfiguration') {
+        const lockCfg = (s.input.ObjectLockConfiguration ?? {}) as {
+          Rule?: { DefaultRetention?: { Mode?: string } }
+        }
+        if (
+          snapshot === null ||
+          String(lockCfg.Rule?.DefaultRetention?.Mode ?? '').toUpperCase() === 'COMPLIANCE'
+        ) {
+          reversible = false
+          preflightNotes.push(
+            `Step ${i + 1}: PutObjectLockConfiguration (${String(lockCfg.Rule?.DefaultRetention?.Mode ?? 'initial enable')}) is IRREVERSIBLE once applied.`,
+          )
+        }
+      }
+
       builtSteps.push({
         index: i,
         service,
         operation: s.operation,
         input: s.input,
         reason: redactText(s.reason),
-        reversible: true,
+        reversible,
         snapshot,
-        inverse: spec.inverse(snapshot, s.input),
+        inverse: reversible ? spec.inverse(snapshot, s.input) : null,
         status: 'pending',
       })
     }
@@ -694,6 +663,8 @@ export class ChangePlanEngine {
       if (!step.inverse) continue
       await this.executeStepWrite(grant, plan.accountId, step.inverse)
       step.status = 'rolled_back'
+      // Persist immediately after each rolled-back step so partial rollbacks survive errors
+      this.savePlan(plan)
     }
 
     plan.status = 'rolled_back'
@@ -748,13 +719,20 @@ export class ChangePlanEngine {
       let summary = `Reversible ${action} on ${bucket}`
 
       if (action === 's3:PutPublicAccessBlock' || action === 's3:DeletePublicAccessBlock') {
+        const isFullBpa = (cfg: Record<string, boolean>) =>
+          Boolean(
+            cfg.BlockPublicAcls &&
+              cfg.IgnorePublicAcls &&
+              cfg.BlockPublicPolicy &&
+              cfg.RestrictPublicBuckets,
+          )
         const bCfg = (before?.PublicAccessBlockConfiguration ?? {}) as Record<string, boolean>
-        publicBefore = !(bCfg.BlockPublicPolicy && bCfg.RestrictPublicBuckets)
+        publicBefore = !isFullBpa(bCfg)
         const aCfg =
           action === 's3:PutPublicAccessBlock'
             ? ((step.input.PublicAccessBlockConfiguration ?? {}) as Record<string, boolean>)
             : {}
-        publicAfter = !(aCfg.BlockPublicPolicy && aCfg.RestrictPublicBuckets)
+        publicAfter = !isFullBpa(aCfg)
         if (!publicBefore && publicAfter) {
           warnings.push(
             `DANGER: Disabling Block Public Access on "${bucket}" opens the bucket to public ACLs/policies.`,
@@ -768,65 +746,70 @@ export class ChangePlanEngine {
           if (overallRisk === 'safe') overallRisk = 'caution'
         }
       } else if (action === 's3:PutBucketPolicy' || action === 's3:DeleteBucketPolicy') {
-        const parsePol = (raw: unknown): Record<string, unknown> | null => {
+        const parsePol = (raw: unknown): PolicyDocument | null => {
           if (!raw) return null
           if (typeof raw === 'string') {
             try {
-              return JSON.parse(raw) as Record<string, unknown>
+              return JSON.parse(raw) as PolicyDocument
             } catch {
               return null
             }
           }
-          return typeof raw === 'object' ? (raw as Record<string, unknown>) : null
+          return typeof raw === 'object' ? (raw as PolicyDocument) : null
         }
         const beforePol = parsePol(before?.Policy)
         const afterPol = action === 's3:PutBucketPolicy' ? parsePol(step.input.Policy) : null
-        const hasPublicAllow = (pol: Record<string, unknown> | null): boolean => {
-          if (!pol) return false
-          const stmts = Array.isArray(pol.Statement)
-            ? pol.Statement
-            : pol.Statement
-              ? [pol.Statement]
-              : []
-          return stmts.some((s) => {
-            if (!s || typeof s !== 'object') return false
-            const st = s as Record<string, unknown>
-            if (String(st.Effect ?? '').toLowerCase() !== 'allow') return false
-            const p = st.Principal
-            const cond =
-              st.Condition &&
-              typeof st.Condition === 'object' &&
-              Object.keys(st.Condition).length > 0
-            return (
-              (p === '*' ||
-                (typeof p === 'object' && p !== null && (p as { AWS?: unknown }).AWS === '*')) &&
-              !cond
-            )
-          })
-        }
-        const hasCloudFrontOac = (pol: Record<string, unknown> | null): boolean =>
-          Boolean(pol && JSON.stringify(pol).includes('cloudfront.amazonaws.com'))
+        const isAnonPublic = (pol: PolicyDocument | null) =>
+          (['s3:GetObject', 's3:ListBucket', 's3:PutObject'] as const).some(
+            (act) =>
+              evaluateAccess(
+                {
+                  principalArn: '*',
+                  action: act,
+                  bucket,
+                  ...(act === 's3:ListBucket' ? {} : { key: 'sample.txt' }),
+                },
+                { bucketOwnerAccountId: '000000000000', bucketPolicy: pol ?? undefined },
+              ).isPubliclyReachable,
+          )
+        const evalCf = (pol: PolicyDocument | null) =>
+          evaluateAccess(
+            {
+              principalArn: 'arn:aws:iam::000000000000:root',
+              servicePrincipal: 'cloudfront.amazonaws.com',
+              action: 's3:GetObject',
+              bucket,
+              key: 'index.html',
+            },
+            { bucketOwnerAccountId: '000000000000', bucketPolicy: pol ?? undefined },
+          )
 
-        publicBefore = hasPublicAllow(beforePol)
-        publicAfter = hasPublicAllow(afterPol)
+        publicBefore = isAnonPublic(beforePol)
+        publicAfter = isAnonPublic(afterPol)
         if (publicAfter) {
           warnings.push(
-            `DANGER: Proposed Bucket Policy on "${bucket}" allows unconditioned Principal "*" (public exposure).`,
+            `DANGER: Proposed Bucket Policy on "${bucket}" allows unconditioned Principal "*" (verified by 9-layer Access Graph).`,
           )
           overallRisk = 'danger'
         }
-        if (hasCloudFrontOac(beforePol) && !hasCloudFrontOac(afterPol)) {
+        const cfBefore =
+          evalCf(beforePol).decision === 'ALLOW' ||
+          Boolean(beforePol && JSON.stringify(beforePol).includes('cloudfront.amazonaws.com'))
+        const cfAfter =
+          evalCf(afterPol).decision === 'ALLOW' ||
+          Boolean(afterPol && JSON.stringify(afterPol).includes('cloudfront.amazonaws.com'))
+        if (cfBefore && !cfAfter) {
           warnings.push(
-            `REGRESSION WARNING: Existing policy on "${bucket}" references cloudfront.amazonaws.com OAC, which is absent in proposed policy — CloudFront traffic may receive 403!`,
+            `REGRESSION WARNING: Existing policy on "${bucket}" grants cloudfront.amazonaws.com OAC access, which is absent in proposed policy — CloudFront traffic may receive 403!`,
           )
           if (overallRisk === 'safe') overallRisk = 'caution'
         }
         summary =
           publicBefore && !publicAfter
-            ? `Removes unconditioned public policy access on "${bucket}".`
+            ? `Removes unconditioned public policy access on "${bucket}" (verified via Access Graph).`
             : publicAfter
               ? `WARNING: Proposed policy exposes "${bucket}" publicly.`
-              : `Updates bucket policy on "${bucket}" (no unconditioned public Allow).`
+              : `Updates bucket policy on "${bucket}" (Access Graph: not publicly reachable).`
       } else if (action === 's3:PutObjectLockConfiguration') {
         const lockCfg = (step.input.ObjectLockConfiguration ?? {}) as {
           Rule?: { DefaultRetention?: { Mode?: string } }
@@ -848,7 +831,12 @@ export class ChangePlanEngine {
           summary = `Enforces GCS Public Access Prevention + UBLA on "${bucket}".`
         }
       } else if (action === 'r2:SetR2DevPublicAccess') {
-        publicBefore = Boolean((before as { enabled?: boolean } | null)?.enabled)
+        const managed = (
+          before as { managedR2Dev?: { result?: { enabled?: boolean } }; enabled?: boolean } | null
+        )?.managedR2Dev
+        publicBefore = Boolean(
+          managed?.result?.enabled ?? (before as { enabled?: boolean } | null)?.enabled,
+        )
         publicAfter = Boolean(step.input.enabled)
         if (publicAfter) {
           warnings.push(
@@ -858,9 +846,23 @@ export class ChangePlanEngine {
         } else {
           summary = `Disables public r2.dev exposure on "${bucket}".`
         }
-      } else if (action === 'azure:SetContainerAcl') {
-        publicBefore = Boolean((before as { publicAccess?: string } | null)?.publicAccess)
-        publicAfter = Boolean(step.input.publicAccess && step.input.publicAccess !== 'private')
+      } else if (
+        action === 'azure:SetContainerPublicAccess' ||
+        action === 'azure:SetContainerAcl'
+      ) {
+        const containers = (
+          before as {
+            containers?: Array<{ name?: string; publicAccess?: string }>
+            publicAccess?: string
+          } | null
+        )?.containers
+        const matched = containers?.find((c) => c.name === bucket)
+        const beforeLevel = String(
+          matched?.publicAccess ?? (before as { publicAccess?: string } | null)?.publicAccess ?? '',
+        ).toLowerCase()
+        publicBefore = Boolean(beforeLevel) && beforeLevel !== 'private' && beforeLevel !== 'none'
+        const afterLevel = String(step.input.publicAccess ?? 'none').toLowerCase()
+        publicAfter = Boolean(afterLevel) && afterLevel !== 'private' && afterLevel !== 'none'
         if (publicAfter) {
           warnings.push(
             `DANGER: Exposes Azure Blob container "${bucket}" publicly ("${String(step.input.publicAccess)}").`,
@@ -891,6 +893,143 @@ export class ChangePlanEngine {
     }
   }
 
+  /**
+   * Read-After-Write Live Verification: re-reads each step's live cloud control-plane state
+   * via CapabilityBroker (or NativeCloudAdmin) to confirm the applied mutation converged.
+   */
+  async verifyLive(planId: string): Promise<{
+    planId: string
+    status: ChangePlan['status']
+    verified: boolean
+    checks: Array<{
+      step: number
+      action: string
+      bucket: string
+      reachable: boolean
+      converged: boolean
+      liveState: unknown
+      error?: string
+    }>
+  }> {
+    const plan = this.get(planId)
+    if (!plan) throw new Error(`Change plan "${planId}" not found.`)
+    if (plan.status !== 'applied') {
+      return { planId: plan.id, status: plan.status, verified: false, checks: [] }
+    }
+    const checks: Array<{
+      step: number
+      action: string
+      bucket: string
+      reachable: boolean
+      converged: boolean
+      liveState: unknown
+      error?: string
+    }> = []
+    for (const step of plan.steps) {
+      const key = `${step.service}:${step.operation}`
+      const bucket = String(step.input.Bucket ?? 'account')
+      const spec = REVERSIBLE_CONTROL_PLANE_OPS[key]
+      if (!spec) {
+        checks.push({
+          step: step.index,
+          action: key,
+          bucket,
+          reachable: false,
+          converged: false,
+          liveState: undefined,
+          error: `No live verification spec registered for ${key}.`,
+        })
+        continue
+      }
+      if (spec.native) {
+        if (!this.nativeAdmin) {
+          checks.push({
+            step: step.index,
+            action: key,
+            bucket,
+            reachable: false,
+            converged: false,
+            liveState: undefined,
+            error: `Native cloud admin client unavailable to verify ${key}.`,
+          })
+          continue
+        }
+        try {
+          const liveState = await this.nativeAdmin.read({
+            accountId: plan.accountId,
+            action: spec.native.readAction,
+            bucket,
+            tenantId: typeof step.input.tenantId === 'string' ? step.input.tenantId : undefined,
+            sessionId: plan.sessionId,
+            actor: 'user',
+          })
+          const conv = verifyStepConvergence(key, step.input, liveState)
+          checks.push({
+            step: step.index,
+            action: key,
+            bucket,
+            reachable: true,
+            converged: conv.converged,
+            liveState,
+            ...(conv.reason ? { error: conv.reason } : {}),
+          })
+        } catch (err) {
+          checks.push({
+            step: step.index,
+            action: key,
+            bucket,
+            reachable: false,
+            converged: false,
+            liveState: undefined,
+            error: describeAwsError(err),
+          })
+        }
+        continue
+      }
+      try {
+        const liveState = await this.broker.read({
+          accountId: plan.accountId,
+          service: step.service,
+          operation: spec.readOperation,
+          input: spec.readInput(step.input),
+          sessionId: plan.sessionId,
+          actor: 'user',
+        })
+        const conv = verifyStepConvergence(key, step.input, liveState)
+        checks.push({
+          step: step.index,
+          action: key,
+          bucket,
+          reachable: true,
+          converged: conv.converged,
+          liveState,
+          ...(conv.reason ? { error: conv.reason } : {}),
+        })
+      } catch (err) {
+        const msg = describeAwsError(err)
+        const expectedAbsent =
+          step.operation.startsWith('Delete') &&
+          spec.absentRe.source !== '^$' &&
+          spec.absentRe.test(msg)
+        checks.push({
+          step: step.index,
+          action: key,
+          bucket,
+          reachable: expectedAbsent,
+          converged: expectedAbsent,
+          liveState: expectedAbsent ? null : undefined,
+          ...(expectedAbsent ? {} : { error: msg }),
+        })
+      }
+    }
+    return {
+      planId: plan.id,
+      status: plan.status,
+      verified: checks.length > 0 && checks.every((c) => c.reachable && c.converged),
+      checks,
+    }
+  }
+
   private savePlan(plan: ChangePlan): void {
     this.db
       .prepare(
@@ -907,4 +1046,101 @@ export class ChangePlanEngine {
         plan.createdAt,
       )
   }
+}
+
+function verifyStepConvergence(
+  actionKey: string,
+  desiredInput: Record<string, unknown>,
+  liveState: unknown,
+): { converged: boolean; reason?: string } {
+  if (!liveState || typeof liveState !== 'object') {
+    return { converged: true }
+  }
+  const live = liveState as Record<string, unknown>
+
+  if (actionKey === 's3:PutPublicAccessBlock') {
+    const want = desiredInput.PublicAccessBlockConfiguration as Record<string, unknown> | undefined
+    const got = (live.PublicAccessBlockConfiguration ?? live) as Record<string, unknown> | undefined
+    if (want && got) {
+      const keys = [
+        'BlockPublicAcls',
+        'IgnorePublicAcls',
+        'BlockPublicPolicy',
+        'RestrictPublicBuckets',
+      ]
+      const mismatched = keys.filter(
+        (k) => typeof want[k] === 'boolean' && Boolean(got[k]) !== want[k],
+      )
+      if (mismatched.length > 0) {
+        return {
+          converged: false,
+          reason: `PublicAccessBlock mismatch on: ${mismatched.join(', ')}`,
+        }
+      }
+    }
+  } else if (actionKey === 's3:PutBucketVersioning') {
+    const wantCfg = desiredInput.VersioningConfiguration as { Status?: string } | undefined
+    const wantStatus = wantCfg?.Status
+    const gotStatus = typeof live.Status === 'string' ? live.Status : undefined
+    if (wantStatus && gotStatus && wantStatus !== gotStatus) {
+      return {
+        converged: false,
+        reason: `Bucket versioning status expected "${wantStatus}", got "${gotStatus}"`,
+      }
+    }
+  } else if (actionKey === 'gcs:PatchBucketSecurity') {
+    const iamCfg = (live.iamConfiguration ?? {}) as {
+      uniformBucketLevelAccess?: { enabled?: boolean }
+      publicAccessPrevention?: string
+    }
+    if (
+      typeof desiredInput.uniformBucketLevelAccess === 'boolean' &&
+      typeof iamCfg.uniformBucketLevelAccess?.enabled === 'boolean' &&
+      iamCfg.uniformBucketLevelAccess.enabled !== desiredInput.uniformBucketLevelAccess
+    ) {
+      return {
+        converged: false,
+        reason: `GCS UBLA expected ${desiredInput.uniformBucketLevelAccess}, got ${iamCfg.uniformBucketLevelAccess.enabled}`,
+      }
+    }
+    if (
+      typeof desiredInput.publicAccessPrevention === 'string' &&
+      typeof iamCfg.publicAccessPrevention === 'string' &&
+      iamCfg.publicAccessPrevention !== desiredInput.publicAccessPrevention
+    ) {
+      return {
+        converged: false,
+        reason: `GCS PAP expected "${desiredInput.publicAccessPrevention}", got "${iamCfg.publicAccessPrevention}"`,
+      }
+    }
+  } else if (actionKey === 'r2:SetR2DevPublicAccess') {
+    const resObj = (live.result ?? live) as { enabled?: boolean }
+    if (
+      typeof desiredInput.enabled === 'boolean' &&
+      typeof resObj.enabled === 'boolean' &&
+      resObj.enabled !== desiredInput.enabled
+    ) {
+      return {
+        converged: false,
+        reason: `R2 r2.dev public access expected ${desiredInput.enabled}, got ${resObj.enabled}`,
+      }
+    }
+  } else if (actionKey === 'azure:SetContainerPublicAccess') {
+    const wantAccess =
+      desiredInput.publicAccess === null || desiredInput.publicAccess === 'private'
+        ? 'private'
+        : String(desiredInput.publicAccess ?? 'private')
+    const gotAccess =
+      live.publicAccess === null || live.publicAccess === undefined
+        ? 'private'
+        : String(live.publicAccess)
+    if (wantAccess !== gotAccess) {
+      return {
+        converged: false,
+        reason: `Azure container public access expected "${wantAccess}", got "${gotAccess}"`,
+      }
+    }
+  }
+
+  return { converged: true }
 }

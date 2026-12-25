@@ -1,13 +1,16 @@
+import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { StorageAgentCore, startRpcServer } from '@storage-agent/core'
+import { parseSseFrame, StorageRpcClient } from '@storage-agent/core/client'
 import { describe, expect, it } from 'vitest'
-import { DesktopRpcClient, parseSseFrame } from '../rpc.js'
-import { startDesktopSidecar } from '../sidecar.js'
 
-describe('NSH Desktop Shell — Ultra-Thin Agent-Native RPC Client & Sidecar Supervisor', () => {
-  it('parses SSE frames safely and drives purified v51 Agent-Native RPC contract', async () => {
+const cliEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../../cli/dist/index.js')
+
+describe('Shared @storage-agent/core/client RPC Client & sagent serve 0600 Session Lifecycle', () => {
+  it('parses SSE frames safely and drives purified v52 Agent-Native RPC contract', async () => {
     expect(parseSseFrame('data: {"type":"ui_view","view":{"kind":"metrics"}}')).toEqual({
       type: 'ui_view',
       view: { kind: 'metrics' },
@@ -18,10 +21,10 @@ describe('NSH Desktop Shell — Ultra-Thin Agent-Native RPC Client & Sidecar Sup
     const core = new StorageAgentCore({ dataDir: dir })
     const rpc = await startRpcServer(core)
     try {
-      const client = new DesktopRpcClient({ baseUrl: rpc.url, token: rpc.token })
+      const client = new StorageRpcClient({ baseUrl: rpc.url, token: rpc.token })
       const health = await client.health()
       expect(health.ok).toBe(true)
-      expect(health.version).toBe('51.0.0')
+      expect(health.version).toBe('52.0.0')
 
       // Shift-Left IaC Review & Atomic Vault Key Rotation
       const iac = await client.reviewIac(
@@ -87,28 +90,39 @@ describe('NSH Desktop Shell — Ultra-Thin Agent-Native RPC Client & Sidecar Sup
     }
   })
 
-  it('spawns sagent serve sidecar with 0600 session file and tears down cleanly', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'sagent-desk-sidecar-'))
-    const sidecar = await startDesktopSidecar({ port: 0, dataDir: dir })
+  it('spawns `sagent serve --port 0` with 0600 desktop-session.json and cleans up on SIGTERM', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sagent-serve-sess-'))
+    const sessionFile = join(dir, 'desktop-session.json')
+    const child = spawn(process.execPath, [cliEntry, 'serve', '--port', '0'], {
+      stdio: 'pipe',
+      env: { ...process.env, SAGENT_DATA_DIR: dir },
+    })
     try {
-      expect(sidecar.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
-      expect(existsSync(sidecar.sessionFile)).toBe(true)
-      const mode = statSync(sidecar.sessionFile).mode & 0o777
+      const deadline = Date.now() + 8000
+      while (Date.now() < deadline && !existsSync(sessionFile)) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      expect(existsSync(sessionFile)).toBe(true)
+      const mode = statSync(sessionFile).mode & 0o777
       expect(mode).toBe(0o600)
 
-      const saved = JSON.parse(readFileSync(sidecar.sessionFile, 'utf8')) as {
+      const saved = JSON.parse(readFileSync(sessionFile, 'utf8')) as {
         baseUrl: string
         token: string
+        pid: number
       }
-      expect(saved.baseUrl).toBe(sidecar.url)
-      expect(saved.token).toBe(sidecar.token)
+      expect(saved.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      expect(saved.token.length).toBeGreaterThanOrEqual(32)
+      expect(saved.pid).toBe(child.pid)
 
-      const client = new DesktopRpcClient({ baseUrl: saved.baseUrl, token: saved.token })
+      const client = new StorageRpcClient({ baseUrl: saved.baseUrl, token: saved.token })
       expect((await client.health()).ok).toBe(true)
       expect((await client.verifyAudit()).valid).toBe(true)
     } finally {
-      await sidecar.stop()
-      expect(existsSync(sidecar.sessionFile)).toBe(false)
+      const exited = new Promise<void>((res) => child.once('exit', () => res()))
+      child.kill('SIGTERM')
+      await exited
+      expect(existsSync(sessionFile)).toBe(false)
       rmSync(dir, { recursive: true, force: true })
     }
   })

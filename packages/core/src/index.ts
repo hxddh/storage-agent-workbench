@@ -2,11 +2,7 @@ export * from './analytics/duckdb.js'
 export * from './core.js'
 export * from './diagnose/access-graph.js'
 export * from './diagnose/avro.js'
-export * from './diagnose/change-forensics.js'
-export * from './diagnose/cost-sim.js'
-export * from './diagnose/fleet-audit.js'
 export * from './diagnose/iac-review.js'
-export * from './diagnose/log-attribution.js'
 export * from './diagnose/net-probe.js'
 export * from './diagnose/table-health.js'
 export * from './kernel/agent.js'
@@ -30,8 +26,15 @@ export * from './security/vault.js'
 export * from './server/event-bus.js'
 export * from './server/rpc.js'
 export * from './storage/admin-apis.js'
-export * from './storage/broker.js'
-export * from './storage/capabilities.js'
+export {
+  CapabilityBroker,
+  DEFAULT_MAX_BODY_BYTES,
+  describeAwsError,
+  type ListObjectsItem,
+  type ReadCallRequest,
+  SERVICE_MODULES,
+  SUPPORTED_SERVICES,
+  type WriteGrant,
+} from './storage/broker.js'
 export * from './storage/registry.js'
 export * from './types.js'
-export * from './watch/daemon.js'

@@ -37,8 +37,12 @@ export async function handleAgentRoutes(
   if (evMatch && method === 'GET') {
     const sessionId = decodeURIComponent(evMatch[1]!)
     const callId = decodeURIComponent(evMatch[2]!)
-    const offset = Number(url.searchParams.get('offset') ?? 0)
-    const length = Number(url.searchParams.get('length') ?? 64_000)
+    const rawOffset = Number(url.searchParams.get('offset') ?? 0)
+    const rawLength = Number(url.searchParams.get('length') ?? 64_000)
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0
+    const length = Number.isFinite(rawLength)
+      ? Math.max(1, Math.min(Math.trunc(rawLength), 256_000))
+      : 64_000
     sendJson(res, 200, {
       sessionId,
       callId,
@@ -117,14 +121,19 @@ export async function handleAgentRoutes(
   }
   const sessionDelMatch = /^\/v1\/sessions\/([^/]+)$/.exec(path)
   if (sessionDelMatch && method === 'DELETE') {
-    sendJson(res, 200, {
-      deleted: core.kernel.deleteSession(decodeURIComponent(sessionDelMatch[1]!)),
-    })
+    const sid = decodeURIComponent(sessionDelMatch[1]!)
+    const existed = Boolean(core.kernel.getSession(sid))
+    core.kernel.deleteSession(sid)
+    sendJson(res, 200, { deleted: existed })
     return true
   }
   const msgMatch = /^\/v1\/sessions\/([^/]+)\/messages$/.exec(path)
   if (msgMatch && method === 'GET') {
-    sendJson(res, 200, { messages: core.kernel.getMessages(decodeURIComponent(msgMatch[1]!)) })
+    const sessionId = decodeURIComponent(msgMatch[1]!)
+    sendJson(res, 200, {
+      messages: core.kernel.getMessages(sessionId),
+      views: core.kernel.getSessionViews(sessionId),
+    })
     return true
   }
   const postmortemMatch = /^\/v1\/sessions\/([^/]+)\/postmortem$/.exec(path)
@@ -204,13 +213,30 @@ export async function handleAgentRoutes(
       })
       return true
     }
+    if (core.kernel.isTurnActive(sessionId)) {
+      sendJson(res, 409, {
+        error: 'A turn is already active for this session. Wait, steer, or cancel it first.',
+      })
+      return true
+    }
+    if (res.destroyed || res.writableEnded) return true
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache',
       connection: 'keep-alive',
     })
+    const disconnectCtrl = new AbortController()
+    const onDisconnect = () => disconnectCtrl.abort(new Error('Client disconnected'))
+    res.once('close', onDisconnect)
+    res.once('error', onDisconnect)
     const writeEvent = (ev: unknown) => {
-      res.write(`data: ${JSON.stringify(ev)}\n\n`)
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.write(`data: ${JSON.stringify(ev)}\n\n`)
+        } catch {
+          onDisconnect()
+        }
+      }
     }
     try {
       const result = await core.kernel.runTurn({
@@ -218,13 +244,16 @@ export async function handleAgentRoutes(
         prompt: body.prompt,
         llm,
         fastLlm,
+        signal: disconnectCtrl.signal,
         emit: writeEvent,
       })
       writeEvent({ type: 'done', ...result })
     } catch (err) {
       writeEvent({ type: 'error', message: err instanceof Error ? err.message : String(err) })
     } finally {
-      res.end()
+      res.off('close', onDisconnect)
+      res.off('error', onDisconnect)
+      if (!res.writableEnded && !res.destroyed) res.end()
     }
     return true
   }

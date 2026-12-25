@@ -10,7 +10,18 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeSync,
+} from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 const PREFIX = 'v2:gcm:'
@@ -22,10 +33,47 @@ export interface VaultOptions {
   useOsKeychain?: boolean
 }
 
+function readKeyfile(path: string): Buffer {
+  const hex = readFileSync(path, 'utf8').trim()
+  const decoded = Buffer.from(hex, 'hex')
+  if (decoded.length !== 32) throw new Error(`Corrupt vault key at ${path}`)
+  return decoded
+}
+
+function writeKeyfileAtomic(path: string, key: Buffer): void {
+  const dir = dirname(path)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    chmodSync(dir, 0o700)
+  } catch {
+    // Best-effort on non-POSIX filesystems
+  }
+  const tmp = `${path}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`
+  const fd = openSync(tmp, 'wx', 0o600)
+  try {
+    writeSync(fd, key.toString('hex'), 0, 'utf8')
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  try {
+    chmodSync(tmp, 0o600)
+  } catch {
+    // Best-effort on non-POSIX filesystems
+  }
+  renameSync(tmp, path)
+  try {
+    chmodSync(path, 0o600)
+  } catch {
+    // Best-effort on non-POSIX filesystems
+  }
+}
+
 export class Vault {
   private key: Buffer
   readonly keyBackend: VaultKeyBackend
   private readonly keyPath: string
+  private readonly prevKeyPath: string
   private readonly accountTag: string
 
   constructor(dataDir: string, masterKeyOrOpts?: Buffer | VaultOptions) {
@@ -33,6 +81,7 @@ export class Vault {
       ? { masterKey: masterKeyOrOpts }
       : (masterKeyOrOpts ?? {})
     this.keyPath = join(dataDir, '.vault-key')
+    this.prevKeyPath = join(dataDir, '.vault-key.prev')
     this.accountTag = `vault-${createHash('sha256').update(resolve(dataDir)).digest('hex').slice(0, 12)}`
 
     if (opts.masterKey) {
@@ -62,21 +111,39 @@ export class Vault {
     }
 
     if (existsSync(this.keyPath)) {
-      const hex = readFileSync(this.keyPath, 'utf8').trim()
-      const decoded = Buffer.from(hex, 'hex')
-      if (decoded.length !== 32) throw new Error(`Corrupt vault key at ${this.keyPath}`)
-      this.key = decoded
-      this.keyBackend = 'keyfile-0600'
-    } else {
-      mkdirSync(dirname(this.keyPath), { recursive: true })
-      const generated = randomBytes(32)
-      writeFileSync(this.keyPath, generated.toString('hex'), { encoding: 'utf8', mode: 0o600 })
+      this.key = readKeyfile(this.keyPath)
       try {
         chmodSync(this.keyPath, 0o600)
       } catch {
-        // Best-effort on non-POSIX filesystems
+        // Best-effort
       }
-      this.key = generated
+      this.keyBackend = 'keyfile-0600'
+    } else {
+      const dir = dirname(this.keyPath)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const generated = randomBytes(32)
+      try {
+        const fd = openSync(this.keyPath, 'wx', 0o600)
+        try {
+          writeSync(fd, generated.toString('hex'), 0, 'utf8')
+          fsyncSync(fd)
+        } finally {
+          closeSync(fd)
+        }
+        try {
+          chmodSync(this.keyPath, 0o600)
+        } catch {
+          // Best-effort on non-POSIX filesystems
+        }
+        this.key = generated
+      } catch (err) {
+        // Another process created .vault-key concurrently — read the winner cleanly
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST' && existsSync(this.keyPath)) {
+          this.key = readKeyfile(this.keyPath)
+        } else {
+          throw err
+        }
+      }
       this.keyBackend = 'keyfile-0600'
     }
   }
@@ -86,17 +153,62 @@ export class Vault {
     return sealWithKey(this.key, plaintext)
   }
 
-  /** Decrypt a sealed token back to plaintext. Never log or expose the return value. */
+  /**
+   * Decrypt a sealed token back to plaintext. Never log or expose the return value.
+   * If decryption fails (e.g. another process rotated `.vault-key`), reloads the key once
+   * and checks `.vault-key.prev` for interrupted-rotation recovery.
+   */
   open(sealed: string): string {
-    return openWithKey(this.key, sealed)
+    try {
+      return openWithKey(this.key, sealed)
+    } catch (firstErr) {
+      if (this.keyBackend === 'keyfile-0600') {
+        if (existsSync(this.keyPath)) {
+          const reloaded = readKeyfile(this.keyPath)
+          if (!reloaded.equals(this.key)) {
+            try {
+              const out = openWithKey(reloaded, sealed)
+              this.key = reloaded
+              return out
+            } catch {
+              // Fall through to .vault-key.prev
+            }
+          }
+        }
+        if (existsSync(this.prevKeyPath)) {
+          try {
+            const prev = readKeyfile(this.prevKeyPath)
+            return openWithKey(prev, sealed)
+          } catch {
+            // Fall through to original error
+          }
+        }
+      } else if (this.keyBackend === 'os-keychain') {
+        const reloaded = tryReadOsKeychain(this.accountTag)
+        if (reloaded && !reloaded.equals(this.key)) {
+          try {
+            const out = openWithKey(reloaded, sealed)
+            this.key = reloaded
+            return out
+          } catch {
+            // Fall through to original error
+          }
+        }
+      }
+      throw firstErr
+    }
   }
 
   /**
    * Rotate the Vault master key and re-encrypt all sealed secrets atomically.
-   * Calls `onReencrypt(reencryptToken)` while both old & new keys are held in memory;
-   * only persists the new master key after `onReencrypt` succeeds cleanly.
+   * Calls `onReencrypt(reencryptToken, persistKey)` while both old & new keys are held in memory.
+   * Callers with a database transaction should invoke `persistKey()` immediately before `COMMIT`
+   * so a key-persistence failure rolls back the DB cleanly, while `.vault-key.prev` covers any
+   * crash between key persistence and `COMMIT`.
    */
-  rotateKey(onReencrypt: (reencrypt: (sealed: string) => string) => number): {
+  rotateKey(
+    onReencrypt: (reencrypt: (sealed: string) => string, persistKey: () => void) => number,
+  ): {
     rotatedAt: string
     backend: VaultKeyBackend
     reencryptedCount: number
@@ -110,22 +222,48 @@ export class Vault {
       return sealWithKey(nextKey, plaintext)
     }
 
-    const reencryptedCount = onReencrypt(reencrypt)
-
-    if (this.keyBackend === 'os-keychain') {
-      if (!tryWriteOsKeychain(this.accountTag, nextKey)) {
-        throw new Error('Failed to persist rotated master key to OS keychain.')
+    let persisted = false
+    const persistKey = () => {
+      if (persisted) return
+      if (this.keyBackend === 'os-keychain') {
+        if (!tryWriteOsKeychain(this.accountTag, nextKey)) {
+          throw new Error('Failed to persist rotated master key to OS keychain.')
+        }
+      } else if (this.keyBackend === 'keyfile-0600') {
+        writeKeyfileAtomic(this.prevKeyPath, oldKey)
+        writeKeyfileAtomic(this.keyPath, nextKey)
       }
-    } else if (this.keyBackend === 'keyfile-0600') {
-      mkdirSync(dirname(this.keyPath), { recursive: true })
-      writeFileSync(this.keyPath, nextKey.toString('hex'), { encoding: 'utf8', mode: 0o600 })
+      persisted = true
+    }
+
+    let reencryptedCount: number
+    try {
+      reencryptedCount = onReencrypt(reencrypt, persistKey)
+      if (!persisted) persistKey()
+    } catch (err) {
+      if (persisted) {
+        // Best-effort restore of previous key if caller rolled back after persistKey()
+        try {
+          if (this.keyBackend === 'keyfile-0600') {
+            writeKeyfileAtomic(this.keyPath, oldKey)
+          } else if (this.keyBackend === 'os-keychain') {
+            tryWriteOsKeychain(this.accountTag, oldKey)
+          }
+        } catch {
+          // .vault-key.prev remains on disk as safety net
+        }
+      }
+      throw err
+    }
+
+    this.key = nextKey
+    if (this.keyBackend === 'keyfile-0600' && existsSync(this.prevKeyPath)) {
       try {
-        chmodSync(this.keyPath, 0o600)
+        rmSync(this.prevKeyPath, { force: true })
       } catch {
-        // Best-effort on non-POSIX filesystems
+        // Best-effort cleanup
       }
     }
-    this.key = nextKey
     return {
       rotatedAt: new Date().toISOString(),
       backend: this.keyBackend,
@@ -203,11 +341,12 @@ function tryWriteOsKeychain(account: string, key: Buffer): boolean {
   const hex = key.toString('hex')
   try {
     if (process.platform === 'darwin') {
-      execFileSync(
-        'security',
-        ['add-generic-password', '-U', '-s', KEYCHAIN_SERVICE, '-a', account, '-w', hex],
-        { stdio: ['ignore', 'ignore', 'ignore'], timeout: 3000 },
-      )
+      // Pass command via stdin (`security -i`) so the raw key never appears in process argv (`ps`)
+      execFileSync('security', ['-i'], {
+        input: `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${account} -w ${hex}\n`,
+        stdio: ['pipe', 'ignore', 'ignore'],
+        timeout: 3000,
+      })
       return true
     }
     if (process.platform === 'linux') {

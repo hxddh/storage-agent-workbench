@@ -75,6 +75,7 @@ declare module 'nsh' {
   export function cleanup(fn: () => void): void
   export function mount(root: () => unknown): void
   export function colorScheme(): 'light' | 'dark'
+  export function openUrl(url: string): Promise<{ opened: boolean }>
   export const platform: {
     os: 'macos' | 'windows' | 'linux' | 'ios' | 'android' | 'web'
   }
@@ -116,7 +117,7 @@ declare module 'nsh/base' {
   export function Input(props: {
     value?: string
     placeholder?: string
-    secure?: boolean
+    masked?: boolean
     multiline?: boolean
     style?: StyleProp
     class?: string

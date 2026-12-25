@@ -1,5 +1,5 @@
-# Multi-stage production image for Storage Agent v2 (`sagent`)
-# Suitable for Kubernetes pods, VPC bastions, CI runners, and self-hosted Web Workbench.
+# Multi-stage production image for Storage Agent (`sagent` v52)
+# Suitable for Kubernetes pods, VPC bastions, CI runners, and self-hosted Generative Canvas.
 
 FROM node:22-slim AS builder
 WORKDIR /app
@@ -16,7 +16,12 @@ COPY packages/desktop/package.json packages/desktop/
 RUN pnpm install --frozen-lockfile
 
 COPY packages ./packages
-RUN pnpm build
+RUN pnpm build && \
+    pnpm --config.node-linker=hoisted --filter @storage-agent/cli deploy --prod --legacy /app/deploy && \
+    rm -rf /app/deploy/src /app/deploy/pnpm-lock.yaml /app/deploy/node_modules/.bin /app/deploy/node_modules/@storage-agent/core/src && \
+    cp -r /app/packages/cli/dist /app/deploy/dist && \
+    cp -r /app/packages/core/dist /app/deploy/node_modules/@storage-agent/core/dist && \
+    cp -r /app/packages/core/playbooks /app/deploy/node_modules/@storage-agent/core/playbooks
 
 FROM node:22-slim AS runtime
 WORKDIR /app
@@ -27,15 +32,7 @@ ENV NODE_ENV=production \
 RUN useradd --create-home --shell /bin/bash sagent && \
     mkdir -p /data && chown -R sagent:sagent /data
 
-COPY --from=builder --chown=sagent:sagent /app/package.json /app/pnpm-workspace.yaml ./
-COPY --from=builder --chown=sagent:sagent /app/node_modules ./node_modules
-COPY --from=builder --chown=sagent:sagent /app/packages/core/package.json ./packages/core/
-COPY --from=builder --chown=sagent:sagent /app/packages/core/dist ./packages/core/dist
-COPY --from=builder --chown=sagent:sagent /app/packages/core/playbooks ./packages/core/playbooks
-COPY --from=builder --chown=sagent:sagent /app/packages/core/node_modules ./packages/core/node_modules
-COPY --from=builder --chown=sagent:sagent /app/packages/cli/package.json ./packages/cli/
-COPY --from=builder --chown=sagent:sagent /app/packages/cli/dist ./packages/cli/dist
-COPY --from=builder --chown=sagent:sagent /app/packages/cli/node_modules ./packages/cli/node_modules
+COPY --from=builder --chown=sagent:sagent /app/deploy ./packages/cli
 COPY --from=builder --chown=sagent:sagent /app/packages/web/dist ./packages/web/dist
 
 USER sagent

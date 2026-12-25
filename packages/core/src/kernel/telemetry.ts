@@ -82,12 +82,15 @@ export function lookupModelPricing(modelId: string): ModelPricing {
   return { inputPerMillion: 2.0, cacheReadPerMillion: 0.5, outputPerMillion: 8.0 }
 }
 
-export function estimateTokenCostUsd(modelId: string, usage: TokenUsage): CostBreakdown {
+export function estimateTokenCostUsd(
+  modelId: string,
+  usage?: Partial<TokenUsage> | null,
+): CostBreakdown {
   const pricing = lookupModelPricing(modelId || 'unknown')
-  const cached = Math.max(0, usage.cacheReadTokens || 0)
-  const totalIn = Math.max(0, usage.inputTokens || 0)
+  const cached = Math.max(0, usage?.cacheReadTokens || 0)
+  const totalIn = Math.max(0, usage?.inputTokens || 0)
   const uncachedIn = Math.max(0, totalIn - cached)
-  const out = Math.max(0, usage.outputTokens || 0)
+  const out = Math.max(0, usage?.outputTokens || 0)
 
   const inputCostUsd = (uncachedIn / 1_000_000) * pricing.inputPerMillion
   const cacheReadCostUsd = (cached / 1_000_000) * pricing.cacheReadPerMillion
@@ -178,6 +181,10 @@ export class TrajectoryRecorder {
     return span
   }
 
+  deleteBySession(sessionId: string): void {
+    this.db.prepare('DELETE FROM trace_spans WHERE session_id = ?').run(sessionId)
+  }
+
   listBySession(sessionId: string, limit = 500): TraceSpan[] {
     const rows = this.db
       .prepare(`SELECT * FROM trace_spans WHERE session_id = ? ORDER BY started_at ASC LIMIT ?`)
@@ -216,13 +223,13 @@ export class TrajectoryRecorder {
           resource: {
             attributes: [
               { key: 'service.name', value: { stringValue: 'storage-agent' } },
-              { key: 'service.version', value: { stringValue: '48.0.0' } },
+              { key: 'service.version', value: { stringValue: '52.0.0' } },
               { key: 'session.id', value: { stringValue: sessionId } },
             ],
           },
           scopeSpans: [
             {
-              scope: { name: '@storage-agent/core', version: '48.0.0' },
+              scope: { name: '@storage-agent/core', version: '52.0.0' },
               spans: spans.map((s) => {
                 const startNs = BigInt(Date.parse(s.startedAt) || Date.now()) * 1_000_000n
                 const endNs = startNs + BigInt(s.durationMs) * 1_000_000n

@@ -14,7 +14,7 @@ const liveMode = process.argv.includes('--live')
 
 const report = await runStorageBench()
 console.log(
-  '\n=== storage-bench v7 (purified 7-primitive + generative UI + dynamic swarm + red-team) ===\n',
+  '\n=== storage-bench v8 (v52 pure 7-primitive + sandbox stdlib + persisted generative UI + memory + red-team) ===\n',
 )
 for (const r of report.results) {
   const icon = r.passed ? 'PASS' : 'FAIL'

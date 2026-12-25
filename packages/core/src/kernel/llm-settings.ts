@@ -130,14 +130,20 @@ export class LlmSettingsStore {
         : []
       const stored: StoredFallbackModel[] = input.fallbackModels
         .filter((f) => f.modelId?.trim())
-        .map((f, idx) => ({
-          provider: f.provider,
-          modelId: f.modelId.trim(),
-          baseUrl: f.baseUrl?.trim() || null,
-          apiKeyRef: f.apiKey?.trim()
-            ? this.vault.seal(f.apiKey.trim())
-            : (existingFallbacks[idx]?.apiKeyRef ?? null),
-        }))
+        .map((f) => {
+          const cleanModel = f.modelId.trim()
+          const match = existingFallbacks.find(
+            (e) => e.provider === f.provider && e.modelId === cleanModel,
+          )
+          return {
+            provider: f.provider,
+            modelId: cleanModel,
+            baseUrl: f.baseUrl?.trim() || null,
+            apiKeyRef: f.apiKey?.trim()
+              ? this.vault.seal(f.apiKey.trim())
+              : (match?.apiKeyRef ?? null),
+          }
+        })
       fallbackJson = stored.length ? JSON.stringify(stored) : null
     }
 
@@ -275,65 +281,6 @@ export class LlmSettingsStore {
       ? createLlmClient({ ...cfg, modelId: cfg.fastModelId, reasoningEffort: 'low' })
       : undefined
     return { primary, fast, config: cfg }
-  }
-
-  async testConnection(override?: LlmSettingsInput): Promise<{
-    ok: boolean
-    provider: string
-    modelId: string
-    latencyMs: number
-    reply?: string
-    error?: string
-  }> {
-    const started = Date.now()
-    let cfg: LlmModelConfig | null = null
-    if (override) {
-      const existing = this.getRaw()
-      const apiKey =
-        override.apiKey?.trim() ||
-        (existing?.api_key_ref ? this.vault.open(existing.api_key_ref) : '')
-      cfg = {
-        provider: override.provider,
-        modelId: override.modelId.trim(),
-        apiKey,
-        ...(override.baseUrl?.trim() ? { baseUrl: override.baseUrl.trim() } : {}),
-        maxOutputTokens: 64,
-      }
-    } else {
-      cfg = this.resolveClients()?.config ?? null
-    }
-    if (!cfg) {
-      return {
-        ok: false,
-        provider: 'none',
-        modelId: 'none',
-        latencyMs: Date.now() - started,
-        error: 'No LLM provider configured.',
-      }
-    }
-    try {
-      const client = createLlmClient({ ...cfg, maxOutputTokens: 64 })
-      const res = await client.complete({
-        systemPrompt: 'Reply concisely with OK.',
-        messages: [{ role: 'user', content: 'ping' }],
-        tools: [],
-      })
-      return {
-        ok: true,
-        provider: cfg.provider,
-        modelId: cfg.modelId,
-        latencyMs: Date.now() - started,
-        reply: res.text.slice(0, 120),
-      }
-    } catch (err) {
-      return {
-        ok: false,
-        provider: cfg.provider,
-        modelId: cfg.modelId,
-        latencyMs: Date.now() - started,
-        error: err instanceof Error ? err.message : String(err),
-      }
-    }
   }
 
   private getRaw(): RawLlmSettingsRow | undefined {

@@ -73,14 +73,24 @@ export interface InspectTableInput {
 const MB = 1024 * 1024
 
 export function normalizeStorageUriToKey(raw: string, tablePrefix?: string): string {
-  let cleaned = raw.trim().replace(/^[a-z0-9+.-]+:\/\/[^/]+\//i, '')
+  const trimmed = raw.trim()
+  const wasAbsoluteUri = /^[a-z0-9+.-]+:\/\//i.test(trimmed)
+  let cleaned = trimmed.replace(/^[a-z0-9+.-]+:\/\/[^/]+\//i, '')
   cleaned = cleaned.replace(/^\/+/, '')
-  if (tablePrefix && !cleaned.startsWith(tablePrefix) && !cleaned.includes('://')) {
+  if (!wasAbsoluteUri && tablePrefix && !cleaned.startsWith(tablePrefix)) {
     // Delta log stores paths relative to table root (e.g. "part-0001.parquet" or "dt=2026/a.parquet")
     const p = tablePrefix.replace(/\/+$/, '')
     return p ? `${p}/${cleaned}` : cleaned
   }
   return cleaned
+}
+
+function safeDecodePath(p: string): string {
+  try {
+    return decodeURIComponent(p)
+  } catch {
+    return p
+  }
 }
 
 export function analyzeTableHealth(input: InspectTableInput): TableHealthReport {
@@ -150,7 +160,7 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
     input.lineageSource ??
     (input.referencedDataKeys
       ? 'explicit'
-      : tableFormat === 'iceberg' || tableFormat === 'delta'
+      : tableFormat === 'iceberg' || tableFormat === 'delta' || tableFormat === 'hudi'
         ? 'incomplete'
         : 'not_applicable')
 
@@ -165,9 +175,11 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
         .trim()
         .replace(/^[a-z0-9+.-]+:\/\/[^/]+\//i, '')
         .replace(/^\/+/, '')
-      refSet.add(stripped)
-      if (prefix && !stripped.startsWith(`${prefix}/`)) {
-        refSet.add(`${prefix}/${stripped}`)
+      for (const variant of [stripped, safeDecodePath(stripped)]) {
+        refSet.add(variant)
+        if (prefix && !variant.startsWith(`${prefix}/`)) {
+          refSet.add(`${prefix}/${variant}`)
+        }
       }
     }
     const orphans = dataFiles.filter((f) => !refSet.has(f.key) && !refSet.has(rel(f.key)))
@@ -178,7 +190,10 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
 
   const findings: TableHealthReport['findings'] = []
 
-  if (!lineageComplete && (tableFormat === 'iceberg' || tableFormat === 'delta')) {
+  if (
+    !lineageComplete &&
+    (tableFormat === 'iceberg' || tableFormat === 'delta' || tableFormat === 'hudi')
+  ) {
     findings.push({
       severity: 'medium',
       title: 'Incomplete metadata lineage (orphan cleanup fail-closed)',
@@ -186,7 +201,7 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
         input.lineageReason ??
         `Could not verify complete ${tableFormat} manifest/checkpoint lineage; orphan detection suppressed to prevent live data loss.`,
       action:
-        'Ensure read access to all Iceberg Avro manifests or Delta _delta_log checkpoint Parquet files before running orphan cleanup.',
+        'Ensure read access to all Iceberg Avro manifests, Delta _delta_log checkpoints, or Hudi commits before running orphan cleanup.',
     })
   }
 
@@ -267,7 +282,9 @@ export function parseIcebergMetadataJson(raw: string): {
   snapshotCount: number
   currentSnapshotId: string | number | null
   manifestListPaths: string[]
+  directManifestPaths: string[]
   referencedPaths: string[]
+  parseError: boolean
 } {
   try {
     const parsed = JSON.parse(raw) as {
@@ -282,6 +299,7 @@ export function parseIcebergMetadataJson(raw: string): {
     }
     const snapshots = Array.isArray(parsed.snapshots) ? parsed.snapshots : []
     const manifestLists = new Set<string>()
+    const manifestPaths = new Set<string>()
     const refs: string[] = []
     if (Array.isArray(parsed['active-data-files'])) {
       refs.push(...parsed['active-data-files'])
@@ -290,20 +308,29 @@ export function parseIcebergMetadataJson(raw: string): {
       if (typeof s['manifest-list'] === 'string' && s['manifest-list'].trim()) {
         manifestLists.add(s['manifest-list'].trim())
       }
+      if (Array.isArray((s as { manifests?: string[] }).manifests)) {
+        for (const mp of (s as { manifests: string[] }).manifests) {
+          if (typeof mp === 'string' && mp.trim()) manifestPaths.add(mp.trim())
+        }
+      }
       if (Array.isArray(s.files)) refs.push(...s.files)
     }
     return {
       snapshotCount: snapshots.length,
       currentSnapshotId: parsed['current-snapshot-id'] ?? null,
       manifestListPaths: [...manifestLists],
+      directManifestPaths: [...manifestPaths],
       referencedPaths: refs,
+      parseError: false,
     }
   } catch {
     return {
       snapshotCount: 0,
       currentSnapshotId: null,
       manifestListPaths: [],
+      directManifestPaths: [],
       referencedPaths: [],
+      parseError: true,
     }
   }
 }
@@ -314,6 +341,9 @@ export function parseIcebergMetadataJson(raw: string): {
  */
 export function parseIcebergManifestListAvro(buf: Uint8Array): string[] {
   const decoded = decodeAvroContainer(buf)
+  if (decoded.truncated) {
+    throw new Error('Iceberg manifest-list Avro exceeded record cap (fail-closed).')
+  }
   const paths: string[] = []
   for (const rec of decoded.records) {
     const p = rec.manifest_path
@@ -329,6 +359,9 @@ export function parseIcebergManifestListAvro(buf: Uint8Array): string[] {
  */
 export function parseIcebergManifestAvro(buf: Uint8Array): string[] {
   const decoded = decodeAvroContainer(buf)
+  if (decoded.truncated) {
+    throw new Error('Iceberg manifest Avro exceeded record cap (fail-closed).')
+  }
   const paths: string[] = []
   for (const rec of decoded.records) {
     const status = typeof rec.status === 'number' ? rec.status : 1
@@ -342,48 +375,117 @@ export function parseIcebergManifestAvro(buf: Uint8Array): string[] {
   return paths
 }
 
+const DEFAULT_DELTA_RETENTION_MS = 7 * 86_400_000
+
+function parseDeltaIntervalMs(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null
+  const m = /interval\s+(\d+)\s*(days?|hours?|minutes?|weeks?)/i.exec(raw.trim())
+  if (!m?.[1] || !m[2]) return null
+  const n = Number(m[1])
+  if (!Number.isFinite(n) || n < 0) return null
+  const unit = m[2].toLowerCase()
+  if (unit.startsWith('week')) return n * 7 * 86_400_000
+  if (unit.startsWith('day')) return n * 86_400_000
+  if (unit.startsWith('hour')) return n * 3_600_000
+  if (unit.startsWith('minute')) return n * 60_000
+  return null
+}
+
 /**
  * Replay Delta Lake `_delta_log/*.json` commit files (in version order) on top of
- * an optional checkpoint active-file set to compute the exact set of active data paths.
+ * an optional checkpoint active-file set to compute the exact set of active + time-travel-protected data paths.
+ *
+ * Protects `remove` tombstones whose `deletionTimestamp` is within `delta.deletedFileRetentionDuration`
+ * (default 7 days) so orphan cleanup NEVER breaks Delta time-travel queries.
  */
 export function parseDeltaLogCommits(
   commitContents: string[],
   initialActivePaths: string[] = [],
+  options?: { nowMs?: number; defaultRetentionMs?: number },
 ): {
   commitCount: number
   activePaths: string[]
+  retainedTombstoneCount: number
+  parseErrors: number
 } {
+  const nowMs = options?.nowMs ?? Date.now()
+  let retentionMs = options?.defaultRetentionMs ?? DEFAULT_DELTA_RETENTION_MS
   const active = new Set<string>(initialActivePaths)
+  const retainedTombstones = new Set<string>()
+  let parseErrors = 0
+
   for (const content of commitContents) {
     for (const line of content.split(/\r?\n/)) {
       const trimmed = line.trim()
       if (!trimmed) continue
       try {
         const entry = JSON.parse(trimmed) as {
+          metaData?: { configuration?: Record<string, string> }
           add?: { path?: string }
-          remove?: { path?: string }
+          remove?: { path?: string; deletionTimestamp?: number }
         }
-        if (entry.add?.path) active.add(entry.add.path)
-        if (entry.remove?.path) active.delete(entry.remove.path)
+        const cfgRetention = parseDeltaIntervalMs(
+          entry.metaData?.configuration?.['delta.deletedFileRetentionDuration'],
+        )
+        if (cfgRetention !== null) retentionMs = cfgRetention
+        if (entry.add?.path) {
+          active.add(entry.add.path)
+          retainedTombstones.delete(entry.add.path)
+        }
+        if (entry.remove?.path) {
+          active.delete(entry.remove.path)
+          if (
+            typeof entry.remove.deletionTimestamp === 'number' &&
+            entry.remove.deletionTimestamp > nowMs - retentionMs
+          ) {
+            retainedTombstones.add(entry.remove.path)
+          }
+        }
       } catch {
-        // ignore malformed line
+        parseErrors += 1
       }
     }
   }
-  return { commitCount: commitContents.length, activePaths: [...active] }
+
+  for (const p of retainedTombstones) active.add(p)
+  return {
+    commitCount: commitContents.length,
+    activePaths: [...active],
+    retainedTombstoneCount: retainedTombstones.size,
+    parseErrors,
+  }
 }
 
-/**
- * Extract active `add.path` records from one or more Delta Lake `.checkpoint.parquet`
- * buffers using the embedded DuckDB engine (handles both single and multi-part checkpoints).
- */
+async function mapConcurrent<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++
+      out[idx] = await fn(items[idx]!)
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
+
+function extractIcebergMetaVersion(key: string): number {
+  const m = /(?:^|\/)v?(\d+)(?:-[a-f0-9-]+)?\.metadata\.json$/i.exec(key)
+  return m?.[1] ? Number.parseInt(m[1], 10) : -1
+}
+
 export async function parseDeltaCheckpointParquet(
   duckdb: DuckDbEngine,
   checkpointBuffers: Uint8Array[],
   scratchRootDir: string,
   sessionId: string,
-): Promise<string[]> {
-  if (checkpointBuffers.length === 0) return []
+  retentionMs = DEFAULT_DELTA_RETENTION_MS,
+): Promise<{ paths: string[]; truncated: boolean }> {
+  if (checkpointBuffers.length === 0) return { paths: [], truncated: false }
   const tmpDir = mkdtempSync(join(scratchRootDir, 'delta-ckpt-'))
   try {
     const files: string[] = []
@@ -393,6 +495,8 @@ export async function parseDeltaCheckpointParquet(
       files.push(file)
     }
     const paths = new Set<string>()
+    let truncated = false
+    const cutoffMs = Date.now() - retentionMs
     for (const f of files) {
       const escaped = f.replaceAll("'", "''")
       const res = await duckdb.query({
@@ -400,13 +504,36 @@ export async function parseDeltaCheckpointParquet(
         sessionId,
         maxRows: 50_000,
       })
+      if (res.truncated) truncated = true
       for (const row of res.rows) {
         if (typeof row.path === 'string' && row.path.trim()) {
           paths.add(row.path.trim())
         }
       }
+      // Also preserve recent `remove` tombstones inside the checkpoint within Delta's time-travel window
+      try {
+        const remRes = await duckdb.query({
+          sql: `SELECT remove.path AS path, remove.deletionTimestamp AS ts FROM read_parquet('${escaped}') WHERE remove IS NOT NULL AND remove.path IS NOT NULL`,
+          sessionId,
+          maxRows: 50_000,
+        })
+        if (remRes.truncated) truncated = true
+        for (const row of remRes.rows) {
+          const ts = typeof row.ts === 'number' ? row.ts : Number(row.ts)
+          if (
+            typeof row.path === 'string' &&
+            row.path.trim() &&
+            Number.isFinite(ts) &&
+            ts > cutoffMs
+          ) {
+            paths.add(row.path.trim())
+          }
+        }
+      } catch {
+        // Checkpoints without a `remove` struct column are valid
+      }
     }
-    return [...paths]
+    return { paths: [...paths], truncated }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true })
   }
@@ -419,17 +546,24 @@ export function extractDeltaLogVersion(key: string): number | null {
 
 /**
  * Parse Apache Hudi `.hoodie/*.commit` / `.deltacommit` JSON metadata files to extract
- * active base data file paths (`partitionToWriteStats.*.path`) and detect MOR delta log bloat.
+ * active base data file paths (`partitionToWriteStats.*.path`). Tracks non-JSON/Avro commits
+ * as `parseErrors` so callers fail closed instead of flagging 100% live files as orphans.
  */
 export function parseHudiCommitJson(commitJsonList: string[]): {
   commitCount: number
   activePaths: string[]
+  parseErrors: number
 } {
   const active = new Set<string>()
+  let parseErrors = 0
   for (const raw of commitJsonList) {
     try {
       const doc = JSON.parse(raw) as {
         partitionToWriteStats?: Record<string, Array<{ path?: string }>>
+      }
+      if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+        parseErrors += 1
+        continue
       }
       for (const stats of Object.values(doc.partitionToWriteStats ?? {})) {
         for (const st of stats ?? []) {
@@ -439,10 +573,10 @@ export function parseHudiCommitJson(commitJsonList: string[]): {
         }
       }
     } catch {
-      // ignore non-JSON / binary instant files
+      parseErrors += 1
     }
   }
-  return { commitCount: commitJsonList.length, activePaths: [...active] }
+  return { commitCount: commitJsonList.length, activePaths: [...active], parseErrors }
 }
 
 /**
@@ -459,7 +593,7 @@ export async function inspectLiveTableHealth(
         prefix?: string
         sessionId: string
         signal?: AbortSignal
-      }) => Promise<{ objects: InspectTableInput['objects'] }>
+      }) => Promise<{ objects: InspectTableInput['objects']; truncated?: boolean }>
       getObjectBytes: (input: {
         accountId?: string
         bucket: string
@@ -492,16 +626,39 @@ export async function inspectLiveTableHealth(
     signal: input.signal,
   })
 
+  const fetchKey = (key: string) =>
+    deps.broker.getObjectBytes({
+      accountId: input.accountId,
+      bucket: input.bucket,
+      key,
+      sessionId: input.sessionId,
+      actor: input.actor,
+      signal: input.signal,
+    })
+
   let referencedDataKeys = input.referencedDataKeys
   let snapshotCount = input.snapshotCount
   let lineageComplete: boolean | undefined = referencedDataKeys ? true : undefined
   let lineageSource: LineageSource | undefined = referencedDataKeys ? 'explicit' : undefined
   let lineageReason: string | undefined
 
-  if (!referencedDataKeys) {
+  if (listed.truncated && !referencedDataKeys) {
+    lineageComplete = false
+    lineageSource = 'incomplete'
+    lineageReason =
+      'Bucket listing was truncated before reaching all objects — refusing orphan classification (fail-closed).'
+  } else if (!referencedDataKeys) {
     const icebergMetas = listed.objects
       .filter((o) => /(?:^|\/)metadata\/.*\.metadata\.json$/i.test(o.key))
-      .sort((a, b) => a.key.localeCompare(b.key))
+      .sort((a, b) => {
+        const va = extractIcebergMetaVersion(a.key)
+        const vb = extractIcebergMetaVersion(b.key)
+        if (va >= 0 && vb >= 0 && va !== vb) return va - vb
+        const ta = a.lastModified ? Date.parse(a.lastModified) : 0
+        const tb = b.lastModified ? Date.parse(b.lastModified) : 0
+        if (ta !== tb) return ta - tb
+        return a.key.localeCompare(b.key)
+      })
     const deltaJsonLogs = listed.objects
       .filter((o) => /(?:^|\/)_delta_log\/\d+\.json$/i.test(o.key))
       .map((o) => ({ obj: o, ver: extractDeltaLogVersion(o.key) ?? -1 }))
@@ -512,56 +669,93 @@ export async function inspectLiveTableHealth(
       .map((o) => ({ obj: o, ver: extractDeltaLogVersion(o.key) ?? -1 }))
       .filter((x) => x.ver >= 0)
       .sort((a, b) => a.ver - b.ver)
+    // Delta 3.0 V2 checkpoints (`*.checkpoint.<uuid>.parquet`/`.json`) & `_delta_log/_sidecars/`
+    const hasDeltaV2Checkpoint = listed.objects.some((o) =>
+      /(?:^|\/)_delta_log\/(?:\d+\.checkpoint\.[0-9a-f-]{8,}\.(?:parquet|json)|_sidecars\/)/i.test(
+        o.key,
+      ),
+    )
 
-    if (deltaJsonLogs.length > 0 || deltaCheckpoints.length > 0) {
+    if (deltaJsonLogs.length > 0 || deltaCheckpoints.length > 0 || hasDeltaV2Checkpoint) {
       try {
-        let baseActive: string[] = []
-        let startAfterVer = -1
-        if (deltaCheckpoints.length > 0) {
-          const maxCkptVer = deltaCheckpoints.at(-1)!.ver
-          const ckptBuffers: Uint8Array[] = []
-          for (const part of deltaCheckpoints.filter((c) => c.ver === maxCkptVer)) {
-            ckptBuffers.push(
-              await deps.broker.getObjectBytes({
-                accountId: input.accountId,
-                bucket: input.bucket,
-                key: part.obj.key,
-                sessionId: input.sessionId,
-                actor: input.actor,
-                signal: input.signal,
-              }),
-            )
-          }
-          baseActive = await parseDeltaCheckpointParquet(
-            deps.duckdb,
-            ckptBuffers,
-            deps.workspaceDir,
-            input.sessionId,
-          )
-          startAfterVer = maxCkptVer
-        }
-        const replayLogs = deltaJsonLogs.filter((l) => l.ver > startAfterVer)
-        if (startAfterVer < 0 && replayLogs.length > 0 && replayLogs[0]!.ver > 0) {
+        if (hasDeltaV2Checkpoint) {
           lineageComplete = false
           lineageSource = 'incomplete'
-          lineageReason = `Delta _delta_log starts at v${replayLogs[0]!.ver} without checkpoint.parquet.`
+          lineageReason =
+            'Delta 3.0 V2 checkpoint / _sidecars detected — refusing orphan classification (fail-closed).'
         } else {
-          const commits: string[] = []
-          for (const entry of replayLogs) {
-            const bytes = await deps.broker.getObjectBytes({
-              accountId: input.accountId,
-              bucket: input.bucket,
-              key: entry.obj.key,
-              sessionId: input.sessionId,
-              actor: input.actor,
-              signal: input.signal,
-            })
-            commits.push(Buffer.from(bytes).toString('utf8'))
+          let baseActive: string[] = []
+          let startAfterVer = -1
+          let checkpointTruncated = false
+          let checkpointIncomplete = false
+          if (deltaCheckpoints.length > 0) {
+            const maxCkptVer = deltaCheckpoints.at(-1)!.ver
+            const parts = deltaCheckpoints.filter((c) => c.ver === maxCkptVer)
+            // Verify multi-part checkpoints (`NNNN.checkpoint.0001.0005.parquet`) have all N parts present
+            const multiMatch = /\.checkpoint\.(\d+)\.(\d+)\.parquet$/i.exec(parts[0]!.obj.key)
+            if (multiMatch?.[2]) {
+              const expectedParts = Number.parseInt(multiMatch[2], 10)
+              if (parts.length !== expectedParts) {
+                checkpointIncomplete = true
+              }
+            }
+            if (!checkpointIncomplete) {
+              const ckptBuffers = await mapConcurrent(parts, 6, (p) => fetchKey(p.obj.key))
+              const parsedCkpt = await parseDeltaCheckpointParquet(
+                deps.duckdb,
+                ckptBuffers,
+                deps.workspaceDir,
+                input.sessionId,
+              )
+              baseActive = parsedCkpt.paths
+              checkpointTruncated = parsedCkpt.truncated
+              startAfterVer = maxCkptVer
+            }
           }
-          referencedDataKeys = parseDeltaLogCommits(commits, baseActive).activePaths
-          snapshotCount ??= (replayLogs.at(-1)?.ver ?? startAfterVer) + 1
-          lineageComplete = true
-          lineageSource = startAfterVer >= 0 ? 'delta_checkpoint_and_json' : 'delta_json_only'
+          const replayLogs = deltaJsonLogs.filter((l) => l.ver > startAfterVer)
+          // Verify contiguous commit sequence without version gaps
+          let versionGap: string | null = null
+          let expectedVer = startAfterVer + 1
+          for (const log of replayLogs) {
+            if (log.ver !== expectedVer) {
+              versionGap = `Missing Delta commit version v${expectedVer} (found v${log.ver}).`
+              break
+            }
+            expectedVer += 1
+          }
+          if (checkpointIncomplete) {
+            lineageComplete = false
+            lineageSource = 'incomplete'
+            lineageReason =
+              'Incomplete multi-part Delta checkpoint — refusing orphan classification (fail-closed).'
+          } else if (checkpointTruncated) {
+            lineageComplete = false
+            lineageSource = 'incomplete'
+            lineageReason =
+              'Delta checkpoint exceeded 50,000 active files — refusing orphan classification (fail-closed).'
+          } else if (startAfterVer < 0 && replayLogs.length > 0 && replayLogs[0]!.ver > 0) {
+            lineageComplete = false
+            lineageSource = 'incomplete'
+            lineageReason = `Delta _delta_log starts at v${replayLogs[0]!.ver} without checkpoint.parquet.`
+          } else if (versionGap) {
+            lineageComplete = false
+            lineageSource = 'incomplete'
+            lineageReason = `${versionGap} Refusing orphan classification (fail-closed).`
+          } else {
+            const commitBuffers = await mapConcurrent(replayLogs, 6, (e) => fetchKey(e.obj.key))
+            const commits = commitBuffers.map((b) => Buffer.from(b).toString('utf8'))
+            const parsedCommits = parseDeltaLogCommits(commits, baseActive)
+            if (parsedCommits.parseErrors > 0) {
+              lineageComplete = false
+              lineageSource = 'incomplete'
+              lineageReason = `Delta _delta_log contained ${parsedCommits.parseErrors} corrupt/unparseable JSON line(s) — refusing orphan classification (fail-closed).`
+            } else {
+              referencedDataKeys = parsedCommits.activePaths
+              snapshotCount ??= (replayLogs.at(-1)?.ver ?? startAfterVer) + 1
+              lineageComplete = true
+              lineageSource = startAfterVer >= 0 ? 'delta_checkpoint_and_json' : 'delta_json_only'
+            }
+          }
         }
       } catch (err) {
         lineageComplete = false
@@ -570,39 +764,48 @@ export async function inspectLiveTableHealth(
       }
     } else if (icebergMetas.length > 0) {
       try {
-        const metaBytes = await deps.broker.getObjectBytes({
-          accountId: input.accountId,
-          bucket: input.bucket,
-          key: icebergMetas.at(-1)!.key,
-          sessionId: input.sessionId,
-          actor: input.actor,
-          signal: input.signal,
-        })
-        const parsedIce = parseIcebergMetadataJson(Buffer.from(metaBytes).toString('utf8'))
-        snapshotCount ??= parsedIce.snapshotCount
-        if (parsedIce.manifestListPaths.length > 0) {
-          const allRefs = new Set<string>(parsedIce.referencedPaths)
-          const manifestPaths = new Set<string>()
-          for (const mlPath of parsedIce.manifestListPaths) {
-            const mlBytes = await deps.broker.getObjectBytes({
-              accountId: input.accountId,
-              bucket: input.bucket,
-              key: normalizeStorageUriToKey(mlPath, prefix),
-              sessionId: input.sessionId,
-              actor: input.actor,
-              signal: input.signal,
-            })
-            for (const mp of parseIcebergManifestListAvro(mlBytes)) manifestPaths.add(mp)
+        // Respect Hadoop-catalog metadata/version-hint.text when present
+        let selectedMeta = icebergMetas.at(-1)!
+        const versionHintObj = listed.objects.find((o) =>
+          /(?:^|\/)metadata\/version-hint\.text$/i.test(o.key),
+        )
+        if (versionHintObj) {
+          try {
+            const hintNum = Number.parseInt(
+              Buffer.from(await fetchKey(versionHintObj.key))
+                .toString('utf8')
+                .trim(),
+              10,
+            )
+            if (Number.isInteger(hintNum)) {
+              const hinted = icebergMetas.find((m) => extractIcebergMetaVersion(m.key) === hintNum)
+              if (hinted) selectedMeta = hinted
+            }
+          } catch {
+            // Fall back to latest sorted metadata JSON
           }
-          for (const mPath of manifestPaths) {
-            const mBytes = await deps.broker.getObjectBytes({
-              accountId: input.accountId,
-              bucket: input.bucket,
-              key: normalizeStorageUriToKey(mPath, prefix),
-              sessionId: input.sessionId,
-              actor: input.actor,
-              signal: input.signal,
-            })
+        }
+        const metaBytes = await fetchKey(selectedMeta.key)
+        const parsedIce = parseIcebergMetadataJson(Buffer.from(metaBytes).toString('utf8'))
+        if (parsedIce.parseError) {
+          throw new Error(`Malformed Iceberg metadata JSON in ${selectedMeta.key}`)
+        }
+        snapshotCount ??= parsedIce.snapshotCount
+        if (parsedIce.manifestListPaths.length > 0 || parsedIce.directManifestPaths.length > 0) {
+          const allRefs = new Set<string>(parsedIce.referencedPaths)
+          const manifestPaths = new Set<string>(parsedIce.directManifestPaths)
+          if (parsedIce.manifestListPaths.length > 0) {
+            const mlBuffers = await mapConcurrent(parsedIce.manifestListPaths, 6, (mlPath) =>
+              fetchKey(normalizeStorageUriToKey(mlPath, prefix)),
+            )
+            for (const mlBytes of mlBuffers) {
+              for (const mp of parseIcebergManifestListAvro(mlBytes)) manifestPaths.add(mp)
+            }
+          }
+          const mBuffers = await mapConcurrent([...manifestPaths], 6, (mPath) =>
+            fetchKey(normalizeStorageUriToKey(mPath, prefix)),
+          )
+          for (const mBytes of mBuffers) {
             for (const dp of parseIcebergManifestAvro(mBytes)) allRefs.add(dp)
           }
           referencedDataKeys = [...allRefs]
@@ -626,24 +829,40 @@ export async function inspectLiveTableHealth(
       const hudiCommits = listed.objects
         .filter((o) => /(?:^|\/)\.hoodie\/\d+\.(?:commit|deltacommit)$/i.test(o.key))
         .sort((a, b) => a.key.localeCompare(b.key))
+      const hasHudiComplexTimeline = listed.objects.some((o) =>
+        /(?:^|\/)\.hoodie\/(?:archived\/|\d+\.(?:replacecommit|compaction|clean|rollback|savepoint|restore))/i.test(
+          o.key,
+        ),
+      )
+      const hasHudiMorLogs = listed.objects.some((o) => /\.log\.\d+_/i.test(o.key))
       if (hudiCommits.length > 0) {
         try {
-          const contents: string[] = []
-          for (const hc of hudiCommits.slice(-30)) {
-            const rawBytes = await deps.broker.getObjectBytes({
-              accountId: input.accountId,
-              bucket: input.bucket,
-              key: hc.key,
-              sessionId: input.sessionId,
-              actor: input.actor,
-              signal: input.signal,
-            })
-            contents.push(Buffer.from(rawBytes).toString('utf8'))
-          }
-          referencedDataKeys = parseHudiCommitJson(contents).activePaths
+          const slice = hudiCommits.slice(-30)
+          const bufs = await mapConcurrent(slice, 6, (hc) => fetchKey(hc.key))
+          const contents = bufs.map((b) => Buffer.from(b).toString('utf8'))
+          const parsedHudi = parseHudiCommitJson(contents)
           snapshotCount = hudiCommits.length
-          lineageComplete = hudiCommits.length <= 30
-          lineageSource = lineageComplete ? 'hudi_commits' : 'incomplete'
+          if (
+            hasHudiComplexTimeline ||
+            hasHudiMorLogs ||
+            hudiCommits.length > 30 ||
+            parsedHudi.parseErrors > 0
+          ) {
+            lineageComplete = false
+            lineageSource = 'incomplete'
+            lineageReason =
+              parsedHudi.parseErrors > 0
+                ? `Hudi timeline contains ${parsedHudi.parseErrors} binary/Avro or unparseable commit file(s) — refusing orphan classification (fail-closed).`
+                : hasHudiMorLogs
+                  ? 'Hudi Merge-On-Read (.log.*) delta files detected — refusing orphan classification (fail-closed).'
+                  : hasHudiComplexTimeline
+                    ? 'Hudi table has archived/replacecommit/compaction/clean/rollback timeline entries — refusing orphan classification (fail-closed).'
+                    : 'Hudi table exceeds 30 commits — refusing orphan classification (fail-closed).'
+          } else {
+            referencedDataKeys = parsedHudi.activePaths
+            lineageComplete = true
+            lineageSource = 'hudi_commits'
+          }
         } catch (err) {
           lineageComplete = false
           lineageSource = 'incomplete'

@@ -111,11 +111,14 @@ try {
   throw err
 }
 
-// 2. Copy built Web Workbench assets so bundled `sagent serve` can serve Web UI too
+// 2. Copy built Web Canvas assets so bundled `sagent serve` always serves the Canvas UI
 const webDistSrc = join(repoRoot, 'packages', 'web', 'dist')
-if (existsSync(webDistSrc)) {
-  cpSync(webDistSrc, webDir, { recursive: true, force: true })
+if (!existsSync(join(webDistSrc, 'index.html'))) {
+  throw new Error(
+    `[bundle-desktop-runtime] Missing built Web Canvas at ${webDistSrc}. Run \`pnpm build\` first.`,
+  )
 }
+cpSync(webDistSrc, webDir, { recursive: true, force: true })
 
 // 3. Copy the platform-native Node.js 22 binary into runtime/bin/node (or runtime/node.exe)
 const nodeExeName = isWin ? 'node.exe' : 'node'

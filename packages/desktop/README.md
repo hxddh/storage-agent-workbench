@@ -4,12 +4,13 @@ Built on [longbridge/nsh](https://github.com/longbridge/nsh) — zero Electron, 
 
 ## How It Works
 
-1. `scripts/launch.mjs` spawns the headless `sagent serve` daemon strictly on `127.0.0.1` with an ephemeral 256-bit Bearer token and writes a `0600` owner-only session file (`~/.sagent/desktop-session.json`).
-2. `App.tsx` renders natively using each OS's own UI stack (**AppKit** on macOS, **Win32/Direct2D** on Windows, **GTK 4** on Linux, **GPUI**, or **ratatui Terminal**), attaching:
+1. `src/launcher.ts` discovers an existing local `sagent serve` daemon via its `0600` owner-only session file (`~/.sagent/desktop-session.json`) or spawns the bundled zero-dependency Node 22 + `sagent` + DuckDB + Generative Web Canvas runtime on `127.0.0.1` without passing tokens on argv.
+2. `src/App.tsx` renders natively using each OS's own UI stack (**AppKit** on macOS, **Win32/Direct2D** on Windows, **GTK 4** on Linux, **GPUI**, or **ratatui Terminal**), attaching:
    - Custom native title bar (`desktop={{ windowDrag: true }}` + `titleBar()`)
-   - Native application menu with keyboard shortcuts (`mod+1..6`, `mod+r`, `mod+n`, `mod+shift+f`)
-   - Native system tray (`Tray.set`) showing live unread Watch Daemon alerts and pending L2/L3 approval count, with minimize-to-tray (`closeOnPress: false`) and optional `Open at Login`
-3. All storage logic, zero-trust Vault, DuckDB analytics, Truth Engines, L2/L3 execution, and Watch Daemon live strictly inside `@storage-agent/core` behind `/v1/*` HTTP + SSE RPC.
+   - Native application menu (`CmdOrCtrl+O` Open Full Canvas, `CmdOrCtrl+R` Refresh)
+   - Native system tray (`Tray.set`) showing live pending L2/L3 approval count via `/v1/events`, with minimize-to-tray (`closeOnPress: false`) and optional `Launch at Login`
+   - Compact Quick-Ask HUD + 1-click L2/L3 Approval & Simulation + **Open Full Canvas**
+3. All storage logic, zero-trust Vault, DuckDB analytics, Truth Engines, and L2/L3 execution live strictly inside `@storage-agent/core`, accessed via the shared typed `@storage-agent/core/client`.
 
 ## Running & Packaging
 

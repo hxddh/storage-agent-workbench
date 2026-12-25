@@ -3,14 +3,14 @@ name: public-exposure-and-cloudfront-oac
 description: Audit public internet exposure across BPA, Bucket Policy, ACLs, Access Points, and CloudFront OAC/OAI without breaking production traffic.
 ---
 
-Never conclude a bucket is "private" from one API call, and never blindly slap Block Public Access onto a production bucket without checking who currently depends on it.
+Never conclude a bucket is "private" from one API call, and never blindly enable Block Public Access on a production bucket without checking who depends on it.
 
 ## Audit Layers
-1. Read Account BPA (`s3control:GetPublicAccessBlock`), Bucket BPA (`s3:GetPublicAccessBlock`), Bucket Policy (`s3:GetBucketPolicy` + `GetBucketPolicyStatus`), Ownership Controls (`s3:GetBucketOwnershipControls`), ACL (`s3:GetBucketAcl`), Website (`s3:GetBucketWebsite`), and CloudFront distributions (`cloudfront:ListDistributions`).
-2. Evaluate deterministically with `diagnose(kind="access_graph")` for `principalArn: "*"` on `s3:ListBucket` and `s3:GetObject`.
-3. **Verify live from outside** using `diagnose(kind="net_probe")` (unsigned `GET`/`HEAD` on the bucket host, website endpoint, or CloudFront domain). A `200` on unsigned probe is irrefutable proof.
+1. Run `verify_truth(engine="access_graph", live=true, bucket=..., request={ principalArn: "*", action: "s3:GetObject" })` (and `s3:ListBucket`) to collect Account BPA, Bucket BPA, Ownership Controls, Bucket Policy, ACLs, Encryption, and CloudFront distributions in parallel and evaluate all 9 layers deterministically.
+2. **Verify live from outside**: Run `verify_truth(engine="net_probe", url=...)` (unsigned `GET`/`HEAD` on the bucket host, website endpoint, or CloudFront domain). An unsigned `200` is irrefutable proof of internet exposure.
+3. For multi-bucket sweeps, fan out in parallel via `delegate` and synthesize results in `sandbox_run` + `render_view(kind="table")`.
 
 ## Zero-Downtime Remediation
-- Before locking down a public bucket, inspect recent S3 Access Logs (`sql_query`) and CloudFront origins to check whether a live website/CDN relies on public reads.
+- Before locking down a public bucket, query recent S3 Access Logs directly via `sql_query` and inspect CloudFront origins to check whether a live site/CDN relies on anonymous reads.
 - Prefer **CloudFront Origin Access Control (OAC)** + `BucketOwnerEnforced` + full Block Public Access over public bucket policies.
-- Propose multi-step changes (e.g., narrow policy + enable `BucketOwnerEnforced` + enable BPA) together via `plan_change` (L2) so every step is snapshotted and reversible.
+- Propose multi-step changes (narrow policy + `PutBucketOwnershipControls` + `PutPublicAccessBlock`) together via `propose_change(action="propose_plan")` — pre-apply simulation will automatically flag CloudFront OAC lockout risks before approval.

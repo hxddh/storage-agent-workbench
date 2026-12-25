@@ -55,40 +55,129 @@ export function exportChangePlanAsIac(
 ): IacExportResult {
   const includeImports = options.includeImports !== false
   const warnings: string[] = []
-  const blocks: string[] =
-    format === 'terraform'
-      ? [
-          `# Storage Agent v47 — Terraform HCL Patch (with Terraform 1.5+ import blocks)`,
-          `# Plan: ${plan.title} (${plan.id})`,
-          `# Account: ${plan.accountName}`,
-          `# Summary: ${plan.summary}`,
-          '',
-        ]
-      : [
-          `# Storage Agent v47 — AWS CloudFormation YAML Patch`,
-          `# Plan: ${plan.title} (${plan.id})`,
-          `# Account: ${plan.accountName}`,
-          `# Summary: ${plan.summary}`,
-          `AWSTemplateFormatVersion: '2010-09-09'`,
-          `Description: ${JSON.stringify(plan.title)}`,
-          `Resources:`,
-        ]
+
+  if (format === 'terraform') {
+    const blocks: string[] = [
+      `# Storage Agent v52 — Terraform HCL Patch (with Terraform 1.5+ import blocks)`,
+      `# Plan: ${plan.title} (${plan.id})`,
+      `# Account: ${plan.accountName}`,
+      `# Summary: ${plan.summary}`,
+      '',
+    ]
+    for (const step of plan.steps) {
+      blocks.push(renderTerraformStep(step, warnings, includeImports))
+    }
+    return {
+      planId: plan.id,
+      format,
+      filename: `sagent-plan-${plan.id.slice(0, 8)}.tf`,
+      content: `${blocks.join('\n').trimEnd()}\n`,
+      warnings,
+    }
+  }
+
+  const blocks: string[] = [
+    `# Storage Agent v52 — AWS CloudFormation YAML Patch`,
+    `# Plan: ${plan.title} (${plan.id})`,
+    `# Account: ${plan.accountName}`,
+    `# Summary: ${plan.summary}`,
+    `AWSTemplateFormatVersion: '2010-09-09'`,
+    `Description: ${JSON.stringify(plan.title)}`,
+    `Resources:`,
+  ]
+
+  // Merge bucket-level AWS::S3::Bucket properties per bucket so multi-step plans never emit duplicate logical IDs
+  const bucketProps = new Map<string, { comments: string[]; props: Record<string, unknown> }>()
+  const standaloneSteps: ChangeStep[] = []
 
   for (const step of plan.steps) {
-    if (format === 'terraform') {
-      blocks.push(renderTerraformStep(step, warnings, includeImports))
+    const opKey = `${step.service}:${step.operation}`
+    const bucket = String(step.input.Bucket ?? 'target-bucket')
+    if (
+      opKey === 's3:PutPublicAccessBlock' ||
+      opKey === 's3:PutBucketVersioning' ||
+      opKey === 's3:PutBucketEncryption' ||
+      opKey === 's3:PutBucketOwnershipControls'
+    ) {
+      const entry = bucketProps.get(bucket) ?? {
+        comments: [],
+        props: { BucketName: bucket },
+      }
+      entry.comments.push(`Step ${step.index + 1}: ${step.reason}`)
+      if (opKey === 's3:PutPublicAccessBlock') {
+        const cfg = (step.input.PublicAccessBlockConfiguration ?? {}) as Record<string, unknown>
+        entry.props.PublicAccessBlockConfiguration = {
+          BlockPublicAcls: Boolean(cfg.BlockPublicAcls),
+          IgnorePublicAcls: Boolean(cfg.IgnorePublicAcls),
+          BlockPublicPolicy: Boolean(cfg.BlockPublicPolicy),
+          RestrictPublicBuckets: Boolean(cfg.RestrictPublicBuckets),
+        }
+      } else if (opKey === 's3:PutBucketVersioning') {
+        const status = String(
+          (step.input.VersioningConfiguration as { Status?: string } | undefined)?.Status ??
+            'Enabled',
+        )
+        entry.props.VersioningConfiguration = { Status: status }
+      } else if (opKey === 's3:PutBucketEncryption') {
+        const rule = (
+          step.input.ServerSideEncryptionConfiguration as {
+            Rules?: Array<{
+              ApplyServerSideEncryptionByDefault?: {
+                SSEAlgorithm?: string
+                KMSMasterKeyID?: string
+              }
+              BucketKeyEnabled?: boolean
+            }>
+          }
+        )?.Rules?.[0]
+        const sse = rule?.ApplyServerSideEncryptionByDefault
+        const algo = sse?.SSEAlgorithm ?? 'AES256'
+        entry.props.BucketEncryption = {
+          ServerSideEncryptionConfiguration: [
+            {
+              ...(algo === 'aws:kms'
+                ? { BucketKeyEnabled: Boolean(rule?.BucketKeyEnabled ?? true) }
+                : {}),
+              ServerSideEncryptionByDefault: {
+                SSEAlgorithm: algo,
+                ...(sse?.KMSMasterKeyID ? { KMSMasterKeyID: sse.KMSMasterKeyID } : {}),
+              },
+            },
+          ],
+        }
+      } else if (opKey === 's3:PutBucketOwnershipControls') {
+        const ownership =
+          (
+            step.input.OwnershipControls as {
+              Rules?: Array<{ ObjectOwnership?: string }>
+            }
+          )?.Rules?.[0]?.ObjectOwnership ?? 'BucketOwnerEnforced'
+        entry.props.OwnershipControls = { Rules: [{ ObjectOwnership: ownership }] }
+      }
+      bucketProps.set(bucket, entry)
     } else {
-      blocks.push(renderCloudFormationStep(step, warnings))
+      standaloneSteps.push(step)
     }
+  }
+
+  for (const [bucket, entry] of bucketProps) {
+    const logical = cfnIdent(bucket)
+    for (const c of entry.comments) blocks.push(`  # ${c}`)
+    blocks.push(`  ${logical}Bucket:`)
+    blocks.push(`    Type: AWS::S3::Bucket`)
+    blocks.push(`    Properties:`)
+    blocks.push(renderYamlValue(entry.props, 6))
+    blocks.push('')
+  }
+
+  for (const step of standaloneSteps) {
+    blocks.push(renderCloudFormationStep(step, warnings))
   }
 
   return {
     planId: plan.id,
     format,
-    filename:
-      format === 'terraform'
-        ? `sagent-plan-${plan.id.slice(0, 8)}.tf`
-        : `sagent-plan-${plan.id.slice(0, 8)}.cfn.yaml`,
+    filename: `sagent-plan-${plan.id.slice(0, 8)}.cfn.yaml`,
     content: `${blocks.join('\n').trimEnd()}\n`,
     warnings,
   }
@@ -121,7 +210,7 @@ export function buildGitOpsPrBundle(
     `### Proposed Changes`,
     stepLines,
     '',
-    `> Generated by Storage Agent v47 GitOps exporter. Run \`terraform plan\` in CI to verify zero unintended drift before merging.`,
+    `> Generated by Storage Agent v52 GitOps exporter. Run \`terraform plan\` in CI to verify zero unintended drift before merging.`,
   ].join('\n')
 
   return {
@@ -141,6 +230,10 @@ export function buildGitOpsPrBundle(
 function tfImportBlock(resourceAddr: string, importId: string, includeImports: boolean): string[] {
   if (!includeImports) return []
   return [`import {`, `  to = ${resourceAddr}`, `  id = ${JSON.stringify(importId)}`, `}`, '']
+}
+
+function escapeTfHeredoc(raw: string): string {
+  return raw.replaceAll('${', '$${').replaceAll('%{', '%%{')
 }
 
 function renderTerraformStep(
@@ -172,10 +265,11 @@ function renderTerraformStep(
 
     case 's3:PutBucketPolicy': {
       const rawPol = step.input.Policy
-      const formatted =
+      const formatted = escapeTfHeredoc(
         typeof rawPol === 'string'
           ? formatJsonPretty(rawPol)
-          : JSON.stringify(rawPol ?? {}, null, 2)
+          : JSON.stringify(rawPol ?? {}, null, 2),
+      )
       return [
         `# Step ${step.index + 1}: ${step.reason}`,
         ...tfImportBlock(`aws_s3_bucket_policy.${id}`, bucket, includeImports),
@@ -227,6 +321,8 @@ function renderTerraformStep(
         }
       )?.Rules?.[0]
       const sse = rules?.ApplyServerSideEncryptionByDefault
+      const algo = sse?.SSEAlgorithm ?? 'AES256'
+      const isKms = algo === 'aws:kms' || algo === 'aws:kms:dsse'
       return [
         `# Step ${step.index + 1}: ${step.reason}`,
         ...tfImportBlock(
@@ -237,9 +333,9 @@ function renderTerraformStep(
         `resource "aws_s3_bucket_server_side_encryption_configuration" "${id}" {`,
         `  bucket = ${JSON.stringify(bucket)}`,
         `  rule {`,
-        `    bucket_key_enabled = ${Boolean(rules?.BucketKeyEnabled ?? true)}`,
+        ...(isKms ? [`    bucket_key_enabled = ${Boolean(rules?.BucketKeyEnabled ?? true)}`] : []),
         `    apply_server_side_encryption_by_default {`,
-        `      sse_algorithm = ${JSON.stringify(sse?.SSEAlgorithm ?? 'AES256')}`,
+        `      sse_algorithm = ${JSON.stringify(algo)}`,
         ...(sse?.KMSMasterKeyID
           ? [`      kms_master_key_id = ${JSON.stringify(sse.KMSMasterKeyID)}`]
           : []),
@@ -378,41 +474,26 @@ function renderCloudFormationStep(step: ChangeStep, warnings: string[]): string 
   const logical = cfnIdent(bucket)
 
   switch (opKey) {
-    case 's3:PutPublicAccessBlock': {
-      const cfg = (step.input.PublicAccessBlockConfiguration ?? {}) as Record<string, unknown>
-      return [
-        `  # Step ${step.index + 1}: ${step.reason}`,
-        `  ${logical}Bucket:`,
-        `    Type: AWS::S3::Bucket`,
-        `    Properties:`,
-        `      BucketName: ${JSON.stringify(bucket)}`,
-        `      PublicAccessBlockConfiguration:`,
-        `        BlockPublicAcls: ${Boolean(cfg.BlockPublicAcls)}`,
-        `        IgnorePublicAcls: ${Boolean(cfg.IgnorePublicAcls)}`,
-        `        BlockPublicPolicy: ${Boolean(cfg.BlockPublicPolicy)}`,
-        `        RestrictPublicBuckets: ${Boolean(cfg.RestrictPublicBuckets)}`,
-        '',
-      ].join('\n')
-    }
-
     case 's3:PutBucketPolicy': {
       const rawPol = step.input.Policy
-      const formatted =
-        typeof rawPol === 'string'
-          ? formatJsonPretty(rawPol)
-          : JSON.stringify(rawPol ?? {}, null, 2)
-      const indented = formatted
-        .split('\n')
-        .map((l) => `        ${l}`)
-        .join('\n')
+      let polObj: unknown = {}
+      if (typeof rawPol === 'string') {
+        try {
+          polObj = JSON.parse(rawPol)
+        } catch {
+          polObj = rawPol
+        }
+      } else if (rawPol && typeof rawPol === 'object') {
+        polObj = rawPol
+      }
       return [
         `  # Step ${step.index + 1}: ${step.reason}`,
         `  ${logical}BucketPolicy:`,
         `    Type: AWS::S3::BucketPolicy`,
         `    Properties:`,
         `      Bucket: ${JSON.stringify(bucket)}`,
-        `      PolicyDocument: |`,
-        indented,
+        `      PolicyDocument:`,
+        renderYamlValue(polObj, 8),
         '',
       ].join('\n')
     }
@@ -424,23 +505,6 @@ function renderCloudFormationStep(step: ChangeStep, warnings: string[]): string 
         '',
       ].join('\n')
 
-    case 's3:PutBucketVersioning': {
-      const status = String(
-        (step.input.VersioningConfiguration as { Status?: string } | undefined)?.Status ??
-          'Enabled',
-      )
-      return [
-        `  # Step ${step.index + 1}: ${step.reason}`,
-        `  ${logical}VersioningPatch:`,
-        `    Type: AWS::S3::Bucket`,
-        `    Properties:`,
-        `      BucketName: ${JSON.stringify(bucket)}`,
-        `      VersioningConfiguration:`,
-        `        Status: ${status}`,
-        '',
-      ].join('\n')
-    }
-
     default:
       warnings.push(
         `Step ${step.index + 1} (${opKey}) emitted as commented CloudFormation guidance.`,
@@ -451,6 +515,38 @@ function renderCloudFormationStep(step: ChangeStep, warnings: string[]): string 
         '',
       ].join('\n')
   }
+}
+
+function renderYamlValue(val: unknown, indent: number): string {
+  const pad = ' '.repeat(indent)
+  if (val === null || val === undefined) return `${pad}null`
+  if (typeof val === 'boolean' || typeof val === 'number') return `${pad}${String(val)}`
+  if (typeof val === 'string') return `${pad}${JSON.stringify(val)}`
+  if (Array.isArray(val)) {
+    if (val.length === 0) return `${pad}[]`
+    return val
+      .map((item) => {
+        if (item !== null && typeof item === 'object') {
+          const nested = renderYamlValue(item, indent + 2)
+          return `${pad}- ${nested.slice(indent + 2)}`
+        }
+        return `${pad}- ${renderYamlValue(item, 0)}`
+      })
+      .join('\n')
+  }
+  const entries = Object.entries(val as Record<string, unknown>).filter(([, v]) => v !== undefined)
+  if (entries.length === 0) return `${pad}{}`
+  return entries
+    .map(([k, v]) => {
+      const safeKey = /^[A-Za-z0-9_.-]+$/.test(k) ? k : JSON.stringify(k)
+      if (v !== null && typeof v === 'object') {
+        const isEmpty = Array.isArray(v) ? v.length === 0 : Object.keys(v).length === 0
+        if (isEmpty) return `${pad}${safeKey}: ${Array.isArray(v) ? '[]' : '{}'}`
+        return `${pad}${safeKey}:\n${renderYamlValue(v, indent + 2)}`
+      }
+      return `${pad}${safeKey}: ${renderYamlValue(v, 0)}`
+    })
+    .join('\n')
 }
 
 function formatJsonPretty(raw: string): string {

@@ -1,12 +1,16 @@
 {
   "name": "@storage-agent/cli",
-  "version": "51.0.0",
+  "version": "52.0.0",
   "type": "module",
   "bin": {
     "sagent": "./dist/index.js"
   },
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "sagent": "tsx src/index.ts"
   },

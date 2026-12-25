@@ -2,9 +2,9 @@
  * Policy-Controlled MCP Server (`sagent mcp`).
  *
  * Security hardening vs v45:
- * - Serves ONLY strictly read-only tools (`storage_read`, `sql_query`, `diagnose`,
- *   `inspect`, `job`, and read-only `workspace`).
- * - NEVER exposes `shell`, `plan_change`, or workspace writes over MCP.
+ * - Serves ONLY strictly read-only primitives (`storage_read`, `sql_query`, `sandbox_run`,
+ *   `verify_truth`, and read-only `workspace`).
+ * - NEVER exposes `shell`, `propose_change`, or workspace/memory/skill writes over MCP.
  * - Enforces exact same CapabilityBroker scope, redaction, random untrusted envelope,
  *   and SHA-256 tamper-evident audit log (`actor: 'mcp'`).
  */
@@ -33,7 +33,7 @@ export function createMcpToolHandler(core: StorageAgentCore) {
         name: t.name,
         description:
           t.name === 'workspace'
-            ? `${t.schema.description} (Read-only over MCP: read_evidence/list/read/search/skill_list/skill_read only.)`
+            ? `${t.schema.description} (Read-only over MCP: read_evidence/list/read/search/skill_list/skill_read/memory_list only.)`
             : t.schema.description,
         inputSchema: t.schema.parameters,
       })),
@@ -63,7 +63,7 @@ export function createMcpToolHandler(core: StorageAgentCore) {
 export async function startMcpStdio(core: StorageAgentCore): Promise<void> {
   const handler = createMcpToolHandler(core)
   const server = new Server(
-    { name: 'storage-agent-v2', version: '51.0.0' },
+    { name: 'storage-agent', version: '52.0.0' },
     {
       capabilities: { tools: {} },
       instructions:
@@ -79,5 +79,25 @@ export async function startMcpStdio(core: StorageAgentCore): Promise<void> {
     handler.callTool(req.params.name, (req.params.arguments ?? {}) as Record<string, unknown>),
   )
 
-  await server.connect(new StdioServerTransport())
+  const transport = new StdioServerTransport()
+  await server.connect(transport)
+
+  // Keep the stdio MCP server alive until stdin closes or a termination signal arrives
+  await new Promise<void>((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      process.off('SIGINT', finish)
+      process.off('SIGTERM', finish)
+      process.stdin.off('end', finish)
+      process.stdin.off('close', finish)
+      void server.close().finally(resolve)
+    }
+    transport.onclose = finish
+    process.once('SIGINT', finish)
+    process.once('SIGTERM', finish)
+    process.stdin.once('end', finish)
+    process.stdin.once('close', finish)
+  })
 }

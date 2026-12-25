@@ -1,25 +1,19 @@
 /**
- * Storage Agent v51 — True Ultra-Thin Native Shell (`longbridge/nsh`, ~380 lines).
+ * Storage Agent v52 — Ultra-Thin Native Shell (`longbridge/nsh`).
  *
- * ZERO Electron. ZERO duplicated workbench UI.
- * 1. Zero-Dependency Embedded Runtime Supervisor (portable Node 22 + sagent + DuckDB + Canvas)
+ * ZERO Electron. ZERO duplicated workbench UI or RPC client.
+ * 1. Embedded Runtime Supervisor (`./launcher.ts`)
  * 2. Native System Tray + Live `/v1/events` SSE Approval Badge
- * 3. Native Quick-Ask HUD + 1-Click L2/L3 Approval + "Open Full Canvas"
+ * 3. Compact Quick-Ask HUD + 1-Click L2/L3 Approval + "Open Full Canvas"
  */
-// biome-ignore lint/style/useNodejsImportProtocol: NSH QuickJS runtime resolves bare builtin specifier "fs/promises"
-import fs from 'fs/promises'
 import {
-  cleanup,
-  colorScheme,
-  computed,
-  effect,
-  mount,
-  platform,
-  Scroll,
-  signal,
-  Text,
-  View,
-} from 'nsh'
+  type AccountSummary,
+  type BatchJob,
+  type ChangePlan,
+  type RpcConnection,
+  StorageRpcClient,
+} from '@storage-agent/core/client'
+import { cleanup, computed, effect, mount, platform, Scroll, signal, Text, View } from 'nsh'
 import { Button, Input } from 'nsh/base'
 import {
   Application,
@@ -30,207 +24,64 @@ import {
   titleBar,
   Window,
 } from 'nsh/desktop'
-// biome-ignore lint/style/useNodejsImportProtocol: NSH QuickJS runtime resolves bare builtin specifier "process"
-import process from 'process'
 import trayIcon from '../tray.svg'
 import {
-  type DesktopAccount,
-  type DesktopConnection,
-  type DesktopJob,
-  type DesktopPlan,
-  DesktopRpcClient,
-} from './rpc.js'
+  discoverExisting,
+  getPalette,
+  launchEmbeddedDaemon,
+  openBrowser,
+  type SpawnedChildHandle,
+} from './launcher.js'
 
 const mac = platform.os === 'macos'
-interface SpawnedChildHandle {
-  kill(): void
-}
-
-function genToken(): string {
-  const seg = () =>
-    Math.floor(Math.random() * 0xffffffff)
-      .toString(16)
-      .padStart(8, '0')
-  return `sa_${Date.now().toString(16)}_${seg()}${seg()}${seg()}`
-}
-
-async function exists(p: string): Promise<boolean> {
-  return fs.stat(p).then(
-    () => true,
-    () => false,
-  )
-}
-
-async function discoverExisting(): Promise<DesktopConnection | null> {
-  if (process.env.SAGENT_RPC_URL && process.env.SAGENT_RPC_TOKEN) {
-    return {
-      baseUrl: process.env.SAGENT_RPC_URL.trim(),
-      token: process.env.SAGENT_RPC_TOKEN.trim(),
-    }
-  }
-  const home = process.env.HOME || process.env.USERPROFILE || ''
-  const dir = process.env.SAGENT_DATA_DIR || (home ? `${home}/.sagent` : '')
-  if (!dir) return null
-  try {
-    const parsed = JSON.parse(
-      await fs.readFile(`${dir}/desktop-session.json`, 'utf8'),
-    ) as Partial<DesktopConnection>
-    if (
-      parsed.baseUrl &&
-      parsed.token &&
-      (await fetch(`${parsed.baseUrl}/v1/health`).catch(() => null))?.ok
-    ) {
-      return { baseUrl: parsed.baseUrl, token: parsed.token }
-    }
-  } catch {
-    // none
-  }
-  return null
-}
-
-function openBrowser(conn: DesktopConnection): void {
-  const proc = process as unknown as { spawn?: (cmd: string, args: string[]) => SpawnedChildHandle }
-  if (typeof proc.spawn !== 'function') return
-  const url = `${conn.baseUrl.replace(/\/$/, '')}/#token=${encodeURIComponent(conn.token)}`
-  try {
-    if (mac) proc.spawn('open', [url])
-    else if (platform.os === 'windows') proc.spawn('cmd', ['/c', 'start', '', url])
-    else proc.spawn('xdg-open', [url])
-  } catch {
-    // headless ignore
-  }
-}
-
-async function launchEmbeddedDaemon(): Promise<{
-  conn: DesktopConnection
-  child: SpawnedChildHandle
-} | null> {
-  const proc = process as unknown as {
-    spawn?: (cmd: string, args: string[]) => SpawnedChildHandle
-    cwd?: () => string
-    execPath?: string
-  }
-  if (typeof proc.spawn !== 'function') return null
-  let port = 7420
-  for (let p = 7420; p <= 7435; p++) {
-    if (!(await fetch(`http://127.0.0.1:${p}/v1/health`).catch(() => null))) {
-      port = p
-      break
-    }
-  }
-  const token = genToken()
-  const baseUrl = `http://127.0.0.1:${port}`
-  const isWin = platform.os === 'windows'
-  const sep = isWin ? '\\' : '/'
-  const home = process.env.HOME || process.env.USERPROFILE || ''
-  const roots: string[] = []
-  if (process.env.SAGENT_BUNDLED_RUNTIME_DIR) roots.push(process.env.SAGENT_BUNDLED_RUNTIME_DIR)
-  const cwd = typeof proc.cwd === 'function' ? proc.cwd() : ''
-  if (cwd)
-    roots.push(
-      `${cwd}${sep}runtime`,
-      `${cwd}${sep}..${sep}Resources${sep}runtime`,
-      `${cwd}${sep}Contents${sep}Resources${sep}runtime`,
-    )
-  if (typeof proc.execPath === 'string') {
-    const idx = Math.max(proc.execPath.lastIndexOf('/'), proc.execPath.lastIndexOf('\\'))
-    if (idx > 0) {
-      const dir = proc.execPath.slice(0, idx)
-      roots.push(`${dir}${sep}runtime`, `${dir}${sep}..${sep}Resources${sep}runtime`)
-    }
-  }
-  const candidates: Array<[string, string[]]> = []
-  for (const r of roots) {
-    const nodeBin = isWin ? `${r}\\node.exe` : `${r}/bin/node`
-    const entry = isWin ? `${r}\\sagent\\dist\\index.js` : `${r}/sagent/dist/index.js`
-    const web = isWin ? `${r}\\web` : `${r}/web`
-    if ((await exists(nodeBin)) && (await exists(entry))) {
-      const args = [entry, 'serve', '--port', String(port), '--token', token]
-      if (await exists(web)) args.push('--web-dir', web)
-      candidates.push([nodeBin, args])
-    }
-  }
-  if (home) {
-    const localBin = isWin
-      ? `${home}\\.sagent\\cli\\node_modules\\.bin\\sagent.cmd`
-      : `${home}/.sagent/bin/sagent`
-    if (await exists(localBin))
-      candidates.push([localBin, ['serve', '--port', String(port), '--token', token]])
-  }
-  candidates.push(['sagent', ['serve', '--port', String(port), '--token', token]])
-
-  for (const [cmd, args] of candidates) {
-    let child: SpawnedChildHandle | null = null
-    try {
-      child = proc.spawn(cmd, args)
-      const deadline = Date.now() + 8000
-      while (Date.now() < deadline) {
-        if ((await fetch(`${baseUrl}/v1/health`).catch(() => null))?.ok)
-          return { conn: { baseUrl, token }, child }
-        await new Promise((r) => setTimeout(r, 200))
-      }
-      child.kill()
-    } catch {
-      try {
-        child?.kill()
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-  return null
-}
+const card = (bdr: string, bg: string) => ({
+  padding: 10,
+  borderRadius: 8,
+  borderWidth: 1,
+  borderColor: bdr,
+  backgroundColor: bg,
+  gap: 6,
+})
+const btnOut = (bdr: string) => ({
+  paddingHorizontal: 8,
+  paddingVertical: 5,
+  borderRadius: 6,
+  borderWidth: 1,
+  borderColor: bdr,
+})
+const btnFill = (bg: string) => ({
+  paddingHorizontal: 10,
+  paddingVertical: 5,
+  borderRadius: 6,
+  backgroundColor: bg,
+})
 
 export function StorageAgentDesktopApp() {
   const win = currentWindow()
   win.set({ title: 'Storage Agent' })
   win.on('closePress', () => win.hide())
 
-  const p = () =>
-    colorScheme() === 'dark'
-      ? {
-          bg: '#090d14',
-          surf: '#121826',
-          bar: '#171f30',
-          bdr: '#253047',
-          fg: '#e6edf7',
-          mut: '#8b9bb4',
-          acc: '#38bdf8',
-          ok: '#34d399',
-          warn: '#fbbf24',
-          err: '#f87171',
-        }
-      : {
-          bg: '#f5f7fb',
-          surf: '#ffffff',
-          bar: '#e9edf5',
-          bdr: '#d6dce8',
-          fg: '#181c25',
-          mut: '#5c667a',
-          acc: '#0284c7',
-          ok: '#16a34a',
-          warn: '#d97706',
-          err: '#dc2626',
-        }
-
-  const conn = signal<DesktopConnection | null>(null)
+  const p = getPalette
+  const conn = signal<RpcConnection | null>(null)
   const urlDraft = signal('http://127.0.0.1:7420')
   const tokDraft = signal('')
-  const version = signal('51.0.0')
+  const version = signal('52.0.0')
   const banner = signal('Booting embedded Storage Agent runtime…')
   const error = signal<string | null>(null)
   const launchAtLogin = signal(false)
-  const accounts = signal<DesktopAccount[]>([])
-  const plans = signal<DesktopPlan[]>([])
-  const jobs = signal<DesktopJob[]>([])
+  const accounts = signal<AccountSummary[]>([])
+  const plans = signal<ChangePlan[]>([])
+  const jobs = signal<BatchJob[]>([])
   const simNote = signal<Record<string, string>>({})
+  const approverDraft = signal<Record<string, string>>({})
   const sessionId = signal<string | null>(null)
   const promptDraft = signal('')
   const running = signal(false)
   const traces = signal<string[]>([])
   const answer = signal('')
+  const pendingAsk = signal<{ question: string; options: string[] } | null>(null)
 
-  let rpc: DesktopRpcClient | null = null
+  let rpc: StorageRpcClient | null = null
   let sidecar: SpawnedChildHandle | null = null
   let unsub: (() => void) | null = null
 
@@ -255,7 +106,7 @@ export function StorageAgentDesktopApp() {
         rpc.listPlans(),
         rpc.listJobs(),
       ])
-      version.set(h.version || '51.0.0')
+      version.set(h.version || '52.0.0')
       accounts.set(a.accounts ?? [])
       plans.set(pl.plans ?? [])
       jobs.set(jb.jobs ?? [])
@@ -265,14 +116,14 @@ export function StorageAgentDesktopApp() {
     }
   }
 
-  const attach = async (target: DesktopConnection) => {
+  const attach = async (target: RpcConnection) => {
     unsub?.()
-    const next = new DesktopRpcClient(target)
+    const next = new StorageRpcClient(target)
     const h = await next.health()
     if (!h.ok) throw new Error('Daemon health check failed')
     rpc = next
     conn.set(target)
-    version.set(h.version || '51.0.0')
+    version.set(h.version || '52.0.0')
     banner.set(`Live · ${target.baseUrl} · v${h.version}`)
     await sync()
     unsub = next.subscribeEvents(() => void sync())
@@ -292,7 +143,15 @@ export function StorageAgentDesktopApp() {
         if (conn()) return
       }
       const launched = await launchEmbeddedDaemon()
-      if (launched && alive) {
+      if (launched) {
+        if (!alive) {
+          try {
+            launched.child.kill()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
         sidecar = launched.child
         await attach(launched.conn).catch((e) =>
           error.set(e instanceof Error ? e.message : String(e)),
@@ -325,7 +184,9 @@ export function StorageAgentDesktopApp() {
         checked: launchAtLogin(),
         onSelect: () => {
           const next = !launchAtLogin()
-          void Application.setLaunchAtLogin(next).then(() => launchAtLogin.set(next))
+          void Application.setLaunchAtLogin(next)
+            .then(() => launchAtLogin.set(next))
+            .catch((e) => error.set(e instanceof Error ? e.message : String(e)))
         },
       },
       { type: 'separator' },
@@ -364,14 +225,24 @@ export function StorageAgentDesktopApp() {
     ])
   })
 
-  const ask = async () => {
-    const text = promptDraft().trim()
+  const startNewThread = () => {
+    if (running()) return
+    sessionId.set(null)
+    traces.set([])
+    answer.set('')
+    pendingAsk.set(null)
+    error.set(null)
+  }
+
+  const ask = async (overrideText?: string) => {
+    const text = (overrideText ?? promptDraft()).trim()
     if (!rpc || !text || running()) return
-    promptDraft.set('')
+    if (overrideText === undefined) promptDraft.set('')
     error.set(null)
     running.set(true)
     traces.set([])
     answer.set('')
+    pendingAsk.set(null)
     try {
       let sid = sessionId()
       if (!sid) {
@@ -383,28 +254,34 @@ export function StorageAgentDesktopApp() {
         answer.set(
           `${res.skill.evolved ? 'Evolved' : 'Distilled'} Living Skill "${res.skill.name}" -> ${res.skill.path}`,
         )
-        running.set(false)
         return
       }
       let buf = ''
-      await rpc.runTurnSse(sid, text, (ev) => {
+      await rpc.streamTurn(sid, text, (ev) => {
         if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
           buf += ev.delta
           answer.set(buf)
-        } else if (ev.type === 'tool_end')
+        } else if (ev.type === 'tool_end') {
           traces.update((t) => [
             ...t.slice(-5),
             `${ev.status === 'ok' ? '✓' : '✗'} ${String(ev.tool ?? 'tool')}: ${String(ev.summary ?? '').slice(0, 68)}`,
           ])
-        else if (ev.type === 'ui_view' && ev.view)
+        } else if (ev.type === 'ui_view' && ev.view) {
           traces.update((t) => [
             ...t.slice(-5),
-            `◆ Rendered interactive ${(ev.view as { kind?: string }).kind ?? 'view'} (open Canvas for rich chart)`,
+            `◆ Rendered ${(ev.view as { kind?: string }).kind ?? 'view'} (open Canvas for rich chart)`,
           ])
-        else if (ev.type === 'done' && typeof ev.answer === 'string' && ev.answer) {
+        } else if (ev.type === 'ask' && typeof ev.question === 'string') {
+          pendingAsk.set({
+            question: ev.question,
+            options: Array.isArray(ev.options) ? ev.options.map((o) => String(o)) : [],
+          })
+        } else if (ev.type === 'done' && typeof ev.answer === 'string' && ev.answer) {
           buf = ev.answer
           answer.set(buf)
-        } else if (ev.type === 'error') error.set(String(ev.message ?? 'Turn failed'))
+        } else if (ev.type === 'error') {
+          error.set(String(ev.message ?? 'Turn failed'))
+        }
       })
       await sync()
     } catch (e) {
@@ -412,6 +289,10 @@ export function StorageAgentDesktopApp() {
     } finally {
       running.set(false)
     }
+  }
+
+  const runAction = (fn: () => Promise<unknown>) => {
+    void fn().catch((e) => error.set(e instanceof Error ? e.message : String(e)))
   }
 
   const tb = titleBar()
@@ -433,7 +314,7 @@ export function StorageAgentDesktopApp() {
           gap: 8,
         }}
       >
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Text style={{ fontSize: 14, fontWeight: '700', color: p().fg }}>Storage Agent</Text>
           <Text style={{ fontSize: 11, color: p().acc }}>v{version()}</Text>
           <Text style={{ fontSize: 11, color: p().mut }}>{accounts().length} clouds</Text>
@@ -445,61 +326,28 @@ export function StorageAgentDesktopApp() {
                 const c = conn()
                 if (c) openBrowser(c)
               }}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 5,
-                borderRadius: 6,
-                backgroundColor: p().acc,
-              }}
+              style={btnFill(p().acc)}
             >
-              <Text style={{ fontSize: 12, fontWeight: '600', color: '#06121d' }}>
-                Open Full Canvas
-              </Text>
+              <Text style={{ fontSize: 12, fontWeight: '600', color: '#06121d' }}>Canvas</Text>
             </Button>
           </If>
-          <Button
-            onPress={() => void sync()}
-            style={{
-              paddingHorizontal: 8,
-              paddingVertical: 5,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: p().bdr,
-            }}
-          >
+          <Button onPress={() => void sync()} style={btnOut(p().bdr)}>
             <Text style={{ fontSize: 12, color: p().fg }}>Sync</Text>
           </Button>
         </View>
       </View>
 
-      <Scroll style={{ flex: 1, padding: 14 }}>
-        <View style={{ flexDirection: 'column', gap: 12 }}>
+      <Scroll style={{ flex: 1, padding: 12 }}>
+        <View style={{ flexDirection: 'column', gap: 10 }}>
           <Text style={{ fontSize: 11, color: p().mut }}>{banner()}</Text>
           <If when={Boolean(error())}>
-            <View
-              style={{
-                padding: 10,
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: p().err,
-                backgroundColor: p().surf,
-              }}
-            >
+            <View style={card(p().err, p().surf)}>
               <Text style={{ fontSize: 12, color: p().err }}>{error() ?? ''}</Text>
             </View>
           </If>
 
           <If when={!conn()}>
-            <View
-              style={{
-                padding: 12,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: p().bdr,
-                backgroundColor: p().surf,
-                gap: 8,
-              }}
-            >
+            <View style={card(p().bdr, p().surf)}>
               <Input
                 value={urlDraft()}
                 placeholder="http://127.0.0.1:7420"
@@ -507,17 +355,15 @@ export function StorageAgentDesktopApp() {
               />
               <Input
                 value={tokDraft()}
-                secure
+                masked
                 placeholder="Bearer token"
                 onChange={(e) => tokDraft.set(e.value)}
               />
               <Button
                 onPress={() =>
-                  void attach({ baseUrl: urlDraft().trim(), token: tokDraft().trim() }).catch((e) =>
-                    error.set(String(e)),
-                  )
+                  runAction(() => attach({ baseUrl: urlDraft().trim(), token: tokDraft().trim() }))
                 }
-                style={{ padding: 8, borderRadius: 7, backgroundColor: p().acc }}
+                style={btnFill(p().acc)}
               >
                 <Text style={{ fontSize: 12, fontWeight: '600', color: '#06121d' }}>Connect</Text>
               </Button>
@@ -531,67 +377,74 @@ export function StorageAgentDesktopApp() {
               </Text>
               <Each of={pendingPlans()}>
                 {(plan) => (
-                  <View
-                    style={{
-                      padding: 10,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: p().warn,
-                      backgroundColor: p().surf,
-                      gap: 6,
-                    }}
-                  >
+                  <View style={card(p().warn, p().surf)}>
                     <Text style={{ fontSize: 12, fontWeight: '600', color: p().fg }}>
-                      L2 Plan: {plan().title}
+                      L2 Plan: {plan().title} [{plan().status}]
                     </Text>
                     <If when={Boolean(simNote()[plan().id])}>
                       <Text style={{ fontSize: 11, color: p().mut }}>
                         {simNote()[plan().id] ?? ''}
                       </Text>
                     </If>
+                    <If
+                      when={
+                        Boolean(plan().requireDualApproval) ||
+                        plan().status === 'awaiting_second_approval'
+                      }
+                    >
+                      <Input
+                        value={approverDraft()[plan().id] ?? ''}
+                        placeholder={
+                          plan().status === 'awaiting_second_approval'
+                            ? '2nd reviewer name (distinct)'
+                            : 'Reviewer name (optional)'
+                        }
+                        onChange={(e) =>
+                          approverDraft.update((m) => ({ ...m, [plan().id]: e.value }))
+                        }
+                      />
+                    </If>
                     <View style={{ flexDirection: 'row', gap: 6 }}>
                       <Button
-                        onPress={() => void rpc?.approvePlan(plan().id).then(() => sync())}
-                        style={{
-                          paddingHorizontal: 9,
-                          paddingVertical: 5,
-                          borderRadius: 6,
-                          backgroundColor: p().ok,
-                        }}
+                        onPress={() =>
+                          runAction(async () => {
+                            const who = (approverDraft()[plan().id] ?? '').trim() || undefined
+                            await rpc?.approvePlan(plan().id, who)
+                            approverDraft.update((m) => ({ ...m, [plan().id]: '' }))
+                            await sync()
+                          })
+                        }
+                        style={btnFill(p().ok)}
                       >
                         <Text style={{ fontSize: 11, fontWeight: '600', color: '#06121d' }}>
-                          Approve &amp; Apply
+                          {plan().status === 'awaiting_second_approval' ? '2nd Approve' : 'Approve'}
                         </Text>
                       </Button>
                       <Button
                         onPress={() =>
-                          void rpc?.simulatePlan(plan().id).then((r) =>
-                            simNote.update((m) => ({
-                              ...m,
-                              [plan().id]:
-                                `[${r.simulation.overallRisk.toUpperCase()}] ${r.simulation.warnings.join('; ') || 'Clean'}`,
-                            })),
-                          )
+                          runAction(async () => {
+                            const r = await rpc?.simulatePlan(plan().id)
+                            if (r) {
+                              simNote.update((m) => ({
+                                ...m,
+                                [plan().id]:
+                                  `[${r.simulation.overallRisk.toUpperCase()}] ${r.simulation.warnings.join('; ') || 'Clean'}`,
+                              }))
+                            }
+                          })
                         }
-                        style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 5,
-                          borderRadius: 6,
-                          borderWidth: 1,
-                          borderColor: p().bdr,
-                        }}
+                        style={btnOut(p().bdr)}
                       >
                         <Text style={{ fontSize: 11, color: p().fg }}>Simulate</Text>
                       </Button>
                       <Button
-                        onPress={() => void rpc?.rejectPlan(plan().id).then(() => sync())}
-                        style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 5,
-                          borderRadius: 6,
-                          borderWidth: 1,
-                          borderColor: p().err,
-                        }}
+                        onPress={() =>
+                          runAction(async () => {
+                            await rpc?.rejectPlan(plan().id)
+                            await sync()
+                          })
+                        }
+                        style={btnOut(p().err)}
                       >
                         <Text style={{ fontSize: 11, color: p().err }}>Reject</Text>
                       </Button>
@@ -601,44 +454,34 @@ export function StorageAgentDesktopApp() {
               </Each>
               <Each of={pendingJobs()}>
                 {(job) => (
-                  <View
-                    style={{
-                      padding: 10,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: p().warn,
-                      backgroundColor: p().surf,
-                      gap: 6,
-                    }}
-                  >
+                  <View style={card(p().warn, p().surf)}>
                     <Text style={{ fontSize: 12, fontWeight: '600', color: p().fg }}>
-                      L3 Job ({job().kind}): {job().title}
+                      L3 ({job().kind}): {job().title}
                     </Text>
                     <View style={{ flexDirection: 'row', gap: 6 }}>
                       <If when={job().status === 'pending_approval' || job().status === 'dry_run'}>
                         <Button
-                          onPress={() => void rpc?.approveJob(job().id).then(() => sync())}
-                          style={{
-                            paddingHorizontal: 9,
-                            paddingVertical: 5,
-                            borderRadius: 6,
-                            backgroundColor: p().ok,
-                          }}
+                          onPress={() =>
+                            runAction(async () => {
+                              await rpc?.approveJob(job().id)
+                              await sync()
+                            })
+                          }
+                          style={btnFill(p().ok)}
                         >
                           <Text style={{ fontSize: 11, fontWeight: '600', color: '#06121d' }}>
-                            Approve &amp; Run
+                            Approve
                           </Text>
                         </Button>
                       </If>
                       <Button
-                        onPress={() => void rpc?.cancelJob(job().id).then(() => sync())}
-                        style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 5,
-                          borderRadius: 6,
-                          borderWidth: 1,
-                          borderColor: p().err,
-                        }}
+                        onPress={() =>
+                          runAction(async () => {
+                            await rpc?.cancelJob(job().id)
+                            await sync()
+                          })
+                        }
+                        style={btnOut(p().err)}
                       >
                         <Text style={{ fontSize: 11, color: p().err }}>Cancel</Text>
                       </Button>
@@ -650,22 +493,26 @@ export function StorageAgentDesktopApp() {
           </If>
 
           <If when={Boolean(conn())}>
-            <View
-              style={{
-                padding: 12,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: p().bdr,
-                backgroundColor: p().surf,
-                gap: 8,
-              }}
-            >
-              <Text style={{ fontSize: 12, fontWeight: '700', color: p().fg }}>
-                Quick-Ask Storage Agent
-              </Text>
+            <View style={card(p().bdr, p().surf)}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '700', color: p().fg }}>
+                  Quick-Ask Storage Agent
+                </Text>
+                <If when={!running() && Boolean(sessionId())}>
+                  <Button onPress={startNewThread} style={btnOut(p().bdr)}>
+                    <Text style={{ fontSize: 11, color: p().fg }}>+ New Thread</Text>
+                  </Button>
+                </If>
+              </View>
               <Input
                 value={promptDraft()}
-                placeholder="Ask anything about buckets, 403s, costs, Iceberg, or /learn…"
+                placeholder="Ask about buckets, 403s, costs, Iceberg, or /learn…"
                 onChange={(e) => promptDraft.set(e.value)}
                 onSubmit={() => void ask()}
               />
@@ -673,12 +520,7 @@ export function StorageAgentDesktopApp() {
                 <Button
                   disabled={running() || !promptDraft().trim()}
                   onPress={() => void ask()}
-                  style={{
-                    paddingHorizontal: 12,
-                    paddingVertical: 6,
-                    borderRadius: 6,
-                    backgroundColor: p().acc,
-                  }}
+                  style={btnFill(p().acc)}
                 >
                   <Text style={{ fontSize: 12, fontWeight: '600', color: '#06121d' }}>
                     {running() ? 'Running…' : 'Ask'}
@@ -688,15 +530,9 @@ export function StorageAgentDesktopApp() {
                   <Button
                     onPress={() => {
                       const s = sessionId()
-                      if (s) void rpc?.cancelTurn(s)
+                      if (s) runAction(async () => rpc?.cancelTurn(s))
                     }}
-                    style={{
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: 6,
-                      borderWidth: 1,
-                      borderColor: p().err,
-                    }}
+                    style={btnOut(p().err)}
                   >
                     <Text style={{ fontSize: 12, color: p().err }}>Stop</Text>
                   </Button>
@@ -705,25 +541,42 @@ export function StorageAgentDesktopApp() {
                   <Button
                     onPress={() => {
                       const s = sessionId()
-                      if (s)
-                        void rpc
-                          ?.learnSession(s)
-                          .then((r) =>
-                            answer.set(`Living Skill "${r.skill.name}" -> ${r.skill.path}`),
-                          )
+                      if (s) {
+                        runAction(async () => {
+                          const r = await rpc?.learnSession(s)
+                          if (r) answer.set(`Living Skill "${r.skill.name}" -> ${r.skill.path}`)
+                        })
+                      }
                     }}
-                    style={{
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: 6,
-                      borderWidth: 1,
-                      borderColor: p().bdr,
-                    }}
+                    style={btnOut(p().bdr)}
                   >
                     <Text style={{ fontSize: 12, color: p().fg }}>/learn</Text>
                   </Button>
                 </If>
               </View>
+              <If when={Boolean(pendingAsk())}>
+                <View style={card(p().acc, p().bg)}>
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: p().acc }}>
+                    AGENT QUESTION
+                  </Text>
+                  <Text style={{ fontSize: 12, color: p().fg }}>
+                    {pendingAsk()?.question ?? ''}
+                  </Text>
+                  <If when={(pendingAsk()?.options.length ?? 0) > 0}>
+                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                      <Each of={pendingAsk()?.options ?? []}>
+                        {(opt) => (
+                          <Button onPress={() => void ask(opt())} style={btnFill(p().acc)}>
+                            <Text style={{ fontSize: 11, fontWeight: '600', color: '#06121d' }}>
+                              {opt()}
+                            </Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                </View>
+              </If>
               <If when={traces().length > 0}>
                 <View style={{ gap: 2 }}>
                   <Each of={traces()}>
@@ -732,15 +585,7 @@ export function StorageAgentDesktopApp() {
                 </View>
               </If>
               <If when={Boolean(answer())}>
-                <View
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    backgroundColor: p().bg,
-                    borderWidth: 1,
-                    borderColor: p().bdr,
-                  }}
-                >
+                <View style={card(p().bdr, p().bg)}>
                   <Text style={{ fontSize: 12, color: p().fg }}>{answer()}</Text>
                 </View>
               </If>

@@ -36,7 +36,7 @@ import {
   READ_OPERATION_RE,
   SecurityPolicyError,
 } from '../security/scope.js'
-import type { AccountRecord, CapabilityMatrix } from '../types.js'
+import type { AccountRecord } from '../types.js'
 import type { AccountRegistry } from './registry.js'
 
 export const SERVICE_MODULES: Record<string, Record<string, unknown>> = {
@@ -85,6 +85,26 @@ export function issueWriteGrant(
   })
 }
 
+/** Verify an unforgeable approval WriteGrant (enforces Symbol brand + optional expected risk). */
+export function assertWriteGrant(
+  grant: unknown,
+  expectedRisk?: 'L2' | 'L3',
+): asserts grant is WriteGrant {
+  const g = grant as Partial<WriteGrant> | null | undefined
+  if (!g || typeof g !== 'object' || g[WRITE_GRANT_BRAND] !== true) {
+    throw new SecurityPolicyError(
+      'INVALID_WRITE_GRANT',
+      'Write called without a valid unforgeable approval WriteGrant.',
+    )
+  }
+  if (expectedRisk && g.risk !== expectedRisk) {
+    throw new SecurityPolicyError(
+      'INVALID_WRITE_GRANT',
+      `Write requires an ${expectedRisk} approval WriteGrant.`,
+    )
+  }
+}
+
 export interface ReadCallRequest {
   accountId?: string
   service: string
@@ -113,12 +133,13 @@ export class CapabilityBroker {
   ) {}
 
   listReadOperations(service: string): string[] {
-    const mod = SERVICE_MODULES[service.toLowerCase()]
+    const svc = service.toLowerCase()
+    const mod = SERVICE_MODULES[svc]
     if (!mod) return []
     return Object.keys(mod)
       .filter((k) => k.endsWith('Command') && k !== 'Command')
       .map((k) => k.slice(0, -'Command'.length))
-      .filter((op) => READ_OPERATION_RE.test(op) && !NEVER_READ_OPERATIONS.has(`${service}:${op}`))
+      .filter((op) => READ_OPERATION_RE.test(op) && !NEVER_READ_OPERATIONS.has(`${svc}:${op}`))
       .sort()
   }
 
@@ -249,11 +270,12 @@ export class CapabilityBroker {
       )
       const chunks: Buffer[] = []
       let total = 0
-      const body = res.Body as AsyncIterable<Uint8Array> | undefined
+      const body = res.Body as (AsyncIterable<Uint8Array> & { destroy?: () => void }) | undefined
       if (body && typeof body[Symbol.asyncIterator] === 'function') {
         for await (const chunk of body) {
           const b = Buffer.from(chunk)
           if (total + b.length > maxBytes) {
+            body.destroy?.()
             throw new Error(`Object ${params.key} exceeds maxBytes limit (${maxBytes} bytes).`)
           }
           chunks.push(b)
@@ -381,7 +403,7 @@ export class CapabilityBroker {
     const account = this.registry.resolve(params.accountId)
     assertBucketInScope(account.scope, params.bucket)
     const basePrefix = params.prefix ?? ''
-    if (basePrefix) assertPrefixInScope(account.scope, basePrefix)
+    assertPrefixInScope(account.scope, basePrefix)
 
     const client = this.registry.s3Client(account)
     const limit = params.maxKeys ?? 100_000
@@ -434,49 +456,77 @@ export class CapabilityBroker {
       }
     }
 
-    // If there are sub-prefixes, fan out concurrently across all sub-prefixes (plus finish root if truncated)
-    const workQueue: Array<{ prefix: string; delimiter?: string; startToken?: string }> = []
-    if (seed.IsTruncated && seed.NextContinuationToken) {
-      workQueue.push({
-        prefix: basePrefix,
-        delimiter: '/',
-        startToken: seed.NextContinuationToken,
-      })
+    // Complete delimited root scan first so ALL top-level CommonPrefixes are discovered before fan-out
+    const workQueue: Array<{ prefix: string; startToken?: string }> = []
+    let truncated = objects.length >= limit
+    let prefixesScanned = 1
+
+    if (seed.IsTruncated && seed.NextContinuationToken && !truncated) {
+      let rootToken: string | undefined = seed.NextContinuationToken
+      while (rootToken && !truncated) {
+        if (params.signal?.aborted) {
+          truncated = true
+          break
+        }
+        const page: s3.ListObjectsV2CommandOutput = await client.send(
+          new s3.ListObjectsV2Command({
+            Bucket: params.bucket,
+            Prefix: basePrefix || undefined,
+            Delimiter: '/',
+            ContinuationToken: rootToken,
+            MaxKeys: 1000,
+          }),
+          { abortSignal: params.signal },
+        )
+        for (const cp of page.CommonPrefixes ?? []) {
+          if (cp.Prefix) subPrefixes.push(cp.Prefix)
+        }
+        for (const item of page.Contents ?? []) {
+          if (!item.Key) continue
+          objects.push({
+            key: item.Key,
+            size: item.Size ?? 0,
+            lastModified: item.LastModified?.toISOString(),
+            etag: item.ETag?.replaceAll('"', ''),
+            storageClass: item.StorageClass,
+          })
+          if (objects.length >= limit) {
+            truncated = true
+            break
+          }
+        }
+        rootToken = page.IsTruncated ? page.NextContinuationToken : undefined
+      }
     }
-    for (const p of subPrefixes) {
+
+    for (const p of new Set(subPrefixes)) {
       workQueue.push({ prefix: p })
     }
-    if (workQueue.length === 0) {
-      workQueue.push({ prefix: basePrefix, startToken: seed.NextContinuationToken })
-    }
 
-    let truncated = false
-    let prefixesScanned = 1
     let queueIdx = 0
-
     const worker = async () => {
       while (queueIdx < workQueue.length && !truncated) {
-        if (params.signal?.aborted) break
+        if (params.signal?.aborted) {
+          truncated = true
+          break
+        }
         const task = workQueue[queueIdx++]!
         prefixesScanned += 1
         let token = task.startToken
         do {
+          if (params.signal?.aborted) {
+            truncated = true
+            break
+          }
           const page = await client.send(
             new s3.ListObjectsV2Command({
               Bucket: params.bucket,
               Prefix: task.prefix,
-              Delimiter: task.delimiter,
               ContinuationToken: token,
               MaxKeys: 1000,
             }),
             { abortSignal: params.signal },
           )
-          // Discover any further common prefixes when finishing root delimited scan
-          if (task.delimiter) {
-            for (const cp of page.CommonPrefixes ?? []) {
-              if (cp.Prefix) workQueue.push({ prefix: cp.Prefix })
-            }
-          }
           for (const item of page.Contents ?? []) {
             if (!item.Key) continue
             objects.push({
@@ -496,9 +546,14 @@ export class CapabilityBroker {
       }
     }
 
-    await Promise.all(
-      Array.from({ length: Math.min(concurrency, workQueue.length) }, () => worker()),
-    )
+    if (!truncated && workQueue.length > 0) {
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, workQueue.length) }, () => worker()),
+      )
+    }
+
+    if (params.signal?.aborted) truncated = true
+    const finalObjects = objects.length > limit ? objects.slice(0, limit) : objects
 
     this.audit.record({
       sessionId: params.sessionId,
@@ -508,67 +563,10 @@ export class CapabilityBroker {
       action: 's3:ListObjectsParallel',
       target: `s3://${params.bucket}/${basePrefix}`,
       outcome: 'ok',
-      detail: `${objects.length} objects across ${prefixesScanned} prefixes`,
+      detail: `${finalObjects.length} objects across ${prefixesScanned} prefixes`,
     })
 
-    return { objects, truncated, prefixesScanned }
-  }
-
-  /**
-   * Auto-probe an account's live capability matrix against one visible bucket,
-   * distinguishing "not implemented by platform" from "not configured on bucket".
-   */
-  async probeCapabilities(accountId: string, sampleBucket?: string): Promise<CapabilityMatrix> {
-    const account = this.registry.resolve(accountId)
-    const caps: CapabilityMatrix = { ...account.capabilities, probedAt: new Date().toISOString() }
-    const client = this.registry.s3Client(account)
-    let bucket = sampleBucket
-    if (!bucket) {
-      try {
-        const listed = await client.send(new s3.ListBucketsCommand({}))
-        bucket = listed.Buckets?.[0]?.Name
-      } catch {
-        return caps
-      }
-    }
-    if (!bucket) return caps
-
-    const check = async (fn: () => Promise<unknown>): Promise<boolean> => {
-      try {
-        await fn()
-        return true
-      } catch (err) {
-        const msg = describeAwsError(err)
-        if (/NotImplemented|MethodNotAllowed|XNotImplemented|Unsupported/i.test(msg)) {
-          return false
-        }
-        // NoSuchBucketPolicy / AccessDenied still means the endpoint implements the API
-        return true
-      }
-    }
-
-    const [bpa, policyStatus, ownership, acl, versioning, lifecycle, cors, encryption] =
-      await Promise.all([
-        check(() => client.send(new s3.GetPublicAccessBlockCommand({ Bucket: bucket }))),
-        check(() => client.send(new s3.GetBucketPolicyStatusCommand({ Bucket: bucket }))),
-        check(() => client.send(new s3.GetBucketOwnershipControlsCommand({ Bucket: bucket }))),
-        check(() => client.send(new s3.GetBucketAclCommand({ Bucket: bucket }))),
-        check(() => client.send(new s3.GetBucketVersioningCommand({ Bucket: bucket }))),
-        check(() => client.send(new s3.GetBucketLifecycleConfigurationCommand({ Bucket: bucket }))),
-        check(() => client.send(new s3.GetBucketCorsCommand({ Bucket: bucket }))),
-        check(() => client.send(new s3.GetBucketEncryptionCommand({ Bucket: bucket }))),
-      ])
-
-    caps.blockPublicAccess = bpa
-    caps.policyStatus = policyStatus
-    caps.ownershipControls = ownership
-    caps.acls = acl
-    caps.versioning = versioning
-    caps.lifecycle = lifecycle
-    caps.cors = cors
-    caps.encryption = encryption
-    this.registry.updateCapabilities(account.id, caps)
-    return caps
+    return { objects: finalObjects, truncated, prefixesScanned }
   }
 
   private async callerAccountId(account: AccountRecord, signal?: AbortSignal): Promise<string> {

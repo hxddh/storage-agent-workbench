@@ -1,7 +1,7 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env sh
+set -eu
 
-# One-line installer for Storage Agent CLI & Headless Daemon (`sagent`)
+# POSIX one-line installer for Storage Agent CLI & Headless Daemon (`sagent`)
 REPO="${SAGENT_REPO:-hxddh/storage-agent-workbench}"
 VERSION="${1:-latest}"
 PREFIX="${SAGENT_INSTALL_DIR:-$HOME/.sagent}"
@@ -26,8 +26,8 @@ else
   RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$VERSION")
 fi
 
-CORE_URL=$(printf '%s' "$RELEASE_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const a=d.assets.find(x=>x.name.startsWith('storage-agent-core-')&&x.name.endsWith('.tgz')); if(!a) process.exit(1); console.log(a.browser_download_url)")
-CLI_URL=$(printf '%s' "$RELEASE_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const a=d.assets.find(x=>x.name.startsWith('storage-agent-cli-')&&x.name.endsWith('.tgz')); if(!a) process.exit(1); console.log(a.browser_download_url)")
+CORE_URL=$(printf '%s' "$RELEASE_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const a=(d.assets||[]).find(x=>x.name.startsWith('storage-agent-core-')&&x.name.endsWith('.tgz')); if(!a){console.error('Missing core tarball asset');process.exit(1);} console.log(a.browser_download_url)")
+CLI_URL=$(printf '%s' "$RELEASE_JSON" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const a=(d.assets||[]).find(x=>x.name.startsWith('storage-agent-cli-')&&x.name.endsWith('.tgz')); if(!a){console.error('Missing cli tarball asset');process.exit(1);} console.log(a.browser_download_url)")
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT

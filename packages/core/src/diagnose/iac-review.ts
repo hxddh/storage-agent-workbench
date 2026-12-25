@@ -116,10 +116,50 @@ export function reviewIacPath(targetPath: string): IacReviewReport {
   let resourcesAnalyzed = 0
   const formats = new Set<IacReviewReport['format']>()
 
+  // Group `.tf` files by parent directory so cross-file aws_s3_bucket_public_access_block
+  // and data "aws_iam_policy_document" definitions resolve accurately across module files.
+  const tfByDir = new Map<string, Array<{ file: string; rel: string; content: string }>>()
+  const otherFiles: Array<{ file: string; rel: string; content: string }> = []
+
   for (const file of files) {
     const content = readFileSync(file, 'utf8')
     const rel = st.isDirectory() ? relative(abs, file) : file
-    const sub = reviewIacContent(content, rel)
+    if (extname(file).toLowerCase() === '.tf') {
+      const dir = resolve(file, '..')
+      const arr = tfByDir.get(dir) ?? []
+      arr.push({ file, rel, content })
+      tfByDir.set(dir, arr)
+    } else {
+      otherFiles.push({ file, rel, content })
+    }
+  }
+
+  for (const group of tfByDir.values()) {
+    formats.add('terraform-hcl')
+    if (group.length === 1) {
+      const sub = reviewIacContent(group[0]!.content, group[0]!.rel)
+      resourcesAnalyzed += sub.resourcesAnalyzed
+      allFindings.push(...sub.findings)
+    } else {
+      const moduleHasBpa = new Set<string>()
+      const modulePolicyDocs = new Map<string, string>()
+      for (const item of group) {
+        collectHclModuleSymbols(item.content, moduleHasBpa, modulePolicyDocs)
+      }
+      for (const item of group) {
+        resourcesAnalyzed += auditTerraformHcl(
+          item.content,
+          item.rel,
+          allFindings,
+          moduleHasBpa,
+          modulePolicyDocs,
+        )
+      }
+    }
+  }
+
+  for (const item of otherFiles) {
+    const sub = reviewIacContent(item.content, item.rel)
     resourcesAnalyzed += sub.resourcesAnalyzed
     formats.add(sub.format)
     allFindings.push(...sub.findings)
@@ -516,11 +556,44 @@ function auditTerraformPlanJson(
 // 2. Raw Terraform `.tf` HCL Parser (zero-dep block extractor)
 // ---------------------------------------------------------------------------
 
-function auditTerraformHcl(hcl: string, file: string, findings: IacFinding[]): number {
+function collectHclModuleSymbols(
+  hcl: string,
+  hasBpa: Set<string>,
+  policyDocs: Map<string, string>,
+): void {
+  const bpaRe = /resource\s+"aws_s3_bucket_public_access_block"\s+"([^"]+)"\s*\{/g
+  for (const m of hcl.matchAll(bpaRe)) {
+    const name = m[1]!
+    const startIdx = m.index ?? 0
+    const body = extractBraceBlock(hcl, startIdx + m[0].length - 1)
+    hasBpa.add(name)
+    const refMatch = body.match(/bucket\s*=\s*aws_s3_bucket\.([a-zA-Z0-9_-]+)/)
+    if (refMatch?.[1]) hasBpa.add(refMatch[1])
+  }
+  const dataDocRe = /data\s+"aws_iam_policy_document"\s+"([^"]+)"\s*\{/g
+  for (const m of hcl.matchAll(dataDocRe)) {
+    const name = m[1]!
+    const startIdx = m.index ?? 0
+    const body = extractBraceBlock(hcl, startIdx + m[0].length - 1)
+    policyDocs.set(name, body)
+  }
+}
+
+function auditTerraformHcl(
+  hcl: string,
+  file: string,
+  findings: IacFinding[],
+  moduleHasBpa?: Set<string>,
+  modulePolicyDocs?: Map<string, string>,
+): number {
   const resourceRe = /resource\s+"([^"]+)"\s+"([^"]+)"\s*\{/g
   let count = 0
   const s3Buckets = new Map<string, number>()
-  const hasBpa = new Set<string>()
+  const hasBpa = new Set<string>(moduleHasBpa)
+  const policyDocs = new Map<string, string>(modulePolicyDocs)
+  if (!modulePolicyDocs) {
+    collectHclModuleSymbols(hcl, hasBpa, policyDocs)
+  }
 
   for (const m of hcl.matchAll(resourceRe)) {
     const type = m[1]!
@@ -575,10 +648,21 @@ function auditTerraformHcl(hcl: string, file: string, findings: IacFinding[]): n
       }
     } else if (type === 'aws_s3_bucket_policy') {
       count++
+      const dataRef = body.match(/data\.aws_iam_policy_document\.([a-zA-Z0-9_-]+)\.json/)
+      const effectivePolicyBody =
+        dataRef?.[1] && policyDocs.has(dataRef[1])
+          ? `${body}\n${policyDocs.get(dataRef[1])!}`
+          : body
+      const hasAllow =
+        /"Effect"\s*:\s*"Allow"|effect\s*=\s*"Allow"/i.test(effectivePolicyBody) ||
+        !/("Effect"\s*:\s*"Deny"|effect\s*=\s*"Deny")/i.test(effectivePolicyBody)
       if (
-        /"Principal"\s*:\s*"\*"|Principal\s*=\s*"\*"|identifiers\s*=\s*\[\s*"\*"\s*\]/i.test(body)
+        hasAllow &&
+        /"Principal"\s*:\s*"\*"|Principal\s*=\s*"\*"|identifiers\s*=\s*\[\s*"\*"\s*\]/i.test(
+          effectivePolicyBody,
+        )
       ) {
-        const hasCondition = /Condition|condition\s*\{/i.test(body)
+        const hasCondition = /"Condition"\s*:|\bcondition\s*\{/i.test(effectivePolicyBody)
         if (!hasCondition) {
           findings.push(
             makeFinding({
@@ -598,13 +682,12 @@ function auditTerraformHcl(hcl: string, file: string, findings: IacFinding[]): n
       }
     } else if (type === 'aws_s3_bucket_lifecycle_configuration') {
       count++
-      const hasColdTier =
-        /storage_class\s*=\s*"(STANDARD_IA|ONEZONE_IA|INTELLIGENT_TIERING|GLACIER_IR|GLACIER|DEEP_ARCHIVE)"/i.test(
-          body,
-        )
+      // Only IA & Glacier Instant Retrieval impose the 128 KiB minimum billable object size.
+      // INTELLIGENT_TIERING exempts <128 KiB objects from monitoring/tiering; GLACIER/DEEP_ARCHIVE use 40 KiB metadata overhead.
+      const hasIa128kTier = /storage_class\s*=\s*"(STANDARD_IA|ONEZONE_IA|GLACIER_IR)"/i.test(body)
       const hasMinSize = /object_size_greater_than\s*=\s*(\d+)/i.exec(body)
       const minBytes = hasMinSize ? Number(hasMinSize[1]) : 0
-      if (hasColdTier && minBytes < 131072) {
+      if (hasIa128kTier && minBytes < 131072) {
         findings.push(
           makeFinding({
             ruleId: 'SAGENT-COST-001',
@@ -613,10 +696,10 @@ function auditTerraformHcl(hcl: string, file: string, findings: IacFinding[]): n
             resource: addr,
             file,
             line,
-            title: '128 KiB Standard-IA / Glacier billing trap in Lifecycle rule',
-            detail: `${addr} transitions objects to cold/IA storage without object_size_greater_than >= 131072 (128 KiB). Small objects will be billed at 128 KiB minimum + transition request fees.`,
+            title: '128 KiB Standard-IA / Glacier-IR billing trap in Lifecycle rule',
+            detail: `${addr} transitions objects to STANDARD_IA/ONEZONE_IA/GLACIER_IR without object_size_greater_than >= 131072 (128 KiB). Small objects will be billed at 128 KiB minimum + transition request fees.`,
             remediation:
-              'Add filter { object_size_greater_than = 131072 } to IA/Glacier transition rules.',
+              'Add filter { object_size_greater_than = 131072 } (or inside filter { and { ... } }) to IA/Glacier-IR transition rules.',
             fixPatch: `filter {\n  object_size_greater_than = 131072\n}`,
           }),
         )
@@ -748,8 +831,7 @@ function auditCloudFormationObject(
       }
       const bpa = props.PublicAccessBlockConfiguration as Record<string, unknown> | undefined
       if (
-        !bpa ||
-        bpa.BlockPublicAcls !== true ||
+        bpa?.BlockPublicAcls !== true ||
         bpa.BlockPublicPolicy !== true ||
         bpa.IgnorePublicAcls !== true ||
         bpa.RestrictPublicBuckets !== true
@@ -827,28 +909,33 @@ function auditCloudFormationYaml(yaml: string, file: string, findings: IacFindin
           }),
         )
       }
-      if (
-        /StorageClass\s*:\s*(STANDARD_IA|ONEZONE_IA|INTELLIGENT_TIERING|GLACIER|GLACIER_IR|DEEP_ARCHIVE)/i.test(
-          block,
-        ) &&
-        !/ObjectSizeGreaterThan\s*:\s*(131072|[2-9]\d{5}|\d{7,})/i.test(block)
-      ) {
-        findings.push(
-          makeFinding({
-            ruleId: 'SAGENT-COST-001',
-            severity: 'high',
-            category: 'cost',
-            resource: logicalId,
-            file,
-            line,
-            title: 'CloudFormation Lifecycle 128 KiB IA/Glacier billing trap',
-            detail: `Resource ${logicalId} transitions objects to IA/Glacier without ObjectSizeGreaterThan >= 131072.`,
-            remediation: 'Add ObjectSizeGreaterThan: 131072 to Lifecycle Rule.',
-          }),
-        )
+      if (/StorageClass\s*:\s*(STANDARD_IA|ONEZONE_IA|GLACIER_IR)/i.test(block)) {
+        const minSizeMatch = /ObjectSizeGreaterThan\s*:\s*(\d+)/i.exec(block)
+        const minSize = minSizeMatch ? Number(minSizeMatch[1]) : 0
+        if (minSize < 131072) {
+          findings.push(
+            makeFinding({
+              ruleId: 'SAGENT-COST-001',
+              severity: 'high',
+              category: 'cost',
+              resource: logicalId,
+              file,
+              line,
+              title: 'CloudFormation Lifecycle 128 KiB IA/Glacier-IR billing trap',
+              detail: `Resource ${logicalId} transitions objects to STANDARD_IA/ONEZONE_IA/GLACIER_IR without ObjectSizeGreaterThan >= 131072.`,
+              remediation: 'Add ObjectSizeGreaterThan: 131072 to Lifecycle Rule.',
+            }),
+          )
+        }
       }
     } else if (kind === 'BucketPolicy') {
-      if (/Principal\s*:\s*['"]?\*['"]?/i.test(block) && !/Condition\s*:/i.test(block)) {
+      const hasAllow =
+        /Effect\s*:\s*['"]?Allow['"]?/i.test(block) || !/Effect\s*:\s*['"]?Deny['"]?/i.test(block)
+      if (
+        hasAllow &&
+        /Principal\s*:\s*['"]?\*['"]?/i.test(block) &&
+        !/Condition\s*:/i.test(block)
+      ) {
         findings.push(
           makeFinding({
             ruleId: 'SAGENT-SEC-004',
@@ -988,22 +1075,21 @@ function auditLifecycleRules(
     const filterObj = Array.isArray(r.filter)
       ? (r.filter[0] as Record<string, unknown> | undefined)
       : (r.filter as Record<string, unknown> | undefined)
-    const minSize = Number(filterObj?.object_size_greater_than ?? r.ObjectSizeGreaterThan ?? 0)
+    const andObj = Array.isArray(filterObj?.and)
+      ? (filterObj.and[0] as Record<string, unknown> | undefined)
+      : ((filterObj?.and ?? filterObj?.And) as Record<string, unknown> | undefined)
+    const minSize = Number(
+      filterObj?.object_size_greater_than ??
+        andObj?.object_size_greater_than ??
+        andObj?.ObjectSizeGreaterThan ??
+        r.ObjectSizeGreaterThan ??
+        0,
+    )
 
     for (const tr of transitions) {
       const cls = String(tr.storage_class ?? tr.StorageClass ?? '').toUpperCase()
       const days = Number(tr.days ?? tr.TransitionInDays ?? 0)
-      if (
-        [
-          'STANDARD_IA',
-          'ONEZONE_IA',
-          'INTELLIGENT_TIERING',
-          'GLACIER_IR',
-          'GLACIER',
-          'DEEP_ARCHIVE',
-        ].includes(cls) &&
-        minSize < 131072
-      ) {
+      if (['STANDARD_IA', 'ONEZONE_IA', 'GLACIER_IR'].includes(cls) && minSize < 131072) {
         findings.push(
           makeFinding({
             ruleId: 'SAGENT-COST-001',
@@ -1116,7 +1202,7 @@ export function formatIacReviewSarif(report: IacReviewReport): Record<string, un
         tool: {
           driver: {
             name: 'Storage Agent (sagent ci review)',
-            version: '49.0.0',
+            version: '52.0.0',
             informationUri: 'https://github.com/hxddh/storage-agent-workbench',
             rules: [...rulesMap.values()],
           },

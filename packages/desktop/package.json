@@ -1,11 +1,11 @@
 {
   "name": "@storage-agent/desktop",
-  "version": "51.0.0",
+  "version": "52.0.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.sidecar.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.sidecar.json",
+    "build": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
     "dev": "node scripts/launch.mjs",
     "dev:gpui": "node scripts/launch.mjs --target gpui",
     "dev:tui": "node scripts/launch.mjs --target tui",

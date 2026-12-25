@@ -64,8 +64,8 @@ export class TopologyMemoryStore {
 
   upsert(input: UpsertMemoryInput): TopologyMemoryItem {
     const accountId = input.accountId?.trim() || null
-    const bucket = input.bucket?.trim() || null
-    const key = input.key.trim().slice(0, 120)
+    const bucket = input.bucket ? redactText(input.bucket.trim()).slice(0, 128) : null
+    const key = redactText(input.key.trim()).slice(0, 120)
     const value = redactText(input.value.trim()).slice(0, 2000)
     const reason = input.reason ? redactText(input.reason.trim()).slice(0, 500) : null
     if (!key) throw new Error('Memory key is required.')
@@ -155,40 +155,29 @@ export class TopologyMemoryStore {
     return Number(res.changes) > 0
   }
 
-  /** Check whether a specific compliance/watch rule is exempted for an account+bucket. */
-  isExempted(accountId: string, bucket: string, ruleKey: string): TopologyMemoryItem | null {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM topology_memory
-         WHERE category = 'exemption'
-           AND (account_id IS NULL OR account_id = ?)
-           AND (bucket IS NULL OR bucket = ?)
-           AND mem_key = ?
-         LIMIT 1`,
-      )
-      .get(accountId, bucket, ruleKey) as RawMemoryRow | undefined
-    if (!row) return null
-    return {
-      id: row.id,
-      accountId: row.account_id,
-      bucket: row.bucket,
-      category: 'exemption',
-      key: row.mem_key,
-      value: row.mem_value,
-      reason: row.reason,
-      updatedAt: row.updated_at,
-    }
-  }
-
-  /** Compact prompt summary injected into AgentKernel system prompt (bounded). */
-  promptSummary(maxItems = 25): string {
+  /** Compact prompt summary injected into AgentKernel dynamic context (strictly character-bounded). */
+  promptSummary(maxItems = 25, maxTotalChars = 3600): string {
     const items = this.list({ limit: maxItems })
     if (items.length === 0) return '(no saved topology notes or exemptions)'
-    return items
-      .map(
-        (m) =>
-          `- [${m.category}] ${m.bucket ? `s3://${m.bucket} ` : ''}${m.key}=${m.value}${m.reason ? ` (${m.reason})` : ''}`,
-      )
-      .join('\n')
+    const lines: string[] = []
+    let chars = 0
+    for (const m of items) {
+      const scopeParts: string[] = []
+      if (m.accountId) scopeParts.push(`acct=${m.accountId}`)
+      if (m.bucket) scopeParts.push(`bucket=${m.bucket}`)
+      const scopeTag = scopeParts.length ? `${scopeParts.join(' ')} ` : ''
+      const val = m.value.length > 240 ? `${m.value.slice(0, 240)}…` : m.value
+      const reason = m.reason ? ` (${m.reason.slice(0, 120)})` : ''
+      const line = `- [${m.category}] ${scopeTag}${m.key}=${val}${reason}`
+      if (chars + line.length > maxTotalChars) {
+        lines.push(
+          `- … (${items.length - lines.length} more saved item(s); use workspace(action="memory_list"))`,
+        )
+        break
+      }
+      lines.push(line)
+      chars += line.length + 1
+    }
+    return lines.join('\n')
   }
 }

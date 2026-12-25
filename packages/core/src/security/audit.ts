@@ -71,10 +71,6 @@ export class AuditLog {
     const timestamp = new Date().toISOString()
     const cleanTarget = redactText(input.target).slice(0, 500)
     const cleanDetail = input.detail ? redactText(input.detail).slice(0, 1000) : null
-    const last = this.db.prepare('SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1').get() as
-      | { hash: string }
-      | undefined
-    const prevHash = last?.hash ?? GENESIS_HASH
     const payload = {
       sessionId: input.sessionId,
       accountId: input.accountId ?? null,
@@ -85,32 +81,69 @@ export class AuditLog {
       outcome: input.outcome,
       detail: cleanDetail,
     }
-    const hash = computeHash(prevHash, timestamp, payload)
-    const res = this.db
-      .prepare(
-        `INSERT INTO audit_log
-         (timestamp, session_id, account_id, risk, actor, action, target, outcome, detail, prev_hash, hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+
+    let useSavepoint = false
+    try {
+      this.db.exec('BEGIN IMMEDIATE')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/within a transaction/i.test(msg)) {
+        useSavepoint = true
+        this.db.exec('SAVEPOINT audit_record_sp')
+      } else {
+        throw err
+      }
+    }
+
+    try {
+      const last = this.db.prepare('SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1').get() as
+        | { hash: string }
+        | undefined
+      const prevHash = last?.hash ?? GENESIS_HASH
+      const hash = computeHash(prevHash, timestamp, payload)
+      const res = this.db
+        .prepare(
+          `INSERT INTO audit_log
+           (timestamp, session_id, account_id, risk, actor, action, target, outcome, detail, prev_hash, hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          timestamp,
+          payload.sessionId,
+          payload.accountId,
+          payload.risk,
+          payload.actor,
+          payload.action,
+          payload.target,
+          payload.outcome,
+          payload.detail,
+          prevHash,
+          hash,
+        )
+      if (useSavepoint) {
+        this.db.exec('RELEASE SAVEPOINT audit_record_sp')
+      } else {
+        this.db.exec('COMMIT')
+      }
+      return {
+        id: Number(res.lastInsertRowid),
         timestamp,
-        payload.sessionId,
-        payload.accountId,
-        payload.risk,
-        payload.actor,
-        payload.action,
-        payload.target,
-        payload.outcome,
-        payload.detail,
+        ...payload,
         prevHash,
         hash,
-      )
-    return {
-      id: Number(res.lastInsertRowid),
-      timestamp,
-      ...payload,
-      prevHash,
-      hash,
+      }
+    } catch (err) {
+      try {
+        if (useSavepoint) {
+          this.db.exec('ROLLBACK TO SAVEPOINT audit_record_sp')
+          this.db.exec('RELEASE SAVEPOINT audit_record_sp')
+        } else {
+          this.db.exec('ROLLBACK')
+        }
+      } catch {
+        // Ignore rollback failure on already-aborted tx
+      }
+      throw err
     }
   }
 

@@ -17,26 +17,6 @@ export interface AccountScope {
   prefixes?: string[]
 }
 
-export interface CapabilityMatrix {
-  versioning: boolean
-  acls: boolean
-  blockPublicAccess: boolean
-  bucketPolicy: boolean
-  policyStatus: boolean
-  ownershipControls: boolean
-  encryption: boolean
-  lifecycle: boolean
-  cors: boolean
-  logging: boolean
-  tagging: boolean
-  objectLock: boolean
-  inventory: boolean
-  s3Control: boolean
-  awsCloudContext: boolean
-  adminApi: boolean
-  probedAt?: string
-}
-
 export type AuthKind =
   | 'keys'
   | 'profile'
@@ -142,7 +122,6 @@ export interface AccountSummary {
   /** When true, L2 plans require two distinct human reviewers before execution. */
   requireDualApproval?: boolean
   writeProfile?: string | null
-  capabilities: CapabilityMatrix
   createdAt: string
 }
 
@@ -279,20 +258,10 @@ export interface BatchJob {
   updatedAt: string
 }
 
-export interface EvidenceRecord {
-  id: string
-  sessionId: string
-  tool: string
-  target: string
-  bytes: number
-  createdAt: string
-  path: string
-}
-
 export interface InvestigationStep {
   id: string
   title: string
-  status: 'pending' | 'in_progress' | 'confirmed' | 'ruled_out' | 'done'
+  status: 'pending' | 'in_progress' | 'confirmed' | 'ruled_out' | 'done' | 'blocked'
   evidenceId?: string
   note?: string
 }

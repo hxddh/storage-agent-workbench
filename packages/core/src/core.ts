@@ -1,8 +1,8 @@
 /**
- * StorageAgentCore — the headless, embeddable engine facade (`v48`).
+ * StorageAgentCore — Pure Agent-Native Headless Engine Facade (`v52.0.0`).
  *
- * Powers CLI/TUI, MCP Server, Policy-Scoped MCP Client, local HTTP/SSE RPC daemon,
- * Web Workbench, and zero-dependency Native Shell (`longbridge/nsh`) desktop clients.
+ * Zero dead workbench daemons. Powers CLI/TUI, MCP Server, Policy-Scoped MCP Client,
+ * minimal HTTP+SSE Agent Runtime, Generative Web Canvas, and ultra-thin NSH Desktop Shell.
  */
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -24,7 +24,6 @@ import { GlobalEventBus } from './server/event-bus.js'
 import { NativeCloudAdmin } from './storage/admin-apis.js'
 import { CapabilityBroker } from './storage/broker.js'
 import { AccountRegistry } from './storage/registry.js'
-import { WatchDaemon } from './watch/daemon.js'
 
 export interface CoreOptions {
   dataDir: string
@@ -50,7 +49,6 @@ export class StorageAgentCore {
   readonly duckdb: DuckDbEngine
   readonly plans: ChangePlanEngine
   readonly jobs: BatchJobEngine
-  readonly watches: WatchDaemon
   readonly tools: AgentTool[]
   readonly kernel: AgentKernel
 
@@ -58,6 +56,8 @@ export class StorageAgentCore {
     mkdirSync(options.dataDir, { recursive: true })
     this.db = new DatabaseSync(join(options.dataDir, 'storage-agent.db'))
     this.db.exec('PRAGMA journal_mode = WAL;')
+    this.db.exec('PRAGMA busy_timeout = 5000;')
+    this.db.exec('PRAGMA synchronous = NORMAL;')
     this.db.exec('PRAGMA foreign_keys = ON;')
 
     this.vault = new Vault(options.dataDir, {
@@ -75,13 +75,10 @@ export class StorageAgentCore {
     this.llmSettings = new LlmSettingsStore(this.db, this.vault)
     this.telemetry = new TrajectoryRecorder(this.db)
     this.mcpClient = new McpClientManager(this.db, this.vault, this.audit, this.artifacts)
-    this.duckdb = new DuckDbEngine(this.broker, [
-      this.artifacts.workspaceDir,
-      this.artifacts.sessionsDir,
-    ])
+    // Only allow the shared workspace root globally; per-session evidence dirs are scoped per query.
+    this.duckdb = new DuckDbEngine(this.broker, [this.artifacts.workspaceDir])
     this.plans = new ChangePlanEngine(this.db, this.broker, this.nativeAdmin)
     this.jobs = new BatchJobEngine(this.db, this.broker)
-    this.watches = new WatchDaemon(this.db, this.broker, this.vault, this.memory, this.plans)
     this.tools = createToolRegistry({
       broker: this.broker,
       nativeAdmin: this.nativeAdmin,
@@ -90,6 +87,8 @@ export class StorageAgentCore {
       jobs: this.jobs,
       artifacts: this.artifacts,
       playbooks: this.playbooks,
+      memory: this.memory,
+      events: this.events,
     })
     this.kernel = new AgentKernel(
       this.db,
@@ -100,35 +99,6 @@ export class StorageAgentCore {
       this.memory,
       this.telemetry,
     )
-
-    // Wire WatchDaemon autonomous bounded read-only triage (zero mutations!)
-    this.watches.setTriageHandler(async (alert) => {
-      this.events.publish('watch_alert', {
-        alertId: alert.id,
-        watchName: alert.watchName,
-        severity: alert.severity,
-        title: alert.title,
-        bucket: alert.bucket,
-      })
-      const clients = this.llmSettings.resolveClients()
-      const llm = clients?.fast ?? clients?.primary
-      if (!llm) return null
-      const sess = this.kernel.createSession(`Auto-Triage: ${alert.title.slice(0, 70)}`)
-      const res = await this.kernel.runTurn({
-        sessionId: sess.id,
-        prompt: [
-          `Autonomous read-only incident triage for watch "${alert.watchName}".`,
-          `Alert (${alert.severity.toUpperCase()}): ${alert.title}`,
-          `Bucket: ${alert.bucket ?? '(multiple)'} | Account ID: ${alert.accountId}`,
-          `Details: ${alert.body}`,
-          'Run read-only diagnostics (e.g. access_live, change_forensics, bucket policies) and return a concise root-cause brief with recommended next steps. Do NOT call plan_change.',
-        ].join('\n'),
-        llm,
-        maxSteps: 6,
-        isChild: true,
-      })
-      return { brief: res.answer || 'No additional findings.', sessionId: sess.id }
-    })
   }
 
   /** Sync all enabled Policy-Scoped external MCP servers and register their tools into the kernel. */
@@ -143,21 +113,17 @@ export class StorageAgentCore {
     return res
   }
 
-  /**
-   * Atomically rotate the Vault master key and re-encrypt all sealed secrets across
-   * accounts, LLM settings (+ fallback keys), watch webhook channels, and external MCP servers.
-   */
+  /** Atomically rotate the Vault master key and re-encrypt all sealed secrets. */
   rotateVaultKey(): {
     rotatedAt: string
     backend: string
     reencryptedCount: number
     keyFingerprint: string
   } {
-    const result = this.vault.rotateKey((reencrypt) => {
+    const result = this.vault.rotateKey((reencrypt, persistKey) => {
       let count = 0
       this.db.exec('BEGIN IMMEDIATE')
       try {
-        // 1. accounts (secret_ref, session_ref)
         const accts = this.db
           .prepare('SELECT id, secret_ref, session_ref FROM accounts')
           .all() as Array<{ id: string; secret_ref: string | null; session_ref: string | null }>
@@ -173,7 +139,6 @@ export class StorageAgentCore {
           }
         }
 
-        // 2. llm_settings (api_key_ref, fallback_json)
         const llms = this.db
           .prepare('SELECT id, api_key_ref, fallback_json FROM llm_settings')
           .all() as Array<{ id: string; api_key_ref: string | null; fallback_json: string | null }>
@@ -196,40 +161,23 @@ export class StorageAgentCore {
             .run(nextKey, nextFb, l.id)
         }
 
-        // 3. watch_channels (signing_secret_ref)
-        try {
-          const chs = this.db
-            .prepare(
-              'SELECT id, signing_secret_ref FROM watch_channels WHERE signing_secret_ref IS NOT NULL',
-            )
-            .all() as Array<{ id: string; signing_secret_ref: string }>
-          for (const c of chs) {
-            this.db
-              .prepare('UPDATE watch_channels SET signing_secret_ref = ? WHERE id = ?')
-              .run(reencrypt(c.signing_secret_ref), c.id)
-            count++
-          }
-        } catch {
-          // table optional
-        }
-
-        // 4. mcp_servers (headers_secret_ref)
         try {
           const mcps = this.db
-            .prepare(
-              'SELECT id, headers_secret_ref FROM mcp_servers WHERE headers_secret_ref IS NOT NULL',
-            )
-            .all() as Array<{ id: string; headers_secret_ref: string }>
+            .prepare('SELECT id, headers_sealed FROM mcp_servers WHERE headers_sealed IS NOT NULL')
+            .all() as Array<{ id: string; headers_sealed: string }>
           for (const m of mcps) {
             this.db
-              .prepare('UPDATE mcp_servers SET headers_secret_ref = ? WHERE id = ?')
-              .run(reencrypt(m.headers_secret_ref), m.id)
+              .prepare('UPDATE mcp_servers SET headers_sealed = ? WHERE id = ?')
+              .run(reencrypt(m.headers_sealed), m.id)
             count++
           }
         } catch {
           // table optional
         }
 
+        // Persist the rotated key atomically BEFORE committing SQLite so any key-write
+        // failure triggers a clean DB rollback without losing secret decryptability.
+        persistKey()
         this.db.exec('COMMIT')
         return count
       } catch (err) {
@@ -253,7 +201,8 @@ export class StorageAgentCore {
   }
 
   close(): void {
-    this.watches.stopLoop()
+    this.kernel.cancelAllTurns()
+    this.mcpClient.close()
     this.accounts.close()
     this.duckdb.close()
     this.db.close()

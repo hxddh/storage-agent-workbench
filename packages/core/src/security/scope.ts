@@ -140,7 +140,7 @@ export function assertReadOperationAllowed(
   if (!READ_OPERATION_RE.test(operation)) {
     throw new SecurityPolicyError(
       'WRITE_NOT_ALLOWED_ON_READ_PATH',
-      `${key} is not a read-only operation. Mutations must go through plan_change (L2/L3 approval).`,
+      `${key} is not a read-only operation. Mutations must go through propose_change (L2/L3 approval).`,
     )
   }
   if (
@@ -186,7 +186,9 @@ export function assertPrefixInScope(scope: AccountScope, keyOrPrefix: string): v
   const normalized = keyOrPrefix.replace(/^\/+/, '')
   const matched = scope.prefixes.some((allowed) => {
     const clean = allowed.replace(/^\/+/, '')
-    return normalized.startsWith(clean)
+    if (!clean) return true
+    if (clean.endsWith('/')) return normalized.startsWith(clean)
+    return normalized === clean || normalized.startsWith(`${clean}/`)
   })
   if (!matched) {
     throw new SecurityPolicyError(
@@ -195,6 +197,40 @@ export function assertPrefixInScope(scope: AccountScope, keyOrPrefix: string): v
     )
   }
 }
+
+const PREFIX_LIST_OPS = new Set([
+  'ListObjects',
+  'ListObjectsV2',
+  'ListObjectVersions',
+  'ListMultipartUploads',
+])
+
+const BUCKET_MUTATION_OPS = new Set([
+  'PutPublicAccessBlock',
+  'DeletePublicAccessBlock',
+  'PutBucketPolicy',
+  'DeleteBucketPolicy',
+  'PutBucketOwnershipControls',
+  'DeleteBucketOwnershipControls',
+  'PutBucketEncryption',
+  'DeleteBucketEncryption',
+  'PutBucketVersioning',
+  'PutBucketLifecycleConfiguration',
+  'DeleteBucketLifecycle',
+  'PutBucketCors',
+  'DeleteBucketCors',
+  'PutBucketLogging',
+  'PutBucketTagging',
+  'DeleteBucketTagging',
+  'PutBucketAcl',
+  'PutObjectLockConfiguration',
+  'PutBucketReplication',
+  'DeleteBucketReplication',
+  'PutBucketIntelligentTieringConfiguration',
+  'DeleteBucketIntelligentTieringConfiguration',
+  'PutBucketInventoryConfiguration',
+  'DeleteBucketInventoryConfiguration',
+])
 
 export function assertCallInScope(
   scope: AccountScope,
@@ -222,7 +258,47 @@ export function assertCallInScope(
   }
   assertBucketInScope(scope, bucket)
 
+  // Validate CopyObject / UploadPartCopy CopySource bucket & prefix
+  if (typeof input?.CopySource === 'string' && input.CopySource.trim()) {
+    const rawSrc = input.CopySource.replace(/^\/+/, '')
+    const slashIdx = rawSrc.indexOf('/')
+    if (slashIdx <= 0) {
+      throw new SecurityPolicyError(
+        'INVALID_COPY_SOURCE',
+        `Invalid CopySource "${input.CopySource}".`,
+      )
+    }
+    const srcBucket = rawSrc.slice(0, slashIdx)
+    let srcKey = rawSrc.slice(slashIdx + 1).split('?')[0] ?? ''
+    try {
+      srcKey = decodeURIComponent(srcKey)
+    } catch {
+      // keep raw key
+    }
+    assertBucketInScope(scope, srcBucket)
+    assertPrefixInScope(scope, srcKey)
+  }
+
   if (scope.prefixes && scope.prefixes.length > 0) {
+    if (BUCKET_MUTATION_OPS.has(operation)) {
+      throw new SecurityPolicyError(
+        'PREFIX_SCOPED_BUCKET_MUTATION_BLOCKED',
+        `Bucket-wide ${key} is blocked on prefix-scoped account (prefixes: ${scope.prefixes.join(', ')}).`,
+      )
+    }
+    if (PREFIX_LIST_OPS.has(operation)) {
+      assertPrefixInScope(scope, typeof input?.Prefix === 'string' ? input.Prefix : '')
+      return
+    }
+    if (operation === 'DeleteObjects') {
+      const objs = (input?.Delete as { Objects?: Array<{ Key?: string }> } | undefined)?.Objects
+      if (Array.isArray(objs)) {
+        for (const obj of objs) {
+          assertPrefixInScope(scope, String(obj?.Key ?? ''))
+        }
+      }
+      return
+    }
     const targetKey =
       typeof input?.Key === 'string'
         ? input.Key

@@ -1,10 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { RpcClient } from './api'
-import { type CommandAction, CommandPalette } from './components/CommandPalette'
-import { GenerativeView, type GenerativeViewPayload } from './components/GenerativeView'
 import {
-  type BatchJobView,
-  type ChangePlanView,
+  type AccountSummary,
+  type BatchJob,
+  type ChangePlan,
+  type GenerativeViewSpec,
+  RpcHttpError,
+  type RpcSessionSummary,
+  StorageRpcClient,
+} from '@storage-agent/core/client'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { GenerativeView } from './components/GenerativeView'
+import {
   DecisionCard,
   JobApprovalCard,
   LiveActivityCard,
@@ -14,41 +19,34 @@ import {
   type PlanTaskItem,
 } from './components/InlineCards'
 import { MarkdownView } from './components/MarkdownView'
-import { OnboardingWizard } from './components/OnboardingWizard'
-import { type AccountItem, RuntimeModal } from './components/RuntimeModal'
-
-interface SessionSummary {
-  id: string
-  title: string
-  updatedAt: string
-}
+import { RuntimeModal } from './components/RuntimeModal'
 
 interface ThreadItem {
   kind: 'user' | 'assistant' | 'view'
   text?: string
-  view?: GenerativeViewPayload
+  view?: GenerativeViewSpec
 }
 
 const STARTER_PROMPTS = [
   {
     title: 'Audit Multi-Cloud Exposure & Waste',
     prompt:
-      'Audit all connected buckets for public exposure, missing encryption, stale multiparts, and 128KiB lifecycle traps. Render a metrics summary and bar chart, then propose a reversible L2 plan if needed.',
+      'Audit all connected buckets for public exposure, missing encryption, stale multiparts, and 128 KiB lifecycle traps. Render a metrics summary and bar chart, then propose a reversible L2 plan if needed.',
   },
   {
     title: 'Trace 403 AccessDenied Root Cause',
     prompt:
-      'Diagnose why a principal receives HTTP 403 AccessDenied. Use verify_truth(access_graph) and render an interactive access_graph view showing the exact deciding layer.',
+      'Diagnose why a principal receives HTTP 403 AccessDenied. Use verify_truth(engine="access_graph", live=true) and render an access_graph view showing the exact deciding layer.',
   },
   {
     title: 'Lakehouse & Access Log Forensics',
     prompt:
-      'Inspect my Iceberg/Delta/Hudi tables or access logs with sql_query + sandbox_run and render a table of top anomalies without downloading data locally.',
+      'Inspect my Iceberg/Delta/Hudi tables or access logs with verify_truth(engine="table_health") + sql_query + sandbox_run and render a table of top anomalies.',
   },
   {
-    title: 'Review Terraform / CloudFormation Diff',
+    title: 'Model Lifecycle & Tiering ROI',
     prompt:
-      'Run verify_truth(iac_review) on my storage Terraform/CloudFormation template and render a diff view of the exact security fixes.',
+      'Analyze object size cohorts with sql_query and run sandbox_run storageCost() to quantify exact monthly savings while avoiding the 128 KiB IA billing trap.',
   },
 ]
 
@@ -65,37 +63,39 @@ export function App() {
   })
   const [tokenInput, setTokenInput] = useState('')
   const [connected, setConnected] = useState(false)
-  const [version, setVersion] = useState('51.0.0')
+  const [version, setVersion] = useState('52.0.0')
 
-  const [accounts, setAccounts] = useState<AccountItem[]>([])
-  const [sessions, setSessions] = useState<SessionSummary[]>([])
+  const [accounts, setAccounts] = useState<AccountSummary[]>([])
+  const [sessions, setSessions] = useState<RpcSessionSummary[]>([])
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [items, setItems] = useState<ThreadItem[]>([])
-  const [plans, setPlans] = useState<ChangePlanView[]>([])
-  const [jobs, setJobs] = useState<BatchJobView[]>([])
+  const [plans, setPlans] = useState<ChangePlan[]>([])
+  const [jobs, setJobs] = useState<BatchJob[]>([])
 
   const [prompt, setPrompt] = useState('')
   const [steerInput, setSteerInput] = useState('')
   const [running, setRunning] = useState(false)
   const [streamText, setStreamText] = useState('')
   const [thinking, setThinking] = useState('')
+  const [costUsd, setCostUsd] = useState<number | null>(null)
   const [planTasks, setPlanTasks] = useState<PlanTaskItem[]>([])
   const [traces, setTraces] = useState<LiveTraceItem[]>([])
   const [pendingQuestion, setPendingQuestion] = useState<PendingQuestion | null>(null)
   const [banner, setBanner] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  // Compact modals (zero persistent drawer/tab chrome)
   const [evidenceModal, setEvidenceModal] = useState<{ title: string; content: string } | null>(
     null,
   )
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [paletteOpen, setPaletteOpen] = useState(false)
-  const [wizardOpen, setWizardOpen] = useState(false)
 
   const endRef = useRef<HTMLDivElement>(null)
+  const connectedRef = useRef(false)
+  const sessionGenRef = useRef(0)
+  const activeSessionIdRef = useRef<string | null>(null)
+
   const client = useMemo(
-    () => (token ? new RpcClient({ baseUrl: window.location.origin, token }) : null),
+    () => (token ? new StorageRpcClient({ baseUrl: window.location.origin, token }) : null),
     [token],
   )
 
@@ -103,13 +103,15 @@ export function App() {
     if (!client) return
     try {
       const [health, acctRes, sessRes, planRes, jobRes] = await Promise.all([
-        client.get<{ ok: boolean; version?: string }>('/v1/health'),
-        client.get<{ accounts: AccountItem[] }>('/v1/accounts'),
-        client.get<{ sessions: SessionSummary[] }>('/v1/sessions'),
-        client.get<{ plans: ChangePlanView[] }>('/v1/plans'),
-        client.get<{ jobs: BatchJobView[] }>('/v1/jobs'),
+        client.health(),
+        client.listAccounts(),
+        client.listSessions(),
+        client.listPlans(),
+        client.listJobs(),
       ])
-      setConnected(Boolean(health.ok))
+      const ok = Boolean(health.ok)
+      connectedRef.current = ok
+      setConnected(ok)
       if (health.version) setVersion(health.version)
       setAccounts(acctRes.accounts ?? [])
       setSessions(sessRes.sessions ?? [])
@@ -117,7 +119,11 @@ export function App() {
       setJobs(jobRes.jobs ?? [])
       setError(null)
     } catch (e) {
-      setConnected(false)
+      const isAuthError = e instanceof RpcHttpError && (e.status === 401 || e.status === 403)
+      if (isAuthError || !connectedRef.current) {
+        connectedRef.current = false
+        setConnected(false)
+      }
       setError(e instanceof Error ? e.message : String(e))
     }
   }, [client])
@@ -125,35 +131,49 @@ export function App() {
   useEffect(() => {
     if (!client) return
     void refreshCore()
-    return client.subscribeEvents(() => void refreshCore())
-  }, [client, refreshCore])
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        setPaletteOpen((v) => !v)
-      }
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const unsub = client.subscribeEvents(() => {
+      if (timer) return
+      timer = setTimeout(() => {
+        timer = null
+        void refreshCore()
+      }, 150)
+    })
+    return () => {
+      unsub()
+      if (timer) clearTimeout(timer)
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [client, refreshCore])
 
   const openSession = useCallback(
     async (id: string) => {
       if (!client) return
+      const gen = ++sessionGenRef.current
+      activeSessionIdRef.current = id
       setSessionId(id)
       setError(null)
+      setStreamText('')
       setThinking('')
       setTraces([])
       setPlanTasks([])
+      setCostUsd(null)
       setPendingQuestion(null)
       try {
-        const res = await client.get<{ messages: Array<{ role: string; content: unknown }> }>(
-          `/v1/sessions/${encodeURIComponent(id)}/messages`,
-        )
+        const res = await client.getSessionMessages(id)
+        if (sessionGenRef.current !== gen) return
         const next: ThreadItem[] = []
-        for (const m of res.messages ?? []) {
+        const views = [...(res.views ?? [])]
+        let viewCursor = 0
+        const flushViewsUpTo = (idx: number) => {
+          while (viewCursor < views.length && (views[viewCursor]!.messageIndex ?? 0) <= idx) {
+            next.push({ kind: 'view', view: views[viewCursor]! })
+            viewCursor += 1
+          }
+        }
+        const messages = res.messages ?? []
+        for (let idx = 0; idx < messages.length; idx++) {
+          flushViewsUpTo(idx)
+          const m = messages[idx]!
           if (m.role !== 'user' && m.role !== 'assistant') continue
           const text =
             typeof m.content === 'string'
@@ -168,9 +188,15 @@ export function App() {
                 : ''
           if (text.trim()) next.push({ kind: m.role, text })
         }
+        while (viewCursor < views.length) {
+          next.push({ kind: 'view', view: views[viewCursor]! })
+          viewCursor += 1
+        }
         setItems(next)
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e))
+        if (sessionGenRef.current === gen) {
+          setError(e instanceof Error ? e.message : String(e))
+        }
       }
     },
     [client],
@@ -178,14 +204,17 @@ export function App() {
 
   const newThread = useCallback(async () => {
     if (!client) return null
-    const created = await client.post<{ session: SessionSummary }>('/v1/sessions', {
-      title: 'New Investigation',
-    })
+    const gen = ++sessionGenRef.current
+    const created = await client.createSession('New Investigation')
+    if (sessionGenRef.current !== gen) return created.session.id
+    activeSessionIdRef.current = created.session.id
     setSessionId(created.session.id)
     setItems([])
+    setStreamText('')
     setThinking('')
     setTraces([])
     setPlanTasks([])
+    setCostUsd(null)
     setPendingQuestion(null)
     await refreshCore()
     return created.session.id
@@ -195,9 +224,7 @@ export function App() {
     async (callId: string) => {
       if (!client || !sessionId) return
       try {
-        const ev = await client.get<{ text?: string }>(
-          `/v1/evidence/${encodeURIComponent(sessionId)}/${encodeURIComponent(callId)}`,
-        )
+        const ev = await client.getEvidence(sessionId, callId)
         setEvidenceModal({ title: `Evidence #ev-${callId}`, content: ev.text ?? '(empty)' })
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e))
@@ -211,10 +238,7 @@ export function App() {
       if (!client || !sessionId) return
       setError(null)
       try {
-        const res = await client.post<{ skill: { name: string; path: string; evolved?: boolean } }>(
-          `/v1/sessions/${encodeURIComponent(sessionId)}/learn`,
-          customName ? { name: customName } : {},
-        )
+        const res = await client.learnSession(sessionId, customName)
         setBanner(
           `${res.skill.evolved ? 'Evolved' : 'Distilled'} Living Skill "${res.skill.name}" -> ${res.skill.path}`,
         )
@@ -224,6 +248,53 @@ export function App() {
     },
     [client, sessionId],
   )
+
+  const autoDiscover = useCallback(async () => {
+    if (!client) return
+    setError(null)
+    try {
+      const { discovered } = await client.discoverOnboarding(true)
+      const added: string[] = []
+      if (discovered.awsProfiles[0]) {
+        const p = discovered.awsProfiles[0]
+        await client.saveAccount({
+          name: `aws-${p.name}`,
+          kind: 'aws-s3',
+          region: p.region || 'us-east-1',
+          auth: 'profile',
+          profile: p.name,
+          env: 'readonly',
+        })
+        added.push(`AWS:${p.name}`)
+      }
+      if (discovered.hasGcpAdc) {
+        await client.saveAccount({
+          name: 'gcp-adc',
+          kind: 'gcs',
+          region: 'us',
+          auth: 'gcp_adc',
+          accessKeyId: discovered.gcpProjectId,
+          env: 'readonly',
+        })
+        added.push('GCP:ADC')
+      }
+      if (discovered.hasAzureCli) {
+        await client.saveAccount({
+          name: 'azure-cli',
+          kind: 'azure-blob',
+          region: 'eastus',
+          auth: 'azure_cli',
+          env: 'readonly',
+        })
+        added.push('Azure:CLI')
+      }
+      await refreshCore()
+      if (added.length > 0) setBanner(`Connected ${added.join(', ')} (read-only).`)
+      else setSettingsOpen(true)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }, [client, refreshCore])
 
   const sendPrompt = useCallback(
     async (overridePrompt?: string) => {
@@ -241,9 +312,18 @@ export function App() {
         setSettingsOpen(true)
         return
       }
+      if (text === '/discover') {
+        setPrompt('')
+        await autoDiscover()
+        return
+      }
       if (text === '/new' || text === '/clear') {
         setPrompt('')
-        await newThread()
+        try {
+          await newThread()
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e))
+        }
         return
       }
 
@@ -256,25 +336,27 @@ export function App() {
       setTraces([])
       setPendingQuestion(null)
 
-      const activeId = sessionId ?? (await newThread())
-      if (!activeId) {
-        setRunning(false)
-        return
-      }
-
-      setItems((prev) => [...prev, { kind: 'user', text }])
       let finalAnswer = ''
-
       try {
+        const activeId = sessionId ?? (await newThread())
+        if (!activeId) return
+        const turnGen = sessionGenRef.current
+        const isCurrentThread = () =>
+          sessionGenRef.current === turnGen && activeSessionIdRef.current === activeId
+
+        setItems((prev) => [...prev, { kind: 'user', text }])
         await client.streamTurn(activeId, text, (ev) => {
+          if (!isCurrentThread()) return
           const type = String(ev.type ?? '')
           if (type === 'text_delta') {
             finalAnswer += String(ev.delta ?? '')
             setStreamText(finalAnswer)
-          } else if (type === 'thinking_delta') {
-            setThinking((t) => t + String(ev.delta ?? ''))
+          } else if (type === 'thought' || type === 'thinking_delta') {
+            setThinking((t) => t + String(ev.text ?? ev.delta ?? ''))
           } else if (type === 'ui_view' && ev.view) {
-            setItems((prev) => [...prev, { kind: 'view', view: ev.view as GenerativeViewPayload }])
+            setItems((prev) => [...prev, { kind: 'view', view: ev.view as GenerativeViewSpec }])
+          } else if (type === 'cost_update' && typeof ev.estimatedCostUsd === 'number') {
+            setCostUsd(ev.estimatedCostUsd)
           } else if (type === 'plan_progress' && Array.isArray(ev.steps)) {
             setPlanTasks(
               (ev.steps as Array<{ id: string; title: string; status: string }>).map((s) => ({
@@ -310,7 +392,7 @@ export function App() {
               ),
             )
           } else if (type === 'subagent_start') {
-            const id = String(ev.parentCallId ?? Math.random()) + String(ev.role ?? '')
+            const id = `${String(ev.parentCallId ?? Math.random())}:${String(ev.role ?? '')}`
             setTraces((prev) => [
               ...prev,
               {
@@ -322,7 +404,7 @@ export function App() {
               },
             ])
           } else if (type === 'subagent_end') {
-            const id = String(ev.parentCallId ?? '') + String(ev.role ?? '')
+            const id = `${String(ev.parentCallId ?? '')}:${String(ev.role ?? '')}`
             setTraces((prev) =>
               prev.map((t) =>
                 t.id === id
@@ -347,10 +429,12 @@ export function App() {
             setError(String(ev.message ?? ev.error ?? 'Agent turn failed'))
           }
         })
-        if (finalAnswer.trim()) {
-          setItems((prev) => [...prev, { kind: 'assistant', text: finalAnswer }])
+        if (isCurrentThread()) {
+          if (finalAnswer.trim()) {
+            setItems((prev) => [...prev, { kind: 'assistant', text: finalAnswer }])
+          }
+          setStreamText('')
         }
-        setStreamText('')
         await refreshCore()
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e))
@@ -359,51 +443,30 @@ export function App() {
         setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60)
       }
     },
-    [client, running, prompt, sessionId, newThread, refreshCore, distillSkill],
+    [client, running, prompt, sessionId, newThread, refreshCore, distillSkill, autoDiscover],
   )
 
   const pendingPlans = plans.filter(
     (p) => p.status === 'pending_approval' || p.status === 'awaiting_second_approval',
   )
+  const recentAppliedPlans = plans
+    .filter(
+      (p) =>
+        (p.status === 'applied' || p.status === 'partially_failed') &&
+        (!sessionId || p.sessionId === sessionId),
+    )
+    .slice(0, 3)
   const pendingJobs = jobs.filter(
     (j) => j.status === 'pending_approval' || j.status === 'dry_run' || j.status === 'running',
   )
   const inboxCount = pendingPlans.length + pendingJobs.length
 
-  const paletteActions: CommandAction[] = [
-    {
-      id: 'new',
-      group: 'Thread',
-      label: 'New Investigation Thread',
-      hint: '/new',
-      run: () => void newThread(),
-    },
-    {
-      id: 'learn',
-      group: 'Skill',
-      label: 'Distill / Evolve Living Skill (/learn)',
-      run: () => void distillSkill(),
-    },
-    {
-      id: 'wizard',
-      group: 'Setup',
-      label: 'Day-0 Auto-Discover Clouds & Ollama',
-      run: () => setWizardOpen(true),
-    },
-    {
-      id: 'settings',
-      group: 'Runtime',
-      label: 'Runtime Settings (Clouds, LLM, Skills, MCP, Vault)',
-      hint: '/settings',
-      run: () => setSettingsOpen(true),
-    },
-    ...sessions.slice(0, 8).map((s) => ({
-      id: `s-${s.id}`,
-      group: 'Thread',
-      label: s.title || s.id.slice(0, 12),
-      run: () => void openSession(s.id),
-    })),
-  ]
+  const connectWithInput = () => {
+    const t = tokenInput.trim()
+    if (!t) return
+    localStorage.setItem('sagent_token', t)
+    setToken(t)
+  }
 
   if (!token || !connected) {
     return (
@@ -422,19 +485,13 @@ export function App() {
             type="password"
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') connectWithInput()
+            }}
             placeholder="Bearer token"
             style={{ flex: 1 }}
           />
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => {
-              const t = tokenInput.trim()
-              if (!t) return
-              localStorage.setItem('sagent_token', t)
-              setToken(t)
-            }}
-          >
+          <button type="button" className="btn primary" onClick={connectWithInput}>
             Connect
           </button>
         </div>
@@ -450,19 +507,16 @@ export function App() {
           <span className="pill ok">v{version}</span>
         </div>
 
-        <div className="row" style={{ gap: 6 }}>
-          <button
-            type="button"
-            className="btn primary"
-            style={{ flex: 1 }}
-            onClick={() => void newThread()}
-          >
-            + New Thread
-          </button>
-          <button type="button" className="btn" onClick={() => setPaletteOpen(true)}>
-            ⌘K
-          </button>
-        </div>
+        <button
+          type="button"
+          className="btn primary"
+          style={{ width: '100%' }}
+          onClick={() =>
+            void newThread().catch((e) => setError(e instanceof Error ? e.message : String(e)))
+          }
+        >
+          + New Thread
+        </button>
 
         {inboxCount > 0 && (
           <div
@@ -481,14 +535,37 @@ export function App() {
 
         <div className="rail-scroll">
           {sessions.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              className={`thread-btn ${sessionId === s.id ? 'active' : ''}`}
-              onClick={() => void openSession(s.id)}
-            >
-              {s.title || s.id.slice(0, 12)}
-            </button>
+            <div key={s.id} className="row" style={{ gap: 4, flexWrap: 'nowrap' }}>
+              <button
+                type="button"
+                className={`thread-btn ${sessionId === s.id ? 'active' : ''}`}
+                style={{ flex: 1 }}
+                onClick={() => void openSession(s.id)}
+              >
+                {s.title || s.id.slice(0, 12)}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                title="Delete thread"
+                style={{ padding: '2px 6px', fontSize: 11 }}
+                onClick={async () => {
+                  if (!client) return
+                  try {
+                    await client.deleteSession(s.id)
+                    if (sessionId === s.id) {
+                      setSessionId(null)
+                      setItems([])
+                    }
+                    await refreshCore()
+                  } catch (e) {
+                    setError(e instanceof Error ? e.message : String(e))
+                  }
+                }}
+              >
+                ×
+              </button>
+            </div>
           ))}
         </div>
 
@@ -511,8 +588,21 @@ export function App() {
               {sessions.find((s) => s.id === sessionId)?.title ?? 'Frontier Storage Agent'}
             </strong>
             <span className="pill">{accounts.length} clouds</span>
+            {costUsd !== null && <span className="pill">~${costUsd.toFixed(4)}</span>}
           </div>
           <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn mobile-only"
+              onClick={() =>
+                void newThread().catch((e) => setError(e instanceof Error ? e.message : String(e)))
+              }
+            >
+              + New
+            </button>
+            <button type="button" className="btn mobile-only" onClick={() => setSettingsOpen(true)}>
+              Settings
+            </button>
             {sessionId && (
               <>
                 <button type="button" className="btn" onClick={() => void distillSkill()}>
@@ -523,10 +613,12 @@ export function App() {
                   className="btn"
                   onClick={async () => {
                     if (!client || !sessionId) return
-                    const pm = await client.get<{ markdown: string }>(
-                      `/v1/sessions/${encodeURIComponent(sessionId)}/postmortem`,
-                    )
-                    setEvidenceModal({ title: 'Incident Postmortem', content: pm.markdown })
+                    try {
+                      const pm = await client.getPostmortem(sessionId)
+                      setEvidenceModal({ title: 'Incident Postmortem', content: pm.markdown })
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e))
+                    }
                   }}
                 >
                   Postmortem
@@ -536,11 +628,13 @@ export function App() {
                   className="btn"
                   onClick={async () => {
                     if (!client || !sessionId) return
-                    const res = await client.post<{ session: SessionSummary }>(
-                      `/v1/sessions/${encodeURIComponent(sessionId)}/fork`,
-                    )
-                    await refreshCore()
-                    await openSession(res.session.id)
+                    try {
+                      const res = await client.forkSession(sessionId)
+                      await refreshCore()
+                      await openSession(res.session.id)
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e))
+                    }
                   }}
                 >
                   Fork
@@ -563,6 +657,10 @@ export function App() {
               <PlanApprovalCard key={p.id} plan={p} client={client} onMutated={refreshCore} />
             ))}
           {client &&
+            recentAppliedPlans.map((p) => (
+              <PlanApprovalCard key={p.id} plan={p} client={client} onMutated={refreshCore} />
+            ))}
+          {client &&
             pendingJobs.map((j) => (
               <JobApprovalCard key={j.id} job={j} client={client} onMutated={refreshCore} />
             ))}
@@ -571,12 +669,12 @@ export function App() {
             <div className="hero">
               <h1>Agent-Native Object Storage Canvas</h1>
               <p style={{ color: 'var(--muted)', maxWidth: 560, margin: '0 auto 14px' }}>
-                7 orthogonal primitives · Zero-credential <code>sandbox_run</code> · Dynamic Swarm ·
-                Live <code>render_view</code> Generative UI · Self-evolving <code>/learn</code>{' '}
+                7 orthogonal primitives · OS-isolated <code>sandbox_run</code> · Dynamic Swarm ·
+                Persisted <code>render_view</code> Generative UI · Self-evolving <code>/learn</code>{' '}
                 Skills.
               </p>
               {accounts.length === 0 && (
-                <button type="button" className="btn primary" onClick={() => setWizardOpen(true)}>
+                <button type="button" className="btn primary" onClick={() => void autoDiscover()}>
                   Day-0 Auto-Discover AWS / GCP / Azure / Ollama
                 </button>
               )}
@@ -650,6 +748,14 @@ export function App() {
                 <input
                   value={steerInput}
                   onChange={(e) => setSteerInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && steerInput.trim()) {
+                      void client
+                        .steerSession(sessionId, steerInput.trim())
+                        .then(() => setSteerInput(''))
+                        .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                    }
+                  }}
                   placeholder="Steer active investigation mid-turn…"
                   style={{ flex: 1 }}
                 />
@@ -658,10 +764,12 @@ export function App() {
                   className="btn primary"
                   disabled={!steerInput.trim()}
                   onClick={async () => {
-                    await client.post(`/v1/sessions/${encodeURIComponent(sessionId)}/steer`, {
-                      note: steerInput.trim(),
-                    })
-                    setSteerInput('')
+                    try {
+                      await client.steerSession(sessionId, steerInput.trim())
+                      setSteerInput('')
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : String(e))
+                    }
                   }}
                 >
                   Steer
@@ -670,7 +778,9 @@ export function App() {
                   type="button"
                   className="btn danger"
                   onClick={() =>
-                    void client.post(`/v1/sessions/${encodeURIComponent(sessionId)}/cancel`)
+                    void client
+                      .cancelTurn(sessionId)
+                      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
                   }
                 >
                   Stop
@@ -688,7 +798,7 @@ export function App() {
                       void sendPrompt()
                     }
                   }}
-                  placeholder="Ask anything about buckets, 403s, Iceberg/Delta, costs, or Terraform… (/learn, /settings, /new)"
+                  placeholder="Ask anything about buckets, 403s, Iceberg/Delta, or costs… (/learn, /settings, /discover, /new)"
                   style={{ flex: 1, resize: 'vertical' }}
                 />
                 <button
@@ -711,10 +821,6 @@ export function App() {
           client={client}
           accounts={accounts}
           onClose={() => setSettingsOpen(false)}
-          onOpenWizard={() => {
-            setSettingsOpen(false)
-            setWizardOpen(true)
-          }}
           onReload={refreshCore}
         />
       )}
@@ -731,20 +837,6 @@ export function App() {
             <pre style={{ maxHeight: '70vh' }}>{evidenceModal.content}</pre>
           </dialog>
         </div>
-      )}
-
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        actions={paletteActions}
-      />
-
-      {wizardOpen && client && (
-        <OnboardingWizard
-          client={client}
-          onClose={() => setWizardOpen(false)}
-          onCompleted={refreshCore}
-        />
       )}
     </div>
   )

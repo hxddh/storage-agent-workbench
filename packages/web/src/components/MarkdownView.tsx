@@ -44,16 +44,16 @@ export function MarkdownView({ text, onOpenEvidence, onRunSql }: MarkdownViewPro
                   {isSql && onRunSql && (
                     <button
                       type="button"
-                      className="btn secondary"
+                      className="btn"
                       style={{ padding: '2px 8px', fontSize: 11 }}
                       onClick={() => onRunSql(block.code)}
                     >
-                      Run in SQL Lab
+                      Run SQL
                     </button>
                   )}
                   <button
                     type="button"
-                    className="btn secondary"
+                    className="btn"
                     style={{ padding: '2px 8px', fontSize: 11 }}
                     onClick={() => navigator.clipboard?.writeText(block.code)}
                   >
@@ -231,7 +231,12 @@ function parseBlocks(raw: string): Block[] {
       lines[i]!.trim() &&
       !lines[i]!.trim().startsWith('```') &&
       !/^#{1,4}\s+/.test(lines[i]!) &&
-      !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[i]!)
+      !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[i]!) &&
+      !(
+        lines[i]!.includes('|') &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]!)
+      )
     ) {
       para.push(lines[i]!)
       i++
@@ -241,8 +246,13 @@ function parseBlocks(raw: string): Block[] {
   return out
 }
 
-function renderInline(text: string, onOpenEvidence?: (callId: string) => void): ReactNode[] {
-  const tokenRe = /(\[[^\]]+\]\(#ev-[a-zA-Z0-9_-]+\)|#ev-[a-zA-Z0-9_-]+|`[^`]+`|\*\*[^*]+\*\*)/g
+function renderInline(
+  text: string,
+  onOpenEvidence?: (callId: string) => void,
+  depth = 0,
+): ReactNode[] {
+  const tokenRe =
+    /(\[[^\]]+\]\(#ev-[a-zA-Z0-9_-]+\)|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|#ev-[a-zA-Z0-9_-]+|`[^`]+`|\*\*[^*]+\*\*)/g
   const parts: ReactNode[] = []
   let last = 0
   let idx = 0
@@ -251,13 +261,14 @@ function renderInline(text: string, onOpenEvidence?: (callId: string) => void): 
     if (start > last) parts.push(<Fragment key={idx++}>{text.slice(last, start)}</Fragment>)
     const tok = m[0]!
     const evLink = /^\[([^\]]+)\]\(#ev-([a-zA-Z0-9_-]+)\)$/.exec(tok)
+    const httpLink = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(tok)
     if (evLink) {
       const callId = evLink[2]!
       parts.push(
         <button
           key={idx++}
           type="button"
-          className="badge"
+          className="pill"
           style={{
             cursor: 'pointer',
             border: '1px solid #38bdf8',
@@ -269,13 +280,25 @@ function renderInline(text: string, onOpenEvidence?: (callId: string) => void): 
           {evLink[1]} (#ev-{callId})
         </button>,
       )
+    } else if (httpLink) {
+      parts.push(
+        <a
+          key={idx++}
+          href={httpLink[2]!}
+          target="_blank"
+          rel="noopener noreferrer"
+          style={{ color: '#38bdf8', textDecoration: 'underline' }}
+        >
+          {depth < 2 ? renderInline(httpLink[1]!, onOpenEvidence, depth + 1) : httpLink[1]!}
+        </a>,
+      )
     } else if (tok.startsWith('#ev-')) {
       const callId = tok.slice(4)
       parts.push(
         <button
           key={idx++}
           type="button"
-          className="badge"
+          className="pill"
           style={{
             cursor: 'pointer',
             border: '1px solid #38bdf8',
@@ -303,7 +326,12 @@ function renderInline(text: string, onOpenEvidence?: (callId: string) => void): 
         </code>,
       )
     } else if (tok.startsWith('**')) {
-      parts.push(<strong key={idx++}>{tok.slice(2, -2)}</strong>)
+      const inner = tok.slice(2, -2)
+      parts.push(
+        <strong key={idx++}>
+          {depth < 2 ? renderInline(inner, onOpenEvidence, depth + 1) : inner}
+        </strong>,
+      )
     }
     last = start + tok.length
   }

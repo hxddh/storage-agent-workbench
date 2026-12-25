@@ -26,11 +26,13 @@ import {
   CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListMultipartUploadsCommand,
   ListObjectVersionsCommand,
   PutObjectCommand,
   RestoreObjectCommand,
   UploadPartCommand,
+  UploadPartCopyCommand,
 } from '@aws-sdk/client-s3'
 import { redactText } from '../security/redact.js'
 import {
@@ -41,6 +43,8 @@ import {
 import { type CapabilityBroker, describeAwsError, issueWriteGrant } from '../storage/broker.js'
 import type { AccountRegistry } from '../storage/registry.js'
 import type { AccountRecord, BatchJob, BatchJobKind, DryRunManifest } from '../types.js'
+
+const S3_SINGLE_COPY_LIMIT_BYTES = 5 * 1024 * 1024 * 1024 // 5 GiB AWS S3 CopyObject limit
 
 export type ChecksumVerifyMode = 'native_checksum' | 'readback' | 'none'
 
@@ -99,7 +103,21 @@ interface JobItemRow {
   error: string | null
 }
 
+const VALID_JOB_KINDS = new Set<BatchJobKind>([
+  'copy',
+  'sync',
+  'patch_metadata',
+  're_tier',
+  'glacier_restore',
+  'cleanup_multipart',
+  'cleanup_delete_markers',
+  'cleanup_noncurrent',
+  'cleanup_lakehouse_orphans',
+])
+
 export class BatchJobEngine {
+  private readonly activeJobControllers = new Map<string, AbortController>()
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly broker: CapabilityBroker,
@@ -133,21 +151,40 @@ export class BatchJobEngine {
    * compute blast radius and estimated API cost, and store the job as `pending_approval`.
    */
   async proposeDryRun(input: CreateJobInput): Promise<BatchJob> {
+    if (!VALID_JOB_KINDS.has(input.kind)) {
+      throw new Error(
+        `Invalid batch job kind "${String(input.kind)}". Valid kinds: ${[...VALID_JOB_KINDS].join(', ')}.`,
+      )
+    }
     const account = this.broker.registry.resolve(input.accountId)
-    const targetAccount = input.targetAccountId
-      ? this.broker.registry.resolve(input.targetAccountId)
-      : account
+    const isTransferKind = input.kind === 'copy' || input.kind === 'sync'
+    if (!isTransferKind && input.targetAccountId && input.targetAccountId !== account.id) {
+      throw new Error(
+        `In-place batch job "${input.kind}" cannot specify a different targetAccountId ("${input.targetAccountId}").`,
+      )
+    }
+    const targetAccount =
+      isTransferKind && input.targetAccountId
+        ? this.broker.registry.resolve(input.targetAccountId)
+        : account
     const isCrossAccount = targetAccount.id !== account.id
-    assertMutationPolicy(
-      targetAccount.env,
-      targetAccount.allowDataPlaneJobs,
-      'L3',
-      targetAccount.name,
-    )
+    // In-place jobs mutate source account directly; transfer jobs mutate targetAccount.
+    const writeAccount = isTransferKind ? targetAccount : account
+    assertMutationPolicy(writeAccount.env, writeAccount.allowDataPlaneJobs, 'L3', writeAccount.name)
     assertBucketInScope(account.scope, input.bucket)
     if (input.prefix) assertPrefixInScope(account.scope, input.prefix)
+    else if (account.scope.prefixes && account.scope.prefixes.length > 0) {
+      assertPrefixInScope(account.scope, '')
+    }
     if (input.targetBucket) assertBucketInScope(targetAccount.scope, input.targetBucket)
     if (input.targetPrefix) assertPrefixInScope(targetAccount.scope, input.targetPrefix)
+    else if (
+      isTransferKind &&
+      targetAccount.scope.prefixes &&
+      targetAccount.scope.prefixes.length > 0
+    ) {
+      assertPrefixInScope(targetAccount.scope, input.prefix ?? '')
+    }
 
     const maxItems = Math.min(input.maxItems ?? 50_000, 200_000)
     const cutoffMs = input.olderThanDays ? Date.now() - input.olderThanDays * 86_400_000 : null
@@ -214,7 +251,7 @@ export class BatchJobEngine {
       const targetOrphans = new Set((input.orphanKeys ?? []).filter(Boolean))
       if (targetOrphans.size === 0) {
         throw new Error(
-          'cleanup_lakehouse_orphans requires explicit `orphanKeys` from diagnose(kind="table_health").',
+          'cleanup_lakehouse_orphans requires explicit `orphanKeys` from verify_truth(engine="table_health").',
         )
       }
       const minAgeHours = Math.max(1, input.minAgeHours ?? 24)
@@ -266,7 +303,14 @@ export class BatchJobEngine {
         )
       }
       for (const obj of listed.objects) {
-        items.push({ key: obj.key, bytes: obj.size })
+        items.push({
+          key: obj.key,
+          bytes: obj.size,
+          extra: {
+            ...(obj.etag ? { etag: obj.etag } : {}),
+            ...(obj.lastModified ? { lastModified: obj.lastModified } : {}),
+          },
+        })
       }
     }
 
@@ -366,7 +410,7 @@ export class BatchJobEngine {
           i,
           input.bucket,
           item.key,
-          item.extra ? JSON.stringify(item.extra) : null,
+          item.extra && Object.keys(item.extra).length > 0 ? JSON.stringify(item.extra) : null,
           item.bytes,
         )
       }
@@ -414,9 +458,9 @@ export class BatchJobEngine {
    * Out-of-band user approval & execution:
    * 1. Runs canary batch sequentially (stops & pauses job if ANY canary item fails).
    * 2. Fans out remaining items with adaptive concurrency & 503 SlowDown backoff.
-   * 3. Persists per-item checkpoint in SQLite.
+   * 3. Persists per-item checkpoint in SQLite and honors live `cancel(jobId)`.
    */
-  async approveAndRun(jobId: string, signal?: AbortSignal): Promise<BatchJob> {
+  async approveAndRun(jobId: string, externalSignal?: AbortSignal): Promise<BatchJob> {
     const job = this.get(jobId)
     if (!job) throw new Error(`Batch job "${jobId}" not found.`)
     if (job.status !== 'pending_approval' && job.status !== 'paused') {
@@ -424,16 +468,24 @@ export class BatchJobEngine {
     }
 
     const account = this.broker.registry.resolve(job.accountId)
+    const isTransferKind = job.kind === 'copy' || job.kind === 'sync'
     const targetAccountId =
-      typeof job.spec.targetAccountId === 'string' ? job.spec.targetAccountId : job.accountId
+      isTransferKind && typeof job.spec.targetAccountId === 'string'
+        ? job.spec.targetAccountId
+        : job.accountId
     const targetAccount = this.broker.registry.resolve(targetAccountId)
     const isCrossAccount = targetAccount.id !== account.id
-    assertMutationPolicy(
-      targetAccount.env,
-      targetAccount.allowDataPlaneJobs,
-      'L3',
-      targetAccount.name,
-    )
+    const writeAccount = isTransferKind ? targetAccount : account
+    assertMutationPolicy(writeAccount.env, writeAccount.allowDataPlaneJobs, 'L3', writeAccount.name)
+
+    const jobCtrl = new AbortController()
+    const onExternalAbort = () => jobCtrl.abort(externalSignal?.reason)
+    if (externalSignal) {
+      if (externalSignal.aborted) jobCtrl.abort(externalSignal.reason)
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+    this.activeJobControllers.set(job.id, jobCtrl)
+    const signal = jobCtrl.signal
 
     const grant = issueWriteGrant('L3', job.id, job.sessionId)
     const readClient =
@@ -441,9 +493,9 @@ export class BatchJobEngine {
         ? null
         : this.broker.registry.s3Client(account, undefined, false)
     const writeClient =
-      targetAccount.kind === 'gcs' || targetAccount.kind === 'azure-blob'
+      writeAccount.kind === 'gcs' || writeAccount.kind === 'azure-blob'
         ? null
-        : this.broker.registry.s3Client(targetAccount, undefined, true)
+        : this.broker.registry.s3Client(writeAccount, undefined, true)
     job.status = 'running'
     job.updatedAt = new Date().toISOString()
     this.saveJob(job)
@@ -459,13 +511,22 @@ export class BatchJobEngine {
     )
 
     let backoffMs = 0
+    let processedSinceSave = 0
 
-    const runOne = async (row: JobItemRow): Promise<boolean> => {
-      if (backoffMs > 0) await sleep(backoffMs)
+    const runOne = async (row: JobItemRow): Promise<'ok' | 'failed' | 'aborted'> => {
+      if (signal.aborted) return 'aborted'
+      if (backoffMs > 0) {
+        try {
+          await sleep(backoffMs, signal)
+        } catch {
+          return 'aborted'
+        }
+      }
       const maxAttempts = 4
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (signal.aborted) return 'aborted'
         try {
-          await executeDataPlaneOp(
+          const outcome = await executeDataPlaneOp(
             this.broker.registry,
             account,
             targetAccount,
@@ -479,87 +540,123 @@ export class BatchJobEngine {
           updateItem.run('done', null, job.id, row.seq)
           job.processed += 1
           job.succeeded += 1
-          job.bytesTransferred += row.bytes
+          if (outcome !== 'skipped') job.bytesTransferred += row.bytes
           backoffMs = Math.max(0, Math.floor(backoffMs / 2))
-          return true
+          processedSinceSave += 1
+          if (processedSinceSave >= 50) {
+            processedSinceSave = 0
+            job.updatedAt = new Date().toISOString()
+            this.saveJob(job)
+          }
+          return 'ok'
         } catch (err) {
+          if (signal.aborted) {
+            return 'aborted'
+          }
           const msg = describeAwsError(err)
-          // Adaptive 503 SlowDown / throttling backoff
           if (/503|SlowDown|Throttl|RequestLimitExceeded/i.test(msg) && attempt < maxAttempts) {
             backoffMs = Math.min(5_000, Math.max(200, backoffMs * 2 || 250))
-            await sleep(backoffMs * attempt)
+            try {
+              await sleep(backoffMs * attempt, signal)
+            } catch {
+              return 'aborted'
+            }
             continue
           }
           updateItem.run('failed', msg.slice(0, 400), job.id, row.seq)
           job.processed += 1
           job.failed += 1
-          return false
+          processedSinceSave += 1
+          if (processedSinceSave >= 50) {
+            processedSinceSave = 0
+            job.updatedAt = new Date().toISOString()
+            this.saveJob(job)
+          }
+          return 'failed'
         }
       }
-      return false
+      return 'failed'
     }
 
-    // Step A: Canary phase (if starting fresh)
-    let cursor = 0
-    if (job.succeeded === 0 && pending.length > 0) {
-      const canaryCount = Math.min(job.canarySize, pending.length)
-      for (; cursor < canaryCount; cursor++) {
-        if (signal?.aborted) break
-        const ok = await runOne(pending[cursor]!)
-        if (!ok) {
-          job.status = 'paused'
-          job.updatedAt = new Date().toISOString()
+    try {
+      // Step A: Canary phase (runs until canarySize consecutive successes have been confirmed)
+      let cursor = 0
+      if (!job.spec.canaryCompleted && pending.length > 0) {
+        const canaryNeeded = Math.max(0, job.canarySize - job.succeeded)
+        const canaryCount = Math.min(canaryNeeded, pending.length)
+        for (; cursor < canaryCount; cursor++) {
+          if (signal.aborted) break
+          const outcome = await runOne(pending[cursor]!)
+          if (outcome === 'aborted') break
+          if (outcome === 'failed') {
+            job.status = 'paused'
+            job.updatedAt = new Date().toISOString()
+            this.saveJob(job)
+            this.broker.audit.record({
+              sessionId: job.sessionId,
+              accountId: job.accountId,
+              risk: 'L3',
+              actor: grant.actor,
+              action: `job:${job.kind}`,
+              target: `job:${job.id}`,
+              outcome: 'error',
+              detail: `Canary failed on item #${cursor + 1}; job auto-paused for inspection.`,
+            })
+            return job
+          }
+        }
+        if (!signal.aborted) {
+          job.spec.canaryCompleted = true
           this.saveJob(job)
-          this.broker.audit.record({
-            sessionId: job.sessionId,
-            accountId: job.accountId,
-            risk: 'L3',
-            actor: grant.actor,
-            action: `job:${job.kind}`,
-            target: `job:${job.id}`,
-            outcome: 'error',
-            detail: `Canary failed on item #${cursor + 1}; job auto-paused for inspection.`,
-          })
-          return job
         }
       }
-    }
 
-    // Step B: Full concurrent execution over remaining items
-    const worker = async () => {
-      while (cursor < pending.length && !signal?.aborted) {
-        const item = pending[cursor++]!
-        await runOne(item)
+      // Step B: Full concurrent execution over remaining items
+      const worker = async () => {
+        while (cursor < pending.length && !signal.aborted) {
+          const item = pending[cursor++]!
+          await runOne(item)
+        }
+      }
+
+      const remaining = Math.max(0, pending.length - cursor)
+      if (remaining > 0 && !signal.aborted) {
+        await Promise.all(
+          Array.from({ length: Math.min(job.concurrency, remaining) }, () => worker()),
+        )
+      }
+
+      const wasCancelled =
+        this.get(job.id)?.status === 'cancelled' ||
+        (signal.aborted && String(signal.reason ?? '').includes('Cancelled'))
+      job.status = wasCancelled
+        ? 'cancelled'
+        : signal.aborted
+          ? 'paused'
+          : job.failed > 0
+            ? 'failed'
+            : 'completed'
+      job.updatedAt = new Date().toISOString()
+      this.saveJob(job)
+
+      this.broker.audit.record({
+        sessionId: job.sessionId,
+        accountId: writeAccount.id,
+        risk: 'L3',
+        actor: grant.actor,
+        action: `job:${job.kind}`,
+        target: `s3://${String(job.spec.bucket)}/${String(job.spec.prefix ?? '')}`,
+        outcome: wasCancelled ? 'stopped' : job.failed === 0 ? 'ok' : 'error',
+        detail: `processed=${job.processed} succeeded=${job.succeeded} failed=${job.failed}${isCrossAccount ? ' (cross-account SHA-256 verified)' : ''}`,
+      })
+
+      return job
+    } finally {
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
+      if (this.activeJobControllers.get(job.id) === jobCtrl) {
+        this.activeJobControllers.delete(job.id)
       }
     }
-
-    const remaining = Math.max(0, pending.length - cursor)
-    if (remaining > 0 && !signal?.aborted) {
-      await Promise.all(
-        Array.from({ length: Math.min(job.concurrency, remaining) }, () => worker()),
-      )
-    }
-
-    job.status = signal?.aborted
-      ? 'paused'
-      : job.failed > 0 && job.succeeded === 0
-        ? 'failed'
-        : 'completed'
-    job.updatedAt = new Date().toISOString()
-    this.saveJob(job)
-
-    this.broker.audit.record({
-      sessionId: job.sessionId,
-      accountId: targetAccount.id,
-      risk: 'L3',
-      actor: grant.actor,
-      action: `job:${job.kind}`,
-      target: `s3://${String(job.spec.bucket)}/${String(job.spec.prefix ?? '')}`,
-      outcome: job.failed === 0 ? 'ok' : 'error',
-      detail: `processed=${job.processed} succeeded=${job.succeeded} failed=${job.failed}${isCrossAccount ? ' (cross-account SHA-256 verified)' : ''}`,
-    })
-
-    return job
   }
 
   /** Reset failed items back to pending so only dead-lettered keys are retried. */
@@ -585,6 +682,10 @@ export class BatchJobEngine {
     job.status = 'cancelled'
     job.updatedAt = new Date().toISOString()
     this.saveJob(job)
+    const activeCtrl = this.activeJobControllers.get(jobId)
+    if (activeCtrl && !activeCtrl.signal.aborted) {
+      activeCtrl.abort(new Error('Cancelled by operator'))
+    }
     return job
   }
 
@@ -599,6 +700,84 @@ export class BatchJobEngine {
   }
 }
 
+async function multipartServerSideCopy(params: {
+  writeClient: ReturnType<CapabilityBroker['registry']['s3Client']>
+  destBucket: string
+  destKey: string
+  copySource: string
+  sizeBytes: number
+  partSizeBytes?: number
+  contentType?: string
+  cacheControl?: string
+  contentEncoding?: string
+  contentDisposition?: string
+  storageClass?: string
+  metadata?: Record<string, string>
+  signal?: AbortSignal
+}): Promise<void> {
+  const partSize = Math.max(
+    5 * 1024 * 1024,
+    Math.min(params.partSizeBytes ?? 128 * 1024 * 1024, 5 * 1024 * 1024 * 1024),
+  )
+  const createRes = await params.writeClient.send(
+    new CreateMultipartUploadCommand({
+      Bucket: params.destBucket,
+      Key: params.destKey,
+      ...(params.contentType ? { ContentType: params.contentType } : {}),
+      ...(params.cacheControl ? { CacheControl: params.cacheControl } : {}),
+      ...(params.contentEncoding ? { ContentEncoding: params.contentEncoding } : {}),
+      ...(params.contentDisposition ? { ContentDisposition: params.contentDisposition } : {}),
+      ...(params.storageClass ? { StorageClass: params.storageClass as never } : {}),
+      ...(params.metadata ? { Metadata: params.metadata } : {}),
+    }),
+    { abortSignal: params.signal },
+  )
+  const uploadId = createRes.UploadId
+  if (!uploadId) throw new Error(`CreateMultipartUpload returned no UploadId for ${params.destKey}`)
+  const parts: Array<{ PartNumber: number; ETag?: string }> = []
+  try {
+    let partNumber = 1
+    for (let start = 0; start < params.sizeBytes; start += partSize) {
+      const end = Math.min(params.sizeBytes - 1, start + partSize - 1)
+      const up = await params.writeClient.send(
+        new UploadPartCopyCommand({
+          Bucket: params.destBucket,
+          Key: params.destKey,
+          CopySource: params.copySource,
+          CopySourceRange: `bytes=${start}-${end}`,
+          UploadId: uploadId,
+          PartNumber: partNumber,
+        }),
+        { abortSignal: params.signal },
+      )
+      parts.push({ PartNumber: partNumber, ETag: up.CopyPartResult?.ETag })
+      partNumber += 1
+    }
+    await params.writeClient.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: params.destBucket,
+        Key: params.destKey,
+        UploadId: uploadId,
+        MultipartUpload: { Parts: parts },
+      }),
+      { abortSignal: params.signal },
+    )
+  } catch (err) {
+    try {
+      await params.writeClient.send(
+        new AbortMultipartUploadCommand({
+          Bucket: params.destBucket,
+          Key: params.destKey,
+          UploadId: uploadId,
+        }),
+      )
+    } catch {
+      // best-effort abort
+    }
+    throw err
+  }
+}
+
 async function executeDataPlaneOp(
   registry: AccountRegistry,
   sourceAccount: AccountRecord,
@@ -609,7 +788,7 @@ async function executeDataPlaneOp(
   job: BatchJob,
   item: JobItemRow,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<'done' | 'skipped'> {
   const extra = item.extra_json ? (JSON.parse(item.extra_json) as Record<string, string>) : {}
   const srcBucket = item.bucket
   const targetBucket = String(job.spec.targetBucket ?? srcBucket)
@@ -634,7 +813,7 @@ async function executeDataPlaneOp(
         }),
         { abortSignal: signal },
       )
-      return
+      return 'done'
 
     case 'cleanup_delete_markers':
     case 'cleanup_noncurrent':
@@ -646,7 +825,7 @@ async function executeDataPlaneOp(
         }),
         { abortSignal: signal },
       )
-      return
+      return 'done'
 
     case 'cleanup_lakehouse_orphans':
       await requireS3Write().send(
@@ -656,7 +835,7 @@ async function executeDataPlaneOp(
         }),
         { abortSignal: signal },
       )
-      return
+      return 'done'
 
     case 'patch_metadata': {
       const patch = (job.spec.metadataPatch ?? {}) as {
@@ -665,34 +844,100 @@ async function executeDataPlaneOp(
         contentEncoding?: string
         metadata?: Record<string, string>
       }
-      await requireS3Write().send(
+      const s3w = requireS3Write()
+      // Always HeadObject first so MetadataDirective: 'REPLACE' merges untouched headers,
+      // user metadata, and StorageClass instead of silently wiping them!
+      let existingHead: {
+        ContentType?: string
+        CacheControl?: string
+        ContentEncoding?: string
+        ContentDisposition?: string
+        StorageClass?: string
+        Metadata?: Record<string, string>
+        ContentLength?: number
+      } = {}
+      try {
+        existingHead = await (readClient ?? s3w).send(
+          new HeadObjectCommand({ Bucket: srcBucket, Key: item.key }),
+          { abortSignal: signal },
+        )
+      } catch {
+        // Fallback cleanly if HeadObject is unsupported on a minimal mock
+      }
+      const mergedContentType = patch.contentType ?? existingHead.ContentType
+      const mergedCacheControl = patch.cacheControl ?? existingHead.CacheControl
+      const mergedContentEncoding = patch.contentEncoding ?? existingHead.ContentEncoding
+      const mergedContentDisposition = existingHead.ContentDisposition
+      const mergedStorageClass = existingHead.StorageClass
+      const mergedMetadata =
+        existingHead.Metadata || patch.metadata
+          ? { ...(existingHead.Metadata ?? {}), ...(patch.metadata ?? {}) }
+          : undefined
+      const objSize = existingHead.ContentLength ?? item.bytes
+
+      if (objSize >= S3_SINGLE_COPY_LIMIT_BYTES) {
+        await multipartServerSideCopy({
+          writeClient: s3w,
+          destBucket: srcBucket,
+          destKey: item.key,
+          copySource: encodedCopySource,
+          sizeBytes: objSize,
+          contentType: mergedContentType,
+          cacheControl: mergedCacheControl,
+          contentEncoding: mergedContentEncoding,
+          contentDisposition: mergedContentDisposition,
+          storageClass: mergedStorageClass,
+          metadata: mergedMetadata,
+          signal,
+        })
+        return 'done'
+      }
+
+      await s3w.send(
         new CopyObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
           CopySource: encodedCopySource,
           MetadataDirective: 'REPLACE',
-          ...(patch.contentType ? { ContentType: patch.contentType } : {}),
-          ...(patch.cacheControl ? { CacheControl: patch.cacheControl } : {}),
-          ...(patch.contentEncoding ? { ContentEncoding: patch.contentEncoding } : {}),
-          ...(patch.metadata ? { Metadata: patch.metadata } : {}),
+          ...(mergedContentType ? { ContentType: mergedContentType } : {}),
+          ...(mergedCacheControl ? { CacheControl: mergedCacheControl } : {}),
+          ...(mergedContentEncoding ? { ContentEncoding: mergedContentEncoding } : {}),
+          ...(mergedContentDisposition ? { ContentDisposition: mergedContentDisposition } : {}),
+          ...(mergedStorageClass ? { StorageClass: mergedStorageClass as never } : {}),
+          ...(mergedMetadata ? { Metadata: mergedMetadata } : {}),
         }),
         { abortSignal: signal },
       )
-      return
+      return 'done'
     }
 
-    case 're_tier':
-      await requireS3Write().send(
+    case 're_tier': {
+      const s3w = requireS3Write()
+      const targetClass = String(job.spec.storageClass ?? 'STANDARD_IA')
+      if (item.bytes >= S3_SINGLE_COPY_LIMIT_BYTES) {
+        await multipartServerSideCopy({
+          writeClient: s3w,
+          destBucket: srcBucket,
+          destKey: item.key,
+          copySource: encodedCopySource,
+          sizeBytes: item.bytes,
+          storageClass: targetClass,
+          signal,
+        })
+        return 'done'
+      }
+      await s3w.send(
         new CopyObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
           CopySource: encodedCopySource,
           MetadataDirective: 'COPY',
-          StorageClass: String(job.spec.storageClass ?? 'STANDARD_IA') as never,
+          StorageClass: targetClass as never,
         }),
         { abortSignal: signal },
       )
-      return
+      return 'done'
+    }
 
     case 'copy':
     case 'sync': {
@@ -704,8 +949,44 @@ async function executeDataPlaneOp(
       const srcIsNative = sourceAccount.kind === 'gcs' || sourceAccount.kind === 'azure-blob'
       const dstIsNative = targetAccount.kind === 'gcs' || targetAccount.kind === 'azure-blob'
 
+      // Incremental `sync`: skip unchanged destination objects (matching size + ETag or newer LastModified)
+      if (job.kind === 'sync' && !dstIsNative && writeClient) {
+        try {
+          const dstHead = await writeClient.send(
+            new HeadObjectCommand({ Bucket: targetBucket, Key: destKey }),
+            { abortSignal: signal },
+          )
+          const dstSize = dstHead.ContentLength ?? -1
+          const dstEtag = dstHead.ETag?.replaceAll('"', '')
+          const srcEtag = extra.etag
+          const srcMtime = extra.lastModified ? Date.parse(extra.lastModified) : NaN
+          const dstMtime = dstHead.LastModified ? dstHead.LastModified.getTime() : NaN
+          if (
+            dstSize === item.bytes &&
+            ((srcEtag && dstEtag && srcEtag === dstEtag) ||
+              (Number.isFinite(srcMtime) && Number.isFinite(dstMtime) && dstMtime >= srcMtime))
+          ) {
+            return 'skipped'
+          }
+        } catch {
+          // Destination missing (404) or HeadObject not supported — proceed with copy
+        }
+      }
+
       if (!isCrossAccount && !srcIsNative && !dstIsNative) {
-        await requireS3Write().send(
+        const s3w = requireS3Write()
+        if (item.bytes >= S3_SINGLE_COPY_LIMIT_BYTES) {
+          await multipartServerSideCopy({
+            writeClient: s3w,
+            destBucket: targetBucket,
+            destKey,
+            copySource: encodedCopySource,
+            sizeBytes: item.bytes,
+            signal,
+          })
+          return 'done'
+        }
+        await s3w.send(
           new CopyObjectCommand({
             Bucket: targetBucket,
             Key: destKey,
@@ -713,7 +994,7 @@ async function executeDataPlaneOp(
           }),
           { abortSignal: signal },
         )
-        return
+        return 'done'
       }
 
       // Cross-account / true cross-cloud (GCS / Azure Blob <-> S3 / R2 / MinIO) streaming transfer
@@ -771,7 +1052,7 @@ async function executeDataPlaneOp(
           bandwidthLimitMbps,
           signal,
         })
-        return
+        return 'done'
       }
 
       const buf = await streamToBuffer(bodyStream, bandwidthLimitMbps)
@@ -790,7 +1071,7 @@ async function executeDataPlaneOp(
           contentType ?? 'application/octet-stream',
           signal,
         )
-        return
+        return 'done'
       }
 
       const s3Dst = requireS3Write()
@@ -837,7 +1118,7 @@ async function executeDataPlaneOp(
           )
         }
       }
-      return
+      return 'done'
     }
 
     case 'glacier_restore':
@@ -854,7 +1135,12 @@ async function executeDataPlaneOp(
         }),
         { abortSignal: signal },
       )
-      return
+      return 'done'
+
+    default: {
+      const exhaustive: never = job.kind
+      throw new Error(`Unsupported batch job kind: "${String(exhaustive)}"`)
+    }
   }
 }
 
@@ -932,7 +1218,7 @@ async function streamMultipartCrossAccount(params: {
         const expectedMs = ((totalStreamed * 8) / (params.bandwidthLimitMbps * 1_000_000)) * 1000
         const elapsed = Date.now() - startedAt
         if (expectedMs > elapsed + 5) {
-          await sleep(Math.min(500, Math.ceil(expectedMs - elapsed)))
+          await sleep(Math.min(500, Math.ceil(expectedMs - elapsed)), params.signal)
         }
       }
 
@@ -1023,7 +1309,7 @@ export function buildS3BatchOperationSpec(params: {
     ConfirmationRequired: true,
     RoleArn: params.roleArn,
     Priority: params.priority ?? 10,
-    Description: params.description ?? 'Storage Agent v47 S3 Batch Operations job',
+    Description: params.description ?? 'Storage Agent v52 S3 Batch Operations job',
     Manifest: {
       Spec: {
         Format: params.manifestFormat,
@@ -1070,8 +1356,22 @@ async function streamToBuffer(
   return Buffer.concat(chunks)
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('Aborted'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('Aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 async function listNativeCloudObjects(
@@ -1084,49 +1384,76 @@ async function listNativeCloudObjects(
   const bearer = await registry.resolveBearerToken(account)
   if (account.kind === 'gcs') {
     const base = (account.endpoint || 'https://storage.googleapis.com').replace(/\/+$/, '')
-    const q = new URLSearchParams()
-    if (prefix) q.set('prefix', prefix)
-    q.set('maxResults', String(Math.min(maxItems, 1000)))
-    const res = await fetch(
-      `${base}/storage/v1/b/${encodeURIComponent(bucket)}/o?${q.toString()}`,
-      {
-        headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
-      },
-    )
-    if (!res.ok)
-      throw new Error(`GCS list objects HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
-    const json = (await res.json()) as { items?: Array<{ name?: string; size?: string | number }> }
-    return (json.items ?? [])
-      .filter((i) => typeof i.name === 'string')
-      .slice(0, maxItems)
-      .map((i) => ({ key: i.name!, size: Number(i.size ?? 0) }))
+    const out: Array<{ key: string; size: number }> = []
+    let pageToken: string | undefined
+    while (out.length < maxItems) {
+      const q = new URLSearchParams()
+      if (prefix) q.set('prefix', prefix)
+      q.set('maxResults', String(Math.min(maxItems - out.length, 1000)))
+      if (pageToken) q.set('pageToken', pageToken)
+      const res = await fetch(
+        `${base}/storage/v1/b/${encodeURIComponent(bucket)}/o?${q.toString()}`,
+        {
+          headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
+          redirect: 'error',
+        },
+      )
+      if (!res.ok)
+        throw new Error(`GCS list objects HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+      const json = (await res.json()) as {
+        items?: Array<{ name?: string; size?: string | number }>
+        nextPageToken?: string
+      }
+      for (const item of json.items ?? []) {
+        if (typeof item.name === 'string') {
+          out.push({ key: item.name, size: Number(item.size ?? 0) })
+          if (out.length >= maxItems) break
+        }
+      }
+      if (!json.nextPageToken || (json.items?.length ?? 0) === 0) break
+      pageToken = json.nextPageToken
+    }
+    return out
   }
 
-  // Azure Blob REST list (`/{container}?restype=container&comp=list`)
+  // Azure Blob REST list (`/{container}?restype=container&comp=list`) with `<NextMarker>` pagination
   const base = (account.endpoint || '').replace(/\/+$/, '')
   if (!base) throw new Error('Azure account requires endpoint URL.')
   const sas = registry.resolveAzureSas(account)
-  const qp = [
-    `restype=container`,
-    `comp=list`,
-    ...(prefix ? [`prefix=${encodeURIComponent(prefix)}`] : []),
-  ]
-  if (sas) qp.push(sas)
-  const res = await fetch(`${base}/${encodeURIComponent(bucket)}?${qp.join('&')}`, {
-    headers: {
-      'x-ms-version': '2023-11-03',
-      ...(!sas && bearer ? { authorization: `Bearer ${bearer}` } : {}),
-    },
-  })
-  if (!res.ok)
-    throw new Error(`Azure list blobs HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
-  const xmlText = await res.text()
   const out: Array<{ key: string; size: number }> = []
-  const blobRe =
-    /<Blob>[\s\S]*?<Name>([^<]+)<\/Name>[\s\S]*?(?:<Content-Length>(\d+)<\/Content-Length>)?[\s\S]*?<\/Blob>/gi
-  for (const m of xmlText.matchAll(blobRe)) {
-    if (out.length >= maxItems) break
-    out.push({ key: m[1]!, size: Number(m[2] ?? 0) })
+  let marker: string | undefined
+  while (out.length < maxItems) {
+    const qp = [
+      `restype=container`,
+      `comp=list`,
+      ...(prefix ? [`prefix=${encodeURIComponent(prefix)}`] : []),
+      ...(marker ? [`marker=${encodeURIComponent(marker)}`] : []),
+    ]
+    if (sas) qp.push(sas)
+    const res = await fetch(`${base}/${encodeURIComponent(bucket)}?${qp.join('&')}`, {
+      headers: {
+        'x-ms-version': '2023-11-03',
+        ...(!sas && bearer ? { authorization: `Bearer ${bearer}` } : {}),
+      },
+      redirect: 'error',
+    })
+    if (!res.ok)
+      throw new Error(`Azure list blobs HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+    const xmlText = await res.text()
+    const blobBlockRe = /<Blob>([\s\S]*?)<\/Blob>/gi
+    let pageCount = 0
+    for (const block of xmlText.matchAll(blobBlockRe)) {
+      if (out.length >= maxItems) break
+      const inner = block[1] ?? ''
+      const name = /<Name>([^<]+)<\/Name>/i.exec(inner)?.[1]
+      if (!name) continue
+      const size = Number(/<Content-Length>(\d+)<\/Content-Length>/i.exec(inner)?.[1] ?? 0)
+      out.push({ key: name, size })
+      pageCount += 1
+    }
+    const nextMarker = /<NextMarker>([^<]+)<\/NextMarker>/i.exec(xmlText)?.[1]?.trim()
+    if (!nextMarker || pageCount === 0) break
+    marker = nextMarker
   }
   return out
 }

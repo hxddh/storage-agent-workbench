@@ -14,10 +14,11 @@
  * Credentials are decrypted in memory ONLY inside the broker/client factory
  * and never returned in AccountSummary or serialized to logs/RPC.
  */
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { createSign, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import type { DatabaseSync } from 'node:sqlite'
+import { promisify } from 'node:util'
 import { AccessAnalyzerClient } from '@aws-sdk/client-accessanalyzer'
 import { CloudFrontClient } from '@aws-sdk/client-cloudfront'
 import { CloudTrailClient } from '@aws-sdk/client-cloudtrail'
@@ -37,13 +38,27 @@ import type {
   AccountScope,
   AccountSummary,
   AuthKind,
-  CapabilityMatrix,
   CredentialsRef,
   EnvironmentTier,
   ProviderKind,
   ResolvedCredentials,
 } from '../types.js'
-import { defaultCapabilitiesFor, inferProviderKind } from './capabilities.js'
+
+const execFileAsync = promisify(execFile)
+
+/** Infer provider kind from endpoint URL when user does not specify it explicitly. */
+export function inferProviderKind(endpoint?: string): ProviderKind {
+  if (!endpoint?.trim()) return 'aws-s3'
+  const lower = endpoint.toLowerCase()
+  if (lower.includes('r2.cloudflarestorage.com')) return 'r2'
+  if (lower.includes('storage.googleapis.com')) return 'gcs'
+  if (lower.includes('.blob.core.windows.net')) return 'azure-blob'
+  if (lower.includes('aliyuncs.com')) return 'oss'
+  if (lower.includes('minio') || lower.includes(':9000')) return 'minio'
+  if (lower.includes('ceph') || lower.includes('rgw')) return 'ceph-rgw'
+  if (lower.includes('amazonaws.com')) return 'aws-s3'
+  return 's3-compatible'
+}
 
 export interface GenericSdkClient {
   send(command: unknown, options?: { abortSignal?: AbortSignal }): Promise<unknown>
@@ -206,7 +221,6 @@ export class AccountRegistry {
         // Uses Azure CLI Entra ID (`az account get-access-token --resource https://storage.azure.com/`)
         break
       }
-      case 'keys':
       default: {
         accessKeyId = (input.accessKeyId ?? existing?.access_key_id ?? '').trim()
         if (!accessKeyId) throw new Error('accessKeyId is required when auth="keys".')
@@ -221,9 +235,6 @@ export class AccountRegistry {
 
     const scope: AccountScope =
       input.scope ?? (existing ? JSON.parse(existing.scope_json) : { buckets: [] })
-    const capabilities: CapabilityMatrix = existing
-      ? JSON.parse(existing.capabilities_json)
-      : defaultCapabilitiesFor(kind)
     const allowCp =
       input.allowControlPlaneChanges !== undefined
         ? input.allowControlPlaneChanges
@@ -289,18 +300,12 @@ export class AccountRegistry {
         allowDp,
         requireDual,
         writeProfile,
-        JSON.stringify(capabilities),
+        '{}',
         createdAt,
       )
 
     this.evictClients(id)
     return this.toSummary(this.getRecord(id)!)
-  }
-
-  updateCapabilities(id: string, capabilities: CapabilityMatrix): void {
-    this.db
-      .prepare('UPDATE accounts SET capabilities_json = ? WHERE id = ?')
-      .run(JSON.stringify(capabilities), id)
   }
 
   remove(id: string): void {
@@ -442,16 +447,16 @@ export class AccountRegistry {
       return this.resolveGcpAdcToken(account.id, signal)
     }
     if (creds.kind === 'azure_cli') {
-      return this.resolveAzureCliToken(account.id)
+      return this.resolveAzureCliToken(account.id, signal)
     }
     return undefined
   }
 
-  private resolveAzureCliToken(accountId: string): string {
+  private async resolveAzureCliToken(accountId: string, signal?: AbortSignal): Promise<string> {
     const cacheKey = `az:${accountId}`
     const cached = this.gcpTokenCache.get(cacheKey)
     if (cached && cached.expiresAtMs > Date.now() + 60_000) return cached.token
-    const out = execFileSync(
+    const { stdout } = await execFileAsync(
       'az',
       [
         'account',
@@ -463,8 +468,9 @@ export class AccountRegistry {
         '-o',
         'tsv',
       ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 8000 },
-    ).trim()
+      { encoding: 'utf8', timeout: 8000, signal },
+    )
+    const out = stdout.trim()
     if (!out) throw new Error('Azure CLI returned an empty Entra ID storage token. Run `az login`.')
     this.gcpTokenCache.set(cacheKey, { token: out, expiresAtMs: Date.now() + 25 * 60_000 })
     return out
@@ -598,12 +604,20 @@ export class AccountRegistry {
       token_uri?: string
     }
     const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token'
+    const parsedTokenUri = new URL(tokenUri)
+    if (
+      parsedTokenUri.protocol !== 'https:' ||
+      (parsedTokenUri.hostname !== 'oauth2.googleapis.com' &&
+        parsedTokenUri.hostname !== 'www.googleapis.com')
+    ) {
+      throw new Error(`Disallowed GCP OAuth2 token_uri host "${parsedTokenUri.hostname}".`)
+    }
     const nowSec = Math.floor(Date.now() / 1000)
     const b64url = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url')
     const header = b64url({ alg: 'RS256', typ: 'JWT' })
     const claim = b64url({
       iss: sa.client_email,
-      scope: 'https://www.googleapis.com/auth/devstorage.read_write',
+      scope: 'https://www.googleapis.com/auth/devstorage.full_control',
       aud: tokenUri,
       iat: nowSec,
       exp: nowSec + 3600,
@@ -643,18 +657,19 @@ export class AccountRegistry {
     }
     const adcPath = process.env.GOOGLE_APPLICATION_CREDENTIALS
     if (adcPath) {
-      const raw = readFileSync(adcPath, 'utf8')
+      const raw = await readFile(adcPath, 'utf8')
       const parsed = JSON.parse(raw) as { type?: string; private_key?: string }
       if (parsed.type === 'service_account' && parsed.private_key) {
         return this.exchangeGcpServiceAccountToken(accountId, raw, signal)
       }
     }
     // Fallback to gcloud CLI access token if installed and authenticated
-    const tok = execFileSync('gcloud', ['auth', 'print-access-token'], {
+    const { stdout } = await execFileAsync('gcloud', ['auth', 'print-access-token'], {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 5000,
-    }).trim()
+      signal,
+    })
+    const tok = stdout.trim()
     if (!tok)
       throw new Error(
         'Unable to resolve GCP ADC token via GOOGLE_APPLICATION_CREDENTIALS or gcloud.',
@@ -704,6 +719,7 @@ export class AccountRegistry {
       if (key.startsWith(`${id}:`)) this.assumeRoleCache.delete(key)
     }
     this.gcpTokenCache.delete(id)
+    this.gcpTokenCache.delete(`az:${id}`)
   }
 
   private getRawRow(id: string): RawAccountRow | undefined {
@@ -714,7 +730,6 @@ export class AccountRegistry {
 
   private fromRow(row: RawAccountRow): AccountRecord {
     const scope = JSON.parse(row.scope_json) as AccountScope
-    const capabilities = JSON.parse(row.capabilities_json) as CapabilityMatrix
     const auth = row.auth as AuthKind
     let credentials: CredentialsRef
     if (auth === 'profile') {
@@ -768,7 +783,6 @@ export class AccountRegistry {
       allowDataPlaneJobs: row.allow_dp_jobs === 1,
       requireDualApproval: row.require_dual_approval === 1,
       writeProfile: row.write_profile,
-      capabilities,
       createdAt: row.created_at,
       credentials,
     }

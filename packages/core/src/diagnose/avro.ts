@@ -11,8 +11,7 @@
  * - Full Avro type system: null, boolean, int, long, float, double, bytes, string,
  *   fixed, enum, array, map, union, named & nested records
  */
-import { randomBytes } from 'node:crypto'
-import { deflateRawSync, inflateRawSync } from 'node:zlib'
+import { inflateRawSync } from 'node:zlib'
 
 type AvroSchema =
   | string
@@ -194,6 +193,7 @@ export interface DecodedAvroContainer {
   schema: unknown
   codec: string
   records: Record<string, unknown>[]
+  truncated: boolean
 }
 
 /** Decode an Apache Avro Object Container File (`Obj\x01`) into plain JS records. */
@@ -234,7 +234,12 @@ export function decodeAvroContainer(data: Uint8Array, maxRecords = 200_000): Dec
   registerNamedSchemas(schema, named)
 
   const records: Record<string, unknown>[] = []
-  while (st.pos < st.buf.length && records.length < maxRecords) {
+  let truncated = false
+  while (st.pos < st.buf.length) {
+    if (records.length >= maxRecords) {
+      truncated = true
+      break
+    }
     const objCount = readVarInt(st)
     const byteCount = readVarInt(st)
     const rawBlock = readBytes(st, byteCount)
@@ -255,7 +260,11 @@ export function decodeAvroContainer(data: Uint8Array, maxRecords = 200_000): Dec
     }
 
     const blockState: DecodeState = { buf: payload, pos: 0 }
-    for (let i = 0; i < objCount && records.length < maxRecords; i++) {
+    for (let i = 0; i < objCount; i++) {
+      if (records.length >= maxRecords) {
+        truncated = true
+        break
+      }
       const rec = decodeValue(blockState, schema, named)
       if (rec && typeof rec === 'object') {
         records.push(rec as Record<string, unknown>)
@@ -263,115 +272,5 @@ export function decodeAvroContainer(data: Uint8Array, maxRecords = 200_000): Dec
     }
   }
 
-  return { schema, codec, records }
-}
-
-// ---------- Minimal Avro OCF Encoder (for deterministic Iceberg testing & fixtures) ----------
-
-function writeVarInt(chunks: number[], value: number): void {
-  const n = BigInt(Math.trunc(value))
-  let zz = (n << 1n) ^ (n >> 63n)
-  while (true) {
-    const byte = Number(zz & 0x7fn)
-    zz >>= 7n
-    if (zz === 0n) {
-      chunks.push(byte)
-      return
-    }
-    chunks.push(byte | 0x80)
-  }
-}
-
-function writeBytes(chunks: number[], bytes: Uint8Array): void {
-  writeVarInt(chunks, bytes.length)
-  for (const b of bytes) chunks.push(b)
-}
-
-function writeString(chunks: number[], str: string): void {
-  writeBytes(chunks, Buffer.from(str, 'utf8'))
-}
-
-function encodeValue(chunks: number[], value: unknown, schema: AvroSchema): void {
-  if (typeof schema === 'string') {
-    switch (schema) {
-      case 'null':
-        return
-      case 'boolean':
-        chunks.push(value ? 1 : 0)
-        return
-      case 'int':
-      case 'long':
-        writeVarInt(chunks, Number(value ?? 0))
-        return
-      case 'string':
-        writeString(chunks, String(value ?? ''))
-        return
-      case 'bytes':
-        writeBytes(chunks, value instanceof Uint8Array ? value : Buffer.from(String(value ?? '')))
-        return
-      default:
-        throw new Error(`Unsupported Avro encode primitive "${schema}"`)
-    }
-  }
-  if (Array.isArray(schema)) {
-    if (value === null || value === undefined) {
-      const nullIdx = schema.findIndex((b) => b === 'null')
-      writeVarInt(chunks, nullIdx >= 0 ? nullIdx : 0)
-      return
-    }
-    const idx = schema.findIndex((b) => b !== 'null')
-    writeVarInt(chunks, idx >= 0 ? idx : 0)
-    encodeValue(chunks, value, schema[idx >= 0 ? idx : 0]!)
-    return
-  }
-  if (schema.type === 'record') {
-    const rec = (value ?? {}) as Record<string, unknown>
-    for (const f of schema.fields ?? []) {
-      encodeValue(chunks, rec[f.name], f.type)
-    }
-    return
-  }
-  if (schema.type === 'array') {
-    const arr = Array.isArray(value) ? value : []
-    if (arr.length > 0) {
-      writeVarInt(chunks, arr.length)
-      for (const item of arr) encodeValue(chunks, item, schema.items!)
-    }
-    writeVarInt(chunks, 0)
-    return
-  }
-  encodeValue(chunks, value, schema.type)
-}
-
-/** Encode plain JS records into a spec-compliant Avro Object Container File (`Obj\x01`). */
-export function encodeAvroContainer(
-  schema: AvroSchema,
-  records: Record<string, unknown>[],
-  codec: 'null' | 'deflate' = 'deflate',
-): Uint8Array {
-  const out: number[] = [0x4f, 0x62, 0x6a, 0x01]
-  const schemaStr = JSON.stringify(schema)
-  // Header metadata map: 2 entries
-  writeVarInt(out, 2)
-  writeString(out, 'avro.schema')
-  writeString(out, schemaStr)
-  writeString(out, 'avro.codec')
-  writeString(out, codec)
-  writeVarInt(out, 0)
-
-  const sync = randomBytes(16)
-  for (const b of sync) out.push(b)
-
-  if (records.length > 0) {
-    const rawBlock: number[] = []
-    for (const rec of records) encodeValue(rawBlock, rec, schema)
-    const rawBuf = Buffer.from(rawBlock)
-    const payload = codec === 'deflate' ? deflateRawSync(rawBuf) : rawBuf
-    writeVarInt(out, records.length)
-    writeVarInt(out, payload.length)
-    for (const b of payload) out.push(b)
-    for (const b of sync) out.push(b)
-  }
-
-  return Uint8Array.from(out)
+  return { schema, codec, records, truncated }
 }

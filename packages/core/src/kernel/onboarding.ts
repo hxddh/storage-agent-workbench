@@ -127,10 +127,10 @@ export async function discoverLocalEnvironment(options?: {
       suggestedModel: 'gpt-4.1',
     })
   }
-  if (process.env.GEMINI_API_KEY) {
+  if (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY) {
     envLlmProviders.push({
       provider: 'gemini',
-      envVar: 'GEMINI_API_KEY',
+      envVar: process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY' : 'GOOGLE_API_KEY',
       suggestedModel: 'gemini-2.5-pro',
     })
   }

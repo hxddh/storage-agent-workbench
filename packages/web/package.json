@@ -1,6 +1,6 @@
 {
   "name": "@storage-agent/web",
-  "version": "51.0.0",
+  "version": "52.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@storage-agent/core": "workspace:*",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

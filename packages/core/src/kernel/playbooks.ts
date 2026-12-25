@@ -6,15 +6,15 @@
  * 2. User/team custom skills from `<dataDir>/skills/<name>/SKILL.md` or `<dataDir>/skills/<name>.md`
  *
  * The system prompt lists only names & one-line descriptions; the agent loads full
- * instructions on demand via `inspect(ref="playbook:<name>")`.
+ * instructions on demand via `workspace(action="skill_read", name="<name>")`.
  */
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -27,6 +27,12 @@ export interface PlaybookMeta {
   body: string
   source: 'builtin' | 'user'
   filePath?: string
+}
+
+export interface PlaybookSummary {
+  name: string
+  description: string
+  source: 'builtin' | 'user'
 }
 
 const DEFAULT_PLAYBOOKS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'playbooks')
@@ -60,14 +66,15 @@ export class PlaybookStore {
       const entries = readdirSync(this.userSkillsDir).sort()
       for (const entry of entries) {
         const full = join(this.userSkillsDir, entry)
-        const st = statSync(full)
+        const st = lstatSync(full)
+        if (st.isSymbolicLink()) continue
         if (st.isFile() && entry.endsWith('.md')) {
           const raw = readFileSync(full, 'utf8')
           const parsed = parseFrontMatter(raw, entry.replace(/\.md$/, ''), 'user', full)
           byName.set(parsed.name, parsed)
         } else if (st.isDirectory()) {
           const skillMd = join(full, 'SKILL.md')
-          if (existsSync(skillMd)) {
+          if (existsSync(skillMd) && !lstatSync(skillMd).isSymbolicLink()) {
             const raw = readFileSync(skillMd, 'utf8')
             const parsed = parseFrontMatter(raw, entry, 'user', skillMd)
             byName.set(parsed.name, parsed)
@@ -77,6 +84,15 @@ export class PlaybookStore {
     }
 
     return [...byName.values()]
+  }
+
+  /** Progressive-disclosure summary list without full markdown bodies (~20 KB lighter per call). */
+  listSummaries(): PlaybookSummary[] {
+    return this.list().map((p) => ({
+      name: p.name,
+      description: p.description,
+      source: p.source,
+    }))
   }
 
   get(name: string): PlaybookMeta | null {
@@ -97,12 +113,12 @@ export class PlaybookStore {
     if (!slug) throw new Error('Invalid skill name.')
     const skillDir = join(this.userSkillsDir, slug)
     mkdirSync(skillDir, { recursive: true })
-    const safeDesc = redactText(description.trim() || slug).replaceAll('\n', ' ')
+    const safeDesc = redactText(description.trim() || slug).replace(/[\r\n]+/g, ' ')
     const safeBody = redactText(body.trim())
     const skillPath = join(skillDir, 'SKILL.md')
     writeFileSync(
       skillPath,
-      `---\nname: ${slug}\ndescription: ${safeDesc}\n---\n\n${safeBody}\n`,
+      `---\nname: ${slug}\ndescription: ${JSON.stringify(safeDesc)}\n---\n\n${safeBody}\n`,
       'utf8',
     )
     return {
@@ -136,6 +152,21 @@ export class PlaybookStore {
   }
 }
 
+function unquoteYamlScalar(raw: string): string {
+  const s = raw.trim()
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      return String(JSON.parse(s))
+    } catch {
+      return s.slice(1, -1)
+    }
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1).replaceAll("''", "'")
+  }
+  return s
+}
+
 function parseFrontMatter(
   raw: string,
   fallbackName: string,
@@ -151,8 +182,8 @@ function parseFrontMatter(
   const nameMatch = /^name:\s*(.+)$/m.exec(header)
   const descMatch = /^description:\s*(.+)$/m.exec(header)
   return {
-    name: nameMatch?.[1]?.trim() || fallbackName,
-    description: descMatch?.[1]?.trim() || fallbackName,
+    name: nameMatch?.[1] ? unquoteYamlScalar(nameMatch[1]) || fallbackName : fallbackName,
+    description: descMatch?.[1] ? unquoteYamlScalar(descMatch[1]) || fallbackName : fallbackName,
     body,
     source,
     filePath,

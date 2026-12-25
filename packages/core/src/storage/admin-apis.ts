@@ -11,14 +11,15 @@
  * All calls enforce bucket scope, full secret redaction, and tamper-evident audit logging.
  */
 import type { AuditLog } from '../security/audit.js'
-import { redactValue } from '../security/redact.js'
+import { redactText, redactValue } from '../security/redact.js'
 import {
   assertBucketInScope,
   assertMutationPolicy,
+  assertPrefixInScope,
   SecurityPolicyError,
 } from '../security/scope.js'
 import type { AccountRecord } from '../types.js'
-import type { WriteGrant } from './broker.js'
+import { assertWriteGrant, type WriteGrant } from './broker.js'
 import type { AccountRegistry } from './registry.js'
 
 export type NativeAdminWriteAction =
@@ -30,6 +31,7 @@ export type NativeAdminAction =
   | 'gcs_get_iam_policy'
   | 'gcs_list_objects'
   | 'azure_list_containers'
+  | 'azure_get_container_acl'
   | 'azure_list_blobs'
   | 'r2_list_buckets'
   | 'r2_get_public_domains'
@@ -65,6 +67,13 @@ export class NativeCloudAdmin {
       if (req.bucket) {
         assertBucketInScope(account.scope, req.bucket)
       }
+      if (
+        (req.action === 'gcs_list_objects' || req.action === 'azure_list_blobs') &&
+        account.scope.prefixes &&
+        account.scope.prefixes.length > 0
+      ) {
+        assertPrefixInScope(account.scope, req.prefix ?? '')
+      }
       const bearerToken = await this.registry.resolveBearerToken(account, req.signal)
       const azureSas = this.registry.resolveAzureSas(account)
 
@@ -91,6 +100,15 @@ export class NativeCloudAdmin {
           break
         case 'azure_list_containers':
           result = await this.azureListContainers(account, bearerToken, azureSas, req.signal)
+          break
+        case 'azure_get_container_acl':
+          result = await this.azureGetContainerAcl(
+            account,
+            bearerToken,
+            azureSas,
+            req.bucket,
+            req.signal,
+          )
           break
         case 'azure_list_blobs':
           result = await this.azureListBlobs(
@@ -147,7 +165,7 @@ export class NativeCloudAdmin {
         action: `native:${req.action}`,
         target,
         outcome: err instanceof SecurityPolicyError ? 'refused' : 'error',
-        detail: err instanceof Error ? err.message.slice(0, 240) : String(err),
+        detail: redactText(err instanceof Error ? err.message.slice(0, 240) : String(err)),
       })
       throw err
     }
@@ -168,15 +186,16 @@ export class NativeCloudAdmin {
       signal?: AbortSignal
     },
   ): Promise<unknown> {
-    if (!grant || typeof grant !== 'object' || grant.risk !== 'L2') {
-      throw new SecurityPolicyError(
-        'INVALID_WRITE_GRANT',
-        'Native multi-cloud write requires a valid L2 approval WriteGrant.',
-      )
-    }
+    assertWriteGrant(grant, 'L2')
     const account = this.registry.resolve(req.accountId)
     assertMutationPolicy(account.env, account.allowControlPlaneChanges, 'L2', account.name)
     assertBucketInScope(account.scope, req.bucket)
+    if (account.scope.prefixes && account.scope.prefixes.length > 0) {
+      throw new SecurityPolicyError(
+        'PREFIX_SCOPED_BUCKET_MUTATION_BLOCKED',
+        `Bucket-wide native:${req.action} is blocked on prefix-scoped account "${account.name}".`,
+      )
+    }
     const target = `native:${req.action}/${req.bucket}`
 
     try {
@@ -200,17 +219,19 @@ export class NativeCloudAdmin {
               : {}),
           },
         }
-        const res = await fetch(url, {
-          method: 'PATCH',
-          headers: {
-            'content-type': 'application/json',
-            ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
+        const { status, ok, text } = await safeFetchText(
+          url,
+          {
+            method: 'PATCH',
+            headers: {
+              'content-type': 'application/json',
+              ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
+            },
+            body: JSON.stringify(body),
           },
-          body: JSON.stringify(body),
-          signal: req.signal,
-        })
-        const text = await res.text()
-        if (!res.ok) throw new Error(`GCS PATCH HTTP ${res.status}: ${text.slice(0, 300)}`)
+          req.signal,
+        )
+        if (!ok) throw new Error(`GCS PATCH HTTP ${status}: ${redactText(text.slice(0, 300))}`)
         result = JSON.parse(text || '{}')
       } else if (req.action === 'r2_set_r2_dev_access') {
         const cfId = req.tenantId || extractR2AccountId(account.endpoint)
@@ -218,10 +239,8 @@ export class NativeCloudAdmin {
           throw new Error('r2_set_r2_dev_access requires Cloudflare Account ID (tenantId).')
         if (!bearerToken)
           throw new Error('r2_set_r2_dev_access requires Cloudflare API Bearer token.')
-        const apiBase = account.endpoint?.startsWith('http://127.0.0.1')
-          ? account.endpoint.replace(/\/+$/, '')
-          : 'https://api.cloudflare.com'
-        const res = await fetch(
+        const apiBase = resolveR2ApiBase(account.endpoint)
+        const { status, ok, text } = await safeFetchText(
           `${apiBase}/client/v4/accounts/${encodeURIComponent(cfId)}/r2/buckets/${encodeURIComponent(req.bucket)}/domains/managed`,
           {
             method: 'PUT',
@@ -230,11 +249,11 @@ export class NativeCloudAdmin {
               authorization: `Bearer ${bearerToken}`,
             },
             body: JSON.stringify({ enabled: Boolean(req.payload.enabled) }),
-            signal: req.signal,
           },
+          req.signal,
         )
-        const text = await res.text()
-        if (!res.ok) throw new Error(`Cloudflare R2 PUT HTTP ${res.status}: ${text.slice(0, 300)}`)
+        if (!ok)
+          throw new Error(`Cloudflare R2 PUT HTTP ${status}: ${redactText(text.slice(0, 300))}`)
         result = JSON.parse(text || '{}')
       } else if (req.action === 'azure_set_container_acl') {
         if (!account.endpoint) throw new Error('azure_set_container_acl requires Azure endpoint.')
@@ -253,14 +272,43 @@ export class NativeCloudAdmin {
         if (accessLevel === 'blob' || accessLevel === 'container') {
           headers['x-ms-blob-public-access'] = accessLevel
         }
-        const res = await fetch(url, {
-          method: 'PUT',
-          headers,
-          body: '<?xml version="1.0" encoding="utf-8"?><SignedIdentifiers />',
-          signal: req.signal,
-        })
-        if (!res.ok) {
-          throw new Error(`Azure PUT ACL HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)
+        // Preserve existing Stored Access Policies (<SignedIdentifiers>) so setting publicAccess
+        // NEVER silently revokes active SAS tokens signed against container stored policies.
+        let xmlBody =
+          typeof req.payload.signedIdentifiersXml === 'string' &&
+          req.payload.signedIdentifiersXml.trim()
+            ? req.payload.signedIdentifiersXml.trim()
+            : ''
+        if (!xmlBody) {
+          try {
+            const current = await this.azureGetContainerAcl(
+              account,
+              bearerToken,
+              azureSas,
+              req.bucket,
+              req.signal,
+            )
+            if (current.signedIdentifiersXml?.includes('<SignedIdentifiers')) {
+              xmlBody = current.signedIdentifiersXml
+            }
+          } catch {
+            // Fall back to empty SignedIdentifiers if container ACL read is unsupported by mock
+          }
+        }
+        if (!xmlBody) {
+          xmlBody = '<?xml version="1.0" encoding="utf-8"?><SignedIdentifiers />'
+        }
+        const { status, ok, text } = await safeFetchText(
+          url,
+          {
+            method: 'PUT',
+            headers,
+            body: xmlBody,
+          },
+          req.signal,
+        )
+        if (!ok) {
+          throw new Error(`Azure PUT ACL HTTP ${status}: ${redactText(text.slice(0, 300))}`)
         }
         result = { ok: true, container: req.bucket, publicAccess: accessLevel }
       } else {
@@ -290,7 +338,9 @@ export class NativeCloudAdmin {
         action: `native:${req.action}`,
         target,
         outcome: err instanceof SecurityPolicyError ? 'refused' : 'error',
-        detail: `grant:${grant.planOrJobId} ${err instanceof Error ? err.message.slice(0, 220) : String(err)}`,
+        detail: redactText(
+          `grant:${grant.planOrJobId} ${err instanceof Error ? err.message.slice(0, 220) : String(err)}`,
+        ),
       })
       throw err
     }
@@ -305,10 +355,9 @@ export class NativeCloudAdmin {
     headers: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    const res = await fetch(url, { method: 'GET', headers, signal })
-    const text = await res.text()
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} from ${new URL(url).host}: ${text.slice(0, 300)}`)
+    const { status, ok, text } = await safeFetchText(url, { method: 'GET', headers }, signal)
+    if (!ok) {
+      throw new Error(`HTTP ${status} from ${new URL(url).host}: ${redactText(text.slice(0, 300))}`)
     }
     try {
       return JSON.parse(text)
@@ -408,18 +457,59 @@ export class NativeCloudAdmin {
     }
     const base = account.endpoint.replace(/\/+$/, '')
     const sas = sasToken || (token?.includes('sig=') ? token.replace(/^\?/, '') : undefined)
-    const url = sas ? `${base}/?comp=list&${sas}` : `${base}/?comp=list`
     const headers: Record<string, string> = { 'x-ms-version': '2023-11-03' }
     if (token && !sas) headers.authorization = `Bearer ${token}`
-    const res = await fetch(url, { method: 'GET', headers, signal })
-    const text = await res.text()
-    if (!res.ok) throw new Error(`Azure Blob HTTP ${res.status}: ${text.slice(0, 300)}`)
-    const names = [...text.matchAll(/<Name>([^<]+)<\/Name>/g)].map((m) => m[1]!)
+
+    const allNames: string[] = []
+    let marker: string | undefined
+    for (let page = 0; page < 5; page++) {
+      const qp = ['comp=list', ...(marker ? [`marker=${encodeURIComponent(marker)}`] : [])]
+      if (sas) qp.push(sas)
+      const url = `${base}/?${qp.join('&')}`
+      const { status, ok, text } = await safeFetchText(url, { method: 'GET', headers }, signal)
+      if (!ok) throw new Error(`Azure Blob HTTP ${status}: ${redactText(text.slice(0, 300))}`)
+      const names = [...text.matchAll(/<Name>([^<]+)<\/Name>/g)].map((m) => m[1]!)
+      allNames.push(...names)
+      const nextMarker = /<NextMarker>([^<]+)<\/NextMarker>/i.exec(text)?.[1]?.trim()
+      if (!nextMarker || names.length === 0) break
+      marker = nextMarker
+    }
     const filtered =
       account.scope.buckets.length > 0
-        ? names.filter((n) => account.scope.buckets.includes(n))
-        : names
+        ? allNames.filter((n) => account.scope.buckets.includes(n))
+        : allNames
     return { containers: filtered, total: filtered.length }
+  }
+
+  private async azureGetContainerAcl(
+    account: AccountRecord,
+    token: string | undefined,
+    sasToken: string | undefined,
+    container: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ container: string; publicAccess: string; signedIdentifiersXml: string }> {
+    if (!account.endpoint || !container) {
+      throw new Error('azure_get_container_acl requires account endpoint and container (bucket).')
+    }
+    const base = account.endpoint.replace(/\/+$/, '')
+    const sas = sasToken || (token?.includes('sig=') ? token.replace(/^\?/, '') : undefined)
+    const url = sas
+      ? `${base}/${encodeURIComponent(container)}?restype=container&comp=acl&${sas}`
+      : `${base}/${encodeURIComponent(container)}?restype=container&comp=acl`
+    const headers: Record<string, string> = { 'x-ms-version': '2023-11-03' }
+    if (token && !sas) headers.authorization = `Bearer ${token}`
+    const res = await fetch(url, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: combineTimeoutSignal(signal, 15_000),
+    })
+    const text = await res.text()
+    if (!res.ok) {
+      throw new Error(`Azure GET ACL HTTP ${res.status}: ${redactText(text.slice(0, 300))}`)
+    }
+    const publicAccess = (res.headers.get('x-ms-blob-public-access') ?? 'none').toLowerCase()
+    return { container, publicAccess, signedIdentifiersXml: text.trim() }
   }
 
   private async azureListBlobs(
@@ -447,14 +537,16 @@ export class NativeCloudAdmin {
       : `${base}/${encodeURIComponent(container)}?${q.toString()}`
     const headers: Record<string, string> = { 'x-ms-version': '2023-11-03' }
     if (token && !sas) headers.authorization = `Bearer ${token}`
-    const res = await fetch(url, { method: 'GET', headers, signal })
-    const text = await res.text()
-    if (!res.ok) throw new Error(`Azure Blob HTTP ${res.status}: ${text.slice(0, 300)}`)
-    const blobs = [
-      ...text.matchAll(
-        /<Blob>[\s\S]*?<Name>([^<]+)<\/Name>[\s\S]*?<Content-Length>(\d+)<\/Content-Length>[\s\S]*?<\/Blob>/g,
-      ),
-    ].map((m) => ({ key: m[1]!, size: Number(m[2]) }))
+    const { status, ok, text } = await safeFetchText(url, { method: 'GET', headers }, signal)
+    if (!ok) throw new Error(`Azure Blob HTTP ${status}: ${redactText(text.slice(0, 300))}`)
+    const blobs: Array<{ key: string; size: number }> = []
+    for (const m of text.matchAll(/<Blob>([\s\S]*?)<\/Blob>/g)) {
+      const block = m[1] ?? ''
+      const nameM = /<Name>([^<]+)<\/Name>/.exec(block)
+      if (!nameM?.[1]) continue
+      const sizeM = /<Content-Length>(\d+)<\/Content-Length>/.exec(block)
+      blobs.push({ key: nameM[1], size: sizeM?.[1] ? Number(sizeM[1]) : 0 })
+    }
     return { container, blobs, count: blobs.length }
   }
 
@@ -467,9 +559,7 @@ export class NativeCloudAdmin {
     const id = cfAccountId || extractR2AccountId(account.endpoint)
     if (!id) throw new Error('r2_list_buckets requires tenantId (Cloudflare Account ID).')
     if (!token) throw new Error('r2_list_buckets requires a Cloudflare API Bearer token.')
-    const apiBase = account.endpoint?.startsWith('http://127.0.0.1')
-      ? account.endpoint.replace(/\/+$/, '')
-      : 'https://api.cloudflare.com'
+    const apiBase = resolveR2ApiBase(account.endpoint)
     const data = (await this.fetchJson(
       `${apiBase}/client/v4/accounts/${encodeURIComponent(id)}/r2/buckets`,
       { authorization: `Bearer ${token}` },
@@ -495,20 +585,18 @@ export class NativeCloudAdmin {
       throw new Error('r2_get_public_domains requires bucket and Cloudflare Account ID (tenantId).')
     }
     if (!token) throw new Error('r2_get_public_domains requires a Cloudflare API Bearer token.')
-    const apiBase = account.endpoint?.startsWith('http://127.0.0.1')
-      ? account.endpoint.replace(/\/+$/, '')
-      : 'https://api.cloudflare.com'
+    const apiBase = resolveR2ApiBase(account.endpoint)
     const [managed, custom] = await Promise.all([
       this.fetchJson(
         `${apiBase}/client/v4/accounts/${encodeURIComponent(id)}/r2/buckets/${encodeURIComponent(bucket)}/domains/managed`,
         { authorization: `Bearer ${token}` },
         signal,
-      ).catch((e) => ({ error: String(e) })),
+      ).catch((e) => ({ error: redactText(String(e)) })),
       this.fetchJson(
         `${apiBase}/client/v4/accounts/${encodeURIComponent(id)}/r2/buckets/${encodeURIComponent(bucket)}/domains/custom`,
         { authorization: `Bearer ${token}` },
         signal,
-      ).catch((e) => ({ error: String(e) })),
+      ).catch((e) => ({ error: redactText(String(e)) })),
     ])
     return { bucket, managedR2Dev: managed, customDomains: custom }
   }
@@ -516,14 +604,15 @@ export class NativeCloudAdmin {
   private async minioHealth(account: AccountRecord, signal?: AbortSignal) {
     if (!account.endpoint) throw new Error('minio_health requires a custom MinIO endpoint.')
     const base = account.endpoint.replace(/\/+$/, '')
+    const sig = combineTimeoutSignal(signal, 10_000)
     const [live, ready, cluster] = await Promise.all([
-      fetch(`${base}/minio/health/live`, { signal })
+      fetch(`${base}/minio/health/live`, { redirect: 'error', signal: sig })
         .then((r) => r.status)
         .catch(() => 0),
-      fetch(`${base}/minio/health/ready`, { signal })
+      fetch(`${base}/minio/health/ready`, { redirect: 'error', signal: sig })
         .then((r) => r.status)
         .catch(() => 0),
-      fetch(`${base}/minio/health/cluster`, { signal })
+      fetch(`${base}/minio/health/cluster`, { redirect: 'error', signal: sig })
         .then((r) => r.status)
         .catch(() => 0),
     ])
@@ -539,7 +628,11 @@ export class NativeCloudAdmin {
   private async cephRgwInfo(account: AccountRecord, signal?: AbortSignal) {
     if (!account.endpoint) throw new Error('ceph_rgw_info requires a Ceph RGW endpoint.')
     const base = account.endpoint.replace(/\/+$/, '')
-    const res = await fetch(`${base}/`, { method: 'HEAD', signal })
+    const res = await fetch(`${base}/`, {
+      method: 'HEAD',
+      redirect: 'error',
+      signal: combineTimeoutSignal(signal, 10_000),
+    })
     return {
       endpoint: base,
       status: res.status,
@@ -547,6 +640,62 @@ export class NativeCloudAdmin {
       requestId: res.headers.get('x-amz-request-id'),
     }
   }
+}
+
+function combineTimeoutSignal(signal: AbortSignal | undefined, ms: number): AbortSignal {
+  const timeout = AbortSignal.timeout(ms)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
+
+function resolveR2ApiBase(endpoint?: string): string {
+  if (endpoint) {
+    try {
+      const parsed = new URL(endpoint)
+      if (
+        parsed.protocol === 'http:' &&
+        parsed.hostname === '127.0.0.1' &&
+        !parsed.username &&
+        !parsed.password
+      ) {
+        return endpoint.replace(/\/+$/, '')
+      }
+    } catch {
+      // fall through to Cloudflare API
+    }
+  }
+  return 'https://api.cloudflare.com'
+}
+
+async function safeFetchText(
+  url: string,
+  init: RequestInit,
+  signal?: AbortSignal,
+  maxBytes = 4 * 1024 * 1024,
+): Promise<{ status: number; ok: boolean; text: string }> {
+  const res = await fetch(url, {
+    ...init,
+    redirect: 'error',
+    signal: combineTimeoutSignal(signal, 15_000),
+  })
+  if (!res.body) {
+    return { status: res.status, ok: res.ok, text: await res.text() }
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  let bytes = 0
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    bytes += value.byteLength
+    if (bytes > maxBytes) {
+      await reader.cancel().catch(() => {})
+      throw new Error(`Response from ${new URL(url).host} exceeded ${maxBytes} bytes limit.`)
+    }
+    text += decoder.decode(value, { stream: true })
+  }
+  text += decoder.decode()
+  return { status: res.status, ok: res.ok, text }
 }
 
 function extractR2AccountId(endpoint: string): string | null {

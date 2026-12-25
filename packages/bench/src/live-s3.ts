@@ -24,7 +24,7 @@ import {
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3'
-import { runFleetPostureAudit, StorageAgentCore } from '@storage-agent/core'
+import { diagnoseLiveAccess, StorageAgentCore } from '@storage-agent/core'
 
 async function main() {
   const endpoint = process.env.SAGENT_LIVE_S3_ENDPOINT || 'http://127.0.0.1:9000'
@@ -48,7 +48,7 @@ async function main() {
   const pass = (name: string, detail: string) => console.log(`[PASS] ${name} — ${detail}`)
 
   try {
-    console.log(`\n=== Storage Agent v2 — Live S3/MinIO E2E (${endpoint}) ===\n`)
+    console.log(`\n=== Storage Agent v52 — Live S3/MinIO E2E (${endpoint}) ===\n`)
 
     // Seed real buckets & objects
     await rawClient.send(new CreateBucketCommand({ Bucket: srcBucket }))
@@ -111,8 +111,7 @@ async function main() {
       allowDataPlaneJobs: true,
     })
 
-    // 1. Capability Probe + Parallel Prefix-Split Listing
-    const caps = await core.broker.probeCapabilities(srcAcct.id, srcBucket)
+    // 1. Parallel Prefix-Split Listing
     const listed = await core.broker.listObjectsParallel({
       accountId: srcAcct.id,
       bucket: srcBucket,
@@ -121,10 +120,7 @@ async function main() {
     if (listed.objects.length !== 2) {
       throw new Error(`Expected 2 objects in ${srcBucket}, got ${listed.objects.length}`)
     }
-    pass(
-      '1. Live Capability Probe & Parallel Listing',
-      `bucketPolicy=${caps.bucketPolicy}, listed ${listed.objects.length} objects`,
-    )
+    pass('1. Live Parallel Listing', `listed ${listed.objects.length} objects`)
 
     // 2. Embedded DuckDB SQL over Live Bucket Listing
     const sqlRes = await core.duckdb.queryObjectsListing({
@@ -140,29 +136,23 @@ async function main() {
       `${JSON.stringify(sqlRes.rows[0])} in ${sqlRes.elapsedMs}ms`,
     )
 
-    // 3. Watch Daemon Zero-LLM Public Exposure Drift Alert + Fleet Posture Audit
-    const watch = core.watches.create({
-      name: 'live-public-watch',
+    // 3. Deterministic 9-Layer Access Graph Live Public Exposure Audit
+    const accessRes = await diagnoseLiveAccess(core.broker, {
       accountId: srcAcct.id,
-      kind: 'public_exposure',
-      buckets: [srcBucket],
-    })
-    const watchRep = await core.watches.runOnce(watch.id)
-    if (watchRep.status !== 'alert' || watchRep.alertsCreated.length < 1) {
-      throw new Error(`Watch missed real MinIO public policy: ${JSON.stringify(watchRep)}`)
-    }
-    const fleet = await runFleetPostureAudit({
-      broker: core.broker,
-      nativeAdmin: core.nativeAdmin,
-      accountIds: [srcAcct.id, dstAcct.id],
+      bucket: srcBucket,
+      key: 'app/index.js',
       sessionId: 'live-s3',
+      request: {
+        principalArn: '*',
+        action: 's3:GetObject',
+      },
     })
-    if (!fleet.findings.some((f) => f.category === 'public_exposure' && f.bucket === srcBucket)) {
-      throw new Error(`Fleet Posture missed public policy on ${srcBucket}`)
+    if (!accessRes.evaluation.isPubliclyReachable || accessRes.evaluation.decision !== 'ALLOW') {
+      throw new Error(`Live Access Graph missed public policy: ${JSON.stringify(accessRes)}`)
     }
     pass(
-      '3. Live Watch Daemon & Fleet Posture',
-      `raised ${watchRep.alertsCreated.length} drift alert, Fleet score ${fleet.postureScore}/100 (${fleet.grade})`,
+      '3. Live 9-Layer Access Graph Truth Engine',
+      `decision=${accessRes.evaluation.decision}, isPubliclyReachable=${accessRes.evaluation.isPubliclyReachable}`,
     )
 
     // 4. L2 Change Plan: DeleteBucketPolicy -> Apply -> Terraform Export -> Rollback

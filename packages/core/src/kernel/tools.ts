@@ -20,6 +20,7 @@
  * - NO bloated 11-way hardcoded workflow switches or rigid sub-agent role enums.
  */
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 import type { DuckDbEngine } from '../analytics/duckdb.js'
 import {
   type AccessRequestContext,
@@ -32,13 +33,16 @@ import { reviewIacContent } from '../diagnose/iac-review.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
 import { inspectLiveTableHealth } from '../diagnose/table-health.js'
 import type { ChangePlanEngine } from '../plans/change-plan.js'
+import { exportChangePlanAsIac } from '../plans/iac-export.js'
 import type { BatchJobEngine, CreateJobInput } from '../plans/job-engine.js'
 import { redactText, wrapUntrusted } from '../security/redact.js'
 import { SecurityPolicyError } from '../security/scope.js'
+import type { GlobalEventBus } from '../server/event-bus.js'
 import type { NativeAdminAction, NativeCloudAdmin } from '../storage/admin-apis.js'
 import { type CapabilityBroker, describeAwsError, SUPPORTED_SERVICES } from '../storage/broker.js'
 import type { AgentEvent, BatchJobKind, GenerativeViewSpec, InvestigationStep } from '../types.js'
 import type { ArtifactWorkspace } from './artifacts.js'
+import type { MemoryCategory, TopologyMemoryStore } from './memory.js'
 import type { PlaybookStore } from './playbooks.js'
 import type { LlmToolSchema } from './providers.js'
 import { runIsolatedSandbox } from './sandbox.js'
@@ -56,7 +60,7 @@ export interface ToolExecutionContext {
     title: string,
     role?: string,
     maxSteps?: number,
-  ) => Promise<{ answer: string; toolCalls: number }>
+  ) => Promise<{ answer: string; toolCalls: number; evidenceIds?: string[] }>
 }
 
 export interface ToolExecutionResult {
@@ -83,6 +87,8 @@ export interface ToolRegistryDeps {
   jobs: BatchJobEngine
   artifacts: ArtifactWorkspace
   playbooks: PlaybookStore
+  memory?: TopologyMemoryStore
+  events?: GlobalEventBus
 }
 
 export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
@@ -92,15 +98,37 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
     payload: unknown,
     summary: string,
     terminateTurn = false,
+    status: 'ok' | 'error' = 'ok',
   ): ToolExecutionResult => {
     const text = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2)
     const stored = deps.artifacts.storeEvidence(ctx.sessionId, ctx.callId, text, ctx.maxResultChars)
     return {
       modelContent: wrapUntrusted(source, stored.slice, ctx.callId),
-      status: 'ok',
+      status,
       evidenceId: ctx.callId,
       summary,
       terminateTurn,
+      raw: payload,
+    }
+  }
+
+  /** Lightweight redacted untrusted wrapper for workspace/evidence inspection (avoids recursive evidence-of-evidence files). */
+  const wrapDirect = (
+    ctx: ToolExecutionContext,
+    source: string,
+    payload: unknown,
+    summary: string,
+  ): ToolExecutionResult => {
+    const raw = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2)
+    const clean = redactText(raw)
+    const slice =
+      clean.length <= ctx.maxResultChars
+        ? clean
+        : `${clean.slice(0, ctx.maxResultChars)}\n… (${clean.length - ctx.maxResultChars} more chars truncated; pass offset/length to read more)`
+    return {
+      modelContent: wrapUntrusted(source, slice),
+      status: 'ok',
+      summary,
       raw: payload,
     }
   }
@@ -129,15 +157,23 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       readOnly: true,
       schema: {
         name: 'storage_read',
-        description: `Read-only multi-cloud storage API across AWS S3 (${SUPPORTED_SERVICES.join(', ')}), MinIO, Cloudflare R2, Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS), and Azure Blob. Actions: "call" (one read operation), "list_parallel" (prefix-split listing), "native_admin" (GCS/Azure/R2/MinIO/Ceph native reads), "probe_capabilities", "discover".`,
+        description: `Read-only multi-cloud storage API across AWS S3 (${SUPPORTED_SERVICES.join(', ')}), MinIO, Cloudflare R2, Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS), and Azure Blob. Actions: "call" (one read operation; optional region override), "list_parallel" (prefix-split listing), "native_admin" (ops: gcs_list_buckets, gcs_get_bucket, gcs_get_iam_policy, gcs_list_objects, azure_list_containers, azure_get_container_acl, azure_list_blobs, r2_list_buckets, r2_get_public_domains, minio_health, ceph_rgw_info; pass tenant_id for GCP project ID or Cloudflare account ID), "discover".`,
         parameters: {
           type: 'object',
           properties: {
             action: {
               type: 'string',
-              enum: ['call', 'list_parallel', 'native_admin', 'probe_capabilities', 'discover'],
+              enum: ['call', 'list_parallel', 'native_admin', 'discover'],
             },
             account_id: { type: 'string' },
+            region: {
+              type: 'string',
+              description: 'Optional AWS region override for cross-region S3/KMS/CloudTrail reads.',
+            },
+            tenant_id: {
+              type: 'string',
+              description: 'Optional GCP project ID or Cloudflare account ID for native_admin.',
+            },
             service: { type: 'string' },
             operation: { type: 'string' },
             params: { type: 'object' },
@@ -150,6 +186,8 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       async execute(args, ctx) {
         const action = String(args.action ?? 'call')
         const accountId = typeof args.account_id === 'string' ? args.account_id : undefined
+        const region =
+          typeof args.region === 'string' && args.region.trim() ? args.region.trim() : undefined
         try {
           if (action === 'discover') {
             return wrapEvidence(
@@ -168,11 +206,6 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               },
               'Discovered supported storage services and configured accounts',
             )
-          }
-          if (action === 'probe_capabilities') {
-            const acct = deps.broker.registry.resolve(accountId)
-            const caps = await deps.broker.probeCapabilities(acct.id, ctx.sessionId)
-            return wrapEvidence(ctx, 'storage', caps, `Probed capabilities for ${acct.name}`)
           }
           if (action === 'list_parallel') {
             const listed = await deps.broker.listObjectsParallel({
@@ -196,17 +229,26 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             const res = await deps.nativeAdmin.read({
               accountId,
               action: op,
+              tenantId: typeof args.tenant_id === 'string' ? args.tenant_id : undefined,
               bucket: typeof args.bucket === 'string' ? args.bucket : undefined,
               prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
+              maxResults: typeof args.max_objects === 'number' ? args.max_objects : undefined,
               sessionId: ctx.sessionId,
               actor: ctx.actor,
+              signal: ctx.signal,
             })
             return wrapEvidence(ctx, 'native_admin', res, `native:${op}`)
+          }
+          if (action !== 'call') {
+            throw new Error(
+              `Unknown storage_read action "${action}". Valid actions: call, list_parallel, native_admin, discover.`,
+            )
           }
           const service = String(args.service ?? 's3')
           const operation = String(args.operation ?? 'ListBuckets')
           const result = await deps.broker.read({
             accountId,
+            region,
             service,
             operation,
             input: (args.params as Record<string, unknown>) ?? {},
@@ -228,7 +270,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       schema: {
         name: 'sql_query',
         description:
-          'Run read-only DuckDB SQL directly over s3://, gs://, az:// Parquet/CSV/JSONL/Access Logs/S3 Inventory, or live bucket object metadata (`bucket` param registers an `objects` table). Enforces memory/thread/timeout caps and bucket scope.',
+          'Run read-only DuckDB SQL directly over s3://, s3a://, gs://, az:// Parquet/CSV/JSONL/Access Logs/S3 Inventory, workspace files (`workspace://file.csv` or relative `file.csv`), current-session evidence (`evidence://<callId>`), or live bucket object metadata (`bucket` param registers an `objects` table with columns: key VARCHAR, size BIGINT, last_modified VARCHAR, storage_class VARCHAR, etag VARCHAR). Enforces memory/thread/timeout caps and bucket scope.',
         parameters: {
           type: 'object',
           required: ['sql'],
@@ -237,7 +279,8 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             account_id: { type: 'string' },
             bucket: {
               type: 'string',
-              description: 'Optional bucket to materialize as `objects` table.',
+              description:
+                'Optional bucket to materialize as `objects(key, size, last_modified, storage_class, etag)` table.',
             },
             prefix: { type: 'string' },
             max_rows: { type: 'integer' },
@@ -248,6 +291,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         const sql = String(args.sql ?? '')
         const accountId = typeof args.account_id === 'string' ? args.account_id : undefined
         const maxRows = typeof args.max_rows === 'number' ? args.max_rows : 200
+        const sessionEvidenceDir = join(deps.artifacts.sessionDir(ctx.sessionId, false), 'evidence')
         try {
           if (typeof args.bucket === 'string' && args.bucket) {
             const listed = await deps.broker.listObjectsParallel({
@@ -271,6 +315,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             accountId,
             sessionId: ctx.sessionId,
             maxRows,
+            sessionEvidenceDir,
           })
           return wrapEvidence(ctx, 'duckdb', res, `${res.rowCount} row(s) (${res.elapsedMs}ms)`)
         } catch (err) {
@@ -286,7 +331,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       schema: {
         name: 'sandbox_run',
         description:
-          'Run pure JavaScript inside a zero-credential, zero-network VM sandbox (3s CPU cap) over session #ev-* evidence and workspace files for ANY custom cost math, log correlation, CloudTrail attribution, JSON/CSV/XML reconciliation, or lifecycle synthesis. Globals: readEvidence(callId), readEvidenceJson(callId), readWorkspace(path), listWorkspace(), writeWorkspace(path, content), parseCsv(text), sha256(text), bytesToHuman(n), console.log(...).',
+          'Run pure JavaScript inside an OS-isolated, zero-credential, zero-network VM sandbox (3s CPU cap) over session #ev-* evidence and workspace files for ANY custom cost math, log correlation, CloudTrail attribution, JSON/CSV/XML reconciliation, or lifecycle synthesis. Globals: listEvidence(), readEvidence(callId), readEvidenceJson(callId), readWorkspace(path), listWorkspace(), writeWorkspace(path, content), parseCsv(text), sha256(text), bytesToHuman(n), storageCost({ objectCount, avgObjectBytes, targetClass, retentionDays?, minSizeFilterBytes? }), parsePresignedUrl(url), summarizeCloudTrail(events), console.log(...).',
         parameters: {
           type: 'object',
           required: ['code'],
@@ -297,14 +342,15 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         },
       },
       async execute(args, ctx) {
-        const res = runIsolatedSandbox(
+        const res = await runIsolatedSandbox(
           { artifacts: deps.artifacts, audit: deps.broker.audit },
           {
             code: String(args.code ?? ''),
             sessionId: ctx.sessionId,
             actor: ctx.actor,
             timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
-            allowWorkspaceWrite: ctx.actor !== 'mcp',
+            allowWorkspaceWrite: ctx.actor !== 'mcp' && !ctx.isChild,
+            signal: ctx.signal,
           },
         )
         if (!res.ok) {
@@ -341,6 +387,10 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             },
             account_id: { type: 'string' },
             bucket: { type: 'string' },
+            key: {
+              type: 'string',
+              description: 'Optional object key for live HeadObject KMS & GetObjectAcl collection.',
+            },
             prefix: { type: 'string' },
             live: { type: 'boolean' },
             request: { type: 'object' },
@@ -356,21 +406,25 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         },
       },
       async execute(args, ctx) {
-        const engine = String(args.engine ?? '')
+        const engine = String(args.engine ?? args.kind ?? '')
         const accountId = typeof args.account_id === 'string' ? args.account_id : undefined
         try {
           if (engine === 'access_graph') {
+            const stateObj = (args.state as Record<string, unknown> | undefined) ?? undefined
             if (args.live && typeof args.bucket === 'string') {
               const liveRes = await diagnoseLiveAccess(deps.broker, {
                 accountId,
                 bucket: args.bucket,
+                key: typeof args.key === 'string' ? args.key : undefined,
                 request: (args.request as Partial<AccessRequestContext>) ?? {},
-                identityPolicy: (args.state as Record<string, unknown> | undefined)
-                  ?.identityPolicy as PolicyDocument | undefined,
-                permissionBoundary: (args.state as Record<string, unknown> | undefined)
-                  ?.permissionBoundary as PolicyDocument | undefined,
+                identityPolicy: stateObj?.identityPolicy as PolicyDocument | undefined,
+                permissionBoundary: stateObj?.permissionBoundary as PolicyDocument | undefined,
+                sessionPolicy: stateObj?.sessionPolicy as PolicyDocument | undefined,
+                scpPolicy: stateObj?.scpPolicy as PolicyDocument | undefined,
+                vpcePolicy: stateObj?.vpcePolicy as PolicyDocument | undefined,
                 sessionId: ctx.sessionId,
                 actor: ctx.actor,
+                signal: ctx.signal,
               })
               return wrapEvidence(
                 ctx,
@@ -379,9 +433,14 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                 `Live 9-layer access: ${liveRes.evaluation.decision}`,
               )
             }
+            if (!args.request || typeof args.request !== 'object') {
+              throw new Error(
+                'verify_truth(engine="access_graph") requires `request` (e.g. { principalArn, action, bucket, key? }) or `live: true` + `bucket`.',
+              )
+            }
             const evalRes = evaluateAccess(
               args.request as AccessRequestContext,
-              (args.state as AccessStateSnapshot) ?? {},
+              ((stateObj as unknown as AccessStateSnapshot) ?? {}) as AccessStateSnapshot,
             )
             return wrapEvidence(
               ctx,
@@ -433,7 +492,10 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
 
           if (engine === 'net_probe') {
             const url = String(args.url ?? '')
-            if (args.decode_presigned || url.includes('X-Amz-Signature=')) {
+            const shouldDecode =
+              args.decode_presigned === true ||
+              (args.decode_presigned !== false && url.includes('X-Amz-Signature='))
+            if (shouldDecode) {
               const decoded = diagnosePresignedUrl(url)
               return wrapEvidence(
                 ctx,
@@ -454,6 +516,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               method: (args.method as 'HEAD' | 'GET' | 'OPTIONS') ?? 'HEAD',
               headers: args.headers as Record<string, string> | undefined,
               allowedPrivateHost,
+              signal: ctx.signal,
             })
             return wrapEvidence(
               ctx,
@@ -463,7 +526,9 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             )
           }
 
-          throw new Error(`Unknown verify_truth engine "${engine}".`)
+          throw new Error(
+            `Unknown verify_truth engine "${engine}". Valid engines: access_graph, iac_review, table_health, net_probe.`,
+          )
         } catch (err) {
           return wrapError(ctx, 'verify_truth', err)
         }
@@ -477,35 +542,69 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       schema: {
         name: 'propose_change',
         description:
-          'Propose or inspect out-of-band human-approved mutations. Actions: "propose_plan" (reversible L2 bucket/policy/lifecycle/KMS plan with pre-change snapshot), "propose_job" (L3 data-plane dry-run batch job with canary & manifest), "list_plans", "list_jobs", "job_dlq". NEVER executes mutations directly — human approval out-of-band is mandatory.',
+          'Propose or inspect out-of-band human-approved mutations. Actions: "propose_plan" (reversible L2 bucket/policy/lifecycle/KMS plan with pre-change snapshot + automatic pre-apply impact simulation), "propose_job" (L3 data-plane dry-run batch job with canary & manifest), "simulate_plan" (read-only blast-radius impact check), "export_iac" (read-only Terraform HCL or CloudFormation YAML export), "list_plans", "list_jobs", "job_dlq". NEVER executes mutations directly — human approval out-of-band is mandatory.',
         parameters: {
           type: 'object',
           required: ['action'],
           properties: {
             action: {
               type: 'string',
-              enum: ['propose_plan', 'propose_job', 'list_plans', 'list_jobs', 'job_dlq'],
+              enum: [
+                'propose_plan',
+                'propose_job',
+                'simulate_plan',
+                'export_iac',
+                'list_plans',
+                'list_jobs',
+                'job_dlq',
+              ],
             },
             account_id: { type: 'string' },
+            plan_id: { type: 'string' },
+            format: { type: 'string', enum: ['terraform', 'cloudformation'] },
             title: { type: 'string' },
             summary: { type: 'string' },
             steps: { type: 'array', items: { type: 'object' } },
-            job_kind: { type: 'string' },
+            job_kind: {
+              type: 'string',
+              enum: [
+                'copy',
+                'sync',
+                'patch_metadata',
+                're_tier',
+                'glacier_restore',
+                'cleanup_multipart',
+                'cleanup_delete_markers',
+                'cleanup_noncurrent',
+                'cleanup_lakehouse_orphans',
+              ],
+            },
             bucket: { type: 'string' },
             prefix: { type: 'string' },
             dest_bucket: { type: 'string' },
             dest_prefix: { type: 'string' },
             dest_account_id: { type: 'string' },
             target_storage_class: { type: 'string' },
+            content_type: { type: 'string' },
+            cache_control: { type: 'string' },
+            content_encoding: { type: 'string' },
             metadata: { type: 'object' },
+            restore_days: { type: 'integer' },
+            restore_tier: { type: 'string', enum: ['Expedited', 'Standard', 'Bulk'] },
             older_than_days: { type: 'number' },
-            referenced_data_keys: { type: 'array', items: { type: 'string' } },
+            min_age_hours: { type: 'number' },
+            orphan_keys: {
+              type: 'array',
+              items: { type: 'string' },
+              description:
+                'Explicit orphan object keys returned by verify_truth(engine="table_health") for cleanup_lakehouse_orphans. NEVER pass live referenced keys.',
+            },
             job_id: { type: 'string' },
           },
         },
       },
       async execute(args, ctx) {
-        const action = String(args.action ?? '')
+        const action = String(args.action ?? args.kind ?? '')
         try {
           if (action === 'list_plans') {
             const plans = deps.plans.list()
@@ -518,6 +617,22 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           if (action === 'job_dlq') {
             const dlq = deps.jobs.deadLetters(String(args.job_id ?? ''))
             return wrapEvidence(ctx, 'propose_change', dlq, `${dlq.length} dead-letter item(s)`)
+          }
+          if (action === 'simulate_plan') {
+            const sim = deps.plans.simulateImpact(String(args.plan_id ?? ''))
+            return wrapEvidence(
+              ctx,
+              'propose_change',
+              sim,
+              `Simulation (${sim.overallRisk}): ${sim.warnings.length} warning(s)`,
+            )
+          }
+          if (action === 'export_iac') {
+            const plan = deps.plans.get(String(args.plan_id ?? ''))
+            if (!plan) throw new Error(`Change plan "${String(args.plan_id ?? '')}" not found.`)
+            const fmt = args.format === 'cloudformation' ? 'cloudformation' : 'terraform'
+            const iac = exportChangePlanAsIac(plan, fmt)
+            return wrapEvidence(ctx, 'propose_change', iac, `Exported ${fmt} for plan ${plan.id}`)
           }
           if (ctx.actor === 'mcp' || ctx.isChild) {
             throw new SecurityPolicyError(
@@ -539,6 +654,13 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                   reason: string
                 }>) ?? [],
             })
+            const simulation = deps.plans.simulateImpact(plan.id)
+            deps.events?.publish('plan_status', {
+              planId: plan.id,
+              status: plan.status,
+              title: plan.title,
+              risk: simulation.overallRisk,
+            })
             ctx.emit?.({
               type: 'plan_proposed',
               sessionId: ctx.sessionId,
@@ -546,15 +668,20 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               title: plan.title,
               stepCount: plan.steps.length,
             })
+            // Let the agent inspect simulation warnings & explain the proposed plan clearly to the human
             return wrapEvidence(
               ctx,
               'propose_change',
-              plan,
-              `Proposed L2 plan ${plan.id} (${plan.steps.length} step(s)) — awaiting human approval`,
-              true,
+              { plan, simulation },
+              `Proposed L2 plan ${plan.id} (${plan.steps.length} step(s), risk=${simulation.overallRisk}) — awaiting human approval`,
             )
           }
           if (action === 'propose_job') {
+            const hasMetaPatch =
+              typeof args.content_type === 'string' ||
+              typeof args.cache_control === 'string' ||
+              typeof args.content_encoding === 'string' ||
+              Boolean(args.metadata)
             const jobInput: CreateJobInput = {
               sessionId: ctx.sessionId,
               accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
@@ -570,16 +697,40 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                 typeof args.target_storage_class === 'string'
                   ? args.target_storage_class
                   : undefined,
-              metadataPatch: args.metadata
-                ? { metadata: args.metadata as Record<string, string> }
+              metadataPatch: hasMetaPatch
+                ? {
+                    contentType:
+                      typeof args.content_type === 'string' ? args.content_type : undefined,
+                    cacheControl:
+                      typeof args.cache_control === 'string' ? args.cache_control : undefined,
+                    contentEncoding:
+                      typeof args.content_encoding === 'string' ? args.content_encoding : undefined,
+                    metadata:
+                      args.metadata && typeof args.metadata === 'object'
+                        ? (args.metadata as Record<string, string>)
+                        : undefined,
+                  }
                 : undefined,
+              restoreDays: typeof args.restore_days === 'number' ? args.restore_days : undefined,
+              restoreTier:
+                args.restore_tier === 'Expedited' ||
+                args.restore_tier === 'Standard' ||
+                args.restore_tier === 'Bulk'
+                  ? args.restore_tier
+                  : undefined,
               olderThanDays:
                 typeof args.older_than_days === 'number' ? args.older_than_days : undefined,
-              orphanKeys: Array.isArray(args.referenced_data_keys)
-                ? (args.referenced_data_keys as string[])
+              minAgeHours: typeof args.min_age_hours === 'number' ? args.min_age_hours : undefined,
+              orphanKeys: Array.isArray(args.orphan_keys)
+                ? (args.orphan_keys as string[])
                 : undefined,
             }
             const job = await deps.jobs.proposeDryRun(jobInput)
+            deps.events?.publish('job_progress', {
+              jobId: job.id,
+              status: job.status,
+              title: job.title,
+            })
             ctx.emit?.({
               type: 'job_proposed',
               sessionId: ctx.sessionId,
@@ -587,12 +738,12 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               title: job.title,
               manifest: job.manifest,
             })
+            // Let the agent inspect the dry-run manifest & warnings and summarize them for human approval
             return wrapEvidence(
               ctx,
               'propose_change',
               job,
               `Proposed L3 job ${job.id} (${job.manifest.objectCount} objs) — awaiting human approval`,
-              true,
             )
           }
           throw new Error(`Unknown propose_change action "${action}".`)
@@ -659,6 +810,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                     role?: string
                     title?: string
                     task?: string
+                    goal?: string
                     skills?: string[]
                     max_steps?: number
                   }>
@@ -667,14 +819,21 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                   {
                     role: typeof args.role === 'string' ? args.role : 'specialist',
                     title: typeof args.title === 'string' ? args.title : 'Sub-investigation',
-                    task: String(args.task ?? ''),
+                    task: String(args.task ?? args.goal ?? ''),
                     skills: Array.isArray(args.skills) ? (args.skills as string[]) : undefined,
                     max_steps: typeof args.max_steps === 'number' ? args.max_steps : undefined,
                   },
                 ]
 
-          const runs = await Promise.all(
-            batch.map(async (item, idx) => {
+          const validBatch = batch
+            .map((item) => ({ ...item, task: String(item.task ?? item.goal ?? '').trim() }))
+            .filter((item) => item.task.length > 0)
+          if (validBatch.length === 0) {
+            throw new Error('delegate requires at least one non-empty `task` objective.')
+          }
+
+          const settled = await Promise.allSettled(
+            validBatch.map(async (item, idx) => {
               const role = (item.role || 'specialist').trim()
               const title = item.title || `${role} #${idx + 1}`
               const skillContext = (item.skills ?? [])
@@ -692,17 +851,37 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               const maxSteps =
                 typeof item.max_steps === 'number' ? Math.max(1, Math.min(item.max_steps, 16)) : 10
               const res = await ctx.delegateRun!(prompt, title, role, maxSteps)
-              return { role, title, ...res }
+              return { role, title, status: 'ok' as const, ...res }
             }),
           )
+
+          const runs = settled.map((s, idx) => {
+            const item = validBatch[idx]!
+            const role = (item.role || 'specialist').trim()
+            const title = item.title || `${role} #${idx + 1}`
+            if (s.status === 'fulfilled') return s.value
+            return {
+              role,
+              title,
+              status: 'error' as const,
+              answer: '',
+              toolCalls: 0,
+              evidenceIds: [] as string[],
+              error: s.reason instanceof Error ? s.reason.message : String(s.reason),
+            }
+          })
           const totalCalls = runs.reduce((s, r) => s + r.toolCalls, 0)
+          const failedCount = runs.filter((r) => r.status === 'error').length
+          const allFailed = failedCount === runs.length
           return wrapEvidence(
             ctx,
             'delegate',
-            runs.length === 1 ? runs[0] : { swarmSize: runs.length, results: runs },
+            runs.length === 1 ? runs[0] : { swarmSize: runs.length, failedCount, results: runs },
             runs.length === 1
-              ? `Child (${runs[0]!.role}) finished (${totalCalls} call(s))`
-              : `Swarm (${runs.length} dynamic specialists) finished (${totalCalls} call(s))`,
+              ? `Child (${runs[0]!.role}) ${runs[0]!.status} (${totalCalls} call(s))`
+              : `Swarm (${runs.length} specialists, ${failedCount} failed) finished (${totalCalls} call(s))`,
+            false,
+            allFailed ? 'error' : 'ok',
           )
         } catch (err) {
           return wrapError(ctx, 'delegate', err)
@@ -710,14 +889,14 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       },
     },
 
-    // 7. workspace — Unified #ev-* evidence slicing, workspace files & Living Skills
+    // 7. workspace — Unified #ev-* evidence, workspace files, Topology Memory & Living Skills
     {
       name: 'workspace',
       readOnly: true,
       schema: {
         name: 'workspace',
         description:
-          'Inspect session evidence (`read_evidence` by callId + offset/length), manage workspace files (`list`/`read`/`write`/`search`/`delete`), and load or evolve Living Skills (`skill_list`/`skill_read`/`distill_skill`). Writes are refused over MCP.',
+          'Inspect session evidence (`read_evidence`), manage workspace files (`list`/`read`/`write`/`search`/`delete`), manage persistent Topology Memory & compliance exemptions (`memory_list`/`memory_set`/`memory_delete`), and load or evolve Living Skills (`skill_list`/`skill_read`/`distill_skill`). Writes are refused over MCP and inside read-only sub-agents.',
         parameters: {
           type: 'object',
           required: ['action'],
@@ -734,9 +913,13 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                 'skill_list',
                 'skill_read',
                 'distill_skill',
+                'memory_list',
+                'memory_set',
+                'memory_delete',
               ],
             },
             call_id: { type: 'string' },
+            ref: { type: 'string', description: 'Optional alias for call_id (e.g. #ev-123).' },
             offset: { type: 'integer' },
             length: { type: 'integer' },
             path: { type: 'string' },
@@ -744,6 +927,17 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             description: { type: 'string' },
             content: { type: 'string' },
             pattern: { type: 'string' },
+            account_id: { type: 'string' },
+            bucket: { type: 'string' },
+            category: {
+              type: 'string',
+              enum: ['bucket_profile', 'cost_baseline', 'exemption', 'note'],
+            },
+            key: { type: 'string' },
+            value: { type: 'string' },
+            reason: { type: 'string' },
+            id: { type: 'string' },
+            memory_id: { type: 'string', description: 'Optional alias for id on memory_delete.' },
           },
         },
       },
@@ -751,42 +945,80 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         const action = String(args.action ?? 'list')
         try {
           if (action === 'read_evidence') {
-            const callId = String(args.call_id ?? '').replace(/^#?ev-/, '')
+            const callId = String(args.call_id ?? args.ref ?? '').replace(/^(evidence:|#?ev-)/, '')
             const part = deps.artifacts.readEvidence(
               ctx.sessionId,
               callId,
               typeof args.offset === 'number' ? args.offset : 0,
               typeof args.length === 'number' ? args.length : 8000,
             )
-            return wrapEvidence(ctx, 'workspace', part, `Read #ev-${callId} slice`)
+            return wrapDirect(ctx, 'workspace', part, `Read #ev-${callId} slice`)
           }
           if (action === 'skill_list') {
-            const list = deps.playbooks.list()
-            return wrapEvidence(ctx, 'workspace', list, `${list.length} Living Skill(s)`)
+            const list = deps.playbooks.listSummaries()
+            return wrapDirect(ctx, 'workspace', list, `${list.length} Living Skill(s)`)
           }
           if (action === 'skill_read') {
             const name = String(args.name ?? args.path ?? '')
             const pb = deps.playbooks.get(name)
             if (!pb) throw new Error(`Skill "${name}" not found.`)
-            return wrapEvidence(ctx, 'workspace', pb, `Loaded skill ${pb.name}`)
+            return wrapDirect(ctx, 'workspace', pb, `Loaded skill ${pb.name}`)
+          }
+          if (action === 'memory_list') {
+            const items = deps.memory
+              ? deps.memory.list({
+                  accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+                  bucket: typeof args.bucket === 'string' ? args.bucket : undefined,
+                })
+              : []
+            return wrapDirect(ctx, 'workspace', items, `${items.length} memory item(s)`)
           }
           if (action === 'list') {
             const list = deps.artifacts.list()
-            return wrapEvidence(ctx, 'workspace', list, `${list.length} workspace file(s)`)
+            return wrapDirect(ctx, 'workspace', list, `${list.length} workspace file(s)`)
           }
           if (action === 'read') {
             const path = String(args.path ?? '')
-            return wrapEvidence(ctx, 'workspace', deps.artifacts.read(path), `Read ${path}`)
+            const part = deps.artifacts.read(
+              path,
+              typeof args.offset === 'number' ? args.offset : 0,
+              typeof args.length === 'number' ? args.length : 32_000,
+            )
+            return wrapDirect(ctx, 'workspace', part, `Read ${path}`)
           }
           if (action === 'search') {
             const hits = deps.artifacts.search(String(args.pattern ?? ''))
-            return wrapEvidence(ctx, 'workspace', hits, `${hits.length} match(es)`)
+            return wrapDirect(ctx, 'workspace', hits, `${hits.length} match(es)`)
           }
-          if (ctx.actor === 'mcp') {
+          if (ctx.actor === 'mcp' || ctx.isChild) {
             throw new SecurityPolicyError(
-              'MCP_WRITE_FORBIDDEN',
-              'Workspace and skill writes are disabled over read-only MCP.',
+              'WORKSPACE_WRITE_FORBIDDEN',
+              'Workspace, memory, and skill writes are disabled in read-only MCP and sub-agent contexts.',
             )
+          }
+          if (action === 'memory_set') {
+            if (!deps.memory) throw new Error('TopologyMemoryStore unavailable.')
+            const saved = deps.memory.upsert({
+              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+              bucket: typeof args.bucket === 'string' ? args.bucket : undefined,
+              category: String(args.category ?? 'note') as MemoryCategory,
+              key: String(args.key ?? args.name ?? ''),
+              value: redactText(String(args.value ?? args.content ?? '')),
+              reason: typeof args.reason === 'string' ? args.reason : undefined,
+            })
+            return wrapEvidence(
+              ctx,
+              'workspace',
+              saved,
+              `Saved memory ${saved.category}:${saved.key}`,
+            )
+          }
+          if (action === 'memory_delete') {
+            if (!deps.memory) throw new Error('TopologyMemoryStore unavailable.')
+            const memId = String(args.id ?? args.memory_id ?? '').trim()
+            if (!memId) throw new Error('workspace(action="memory_delete") requires id.')
+            const deleted = deps.memory.remove(memId)
+            return wrapEvidence(ctx, 'workspace', { deleted, id: memId }, `Deleted memory ${memId}`)
           }
           if (action === 'write') {
             const entry = deps.artifacts.write(
@@ -848,9 +1080,21 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         },
       },
       async execute(args, ctx) {
+        const VALID_VIEW_KINDS = new Set([
+          'metrics',
+          'table',
+          'bar_chart',
+          'diff',
+          'access_graph',
+          'timeline',
+        ])
+        const rawKind = String(args.kind ?? 'metrics')
+        const kind = (
+          VALID_VIEW_KINDS.has(rawKind) ? rawKind : 'metrics'
+        ) as GenerativeViewSpec['kind']
         const view: GenerativeViewSpec = {
           id: `view_${randomUUID().slice(0, 8)}`,
-          kind: (args.kind as GenerativeViewSpec['kind']) ?? 'metrics',
+          kind,
           title: String(args.title ?? 'Storage Insight'),
           subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
           data: (args.data as Record<string, unknown>) ?? {},
@@ -916,7 +1160,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                   title: { type: 'string' },
                   status: {
                     type: 'string',
-                    enum: ['pending', 'in_progress', 'done', 'blocked'],
+                    enum: ['pending', 'in_progress', 'confirmed', 'ruled_out', 'done', 'blocked'],
                   },
                   note: { type: 'string' },
                 },
@@ -926,20 +1170,31 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         },
       },
       async execute(args, ctx) {
+        const VALID_STEP_STATUS = new Set([
+          'pending',
+          'in_progress',
+          'confirmed',
+          'ruled_out',
+          'done',
+          'blocked',
+        ])
         const rawSteps = Array.isArray(args.steps) ? (args.steps as InvestigationStep[]) : []
         const steps = rawSteps.slice(0, 10).map((s, idx) => ({
           id: String(s.id ?? idx + 1),
           title: String(s.title ?? '').slice(0, 120),
-          status: (['pending', 'in_progress', 'done', 'blocked'].includes(String(s.status))
+          status: (VALID_STEP_STATUS.has(String(s.status))
             ? s.status
             : 'pending') as InvestigationStep['status'],
           note: typeof s.note === 'string' ? s.note.slice(0, 160) : undefined,
         }))
         ctx.emit?.({ type: 'plan_progress', sessionId: ctx.sessionId, steps })
+        const completed = steps.filter(
+          (s) => s.status === 'done' || s.status === 'confirmed' || s.status === 'ruled_out',
+        ).length
         return {
-          modelContent: `Investigation checklist updated (${steps.filter((s) => s.status === 'done').length}/${steps.length} done).`,
+          modelContent: `Investigation checklist updated (${completed}/${steps.length} complete).`,
           status: 'ok',
-          summary: `Plan: ${steps.filter((s) => s.status === 'done').length}/${steps.length} done`,
+          summary: `Plan: ${completed}/${steps.length} complete`,
         }
       },
     },

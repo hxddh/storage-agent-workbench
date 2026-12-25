@@ -1,38 +1,10 @@
+import type {
+  BatchJob,
+  ChangePlan,
+  RpcPlanSimulation,
+  StorageRpcClient,
+} from '@storage-agent/core/client'
 import { useState } from 'react'
-import type { RpcClient } from '../api'
-
-export interface ChangePlanView {
-  id: string
-  accountId: string
-  bucket: string
-  summary: string
-  risk: string
-  status: string
-  steps: Array<{
-    index: number
-    kind: string
-    summary: string
-    status: string
-    before?: unknown
-    after?: unknown
-  }>
-}
-
-export interface BatchJobView {
-  id: string
-  accountId: string
-  kind: string
-  title?: string
-  bucket?: string
-  prefix?: string
-  status: string
-  totalMatched: number
-  processed: number
-  succeeded: number
-  failed: number
-  sampleKeys?: string[]
-  requiresConfirmation?: boolean
-}
 
 export interface PendingQuestion {
   id: string
@@ -55,25 +27,21 @@ export interface PlanTaskItem {
   status: 'pending' | 'in_progress' | 'completed' | 'blocked'
 }
 
-interface SimulationSummary {
-  overallRisk: string
-  warnings: string[]
-  steps: Array<{ stepId: string; action: string; bucket: string; summary: string }>
-}
-
-/** Inline Generative Card for L2 Change Plans (Before/After Diff + Pre-Apply Simulation + 1-Click Approval). */
+/** Inline Governance Card for L2 Change Plans (typed directly against core `ChangePlan`). */
 export function PlanApprovalCard({
   plan,
   client,
   onMutated,
 }: {
-  plan: ChangePlanView
-  client: RpcClient
+  plan: ChangePlan
+  client: StorageRpcClient
   onMutated: () => Promise<void>
 }) {
   const [busy, setBusy] = useState(false)
-  const [sim, setSim] = useState<SimulationSummary | null>(null)
+  const [approver, setApprover] = useState('')
+  const [sim, setSim] = useState<RpcPlanSimulation | null>(null)
   const [tf, setTf] = useState<string | null>(null)
+  const [verifyNote, setVerifyNote] = useState<string | null>(null)
   const [showDiff, setShowDiff] = useState(false)
   const [err, setErr] = useState<string | null>(null)
 
@@ -90,109 +58,135 @@ export function PlanApprovalCard({
     }
   }
 
-  const runSimulate = async () => {
-    setBusy(true)
-    setErr(null)
-    try {
-      const res = await client.post<{ simulation: SimulationSummary }>(
-        `/v1/plans/${encodeURIComponent(plan.id)}/simulate`,
-      )
-      setSim(res.simulation)
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const runTerraform = async () => {
-    setBusy(true)
-    setErr(null)
-    try {
-      const res = await client.get<{ content: string }>(
-        `/v1/plans/${encodeURIComponent(plan.id)}/iac?format=terraform`,
-      )
-      setTf(res.content)
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const riskClass = plan.risk === 'high' ? 'danger' : plan.risk === 'medium' ? 'warn' : 'ok'
-
   return (
     <div className="inline-card">
       <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
         <div className="row" style={{ gap: 6 }}>
-          <span className={`pill ${riskClass}`}>
-            L2 PLAN · {(plan.risk || 'medium').toUpperCase()}
+          <span className="pill warn">
+            {plan.risk} PLAN · {plan.accountName}
           </span>
-          <strong style={{ fontSize: 13 }}>{plan.bucket || plan.summary}</strong>
+          <strong style={{ fontSize: 13 }}>{plan.title}</strong>
           <span className="pill">{plan.status}</span>
         </div>
         <span className="muted-mono">{plan.id.slice(0, 12)}</span>
       </div>
       <div style={{ fontSize: 13, marginBottom: 8 }}>{plan.summary}</div>
-      <div className="row" style={{ gap: 6, marginBottom: sim || tf || showDiff ? 8 : 0 }}>
+      {(plan.firstApprovedBy || plan.secondApprovedBy) && (
+        <div className="muted-mono" style={{ marginBottom: 6 }}>
+          Approved by: {[plan.firstApprovedBy, plan.secondApprovedBy].filter(Boolean).join(', ')}
+        </div>
+      )}
+      {plan.preflightNotes.length > 0 && (
+        <div style={{ fontSize: 12, color: 'var(--warn)', marginBottom: 8 }}>
+          {plan.preflightNotes.map((n, i) => (
+            <div key={i}>• {n}</div>
+          ))}
+        </div>
+      )}
+      <div className="row" style={{ gap: 6 }}>
         {(plan.status === 'pending_approval' || plan.status === 'awaiting_second_approval') && (
           <>
+            {(plan.requireDualApproval || plan.status === 'awaiting_second_approval') && (
+              <input
+                value={approver}
+                onChange={(e) => setApprover(e.target.value)}
+                placeholder={
+                  plan.status === 'awaiting_second_approval'
+                    ? '2nd reviewer name (distinct)'
+                    : 'Reviewer name (optional)'
+                }
+                style={{ width: 175 }}
+              />
+            )}
             <button
               type="button"
               className="btn ok"
+              disabled={busy || (plan.status === 'awaiting_second_approval' && !approver.trim())}
+              onClick={() =>
+                runAction(() =>
+                  client.approvePlan(plan.id, approver.trim() || undefined).then(() => {
+                    setApprover('')
+                  }),
+                )
+              }
+            >
+              {plan.status === 'awaiting_second_approval'
+                ? '2nd Reviewer Approve'
+                : 'Approve & Apply'}
+            </button>
+            <button
+              type="button"
+              className="btn"
               disabled={busy}
               onClick={() =>
                 runAction(async () => {
-                  await client.post(`/v1/plans/${encodeURIComponent(plan.id)}/approve`)
+                  const res = await client.simulatePlan(plan.id)
+                  setSim(res.simulation)
                 })
               }
             >
-              Approve &amp; Apply
-            </button>
-            <button type="button" className="btn" disabled={busy} onClick={runSimulate}>
               Simulate Impact
             </button>
             <button
               type="button"
               className="btn danger"
               disabled={busy}
-              onClick={() =>
-                runAction(async () => {
-                  await client.post(`/v1/plans/${encodeURIComponent(plan.id)}/reject`)
-                })
-              }
+              onClick={() => runAction(() => client.rejectPlan(plan.id).then(() => {}))}
             >
               Reject
             </button>
           </>
         )}
-        {plan.status === 'applied' && (
-          <button
-            type="button"
-            className="btn danger"
-            disabled={busy}
-            onClick={() =>
-              runAction(async () => {
-                await client.post(`/v1/plans/${encodeURIComponent(plan.id)}/rollback`)
-              })
-            }
-          >
-            Rollback Snapshot
-          </button>
+        {(plan.status === 'applied' || plan.status === 'partially_failed') && (
+          <>
+            {plan.status === 'applied' && (
+              <button
+                type="button"
+                className="btn ok"
+                disabled={busy}
+                onClick={() =>
+                  runAction(async () => {
+                    const res = await client.verifyPlan(plan.id)
+                    setVerifyNote(JSON.stringify(res.verification))
+                  })
+                }
+              >
+                Verify Live
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn danger"
+              disabled={busy}
+              onClick={() => runAction(() => client.rollbackPlan(plan.id).then(() => {}))}
+            >
+              Rollback Snapshot
+            </button>
+          </>
         )}
         <button type="button" className="btn" onClick={() => setShowDiff((v) => !v)}>
-          {showDiff ? 'Hide Diff' : `Steps (${plan.steps.length})`}
+          {showDiff ? 'Hide Steps' : `Steps (${plan.steps.length})`}
         </button>
-        <button type="button" className="btn" disabled={busy} onClick={runTerraform}>
+        <button
+          type="button"
+          className="btn"
+          disabled={busy}
+          onClick={() =>
+            runAction(async () => {
+              const res = await client.exportPlanIac(plan.id, 'terraform')
+              setTf(res.content)
+            })
+          }
+        >
           Terraform HCL
         </button>
       </div>
       {err && (
-        <div className="error-banner" style={{ marginTop: 8, marginBottom: 0 }}>
+        <div className="error-banner" style={{ marginTop: 8 }}>
           {err}
         </div>
       )}
+      {verifyNote && <pre style={{ marginTop: 8, maxHeight: 160 }}>{verifyNote}</pre>}
       {sim && (
         <div className="sim-box">
           <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
@@ -219,31 +213,41 @@ export function PlanApprovalCard({
         </div>
       )}
       {showDiff && (
-        <pre style={{ marginTop: 8, maxHeight: 220 }}>{JSON.stringify(plan.steps, null, 2)}</pre>
+        <div className="sim-box">
+          {plan.steps.map((s) => (
+            <div key={s.index} style={{ fontSize: 12, marginBottom: 6 }}>
+              <span className="pill" style={{ marginRight: 6 }}>
+                {s.service}:{s.operation}
+              </span>
+              <span>{s.reason}</span>
+            </div>
+          ))}
+          <pre style={{ maxHeight: 220 }}>{JSON.stringify(plan.steps, null, 2)}</pre>
+        </div>
       )}
       {tf && <pre style={{ marginTop: 8, maxHeight: 220 }}>{tf}</pre>}
     </div>
   )
 }
 
-/** Inline Generative Card for L3 Batch Data Plane Jobs (Dry-Run + 1-Click Approval). */
+/** Inline Governance Card for L3 Batch Jobs (typed directly against core `BatchJob`). */
 export function JobApprovalCard({
   job,
   client,
   onMutated,
 }: {
-  job: BatchJobView
-  client: RpcClient
+  job: BatchJob
+  client: StorageRpcClient
   onMutated: () => Promise<void>
 }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
 
-  const runAction = async (path: string, body?: unknown) => {
+  const runAction = async (fn: () => Promise<unknown>) => {
     setBusy(true)
     setErr(null)
     try {
-      await client.post(path, body)
+      await fn()
       await onMutated()
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -256,20 +260,22 @@ export function JobApprovalCard({
     <div className="inline-card">
       <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
         <div className="row" style={{ gap: 6 }}>
-          <span className="pill warn">L3 BATCH · {job.kind}</span>
+          <span className={`pill ${job.manifest.irreversible ? 'danger' : 'warn'}`}>
+            L3 · {job.kind}
+          </span>
           <strong style={{ fontSize: 13 }}>
-            {job.bucket || job.title || job.id.slice(0, 12)}
-            {job.prefix ? `/${job.prefix}` : ''}
+            {String(job.spec.bucket ?? '')}
+            {job.spec.prefix ? `/${String(job.spec.prefix)}` : ''} — {job.title}
           </strong>
           <span className="pill">{job.status}</span>
         </div>
         <span className="muted-mono">
-          ok={job.succeeded} err={job.failed}
+          matched={job.manifest.objectCount} ok={job.succeeded} err={job.failed}
         </span>
       </div>
-      {job.sampleKeys && job.sampleKeys.length > 0 && (
+      {job.manifest.sampleKeys.length > 0 && (
         <div className="muted-mono" style={{ marginBottom: 8 }}>
-          Samples: {job.sampleKeys.slice(0, 4).join(', ')}
+          Samples: {job.manifest.sampleKeys.slice(0, 4).join(', ')}
         </div>
       )}
       <div className="row" style={{ gap: 6 }}>
@@ -278,7 +284,7 @@ export function JobApprovalCard({
             type="button"
             className="btn ok"
             disabled={busy}
-            onClick={() => runAction(`/v1/jobs/${encodeURIComponent(job.id)}/approve`)}
+            onClick={() => runAction(() => client.approveJob(job.id))}
           >
             Approve &amp; Execute
           </button>
@@ -290,14 +296,14 @@ export function JobApprovalCard({
             type="button"
             className="btn danger"
             disabled={busy}
-            onClick={() => runAction(`/v1/jobs/${encodeURIComponent(job.id)}/cancel`)}
+            onClick={() => runAction(() => client.cancelJob(job.id))}
           >
             Cancel
           </button>
         )}
       </div>
       {err && (
-        <div className="error-banner" style={{ marginTop: 8, marginBottom: 0 }}>
+        <div className="error-banner" style={{ marginTop: 8 }}>
           {err}
         </div>
       )}

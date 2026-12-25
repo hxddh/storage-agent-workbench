@@ -8,6 +8,7 @@
  *   `<dataDir>/workspace/` with symlink escape protection and secret redaction on write.
  */
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -34,17 +35,44 @@ export class ArtifactWorkspace {
   readonly sessionsDir: string
 
   constructor(readonly dataDir: string) {
-    this.workspaceDir = join(dataDir, 'workspace')
-    this.sessionsDir = join(dataDir, 'sessions')
-    mkdirSync(this.workspaceDir, { recursive: true })
-    mkdirSync(this.sessionsDir, { recursive: true })
+    const rawWorkspace = join(dataDir, 'workspace')
+    const rawSessions = join(dataDir, 'sessions')
+    mkdirSync(rawWorkspace, { recursive: true })
+    mkdirSync(rawSessions, { recursive: true })
+    this.workspaceDir = realpathSync(rawWorkspace)
+    this.sessionsDir = realpathSync(rawSessions)
   }
 
-  sessionDir(sessionId: string): string {
-    const clean = sessionId.replace(/[^A-Za-z0-9._-]/g, '_')
-    const dir = join(this.sessionsDir, clean)
-    mkdirSync(dir, { recursive: true })
+  private safeSegment(raw: string, label: string): string {
+    const str = String(raw ?? '').trim()
+    if (!str || str === '.' || str === '..' || str.includes('..') || /[\\/]/.test(str)) {
+      throw new SecurityPolicyError('INVALID_PATH_SEGMENT', `Invalid ${label}: "${raw}".`)
+    }
+    const clean = str.replace(/[^A-Za-z0-9_-]/g, '_')
+    if (!clean) throw new SecurityPolicyError('INVALID_PATH_SEGMENT', `Invalid ${label}.`)
+    return clean
+  }
+
+  sessionDir(sessionId: string, create = true): string {
+    const dir = join(this.sessionsDir, this.safeSegment(sessionId, 'sessionId'))
+    if (create) mkdirSync(dir, { recursive: true })
     return dir
+  }
+
+  /** Copy stored evidence files when forking a session so `#ev-*` citations remain readable on the branch. */
+  copySessionEvidence(fromSessionId: string, toSessionId: string): void {
+    const srcEv = join(this.sessionDir(fromSessionId, false), 'evidence')
+    if (!existsSync(srcEv)) return
+    const dstEv = join(this.sessionDir(toSessionId, true), 'evidence')
+    mkdirSync(dstEv, { recursive: true })
+    cpSync(srcEv, dstEv, { recursive: true, force: true })
+  }
+
+  deleteSessionArtifacts(sessionId: string): void {
+    const dir = this.sessionDir(sessionId, false)
+    if (existsSync(dir)) {
+      rmSync(dir, { recursive: true, force: true })
+    }
   }
 
   /** Persist a full redacted tool output and return the slice sized for the model window. */
@@ -55,14 +83,14 @@ export class ArtifactWorkspace {
     maxChars = 20_000,
   ): { slice: string; totalChars: number; truncated: boolean; path: string } {
     const clean = redactText(rawText)
-    const dir = join(this.sessionDir(sessionId), 'evidence')
+    const dir = join(this.sessionDir(sessionId, true), 'evidence')
     mkdirSync(dir, { recursive: true })
-    const file = join(dir, `${evidenceId.replace(/[^A-Za-z0-9._-]/g, '_')}.txt`)
+    const file = join(dir, `${this.safeSegment(evidenceId, 'evidenceId')}.txt`)
     writeFileSync(file, clean, 'utf8')
     if (clean.length <= maxChars) {
       return { slice: clean, totalChars: clean.length, truncated: false, path: file }
     }
-    const slice = `${clean.slice(0, maxChars)}\n… (${clean.length - maxChars} more chars stored; read with inspect(ref="evidence:${evidenceId}", offset=${maxChars}))`
+    const slice = `${clean.slice(0, maxChars)}\n… (${clean.length - maxChars} more chars stored; read with workspace(action="read_evidence", call_id="${evidenceId}", offset=${maxChars}))`
     return { slice, totalChars: clean.length, truncated: true, path: file }
   }
 
@@ -78,40 +106,17 @@ export class ArtifactWorkspace {
     total: number
   } {
     const file = join(
-      this.sessionDir(sessionId),
+      this.sessionDir(sessionId, false),
       'evidence',
-      `${evidenceId.replace(/[^A-Za-z0-9._-]/g, '_')}.txt`,
+      `${this.safeSegment(evidenceId, 'evidenceId')}.txt`,
     )
     if (!existsSync(file)) throw new Error(`No evidence "${evidenceId}" found in this session.`)
     const full = readFileSync(file, 'utf8')
-    const start = Math.max(0, Math.min(offset, full.length))
-    const end = Math.min(full.length, start + Math.max(1, length))
+    const safeOffset = Number.isFinite(offset) ? Math.trunc(offset) : 0
+    const safeLen = Number.isFinite(length) ? Math.trunc(length) : 16_000
+    const start = Math.max(0, Math.min(safeOffset, full.length))
+    const end = Math.min(full.length, start + Math.max(1, Math.min(safeLen, 256_000)))
     return { text: full.slice(start, end), offset: start, end, total: full.length }
-  }
-
-  readObjectRef(
-    sessionId: string,
-    ref: string,
-    offset = 0,
-    length = 16_000,
-  ): {
-    text: string
-    offset: number
-    end: number
-    total: number
-  } {
-    const clean = ref.replace(/^\/+/, '')
-    if (!clean.startsWith('objects/') || clean.includes('..')) {
-      throw new SecurityPolicyError('INVALID_OBJECT_REF', `Invalid object ref "${ref}".`)
-    }
-    const fullPath = resolve(this.sessionDir(sessionId), clean)
-    if (!fullPath.startsWith(resolve(this.sessionDir(sessionId)) + sep) || !existsSync(fullPath)) {
-      throw new Error(`Object ref "${ref}" not found in session.`)
-    }
-    const content = redactText(readFileSync(fullPath, 'utf8'))
-    const start = Math.max(0, Math.min(offset, content.length))
-    const end = Math.min(content.length, start + Math.max(1, length))
-    return { text: content.slice(start, end), offset: start, end, total: content.length }
   }
 
   resolveWorkspacePath(relPath: string): string {
@@ -180,8 +185,10 @@ export class ArtifactWorkspace {
       throw new Error(`Workspace file "${relPath}" not found.`)
     }
     const content = readFileSync(full, 'utf8')
-    const start = Math.max(0, Math.min(offset, content.length))
-    const end = Math.min(content.length, start + Math.max(1, length))
+    const safeOffset = Number.isFinite(offset) ? Math.trunc(offset) : 0
+    const safeLen = Number.isFinite(length) ? Math.trunc(length) : 32_000
+    const start = Math.max(0, Math.min(safeOffset, content.length))
+    const end = Math.min(content.length, start + Math.max(1, Math.min(safeLen, 256_000)))
     return { text: content.slice(start, end), offset: start, end, total: content.length }
   }
 

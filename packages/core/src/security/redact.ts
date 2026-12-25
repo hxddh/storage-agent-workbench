@@ -13,7 +13,7 @@
 import { randomBytes } from 'node:crypto'
 
 export const SECRET_FIELD_NAME =
-  /^(?:SecretAccessKey|SessionToken|SecretKey|Password|PrivateKey|Plaintext|SecretString|SecretBinary|Credentials|AccessToken|RefreshToken|WebIdentityToken|AssumedRoleUserToken|ImportToken)$/i
+  /^(?:SecretAccessKey|SessionToken|SecretKey|Password|PrivateKey|Plaintext|SecretString|SecretBinary|Credentials|AccessToken|RefreshToken|WebIdentityToken|AssumedRoleUserToken|ImportToken|ApiKey|api_key|ClientSecret|client_secret|SasToken|sas_token|SigningSecret|signing_secret|AuthToken|auth_token|BearerToken|bearer_token|AccountKey|account_key|SharedKey|shared_key|MasterKey|master_key)$/i
 
 const PATTERNS: [RegExp, string][] = [
   // PEM private key blocks
@@ -28,11 +28,16 @@ const PATTERNS: [RegExp, string][] = [
   ],
   // SigV4 query/header signatures and session tokens
   [/(X-Amz-(?:Credential|Signature|Security-Token|SignedHeaders))=[^&\s"']+/gi, '$1=[redacted]'],
-  [/((?:Authorization|Proxy-Authorization|X-Api-Key)\s*[:=]\s*)[^\s"',]+/gi, '$1[redacted]'],
+  // Multi-token Authorization / Proxy-Authorization headers (Basic, Bearer, AWS4-HMAC-SHA256, SharedKey, etc.)
+  [
+    /((?:Authorization|Proxy-Authorization)\s*[:=]\s*["']?)(?:AWS4-HMAC-SHA256[^\r\n"'`]+|(?:Basic|Bearer|Digest|Negotiate|Token|AWS|SharedKey|SharedKeyLite|OAuth)\s+[^\r\n"'`},;]+|[^\s"'`},;]+)/gi,
+    '$1[redacted]',
+  ],
+  [/((?:X-Api-Key)\s*[:=]\s*["']?)[^\s"'`},;]+/gi, '$1[redacted]'],
   [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/g, '$1 [redacted]'],
   // JSON secret fields
   [
-    /("(?:SecretAccessKey|SessionToken|secretAccessKey|sessionToken|aws_secret_access_key|aws_session_token|secret_access_key|client_secret|private_key|api_key|apiKey|password|access_token|refresh_token)"\s*:\s*)"[^"]*"/g,
+    /("(?:SecretAccessKey|SessionToken|secretAccessKey|sessionToken|aws_secret_access_key|aws_session_token|secret_access_key|client_secret|clientSecret|private_key|privateKey|api_key|apiKey|password|access_token|accessToken|refresh_token|refreshToken|sas_token|sasToken|signing_secret|signingSecret|authorization|proxy-authorization|x-api-key)"\s*:\s*)"[^"]*"/gi,
     '$1"[redacted]"',
   ],
   // URL signature parameters
@@ -43,7 +48,7 @@ const PATTERNS: [RegExp, string][] = [
   [/\b(AIza[0-9A-Za-z_-]{30,})\b/g, '[redacted-google-key]'],
   // INI / YAML / .env style lines
   [
-    /\b((?:aws_secret_access_key|aws_session_token|secret_access_key|client_secret|password|passwd|private_key)\s*[:=]\s*)(?!\[redacted\])[^\s"',]+/gi,
+    /\b((?:aws_secret_access_key|aws_session_token|secret_access_key|client_secret|password|passwd|private_key|sas_token|signing_secret)\s*[:=]\s*)(?!\[redacted\])[^\s"',]+/gi,
     '$1[redacted]',
   ],
 ]

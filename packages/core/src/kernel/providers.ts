@@ -9,6 +9,7 @@
  * All providers automatically retry transient HTTP 429/502/503/504/529 responses with
  * jittered exponential backoff and honor `Retry-After` headers while respecting `AbortSignal`.
  */
+import { randomUUID } from 'node:crypto'
 import type { TokenUsage } from '../types.js'
 
 export type LlmProviderKind = 'anthropic' | 'openai' | 'gemini' | 'compatible'
@@ -30,20 +31,35 @@ export interface LlmToolSchema {
   parameters: Record<string, unknown>
 }
 
+export type AnthropicThinkingBlock =
+  | { type: 'thinking'; thinking: string; signature: string }
+  | { type: 'redacted_thinking'; data: string }
+
 export interface LlmToolCall {
   id: string
   name: string
   arguments: Record<string, unknown>
+  /** Gemini 2.5+/3 thinking signature echoed back on multi-turn tool loops. */
+  thoughtSignature?: string
+  /** Set when the model emitted malformed JSON tool arguments instead of executing silently with `{}`. */
+  parseError?: string
 }
 
 export type LlmMessage =
   | { role: 'user'; content: string }
-  | { role: 'assistant'; content: string; toolCalls?: LlmToolCall[]; thought?: string }
+  | {
+      role: 'assistant'
+      content: string
+      toolCalls?: LlmToolCall[]
+      thought?: string
+      thinkingBlocks?: AnthropicThinkingBlock[]
+    }
   | { role: 'tool'; toolCallId: string; name: string; content: string; isError?: boolean }
 
 export interface LlmCompletion {
   text: string
   thought?: string
+  thinkingBlocks?: AnthropicThinkingBlock[]
   toolCalls: LlmToolCall[]
   stopReason: 'end_turn' | 'tool_use' | 'max_tokens'
   usage: TokenUsage
@@ -79,8 +95,8 @@ export function createLlmClient(config: LlmModelConfig): LlmClient {
 
 /**
  * Ordered Multi-Model Failover Client.
- * Tries primary client first; on non-abort provider failure (429/5xx/overloaded/network),
- * seamlessly falls back to the next configured model in order.
+ * Tries primary client first; on non-abort provider failure before any streamed delta is emitted
+ * (429/5xx/overloaded/network), seamlessly falls back to the next configured model in order.
  */
 export function createFailoverLlmClient(
   clients: LlmClient[],
@@ -89,18 +105,43 @@ export function createFailoverLlmClient(
   if (clients.length === 0) throw new Error('createFailoverLlmClient requires at least one client.')
   if (clients.length === 1) return clients[0]!
 
+  let activeModelId = clients[0]?.modelId
+
   return {
     get modelId() {
-      return clients[0]?.modelId
+      return activeModelId
     },
     async complete(params: LlmCompleteParams): Promise<LlmCompletion> {
       let lastErr: unknown
       for (let i = 0; i < clients.length; i++) {
         const client = clients[i]!
+        let emittedDelta = false
+        const wrappedParams: LlmCompleteParams = {
+          ...params,
+          ...(params.onTextDelta
+            ? {
+                onTextDelta: (delta: string) => {
+                  emittedDelta = true
+                  params.onTextDelta?.(delta)
+                },
+              }
+            : {}),
+          ...(params.onThoughtDelta
+            ? {
+                onThoughtDelta: (delta: string) => {
+                  emittedDelta = true
+                  params.onThoughtDelta?.(delta)
+                },
+              }
+            : {}),
+        }
         try {
-          return await client.complete(params)
+          const result = await client.complete(wrappedParams)
+          if (client.modelId) activeModelId = client.modelId
+          return result
         } catch (err) {
-          if (params.signal?.aborted) throw err
+          // Never fail over if aborted or if partial tokens were already streamed to the caller
+          if (params.signal?.aborted || emittedDelta) throw err
           lastErr = err
           const next = clients[i + 1]
           if (next) {
@@ -117,24 +158,66 @@ export function createFailoverLlmClient(
   }
 }
 
-const RETRYABLE_STATUS = new Set([429, 502, 503, 504, 529])
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504, 529])
+
+function parseRetryAfterMs(raw: string | null): number | null {
+  if (!raw) return null
+  const sec = Number(raw)
+  if (Number.isFinite(sec) && sec >= 0) {
+    return Math.min(15_000, Math.max(50, Math.round(sec * 1000)))
+  }
+  const dateMs = Date.parse(raw)
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now()
+    if (delta >= 0) return Math.min(15_000, Math.max(50, delta))
+  }
+  return null
+}
+
+function parseToolArgsJson(raw: string): {
+  arguments: Record<string, unknown>
+  parseError?: string
+} {
+  if (!raw?.trim()) return { arguments: {} }
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { arguments: parsed as Record<string, unknown> }
+    }
+    return {
+      arguments: {},
+      parseError: `Tool arguments must be a JSON object, got ${Array.isArray(parsed) ? 'array' : typeof parsed}.`,
+    }
+  } catch (err) {
+    return {
+      arguments: {},
+      parseError: `Malformed tool JSON arguments: ${err instanceof Error ? err.message : String(err)} (raw: ${raw.slice(0, 160)})`,
+    }
+  }
+}
 
 async function fetchWithRetry(url: string, init: RequestInit, maxRetries = 3): Promise<Response> {
   let attempt = 0
   while (true) {
-    const res = await fetch(url, init)
+    let res: Response
+    try {
+      res = await fetch(url, init)
+    } catch (err) {
+      if (init.signal?.aborted || attempt >= maxRetries) {
+        throw err
+      }
+      attempt += 1
+      const delayMs = Math.min(8000, 300 * 2 ** (attempt - 1) + Math.floor(Math.random() * 150))
+      await sleepAbortable(delayMs, init.signal ?? undefined)
+      continue
+    }
     if (!RETRYABLE_STATUS.has(res.status) || attempt >= maxRetries) {
       return res
     }
     attempt += 1
-    const retryAfterRaw = res.headers.get('retry-after')
-    let delayMs = Math.min(8000, 300 * 2 ** (attempt - 1) + Math.floor(Math.random() * 150))
-    if (retryAfterRaw) {
-      const sec = Number(retryAfterRaw)
-      if (Number.isFinite(sec) && sec >= 0) {
-        delayMs = Math.min(15_000, Math.max(50, Math.round(sec * 1000)))
-      }
-    }
+    const delayMs =
+      parseRetryAfterMs(res.headers.get('retry-after')) ??
+      Math.min(8000, 300 * 2 ** (attempt - 1) + Math.floor(Math.random() * 150))
     // Drain body so connection can be reused cleanly
     try {
       await res.text()
@@ -188,9 +271,9 @@ class AnthropicClient implements LlmClient {
   async complete(params: LlmCompleteParams): Promise<LlmCompletion> {
     const base = (this.cfg.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, '')
     const messages = toAnthropicMessages(params.messages)
-    // Add prompt cache breakpoint on the second-to-last user turn when history grows
-    if (messages.length >= 3) {
-      for (let i = messages.length - 2; i >= 0; i--) {
+    // Place prompt cache breakpoint on the latest user turn (including latest tool_result batch)
+    if (messages.length >= 2) {
+      for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i] as { role?: string; content?: Array<Record<string, unknown>> }
         if (m.role === 'user' && Array.isArray(m.content) && m.content.length > 0) {
           const lastBlock = m.content[m.content.length - 1]!
@@ -200,7 +283,7 @@ class AnthropicClient implements LlmClient {
       }
     }
     const wantStream = Boolean(params.onTextDelta || params.onThoughtDelta)
-    const thinkingBudget =
+    const rawThinkingBudget =
       this.cfg.reasoningEffort === 'high'
         ? 8192
         : this.cfg.reasoningEffort === 'medium'
@@ -208,6 +291,18 @@ class AnthropicClient implements LlmClient {
           : this.cfg.reasoningEffort === 'low'
             ? 2048
             : 0
+    // Cross-provider failover safety: Anthropic rejects `thinking` with HTTP 400 if an assistant
+    // turn in the active tool loop lacks `thinking` / `redacted_thinking` blocks.
+    let historyHasUnsignedAssistant = false
+    for (let i = params.messages.length - 1; i >= 0; i--) {
+      const m = params.messages[i]!
+      if (m.role === 'user') break
+      if (m.role === 'assistant' && (!m.thinkingBlocks || m.thinkingBlocks.length === 0)) {
+        historyHasUnsignedAssistant = true
+        break
+      }
+    }
+    const thinkingBudget = historyHasUnsignedAssistant ? 0 : rawThinkingBudget
     const maxTokens = Math.max(
       this.cfg.maxOutputTokens ?? 8192,
       thinkingBudget ? thinkingBudget + 4096 : 8192,
@@ -260,33 +355,57 @@ class AnthropicClient implements LlmClient {
         type: string
         text?: string
         thinking?: string
+        signature?: string
+        data?: string
         id?: string
         name?: string
         input?: Record<string, unknown>
       }>
       stop_reason?: string
-      usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number }
+      usage?: {
+        input_tokens?: number
+        output_tokens?: number
+        cache_read_input_tokens?: number
+        cache_creation_input_tokens?: number
+      }
     }
 
     const texts: string[] = []
     const thoughts: string[] = []
+    const thinkingBlocks: AnthropicThinkingBlock[] = []
     const toolCalls: LlmToolCall[] = []
 
     for (const block of data.content ?? []) {
       if (block.type === 'text' && block.text) {
         texts.push(block.text)
         params.onTextDelta?.(block.text)
-      } else if (block.type === 'thinking' && block.thinking) {
-        thoughts.push(block.thinking)
-        params.onThoughtDelta?.(block.thinking)
+      } else if (block.type === 'thinking') {
+        if (block.thinking) {
+          thoughts.push(block.thinking)
+          params.onThoughtDelta?.(block.thinking)
+        }
+        if (block.signature) {
+          thinkingBlocks.push({
+            type: 'thinking',
+            thinking: block.thinking ?? '',
+            signature: block.signature,
+          })
+        }
+      } else if (block.type === 'redacted_thinking' && block.data) {
+        thinkingBlocks.push({ type: 'redacted_thinking', data: block.data })
       } else if (block.type === 'tool_use' && block.id && block.name) {
         toolCalls.push({ id: block.id, name: block.name, arguments: block.input ?? {} })
       }
     }
 
+    const cacheRead = data.usage?.cache_read_input_tokens ?? 0
+    const cacheCreation = data.usage?.cache_creation_input_tokens ?? 0
+    const totalInput = (data.usage?.input_tokens ?? 0) + cacheRead + cacheCreation
+
     return {
       text: texts.join('\n'),
       ...(thoughts.length ? { thought: thoughts.join('\n') } : {}),
+      ...(thinkingBlocks.length ? { thinkingBlocks } : {}),
       toolCalls,
       stopReason:
         data.stop_reason === 'tool_use' || toolCalls.length > 0
@@ -295,9 +414,9 @@ class AnthropicClient implements LlmClient {
             ? 'max_tokens'
             : 'end_turn',
       usage: {
-        inputTokens: data.usage?.input_tokens ?? 0,
+        inputTokens: totalInput,
         outputTokens: data.usage?.output_tokens ?? 0,
-        cacheReadTokens: data.usage?.cache_read_input_tokens ?? 0,
+        cacheReadTokens: cacheRead,
       },
     }
   }
@@ -308,7 +427,18 @@ class AnthropicClient implements LlmClient {
   ): Promise<LlmCompletion> {
     let text = ''
     let thought = ''
-    const blocks = new Map<number, { type: string; id?: string; name?: string; jsonArgs: string }>()
+    const blocks = new Map<
+      number,
+      {
+        type: string
+        id?: string
+        name?: string
+        jsonArgs: string
+        thinking: string
+        signature: string
+        data?: string
+      }
+    >()
     let stopReasonRaw = 'end_turn'
     const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }
 
@@ -321,27 +451,60 @@ class AnthropicClient implements LlmClient {
         continue
       }
       const evType = ev.type
+      if (evType === 'error') {
+        const errObj = ev.error as { type?: string; message?: string } | undefined
+        throw new Error(
+          `Anthropic stream error (${errObj?.type ?? 'unknown'}): ${errObj?.message ?? raw.slice(0, 300)}`,
+        )
+      }
       if (evType === 'message_start') {
         const msg = ev.message as {
-          usage?: { input_tokens?: number; cache_read_input_tokens?: number }
+          usage?: {
+            input_tokens?: number
+            cache_read_input_tokens?: number
+            cache_creation_input_tokens?: number
+          }
         }
-        usage.inputTokens += msg?.usage?.input_tokens ?? 0
-        usage.cacheReadTokens += msg?.usage?.cache_read_input_tokens ?? 0
+        const cacheRead = msg?.usage?.cache_read_input_tokens ?? 0
+        const cacheCreation = msg?.usage?.cache_creation_input_tokens ?? 0
+        usage.inputTokens += (msg?.usage?.input_tokens ?? 0) + cacheRead + cacheCreation
+        usage.cacheReadTokens += cacheRead
       } else if (evType === 'content_block_start') {
         const idx = Number(ev.index ?? 0)
-        const cb = ev.content_block as { type?: string; id?: string; name?: string } | undefined
+        const cb = ev.content_block as
+          | {
+              type?: string
+              id?: string
+              name?: string
+              text?: string
+              thinking?: string
+              signature?: string
+              data?: string
+            }
+          | undefined
         blocks.set(idx, {
           type: cb?.type ?? 'text',
           id: cb?.id,
           name: cb?.name,
           jsonArgs: '',
+          thinking: cb?.thinking ?? '',
+          signature: cb?.signature ?? '',
+          data: cb?.data,
         })
+        if (cb?.type === 'text' && cb.text) {
+          text += cb.text
+          params.onTextDelta?.(cb.text)
+        } else if (cb?.type === 'thinking' && cb.thinking) {
+          thought += cb.thinking
+          params.onThoughtDelta?.(cb.thinking)
+        }
       } else if (evType === 'content_block_delta') {
         const idx = Number(ev.index ?? 0)
         const delta = ev.delta as {
           type?: string
           text?: string
           thinking?: string
+          signature?: string
           partial_json?: string
         }
         if (delta?.type === 'text_delta' && delta.text) {
@@ -349,7 +512,12 @@ class AnthropicClient implements LlmClient {
           params.onTextDelta?.(delta.text)
         } else if (delta?.type === 'thinking_delta' && delta.thinking) {
           thought += delta.thinking
+          const blk = blocks.get(idx)
+          if (blk) blk.thinking += delta.thinking
           params.onThoughtDelta?.(delta.thinking)
+        } else if (delta?.type === 'signature_delta' && delta.signature) {
+          const blk = blocks.get(idx)
+          if (blk) blk.signature += delta.signature
         } else if (delta?.type === 'input_json_delta' && delta.partial_json) {
           const blk = blocks.get(idx)
           if (blk) blk.jsonArgs += delta.partial_json
@@ -362,22 +530,33 @@ class AnthropicClient implements LlmClient {
       }
     }
 
+    const thinkingBlocks: AnthropicThinkingBlock[] = []
     const toolCalls: LlmToolCall[] = []
-    for (const blk of blocks.values()) {
-      if (blk.type === 'tool_use' && blk.id && blk.name) {
-        let parsed: Record<string, unknown> = {}
-        try {
-          parsed = blk.jsonArgs ? (JSON.parse(blk.jsonArgs) as Record<string, unknown>) : {}
-        } catch {
-          parsed = {}
-        }
-        toolCalls.push({ id: blk.id, name: blk.name, arguments: parsed })
+    const orderedBlocks = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b)
+    for (const blk of orderedBlocks) {
+      if (blk.type === 'thinking' && blk.signature) {
+        thinkingBlocks.push({
+          type: 'thinking',
+          thinking: blk.thinking,
+          signature: blk.signature,
+        })
+      } else if (blk.type === 'redacted_thinking' && blk.data) {
+        thinkingBlocks.push({ type: 'redacted_thinking', data: blk.data })
+      } else if (blk.type === 'tool_use' && blk.id && blk.name) {
+        const parsed = parseToolArgsJson(blk.jsonArgs)
+        toolCalls.push({
+          id: blk.id,
+          name: blk.name,
+          arguments: parsed.arguments,
+          ...(parsed.parseError ? { parseError: parsed.parseError } : {}),
+        })
       }
     }
 
     return {
       text,
       ...(thought ? { thought } : {}),
+      ...(thinkingBlocks.length ? { thinkingBlocks } : {}),
       toolCalls,
       stopReason:
         stopReasonRaw === 'tool_use' || toolCalls.length > 0
@@ -406,12 +585,13 @@ class OpenAiCompatibleClient implements LlmClient {
       if (m.role === 'user') {
         messages.push({ role: 'user', content: m.content })
       } else if (m.role === 'assistant') {
+        const hasTools = Boolean(m.toolCalls?.length)
         messages.push({
           role: 'assistant',
-          content: m.content || null,
-          ...(m.toolCalls?.length
+          content: hasTools ? m.content || null : (m.content ?? ''),
+          ...(hasTools
             ? {
-                tool_calls: m.toolCalls.map((tc) => ({
+                tool_calls: m.toolCalls!.map((tc) => ({
                   id: tc.id,
                   type: 'function',
                   function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
@@ -428,12 +608,22 @@ class OpenAiCompatibleClient implements LlmClient {
       }
     }
 
+    const isOfficialOpenAi = this.cfg.provider === 'openai'
+    const useCompletionTokens =
+      isOfficialOpenAi &&
+      (Boolean(this.cfg.reasoningEffort) || /^(o[134]|gpt-5)/i.test(this.cfg.modelId))
     const body: Record<string, unknown> = {
       model: this.cfg.modelId,
-      max_tokens: this.cfg.maxOutputTokens ?? 8192,
+      ...(useCompletionTokens
+        ? { max_completion_tokens: this.cfg.maxOutputTokens ?? 8192 }
+        : { max_tokens: this.cfg.maxOutputTokens ?? 8192 }),
       messages,
       ...(this.cfg.reasoningEffort ? { reasoning_effort: this.cfg.reasoningEffort } : {}),
-      ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
+      ...(wantStream
+        ? isOfficialOpenAi
+          ? { stream: true, stream_options: { include_usage: true } }
+          : { stream: true }
+        : {}),
       ...(params.tools.length
         ? {
             tools: params.tools.map((t) => ({
@@ -479,6 +669,7 @@ class OpenAiCompatibleClient implements LlmClient {
         message?: {
           content?: string | null
           reasoning_content?: string | null
+          reasoning?: string | null
           tool_calls?: Array<{
             id: string
             function?: { name: string; arguments: string }
@@ -494,26 +685,23 @@ class OpenAiCompatibleClient implements LlmClient {
 
     const choice = data.choices?.[0]
     const msg = choice?.message
-    if (msg?.reasoning_content) params.onThoughtDelta?.(msg.reasoning_content)
+    const reasoning = msg?.reasoning_content || msg?.reasoning || undefined
+    if (reasoning) params.onThoughtDelta?.(reasoning)
     if (msg?.content) params.onTextDelta?.(msg.content)
 
     const toolCalls: LlmToolCall[] = (msg?.tool_calls ?? []).map((tc) => {
-      let parsed: Record<string, unknown> = {}
-      try {
-        parsed = JSON.parse(tc.function?.arguments || '{}') as Record<string, unknown>
-      } catch {
-        parsed = {}
-      }
+      const parsed = parseToolArgsJson(tc.function?.arguments || '')
       return {
-        id: tc.id,
+        id: tc.id || `call_${randomUUID().slice(0, 8)}`,
         name: tc.function?.name ?? '',
-        arguments: parsed,
+        arguments: parsed.arguments,
+        ...(parsed.parseError ? { parseError: parsed.parseError } : {}),
       }
     })
 
     return {
       text: msg?.content ?? '',
-      ...(msg?.reasoning_content ? { thought: msg.reasoning_content } : {}),
+      ...(reasoning ? { thought: reasoning } : {}),
       toolCalls,
       stopReason:
         toolCalls.length > 0
@@ -536,17 +724,21 @@ class OpenAiCompatibleClient implements LlmClient {
     let text = ''
     let thought = ''
     let finishReason = 'stop'
-    const tcMap = new Map<number, { id: string; name: string; args: string }>()
+    const tcMap = new Map<string, { order: number; id: string; name: string; args: string }>()
+    let nextOrder = 0
+    let lastTcKey: string | null = null
     const usage: TokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 }
 
     for await (const raw of iterateSseData(body)) {
       if (!raw || raw === '[DONE]') continue
       let chunk: {
+        error?: { message?: string; type?: string; code?: string }
         choices?: Array<{
           finish_reason?: string | null
           delta?: {
             content?: string | null
             reasoning_content?: string | null
+            reasoning?: string | null
             tool_calls?: Array<{
               index?: number
               id?: string
@@ -565,6 +757,11 @@ class OpenAiCompatibleClient implements LlmClient {
       } catch {
         continue
       }
+      if (chunk.error) {
+        throw new Error(
+          `OpenAI-compatible stream error (${chunk.error.type ?? chunk.error.code ?? 'error'}): ${chunk.error.message ?? raw.slice(0, 300)}`,
+        )
+      }
       if (chunk.usage) {
         usage.inputTokens = chunk.usage.prompt_tokens ?? usage.inputTokens
         usage.outputTokens = chunk.usage.completion_tokens ?? usage.outputTokens
@@ -575,38 +772,46 @@ class OpenAiCompatibleClient implements LlmClient {
       if (!choice) continue
       if (choice.finish_reason) finishReason = choice.finish_reason
       const d = choice.delta
-      if (d?.reasoning_content) {
-        thought += d.reasoning_content
-        params.onThoughtDelta?.(d.reasoning_content)
+      const reasonDelta = d?.reasoning_content || d?.reasoning
+      if (reasonDelta) {
+        thought += reasonDelta
+        params.onThoughtDelta?.(reasonDelta)
       }
       if (d?.content) {
         text += d.content
         params.onTextDelta?.(d.content)
       }
       for (const tc of d?.tool_calls ?? []) {
-        const idx = tc.index ?? 0
-        const cur = tcMap.get(idx) ?? {
-          id: tc.id || `call_${idx}_${Date.now()}`,
+        const key: string =
+          tc.index !== undefined
+            ? `idx:${tc.index}`
+            : tc.id
+              ? `id:${tc.id}`
+              : (lastTcKey ?? 'idx:0')
+        lastTcKey = key
+        const cur = tcMap.get(key) ?? {
+          order: tc.index ?? nextOrder++,
+          id: tc.id || `call_${randomUUID().slice(0, 8)}`,
           name: '',
           args: '',
         }
         if (tc.id) cur.id = tc.id
         if (tc.function?.name) cur.name += tc.function.name
         if (tc.function?.arguments) cur.args += tc.function.arguments
-        tcMap.set(idx, cur)
+        tcMap.set(key, cur)
       }
     }
 
-    const toolCalls: LlmToolCall[] = [...tcMap.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, tc]) => {
-        let parsed: Record<string, unknown> = {}
-        try {
-          parsed = tc.args ? (JSON.parse(tc.args) as Record<string, unknown>) : {}
-        } catch {
-          parsed = {}
+    const toolCalls: LlmToolCall[] = [...tcMap.values()]
+      .sort((a, b) => a.order - b.order)
+      .map((tc) => {
+        const parsed = parseToolArgsJson(tc.args)
+        return {
+          id: tc.id,
+          name: tc.name,
+          arguments: parsed.arguments,
+          ...(parsed.parseError ? { parseError: parsed.parseError } : {}),
         }
-        return { id: tc.id, name: tc.name, arguments: parsed }
       })
 
     return {
@@ -618,6 +823,65 @@ class OpenAiCompatibleClient implements LlmClient {
       usage,
     }
   }
+}
+
+const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
+  '$schema',
+  '$id',
+  '$defs',
+  'definitions',
+  'additionalProperties',
+  'oneOf',
+  'anyOf',
+  'allOf',
+  'default',
+  'const',
+  'title',
+  'examples',
+])
+
+/**
+ * Recursively sanitize JSON Schema objects for Gemini's OpenAPI-subset `parameters` validator:
+ * - Strips unsupported JSON Schema keywords (`$schema`, `additionalProperties`, `oneOf`, `anyOf`, `allOf`, `$defs`, `default`, `const`)
+ * - Collapses union `type: ['string', 'null']` to the primary non-null type
+ * - Ensures every `{ type: 'object' }` has non-empty `properties` (Gemini rejects empty OBJECT schemas with HTTP 400)
+ */
+export function sanitizeGeminiSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(schema)) {
+    if (GEMINI_UNSUPPORTED_SCHEMA_KEYS.has(k)) continue
+    if (k === 'type' && Array.isArray(v)) {
+      const nonNull = v.find((t) => String(t).toLowerCase() !== 'null')
+      out[k] = typeof nonNull === 'string' ? nonNull : 'string'
+    } else if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const props: Record<string, unknown> = {}
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        props[pk] =
+          pv && typeof pv === 'object' && !Array.isArray(pv)
+            ? sanitizeGeminiSchema(pv as Record<string, unknown>)
+            : pv
+      }
+      out[k] = props
+    } else if (k === 'items' && v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = sanitizeGeminiSchema(v as Record<string, unknown>)
+    } else {
+      out[k] = v
+    }
+  }
+  if (!out.type && (Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf))) {
+    const branches = (schema.anyOf ?? schema.oneOf) as Array<Record<string, unknown>>
+    const first = branches.find((b) => b && typeof b === 'object' && b.type && b.type !== 'null')
+    out.type = typeof first?.type === 'string' ? first.type : 'string'
+  }
+  if (
+    String(out.type ?? '').toLowerCase() === 'object' &&
+    (!out.properties || Object.keys(out.properties as Record<string, unknown>).length === 0)
+  ) {
+    out.properties = {
+      _value: { type: 'string', description: 'Dynamic JSON field value (pass arbitrary fields).' },
+    }
+  }
+  return out
 }
 
 class GeminiClient implements LlmClient {
@@ -633,41 +897,34 @@ class GeminiClient implements LlmClient {
       '',
     )
     const wantStream = Boolean(params.onTextDelta || params.onThoughtDelta)
-    const contents: unknown[] = []
-    for (const m of params.messages) {
-      if (m.role === 'user') {
-        contents.push({ role: 'user', parts: [{ text: m.content }] })
-      } else if (m.role === 'assistant') {
-        const parts: unknown[] = []
-        if (m.content) parts.push({ text: m.content })
-        for (const tc of m.toolCalls ?? []) {
-          parts.push({ functionCall: { name: tc.name, args: tc.arguments } })
-        }
-        contents.push({ role: 'model', parts })
-      } else if (m.role === 'tool') {
-        contents.push({
-          role: 'user',
-          parts: [
-            {
-              functionResponse: {
-                name: m.name,
-                response: { result: m.content, isError: Boolean(m.isError) },
-              },
-            },
-          ],
-        })
-      }
-    }
+    const contents = toGeminiContents(params.messages)
 
     const endpoint = wantStream
-      ? `${base}/models/${encodeURIComponent(this.cfg.modelId)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.cfg.apiKey)}`
-      : `${base}/models/${encodeURIComponent(this.cfg.modelId)}:generateContent?key=${encodeURIComponent(this.cfg.apiKey)}`
+      ? `${base}/models/${encodeURIComponent(this.cfg.modelId)}:streamGenerateContent?alt=sse`
+      : `${base}/models/${encodeURIComponent(this.cfg.modelId)}:generateContent`
+
+    const supportsThinking = /(?:gemini-(?:2\.5|3)|thinking)/i.test(this.cfg.modelId)
+    const thinkingBudget =
+      this.cfg.reasoningEffort && supportsThinking
+        ? this.cfg.reasoningEffort === 'high'
+          ? 8192
+          : this.cfg.reasoningEffort === 'medium'
+            ? 4096
+            : 1024
+        : 0
+    const maxOutputTokens = Math.max(
+      this.cfg.maxOutputTokens ?? 8192,
+      thinkingBudget ? thinkingBudget + 4096 : 8192,
+    )
 
     const res = await fetchWithRetry(
       endpoint,
       {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          ...(this.cfg.apiKey ? { 'x-goog-api-key': this.cfg.apiKey } : {}),
+        },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: params.systemPrompt }] },
           contents,
@@ -678,23 +935,19 @@ class GeminiClient implements LlmClient {
                     functionDeclarations: params.tools.map((t) => ({
                       name: t.name,
                       description: t.description,
-                      parameters: t.parameters,
+                      parameters: sanitizeGeminiSchema(t.parameters),
                     })),
                   },
                 ],
               }
             : {}),
           generationConfig: {
-            maxOutputTokens: this.cfg.maxOutputTokens ?? 8192,
-            ...(this.cfg.reasoningEffort
+            maxOutputTokens,
+            ...(thinkingBudget
               ? {
                   thinkingConfig: {
-                    thinkingBudget:
-                      this.cfg.reasoningEffort === 'high'
-                        ? 8192
-                        : this.cfg.reasoningEffort === 'medium'
-                          ? 4096
-                          : 1024,
+                    includeThoughts: true,
+                    thinkingBudget,
                   },
                 }
               : {}),
@@ -721,12 +974,14 @@ class GeminiClient implements LlmClient {
       for await (const raw of iterateSseData(res.body)) {
         if (!raw || raw === '[DONE]') continue
         let data: {
+          error?: { code?: number; message?: string; status?: string }
           candidates?: Array<{
             finishReason?: string
             content?: {
               parts?: Array<{
                 text?: string
                 thought?: boolean
+                thoughtSignature?: string
                 functionCall?: { name: string; args?: Record<string, unknown> }
               }>
             }
@@ -741,6 +996,11 @@ class GeminiClient implements LlmClient {
           data = JSON.parse(raw)
         } catch {
           continue
+        }
+        if (data.error) {
+          throw new Error(
+            `Gemini stream error (${data.error.status ?? data.error.code ?? 'error'}): ${data.error.message ?? raw.slice(0, 300)}`,
+          )
         }
         if (data.usageMetadata) {
           usage.inputTokens = data.usageMetadata.promptTokenCount ?? usage.inputTokens
@@ -760,9 +1020,10 @@ class GeminiClient implements LlmClient {
           }
           if (p.functionCall) {
             toolCalls.push({
-              id: `gem_${Date.now()}_${++idx}`,
+              id: `gem_${randomUUID().slice(0, 8)}_${++idx}`,
               name: p.functionCall.name,
               arguments: p.functionCall.args ?? {},
+              ...(p.thoughtSignature ? { thoughtSignature: p.thoughtSignature } : {}),
             })
           }
         }
@@ -789,6 +1050,7 @@ class GeminiClient implements LlmClient {
           parts?: Array<{
             text?: string
             thought?: boolean
+            thoughtSignature?: string
             functionCall?: { name: string; args?: Record<string, unknown> }
           }>
         }
@@ -815,9 +1077,10 @@ class GeminiClient implements LlmClient {
       }
       if (p.functionCall) {
         toolCalls.push({
-          id: `gem_${Date.now()}_${++idx}`,
+          id: `gem_${randomUUID().slice(0, 8)}_${++idx}`,
           name: p.functionCall.name,
           arguments: p.functionCall.args ?? {},
+          ...(p.thoughtSignature ? { thoughtSignature: p.thoughtSignature } : {}),
         })
       }
     }
@@ -841,31 +1104,91 @@ class GeminiClient implements LlmClient {
   }
 }
 
-function toAnthropicMessages(messages: LlmMessage[]): unknown[] {
-  const out: unknown[] = []
+/**
+ * Convert canonical conversation history to Gemini `contents[]`, strictly merging consecutive
+ * `tool` functionResponse turns and consecutive `user` turns into a single `role: "user"` entry
+ * so parallel tool calls and live steering never trigger Gemini HTTP 400 turn-parity errors.
+ */
+export function toGeminiContents(
+  messages: LlmMessage[],
+): Array<{ role: 'user' | 'model'; parts: unknown[] }> {
+  const contents: Array<{ role: 'user' | 'model'; parts: unknown[] }> = []
+  const pushPart = (role: 'user' | 'model', parts: unknown[]) => {
+    if (parts.length === 0) return
+    const prev = contents.at(-1)
+    if (prev && prev.role === role) {
+      prev.parts.push(...parts)
+    } else {
+      contents.push({ role, parts: [...parts] })
+    }
+  }
   for (const m of messages) {
     if (m.role === 'user') {
-      out.push({ role: 'user', content: m.content })
+      pushPart('user', [{ text: m.content }])
     } else if (m.role === 'assistant') {
-      const blocks: unknown[] = []
+      const parts: unknown[] = []
+      if (m.content) parts.push({ text: m.content })
+      for (const tc of m.toolCalls ?? []) {
+        parts.push({
+          functionCall: { name: tc.name, args: tc.arguments },
+          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
+        })
+      }
+      pushPart('model', parts.length > 0 ? parts : [{ text: '' }])
+    } else if (m.role === 'tool') {
+      pushPart('user', [
+        {
+          functionResponse: {
+            name: m.name,
+            response: { result: m.content, isError: Boolean(m.isError) },
+          },
+        },
+      ])
+    }
+  }
+  return contents
+}
+
+/**
+ * Convert canonical conversation history to Anthropic `messages[]`, strictly merging consecutive
+ * `user` messages (including `tool_result` + live operator steering updates) into a single
+ * content-block array and preserving Anthropic thinking/redacted_thinking signatures before tool_use.
+ */
+export function toAnthropicMessages(
+  messages: LlmMessage[],
+): Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> {
+  const out: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = []
+  const pushBlocks = (role: 'user' | 'assistant', blocks: Array<Record<string, unknown>>) => {
+    if (blocks.length === 0) return
+    const prev = out.at(-1)
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks)
+    } else {
+      out.push({ role, content: [...blocks] })
+    }
+  }
+  for (const m of messages) {
+    if (m.role === 'user') {
+      pushBlocks('user', [{ type: 'text', text: m.content || '(empty)' }])
+    } else if (m.role === 'assistant') {
+      const blocks: Array<Record<string, unknown>> = []
+      for (const tb of m.thinkingBlocks ?? []) {
+        blocks.push(tb)
+      }
       if (m.content) blocks.push({ type: 'text', text: m.content })
       for (const tc of m.toolCalls ?? []) {
         blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments })
       }
-      out.push({ role: 'assistant', content: blocks })
+      if (blocks.length > 0) pushBlocks('assistant', blocks)
     } else if (m.role === 'tool') {
-      const block = {
-        type: 'tool_result',
-        tool_use_id: m.toolCallId,
-        content: m.content,
-        ...(m.isError ? { is_error: true } : {}),
-      }
-      const prev = out.at(-1) as { role?: string; content?: unknown[] } | undefined
-      if (prev?.role === 'user' && Array.isArray(prev.content)) {
-        prev.content.push(block)
-      } else {
-        out.push({ role: 'user', content: [block] })
-      }
+      pushBlocks('user', [
+        {
+          type: 'tool_result',
+          tool_use_id: m.toolCallId,
+          content: m.content,
+          ...(m.isError ? { is_error: true } : {}),
+        },
+      ])
     }
   }
   return out

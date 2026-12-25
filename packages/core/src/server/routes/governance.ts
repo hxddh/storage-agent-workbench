@@ -69,11 +69,7 @@ export async function handleGovernanceRoutes(
         sendJson(res, 404, { error: 'Plan not found' })
         return true
       }
-      sendJson(res, 200, {
-        planId: plan.id,
-        verified: plan.status === 'applied',
-        status: plan.status,
-      })
+      sendJson(res, 200, { verification: await core.plans.verifyLive(id) })
       return true
     }
   }

@@ -1,24 +1,27 @@
 /**
  * Embedded DuckDB analytical engine for zero-copy object storage analytics.
  *
- * Capabilities:
- * - Directly queries local or remote S3/S3-compatible Parquet, CSV, TSV, JSONL,
- *   Gzip files, S3 Inventory manifests, CloudTrail JSON, and S3 Server Access Logs.
- * - Enforces strict read-only SQL (blocks ATTACH, COPY TO, INSTALL, LOAD, multi-statement,
- *   and file paths outside allowed workspace/data directories).
- * - Enforces account bucket & prefix scope on every `s3://` URI inside the SQL query
- *   BEFORE configuring DuckDB's transient in-memory S3 secret.
- * - Redacts every returned string cell before returning rows to the agent.
+ * Defense-in-Depth Security Model:
+ * 1. Fresh ephemeral `:memory:` DuckDBInstance per query (zero cross-session / cross-account
+ *    secret or temp-table leakage; secrets are scoped to allowed buckets/prefixes and destroyed
+ *    immediately in `finally`).
+ * 2. Native C++ DuckDB sandboxing on BOTH local and remote queries:
+ *    - Local: `SET allowed_directories = [...]`, `SET enable_external_access = false`, `SET lock_configuration = true`.
+ *    - Remote: `SET disabled_filesystems = 'LocalFileSystem'`, scoped `CREATE SECRET ... SCOPE ...`,
+ *      and `SET lock_configuration = true`.
+ * 3. Native C++ `conn.extractStatements()` single-statement enforcement + comment/dollar-quote aware
+ *    validation + blocked admin/secret-introspection keywords (`duckdb_secrets`, `current_setting`, `SET`, `PRAGMA`, etc.).
+ * 4. Bounded `runAndReadUntil(sql, maxRows + 1)` + memory/thread/timeout caps + cell-level redaction + SHA-256 audit log.
  */
 import { resolve, sep } from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
-import { redactValue } from '../security/redact.js'
+import { redactText, redactValue } from '../security/redact.js'
 import { assertBucketInScope, assertPrefixInScope, SecurityPolicyError } from '../security/scope.js'
 import type { CapabilityBroker, ListObjectsItem } from '../storage/broker.js'
 import type { AccountRecord } from '../types.js'
 
 const FORBIDDEN_SQL_RE =
-  /\b(ATTACH|DETACH|COPY|INSTALL|LOAD|EXPORT|IMPORT|PRAGMA\s+database_list|SET\s+allow_|CREATE\s+SECRET|DROP\s+SECRET|CALL\s+pragma_)/i
+  /\b(ATTACH|DETACH|COPY|INSTALL|LOAD|EXPORT|IMPORT|PRAGMA|SET|RESET|CALL|CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|USE|CHECKPOINT|VACUUM|duckdb_secrets|duckdb_settings|current_setting|which_secret)\b/i
 
 const READ_SQL_START_RE = /^\s*(?:SELECT|WITH|DESCRIBE|SUMMARIZE|SHOW|EXPLAIN)\b/i
 
@@ -32,13 +35,83 @@ export interface SqlQueryResult {
   rowCount: number
   truncated: boolean
   elapsedMs: number
+  manifestTruncated?: boolean
+  totalManifestFiles?: number
+}
+
+function stripLeadingSqlComments(sql: string): string {
+  let s = sql.trimStart()
+  while (true) {
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n')
+      s = nl >= 0 ? s.slice(nl + 1).trimStart() : ''
+    } else if (s.startsWith('/*')) {
+      const end = s.indexOf('*/')
+      if (end < 0) break
+      s = s.slice(end + 2).trimStart()
+    } else {
+      break
+    }
+  }
+  return s
+}
+
+function stripSqlStringsAndComments(sql: string): string {
+  let out = ''
+  let i = 0
+  let inSingle = false
+  let inDouble = false
+  while (i < sql.length) {
+    const ch = sql[i]!
+    const next = sql[i + 1]
+    if (!inSingle && !inDouble && ch === '-' && next === '-') {
+      const nl = sql.indexOf('\n', i + 2)
+      out += ' '
+      i = nl >= 0 ? nl + 1 : sql.length
+      continue
+    }
+    if (!inSingle && !inDouble && ch === '/' && next === '*') {
+      const end = sql.indexOf('*/', i + 2)
+      out += ' '
+      i = end >= 0 ? end + 2 : sql.length
+      continue
+    }
+    if (ch === "'" && !inDouble) {
+      if (inSingle && next === "'") {
+        i += 2
+        continue
+      }
+      inSingle = !inSingle
+      out += ' '
+      i += 1
+      continue
+    }
+    if (ch === '"' && !inSingle) {
+      if (inDouble && next === '"') {
+        i += 2
+        continue
+      }
+      inDouble = !inDouble
+      out += ch
+      i += 1
+      continue
+    }
+    if (!inSingle) out += ch
+    i += 1
+  }
+  return out
 }
 
 /** Validate a user/agent SQL query is strictly single-statement read-only. */
 export function assertReadOnlySql(sql: string): void {
-  const trimmed = sql.trim().replace(/;+\s*$/, '')
+  const trimmed = stripLeadingSqlComments(sql).replace(/;+\s*$/, '')
   if (!trimmed) throw new SecurityPolicyError('EMPTY_SQL', 'SQL query is empty.')
-  // Reject multiple statements (naive quote-aware semicolon check)
+  if (trimmed.includes('$$')) {
+    throw new SecurityPolicyError(
+      'DOLLAR_QUOTED_SQL_BLOCKED',
+      'Dollar-quoted strings ($$) are disallowed in analytical SQL queries.',
+    )
+  }
   if (hasUnquotedSemicolon(trimmed)) {
     throw new SecurityPolicyError('MULTI_STATEMENT_SQL', 'Only a single SQL statement is allowed.')
   }
@@ -48,10 +121,10 @@ export function assertReadOnlySql(sql: string): void {
       'Only read-only SELECT / WITH / DESCRIBE / SUMMARIZE / SHOW / EXPLAIN queries are allowed.',
     )
   }
-  if (FORBIDDEN_SQL_RE.test(trimmed)) {
+  if (FORBIDDEN_SQL_RE.test(stripSqlStringsAndComments(trimmed))) {
     throw new SecurityPolicyError(
       'FORBIDDEN_SQL_KEYWORD',
-      'SQL statement contains a disallowed administrative or external-access keyword.',
+      'SQL statement contains a disallowed administrative, mutation, or secret-introspection keyword.',
     )
   }
 }
@@ -65,7 +138,7 @@ export function assertSqlS3Scope(sql: string, account: AccountRecord): string[] 
       const bucket = match[1] ?? ''
       const key = match[2] ?? ''
       assertBucketInScope(account.scope, bucket)
-      if (key) assertPrefixInScope(account.scope, key)
+      if (account.scope.prefixes?.length) assertPrefixInScope(account.scope, key)
       buckets.push(bucket)
     }
     re.lastIndex = 0
@@ -73,16 +146,71 @@ export function assertSqlS3Scope(sql: string, account: AccountRecord): string[] 
   return buckets
 }
 
-/** Validate any local file path literals inside SQL stay within allowed root directories. */
+const LOCAL_FILE_FN_RE =
+  /\b(read_parquet|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_ndjson_auto|read_json_objects|read_text|read_blob|sniff_csv|glob|parquet_metadata|parquet_schema|parquet_file_metadata|parquet_kv_metadata|sqlite_scan)\s*\(\s*'([^']+)'/gi
+
+const LOCAL_FILE_LIST_RE =
+  /\b(read_parquet|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_ndjson_auto|read_text|read_blob|glob|parquet_metadata|parquet_schema|parquet_file_metadata)\s*\(\s*\[([^\]]+)\]/gi
+
+const FROM_JOIN_FILE_RE = /\b(FROM|JOIN)\s+'([^']+)'/gi
+
+function resolveLocalPathLiteral(
+  raw: string,
+  workspaceRoot?: string,
+  evidenceRoot?: string,
+): string {
+  if (/^(?:s3a?|gs|az|https?):\/\//i.test(raw)) return raw
+  if (raw.startsWith('workspace://')) {
+    if (!workspaceRoot) return raw
+    return resolve(workspaceRoot, raw.slice('workspace://'.length).replace(/^\/+/, ''))
+  }
+  if (raw.startsWith('evidence://')) {
+    if (!evidenceRoot) return raw
+    const seg = raw
+      .slice('evidence://'.length)
+      .replace(/^\/+/, '')
+      .replace(/^#?ev-/, '')
+    const filename = seg.endsWith('.txt') ? seg : `${seg}.txt`
+    return resolve(evidenceRoot, filename)
+  }
+  // Resolve bare relative paths (e.g. 'report.csv', 'exports/data.parquet') against workspaceRoot instead of process.cwd()
+  const isAbs = raw.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(raw)
+  if (!isAbs && workspaceRoot) {
+    return resolve(workspaceRoot, raw)
+  }
+  return raw
+}
+
+function rewriteSqlLocalPaths(sql: string, workspaceRoot?: string, evidenceRoot?: string): string {
+  if (!workspaceRoot && !evidenceRoot) return sql
+  let out = sql.replace(LOCAL_FILE_FN_RE, (full, fn: string, lit: string) => {
+    const mapped = resolveLocalPathLiteral(lit, workspaceRoot, evidenceRoot)
+    return mapped === lit ? full : `${fn}('${sqlEscape(mapped)}'`
+  })
+  out = out.replace(LOCAL_FILE_LIST_RE, (_full, fn: string, listBody: string) => {
+    const rewritten = listBody.replace(/'([^']+)'/g, (m, lit: string) => {
+      const mapped = resolveLocalPathLiteral(lit, workspaceRoot, evidenceRoot)
+      return mapped === lit ? m : `'${sqlEscape(mapped)}'`
+    })
+    return `${fn}([${rewritten}]`
+  })
+  out = out.replace(FROM_JOIN_FILE_RE, (full, kw: string, lit: string) => {
+    const mapped = resolveLocalPathLiteral(lit, workspaceRoot, evidenceRoot)
+    return mapped === lit ? full : `${kw} '${sqlEscape(mapped)}'`
+  })
+  return out
+}
+
+/** Pre-flight path & direct HTTP guard (paired with native DuckDB C++ filesystem locks). */
 export function assertSqlLocalPaths(sql: string, allowedRoots: string[]): void {
+  if (/['"]https?:\/\//i.test(sql) || /\bhttps?:\/\//i.test(sql)) {
+    throw new SecurityPolicyError(
+      'DIRECT_HTTP_IN_SQL_BLOCKED',
+      'Direct http(s) URLs in SQL are blocked; use s3://, gs://, az:// URIs or local workspace files.',
+    )
+  }
   const checkPath = (raw: string) => {
     if (/^(?:s3a?|gs|az):\/\//i.test(raw)) return
-    if (/^https?:\/\//i.test(raw)) {
-      throw new SecurityPolicyError(
-        'DIRECT_HTTP_IN_SQL_BLOCKED',
-        'Direct http(s) URLs in SQL are blocked; use s3://, gs://, az:// URIs or local workspace files.',
-      )
-    }
     const resolved = resolve(raw)
     const ok = allowedRoots.some((root) => {
       const r = resolve(root)
@@ -96,40 +224,49 @@ export function assertSqlLocalPaths(sql: string, allowedRoots: string[]): void {
     }
   }
 
-  const singleRe =
-    /\b(?:read_parquet|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_text|parquet_metadata|parquet_schema|parquet_file_metadata)\s*\(\s*'([^']+)'/gi
-  for (const match of sql.matchAll(singleRe)) {
-    checkPath(match[1] ?? '')
+  for (const m of sql.matchAll(LOCAL_FILE_FN_RE)) {
+    checkPath(m[2] ?? '')
   }
-
-  const arrayRe =
-    /\b(?:read_parquet|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_text|parquet_metadata|parquet_schema|parquet_file_metadata)\s*\(\s*\[([^\]]+)\]/gi
-  for (const match of sql.matchAll(arrayRe)) {
-    const inner = match[1] ?? ''
-    for (const lit of inner.matchAll(/'([^']+)'/g)) {
+  for (const m of sql.matchAll(LOCAL_FILE_LIST_RE)) {
+    for (const lit of (m[2] ?? '').matchAll(/'([^']+)'/g)) {
       checkPath(lit[1] ?? '')
     }
   }
+  for (const m of sql.matchAll(FROM_JOIN_FILE_RE)) {
+    checkPath(m[2] ?? '')
+  }
+}
+
+function buildSecretScopes(scheme: 's3' | 'gs' | 'az', account: AccountRecord): string[] {
+  const buckets = account.scope.buckets
+  const prefixes = account.scope.prefixes ?? []
+  if (buckets.length === 0) return []
+  const schemes = scheme === 's3' ? ['s3', 's3a'] : [scheme]
+  const scopes: string[] = []
+  for (const sch of schemes) {
+    for (const b of buckets) {
+      if (prefixes.length > 0) {
+        for (const p of prefixes) {
+          scopes.push(`${sch}://${b}/${p.replace(/^\/+/, '')}`)
+        }
+      } else {
+        scopes.push(`${sch}://${b}/`)
+      }
+    }
+  }
+  return scopes
 }
 
 export class DuckDbEngine {
-  private instance: DuckDBInstance | null = null
-
   constructor(
     private readonly broker: CapabilityBroker,
     private readonly allowedLocalRoots: string[],
   ) {}
 
-  private async getInstance(): Promise<DuckDBInstance> {
-    if (!this.instance) {
-      this.instance = await DuckDBInstance.create(':memory:')
-    }
-    return this.instance
-  }
-
   /**
-   * Run a read-only analytical SQL query over local workspace files, registered tables,
-   * or remote multi-cloud URIs (`s3://`, `gs://`, `az://`) with memory, thread & timeout guards.
+   * Run a read-only analytical SQL query inside a fresh ephemeral `:memory:` DuckDB instance
+   * with native C++ filesystem sandboxing, scoped secrets, memory/thread/timeout caps,
+   * bounded row reading, redaction, and SHA-256 audit logging.
    */
   async query(params: {
     sql: string
@@ -140,27 +277,49 @@ export class DuckDbEngine {
     threads?: number
     timeoutMs?: number
     inMemoryTables?: Record<string, Record<string, unknown>[]>
+    setupSql?: string
+    setupRemoteUris?: string[]
+    /** Optional session-scoped evidence directory so Session A can never query Session B's evidence. */
+    sessionEvidenceDir?: string
   }): Promise<SqlQueryResult> {
     const started = Date.now()
-    const cleanSql = params.sql.trim().replace(/;+\s*$/, '')
-    assertReadOnlySql(cleanSql)
-    assertSqlLocalPaths(cleanSql, this.allowedLocalRoots)
+    const workspaceRoot = this.allowedLocalRoots[0]
+    const effectiveRoots = params.sessionEvidenceDir
+      ? [...this.allowedLocalRoots, params.sessionEvidenceDir]
+      : this.allowedLocalRoots
+    const rawCleanSql = stripLeadingSqlComments(params.sql).replace(/;+\s*$/, '')
+    assertReadOnlySql(rawCleanSql)
+    const cleanSql = rewriteSqlLocalPaths(rawCleanSql, workspaceRoot, params.sessionEvidenceDir)
+    assertSqlLocalPaths(cleanSql, effectiveRoots)
 
-    const touchesS3 = S3_URI_RE.test(cleanSql)
+    const remoteInspect = `${cleanSql}\n${(params.setupRemoteUris ?? []).join('\n')}`
+    const touchesS3 = S3_URI_RE.test(remoteInspect)
     S3_URI_RE.lastIndex = 0
-    const touchesGcs = GCS_URI_RE.test(cleanSql)
+    const touchesGcs = GCS_URI_RE.test(remoteInspect)
     GCS_URI_RE.lastIndex = 0
-    const touchesAz = AZ_URI_RE.test(cleanSql)
+    const touchesAz = AZ_URI_RE.test(remoteInspect)
     AZ_URI_RE.lastIndex = 0
     const touchesRemote = touchesS3 || touchesGcs || touchesAz
 
     let account: AccountRecord | undefined
     if (touchesRemote) {
       account = this.broker.registry.resolve(params.accountId)
-      assertSqlS3Scope(cleanSql, account)
+      assertSqlS3Scope(remoteInspect, account)
+      // Block dynamic URI construction (`||`, `concat`, `chr`) when httpfs is active
+      if (
+        /\b(?:read_parquet|read_csv|read_json|read_ndjson|read_text|read_blob|glob|parquet_metadata|parquet_schema|sniff_csv)\s*\([^)]*(?:\|\||\bconcat\b|\bchr\b|\bprintf\b)/i.test(
+          cleanSql,
+        )
+      ) {
+        throw new SecurityPolicyError(
+          'DYNAMIC_URI_IN_REMOTE_SQL_BLOCKED',
+          'Dynamic string concatenation inside file/URI reader functions is disallowed when remote cloud access is active.',
+        )
+      }
     }
 
-    const db = await this.getInstance()
+    // Fresh ephemeral `:memory:` instance per query guarantees zero secret/state leakage across queries
+    const db = await DuckDBInstance.create(':memory:')
     const conn = await db.connect()
 
     const memMb = Math.max(64, Math.min(params.memoryLimitMb ?? 512, 4096))
@@ -177,28 +336,36 @@ export class DuckDbEngine {
     }, timeoutMs)
 
     try {
-      // Resource guardrails: prevent runaway SQL queries from OOMing the daemon
+      // Native C++ parser check: strictly 1 SQL statement (defeats comment/quote obfuscation)
+      const extracted = await conn.extractStatements(cleanSql)
+      if (extracted.count !== 1) {
+        throw new SecurityPolicyError(
+          'MULTI_STATEMENT_SQL',
+          `Expected exactly 1 SQL statement, found ${extracted.count}.`,
+        )
+      }
+
       await conn.run(`SET memory_limit = '${memMb}MB';`)
       await conn.run(`SET threads = ${threads};`)
 
-      // Load any transient in-memory tables (e.g. parallel object listing results)
       if (params.inMemoryTables) {
         for (const [tableName, items] of Object.entries(params.inMemoryTables)) {
           await loadJsonRowsTable(conn, tableName, items)
         }
       }
 
-      // Configure transient cloud credentials in memory for this connection ONLY
+      let httpfsLoaded = false
       if (touchesS3 && account) {
-        const creds = await this.broker.registry.resolveEffectiveKeys(account, false)
         await conn.run('INSTALL httpfs; LOAD httpfs;')
+        httpfsLoaded = true
+        const creds = await this.broker.registry.resolveEffectiveKeys(account, false)
         if (creds) {
           const endpointHost = account.endpoint
             ? account.endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '')
             : undefined
           const useSsl = account.endpoint ? account.endpoint.startsWith('https://') : true
           const parts = [
-            `TYPE S3`,
+            'TYPE S3',
             `KEY_ID '${sqlEscape(creds.accessKeyId)}'`,
             `SECRET '${sqlEscape(creds.secretAccessKey)}'`,
             `REGION '${sqlEscape(account.region || 'us-east-1')}'`,
@@ -207,43 +374,77 @@ export class DuckDbEngine {
           ]
           if (creds.sessionToken) parts.push(`SESSION_TOKEN '${sqlEscape(creds.sessionToken)}'`)
           if (endpointHost) parts.push(`ENDPOINT '${sqlEscape(endpointHost)}'`)
-          await conn.run(`CREATE TEMP SECRET _sa_s3 (${parts.join(', ')});`)
+          const scopes = buildSecretScopes('s3', account)
+          if (scopes.length > 0) {
+            parts.push(`SCOPE [${scopes.map((s) => `'${sqlEscape(s)}'`).join(', ')}]`)
+          }
+          await conn.run(`CREATE SECRET _sa_s3 (${parts.join(', ')});`)
         }
       }
       if (touchesGcs && account) {
-        await conn.run('INSTALL httpfs; LOAD httpfs;')
+        if (!httpfsLoaded) {
+          await conn.run('INSTALL httpfs; LOAD httpfs;')
+          httpfsLoaded = true
+        }
         const creds = await this.broker.registry.resolveEffectiveKeys(account, false)
         if (creds) {
-          await conn.run(
-            `CREATE TEMP SECRET _sa_gcs (TYPE GCS, KEY_ID '${sqlEscape(creds.accessKeyId)}', SECRET '${sqlEscape(creds.secretAccessKey)}');`,
-          )
+          const parts = [
+            'TYPE GCS',
+            `KEY_ID '${sqlEscape(creds.accessKeyId)}'`,
+            `SECRET '${sqlEscape(creds.secretAccessKey)}'`,
+          ]
+          const scopes = buildSecretScopes('gs', account)
+          if (scopes.length > 0) {
+            parts.push(`SCOPE [${scopes.map((s) => `'${sqlEscape(s)}'`).join(', ')}]`)
+          }
+          await conn.run(`CREATE SECRET _sa_gcs (${parts.join(', ')});`)
         }
       }
       if (touchesAz && account) {
         await conn.run('INSTALL azure; LOAD azure;')
         const sas = this.broker.registry.resolveAzureSas(account)
+        const scheme = account.endpoint.startsWith('http://') ? 'http' : 'https'
         const endpointHost = account.endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '')
         const acctName = endpointHost.split('.')[0] || 'storage'
+        const scopes = buildSecretScopes('az', account)
+        const scopeClause =
+          scopes.length > 0 ? `, SCOPE [${scopes.map((s) => `'${sqlEscape(s)}'`).join(', ')}]` : ''
         if (sas) {
           await conn.run(
-            `CREATE TEMP SECRET _sa_az (TYPE AZURE, CONNECTION_STRING 'BlobEndpoint=https://${sqlEscape(endpointHost)};SharedAccessSignature=${sqlEscape(sas)}');`,
+            `CREATE SECRET _sa_az (TYPE AZURE, CONNECTION_STRING 'BlobEndpoint=${scheme}://${sqlEscape(endpointHost)};SharedAccessSignature=${sqlEscape(sas)}'${scopeClause});`,
           )
         } else {
           await conn.run(
-            `CREATE TEMP SECRET _sa_az (TYPE AZURE, PROVIDER CREDENTIAL_CHAIN, ACCOUNT_NAME '${sqlEscape(acctName)}');`,
+            `CREATE SECRET _sa_az (TYPE AZURE, PROVIDER CREDENTIAL_CHAIN, ACCOUNT_NAME '${sqlEscape(acctName)}'${scopeClause});`,
           )
         }
       }
 
+      // Apply native C++ filesystem & configuration locks BEFORE executing setupSql / user SQL
+      if (!touchesRemote) {
+        const dirs = effectiveRoots.map((r) => `'${sqlEscape(resolve(r))}'`).join(', ')
+        await conn.run(`SET allowed_directories = [${dirs}];`)
+        await conn.run('SET enable_external_access = false;')
+        await conn.run('SET lock_configuration = true;')
+      } else {
+        await conn.run("SET disabled_filesystems = 'LocalFileSystem';")
+        await conn.run('SET lock_configuration = true;')
+      }
+
+      if (params.setupSql) {
+        await conn.run(params.setupSql)
+      }
+
       const maxRows = Math.max(1, Math.min(params.maxRows ?? 5_000, 50_000))
-      const reader = await conn.runAndReadAll(cleanSql)
+      const reader = await conn.runAndReadUntil(cleanSql, maxRows + 1)
       if (timedOut) {
         throw new Error(`DuckDB query timed out after ${timeoutMs}ms.`)
       }
       const rawRows = reader.getRowObjects() as Record<string, unknown>[]
       const truncated = rawRows.length > maxRows
-      const sliced = truncated ? rawRows.slice(0, maxRows) : rawRows
-      const rows = sliced.map((row) => normalizeDuckRow(row))
+      const rows = (truncated ? rawRows.slice(0, maxRows) : rawRows).map((row) =>
+        normalizeDuckRow(row),
+      )
       const columns = rows.length > 0 ? Object.keys(rows[0]!) : []
 
       this.broker.audit.record({
@@ -257,20 +458,12 @@ export class DuckDbEngine {
         detail: `${rows.length} rows in ${Date.now() - started}ms (mem<=${memMb}MB)`,
       })
 
-      return {
-        columns,
-        rows,
-        rowCount: rows.length,
-        truncated,
-        elapsedMs: Date.now() - started,
-      }
+      return { columns, rows, rowCount: rows.length, truncated, elapsedMs: Date.now() - started }
     } catch (error) {
       clearTimeout(timer)
       const msg = timedOut
         ? `DuckDB query timed out after ${timeoutMs}ms`
-        : error instanceof Error
-          ? error.message.slice(0, 240)
-          : String(error)
+        : redactText(error instanceof Error ? error.message.slice(0, 240) : String(error))
       this.broker.audit.record({
         sessionId: params.sessionId,
         accountId: account?.id ?? null,
@@ -286,6 +479,7 @@ export class DuckDbEngine {
     } finally {
       clearTimeout(timer)
       conn.closeSync()
+      db.closeSync()
     }
   }
 
@@ -306,11 +500,10 @@ export class DuckDbEngine {
       inMemoryTables: params.inMemoryTables,
     })
     if (params.format === 'jsonl') {
-      const body = res.rows.map((r) => JSON.stringify(r)).join('\n')
       return {
         contentType: 'application/x-ndjson; charset=utf-8',
         filename: `sagent-query-${Date.now()}.jsonl`,
-        body,
+        body: res.rows.map((r) => JSON.stringify(r)).join('\n'),
         rowCount: res.rowCount,
       }
     }
@@ -320,98 +513,76 @@ export class DuckDbEngine {
         v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v)
       return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
     }
-    const lines = [cols.map(esc).join(',')]
-    for (const row of res.rows) {
-      lines.push(cols.map((c) => esc(row[c])).join(','))
-    }
     return {
       contentType: 'text/csv; charset=utf-8',
       filename: `sagent-query-${Date.now()}.csv`,
-      body: lines.join('\n'),
+      body: [
+        cols.map(esc).join(','),
+        ...res.rows.map((r) => cols.map((c) => esc(r[c])).join(',')),
+      ].join('\n'),
       rowCount: res.rowCount,
     }
   }
 
-  /**
-   * Parse S3 Server Access Log files directly in DuckDB using native regex extraction
-   * and run an analytical SQL query against the `access_logs` view.
-   */
+  /** Parse S3 Server Access Logs (fields 1-26, including unquoted `-` and modern TLS/SigV4/AccessPoint fields) inside hardened `query()`. */
   async queryAccessLogs(params: {
     filePathOrGlob: string
     sql: string
+    accountId?: string
     sessionId: string
     maxRows?: number
   }): Promise<SqlQueryResult> {
-    assertReadOnlySql(params.sql)
-    assertSqlLocalPaths(
-      `SELECT * FROM read_text('${params.filePathOrGlob}')`,
-      this.allowedLocalRoots,
-    )
-    const started = Date.now()
-    const db = await this.getInstance()
-    const conn = await db.connect()
-    try {
-      const escaped = sqlEscape(params.filePathOrGlob)
-      const pattern =
-        '^(\\S+)\\s+(\\S+)\\s+\\[([^\\]]+)\\]\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+"([^"]*)"\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+"([^"]*)"\\s+"([^"]*)"'
-      await conn.run(`
-        CREATE TEMP VIEW access_logs AS
-        WITH lines AS (
-          SELECT unnest(string_split(content, chr(10))) AS raw
-          FROM read_text('${escaped}')
-        ),
-        extracted AS (
-          SELECT
-            raw,
-            regexp_extract(raw, '${pattern}', [
-              'bucket_owner', 'bucket', 'time_raw', 'remote_ip', 'requester',
-              'request_id', 'operation', 'key', 'request_uri', 'http_status',
-              'error_code', 'bytes_sent', 'object_size', 'total_time_ms',
-              'turn_around_ms', 'referer', 'user_agent'
-            ]) AS f
-          FROM lines
-          WHERE length(trim(raw)) > 0
-        )
-        SELECT
-          raw,
-          f.bucket_owner,
-          f.bucket,
-          f.time_raw,
-          f.remote_ip,
-          f.requester,
-          f.request_id,
-          f.operation,
-          f.key,
-          f.request_uri,
-          TRY_CAST(NULLIF(f.http_status, '-') AS INTEGER) AS http_status,
-          NULLIF(f.error_code, '-') AS error_code,
-          TRY_CAST(NULLIF(f.bytes_sent, '-') AS BIGINT) AS bytes_sent,
-          TRY_CAST(NULLIF(f.object_size, '-') AS BIGINT) AS object_size,
-          TRY_CAST(NULLIF(f.total_time_ms, '-') AS BIGINT) AS total_time_ms,
-          TRY_CAST(NULLIF(f.turn_around_ms, '-') AS BIGINT) AS turn_around_ms,
-          NULLIF(f.referer, '-') AS referer,
-          NULLIF(f.user_agent, '-') AS user_agent
-        FROM extracted
-        WHERE f.bucket != '';
-      `)
-      const maxRows = Math.max(1, Math.min(params.maxRows ?? 5_000, 50_000))
-      const reader = await conn.runAndReadAll(params.sql.trim().replace(/;+\s*$/, ''))
-      const rawRows = reader.getRowObjects() as Record<string, unknown>[]
-      const truncated = rawRows.length > maxRows
-      const rows = (truncated ? rawRows.slice(0, maxRows) : rawRows).map(normalizeDuckRow)
-      return {
-        columns: rows.length > 0 ? Object.keys(rows[0]!) : [],
-        rows,
-        rowCount: rows.length,
-        truncated,
-        elapsedMs: Date.now() - started,
-      }
-    } finally {
-      conn.closeSync()
-    }
+    const mappedPath = resolveLocalPathLiteral(params.filePathOrGlob, this.allowedLocalRoots[0])
+    assertSqlLocalPaths(`SELECT * FROM read_text('${mappedPath}')`, this.allowedLocalRoots)
+    const isRemote = /^(?:s3a?|gs|az):\/\//i.test(mappedPath)
+    const escaped = sqlEscape(mappedPath)
+    // Support both quoted ("...") and unquoted (-) for request_uri, referer, user_agent, plus optional fields 18-26
+    const pattern =
+      '^(\\S+)\\s+(\\S+)\\s+\\[([^\\]]+)\\]\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(?:"([^"]*)"|(-))\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(\\S+)\\s+(?:"([^"]*)"|(-))\\s+(?:"([^"]*)"|(-))(?:\\s+(\\S+))?(?:\\s+(\\S+))?(?:\\s+(\\S+))?(?:\\s+(\\S+))?(?:\\s+(\\S+))?(?:\\s+(\\S+))?(?:\\s+(\\S+))?(?:\\s+(\\S+))?(?:\\s+(\\S+))?'
+    const setupSql = `
+      CREATE TEMP VIEW access_logs AS
+      WITH lines AS (SELECT unnest(string_split(content, chr(10))) AS raw FROM read_text('${escaped}')),
+      extracted AS (
+        SELECT raw, regexp_extract(raw, '${pattern}', [
+          'bucket_owner','bucket','time_raw','remote_ip','requester','request_id','operation',
+          'key','request_uri_q','request_uri_d','http_status','error_code','bytes_sent','object_size',
+          'total_time_ms','turn_around_ms','referer_q','referer_d','user_agent_q','user_agent_d',
+          'version_id','host_id','sig_version','cipher_suite','auth_type','host_header',
+          'tls_version','access_point_arn','acl_required'
+        ]) AS f FROM lines WHERE length(trim(raw)) > 0
+      )
+      SELECT raw, f.bucket_owner, f.bucket, f.time_raw, f.remote_ip, f.requester, f.request_id,
+        f.operation, f.key,
+        NULLIF(COALESCE(NULLIF(f.request_uri_q, ''), f.request_uri_d), '-') AS request_uri,
+        TRY_CAST(NULLIF(f.http_status, '-') AS INTEGER) AS http_status,
+        NULLIF(f.error_code, '-') AS error_code,
+        TRY_CAST(NULLIF(f.bytes_sent, '-') AS BIGINT) AS bytes_sent,
+        TRY_CAST(NULLIF(f.object_size, '-') AS BIGINT) AS object_size,
+        TRY_CAST(NULLIF(f.total_time_ms, '-') AS BIGINT) AS total_time_ms,
+        TRY_CAST(NULLIF(f.turn_around_ms, '-') AS BIGINT) AS turn_around_ms,
+        NULLIF(COALESCE(NULLIF(f.referer_q, ''), f.referer_d), '-') AS referer,
+        NULLIF(COALESCE(NULLIF(f.user_agent_q, ''), f.user_agent_d), '-') AS user_agent,
+        NULLIF(NULLIF(f.version_id, ''), '-') AS version_id,
+        NULLIF(NULLIF(f.host_id, ''), '-') AS host_id,
+        NULLIF(NULLIF(f.sig_version, ''), '-') AS sig_version,
+        NULLIF(NULLIF(f.cipher_suite, ''), '-') AS cipher_suite,
+        NULLIF(NULLIF(f.auth_type, ''), '-') AS auth_type,
+        NULLIF(NULLIF(f.host_header, ''), '-') AS host_header,
+        NULLIF(NULLIF(f.tls_version, ''), '-') AS tls_version,
+        NULLIF(NULLIF(f.access_point_arn, ''), '-') AS access_point_arn,
+        NULLIF(NULLIF(f.acl_required, ''), '-') AS acl_required
+      FROM extracted WHERE f.bucket != '';`
+    return this.query({
+      sql: params.sql,
+      accountId: params.accountId,
+      sessionId: params.sessionId,
+      maxRows: params.maxRows,
+      setupSql,
+      setupRemoteUris: isRemote ? [mappedPath] : undefined,
+    })
   }
 
-  /** Analyze a bucket's object listing directly with DuckDB SQL (prefix rollups, age, size tiers). */
+  /** Analyze a bucket's object listing directly with DuckDB SQL. */
   async queryObjectsListing(params: {
     objects: ListObjectsItem[]
     sql: string
@@ -441,10 +612,7 @@ export class DuckDbEngine {
     })
   }
 
-  /**
-   * Query an AWS S3 Inventory `manifest.json` (Parquet or CSV data files) directly in DuckDB
-   * for zero-LIST analytics across 100M+ object buckets.
-   */
+  /** Query an AWS S3 Inventory manifest.json (Parquet or CSV) via the hardened `query()` pipeline. */
   async queryS3Inventory(params: {
     manifest: {
       destinationBucket?: string
@@ -452,7 +620,6 @@ export class DuckDbEngine {
       fileSchema?: string
       files: Array<{ key: string }>
     }
-    /** Optional local directory containing the inventory files (for downloaded/offline manifests). */
     localBaseDir?: string
     accountId?: string
     sql: string
@@ -461,22 +628,17 @@ export class DuckDbEngine {
   }): Promise<SqlQueryResult> {
     assertReadOnlySql(params.sql)
     const files = params.manifest.files ?? []
-    if (files.length === 0) {
-      throw new Error('S3 Inventory manifest contains no data files.')
-    }
+    if (files.length === 0) throw new Error('S3 Inventory manifest contains no data files.')
     const format = (params.manifest.fileFormat ?? 'Parquet').toLowerCase()
     const destBucket = (params.manifest.destinationBucket ?? '')
       .replace(/^arn:aws[^:]*:s3:::/i, '')
       .replace(/\/+$/, '')
 
+    const manifestTruncated = files.length > 500
     const uris = files.slice(0, 500).map((f) => {
-      if (params.localBaseDir) {
-        return resolve(params.localBaseDir, f.key)
-      }
+      if (params.localBaseDir) return resolve(params.localBaseDir, f.key)
       if (/^s3a?:\/\//i.test(f.key)) return f.key
-      if (!destBucket) {
-        throw new Error('S3 Inventory manifest missing destinationBucket for remote s3:// files.')
-      }
+      if (!destBucket) throw new Error('S3 Inventory manifest missing destinationBucket.')
       return `s3://${destBucket}/${f.key.replace(/^\/+/, '')}`
     })
 
@@ -494,23 +656,28 @@ export class DuckDbEngine {
       const colNamesSql = `[${schemaCols.map((c) => `'${sqlEscape(c)}'`).join(', ')}]`
       sourceExpr = `read_csv(${fileListSql}, header=false, names=${colNamesSql}, auto_detect=true)`
     } else {
-      throw new Error(
-        `Unsupported S3 Inventory format "${params.manifest.fileFormat}". Use Parquet or CSV.`,
-      )
+      throw new Error(`Unsupported S3 Inventory format "${params.manifest.fileFormat}".`)
     }
 
-    const wrappedSql = `WITH inventory AS (SELECT * FROM ${sourceExpr}) ${params.sql.trim().replace(/;+\s*$/, '')}`
-    return this.query({
-      sql: wrappedSql,
+    // Use CREATE TEMP VIEW so user queries starting with `WITH ...` or `DESCRIBE` work cleanly
+    const remoteUris = uris.filter((u) => /^(?:s3a?|gs|az):\/\//i.test(u))
+    const res = await this.query({
+      sql: params.sql,
       accountId: params.accountId,
       sessionId: params.sessionId,
       maxRows: params.maxRows,
+      setupSql: `CREATE TEMP VIEW inventory AS SELECT * FROM ${sourceExpr};`,
+      setupRemoteUris: remoteUris.length > 0 ? remoteUris : undefined,
     })
+    return {
+      ...res,
+      manifestTruncated,
+      totalManifestFiles: files.length,
+    }
   }
 
   close(): void {
-    this.instance?.closeSync()
-    this.instance = null
+    // Ephemeral per-query instances are closed immediately in query()'s finally block.
   }
 }
 
@@ -529,21 +696,25 @@ async function loadJsonRowsTable(
     return
   }
   const cols = Object.keys(items[0]!)
-  const colDefs = cols.map((c) => {
-    const sample = items.find((r) => r[c] !== null && r[c] !== undefined)?.[c]
-    const type =
-      typeof sample === 'number' ? 'DOUBLE' : typeof sample === 'boolean' ? 'BOOLEAN' : 'VARCHAR'
-    return `"${c.replaceAll('"', '""')}" ${type}`
+  const colKinds = cols.map((c) => {
+    const vals = items.map((r) => r[c]).filter((v) => v !== null && v !== undefined)
+    if (vals.length === 0) return 'VARCHAR'
+    if (vals.every((v) => typeof v === 'boolean')) return 'BOOLEAN'
+    if (vals.every((v) => typeof v === 'number' && Number.isSafeInteger(v))) return 'BIGINT'
+    if (vals.every((v) => typeof v === 'number')) return 'DOUBLE'
+    return 'VARCHAR'
   })
+  const colDefs = cols.map((c, i) => `"${c.replaceAll('"', '""')}" ${colKinds[i]}`)
   await conn.run(`CREATE TEMP TABLE ${tableName} (${colDefs.join(', ')});`)
   const appender = await conn.createAppender(tableName)
   try {
     for (const item of items) {
-      for (const c of cols) {
-        const v = item[c]
+      for (let i = 0; i < cols.length; i++) {
+        const v = item[cols[i]!]
         if (v === null || v === undefined) appender.appendNull()
-        else if (typeof v === 'number') appender.appendDouble(v)
-        else if (typeof v === 'boolean') appender.appendBoolean(v)
+        else if (colKinds[i] === 'BIGINT') appender.appendBigInt(BigInt(Math.trunc(Number(v))))
+        else if (colKinds[i] === 'DOUBLE') appender.appendDouble(Number(v))
+        else if (colKinds[i] === 'BOOLEAN') appender.appendBoolean(Boolean(v))
         else appender.appendVarchar(String(v))
       }
       appender.endRow()
@@ -579,8 +750,23 @@ function hasUnquotedSemicolon(sql: string): boolean {
   let inDouble = false
   for (let i = 0; i < sql.length; i++) {
     const ch = sql[i]!
+    const next = sql[i + 1]
+    if (!inSingle && !inDouble) {
+      if (ch === '-' && next === '-') {
+        const nl = sql.indexOf('\n', i + 2)
+        if (nl < 0) return false
+        i = nl
+        continue
+      }
+      if (ch === '/' && next === '*') {
+        const end = sql.indexOf('*/', i + 2)
+        if (end < 0) return false
+        i = end + 1
+        continue
+      }
+    }
     if (ch === "'" && !inDouble) {
-      if (inSingle && sql[i + 1] === "'") {
+      if (inSingle && next === "'") {
         i++
         continue
       }
