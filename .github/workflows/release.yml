@@ -169,8 +169,13 @@ jobs:
           if ($appDir -and (Test-Path $appDir)) {
             $rtDir = Join-Path $appDir "runtime"
             node "$env:GITHUB_WORKSPACE\scripts\bundle-desktop-runtime.mjs" --out $rtDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & (Join-Path $rtDir "node.exe") (Join-Path $rtDir "sagent\dist\index.js") doctor
-            Compress-Archive -Path $appDir -DestinationPath "$env:GITHUB_WORKSPACE\nsh-out\storage-agent-desktop-windows-x86_64.zip" -Force
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $parentDir = Split-Path $appDir -Parent
+            $leafDir = Split-Path $appDir -Leaf
+            tar.exe -a -c -f "$env:GITHUB_WORKSPACE\nsh-out\storage-agent-desktop-windows-x86_64.zip" -C $parentDir $leafDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Get-ChildItem -Path "$env:GITHUB_WORKSPACE\nsh-out"
       - uses: actions/upload-artifact@v4
