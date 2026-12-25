@@ -10,12 +10,16 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import {
   type AgentEvent,
+  type AlertChannelKind,
+  type AlertSeverity,
   createLlmClient,
   diagnosePresignedUrl,
   type EnvironmentTier,
   type LlmModelConfig,
   type LlmProviderKind,
   type ProviderKind,
+  renderFleetPostureMarkdown,
+  runFleetPostureAudit,
   runNetProbe,
   StorageAgentCore,
   startRpcServer,
@@ -93,10 +97,11 @@ Usage:
   sagent chat                                 Interactive terminal workbench (live traces + approvals)
   sagent ask "<question>" [--json]            Run one investigation turn (pipe/CI-friendly)
   sagent sql "<SELECT ...>" [--bucket B]      Run DuckDB SQL over S3 or live bucket listing
+  sagent fleet audit [--md] [--accounts a,b]  Multi-account cross-cloud posture audit & report
   sagent diagnose presigned <url>             Decode & diagnose a SigV4 presigned URL
   sagent diagnose probe <url> [--method GET]  Run DNS-pinned unsigned HTTP/CORS/TLS probe
   sagent account list|add|remove|probe        Manage encrypted storage accounts
-  sagent watch list|add|run|remove|alerts|ack Continuous zero-LLM drift watches & alert inbox
+  sagent watch list|add|run|remove|alerts|ack|channel  Zero-LLM drift watches, alerts & webhooks
   sagent plan list|show|approve|reject|rollback  Manage L2 control-plane change plans
   sagent job list|show|approve|retry|cancel|dlq  Manage L3 data-plane batch jobs
   sagent audit [verify]                       Inspect or verify tamper-evident audit chain
@@ -329,7 +334,62 @@ async function main(): Promise<void> {
         console.log('Acknowledged.')
         return
       }
+      if (sub === 'channel') {
+        const chSub = positional[2] ?? 'list'
+        if (chSub === 'list') {
+          console.log(JSON.stringify(core.watches.listChannels(), null, 2))
+          return
+        }
+        if (chSub === 'add') {
+          const name = String(flags.name ?? positional[3] ?? '').trim()
+          const url = String(flags.url ?? '').trim()
+          if (!name || !url) throw new Error('Provide --name <name> --url <webhook-url>')
+          const ch = core.watches.addChannel({
+            name,
+            kind: (flags.kind as AlertChannelKind | undefined) ?? 'webhook',
+            url,
+            minSeverity: (flags['min-severity'] as AlertSeverity | undefined) ?? 'medium',
+            signingSecret: typeof flags.secret === 'string' ? flags.secret : undefined,
+            allowLoopback: Boolean(flags['allow-loopback']),
+          })
+          console.log(JSON.stringify(ch, null, 2))
+          return
+        }
+        if (chSub === 'test') {
+          console.log(
+            JSON.stringify(await core.watches.testChannel(String(positional[3] ?? '')), null, 2),
+          )
+          return
+        }
+        if (chSub === 'remove') {
+          core.watches.removeChannel(String(positional[3] ?? ''))
+          console.log('Removed alert channel.')
+          return
+        }
+        throw new Error(`Unknown watch channel subcommand "${chSub}".`)
+      }
       throw new Error(`Unknown watch subcommand "${sub}".`)
+    }
+
+    if (cmd === 'fleet') {
+      const sub = positional[1] ?? 'audit'
+      if (sub !== 'audit') throw new Error(`Unknown fleet subcommand "${sub}". Use \`audit\`.`)
+      const report = await runFleetPostureAudit({
+        broker: core.broker,
+        nativeAdmin: core.nativeAdmin,
+        accountIds:
+          typeof flags.accounts === 'string'
+            ? flags.accounts.split(',').filter(Boolean)
+            : undefined,
+        staleMultipartDays: typeof flags.days === 'string' ? Number(flags.days) : undefined,
+        sessionId: 'cli-fleet',
+      })
+      if (flags.md || flags.markdown) {
+        console.log(renderFleetPostureMarkdown(report))
+      } else {
+        console.log(JSON.stringify(report, null, 2))
+      }
+      return
     }
 
     if (cmd === 'audit') {

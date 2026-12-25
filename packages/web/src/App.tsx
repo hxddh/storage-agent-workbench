@@ -78,6 +78,18 @@ interface WatchAlert {
   createdAt: string
 }
 
+interface WatchChannel {
+  id: string
+  name: string
+  kind: 'webhook' | 'slack' | 'discord'
+  url: string
+  minSeverity: 'critical' | 'high' | 'medium' | 'info'
+  enabled: boolean
+  hasSigningSecret: boolean
+  lastDeliveryStatus: string
+  lastError: string | null
+}
+
 interface AuditEntry {
   id: number
   timestamp: string
@@ -117,6 +129,7 @@ export function App() {
   const [jobs, setJobs] = useState<BatchJob[]>([])
   const [watches, setWatches] = useState<WatchConfig[]>([])
   const [alerts, setAlerts] = useState<WatchAlert[]>([])
+  const [channels, setChannels] = useState<WatchChannel[]>([])
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [auditChain, setAuditChain] = useState<{ valid: boolean; count: number } | null>(null)
 
@@ -169,16 +182,24 @@ export function App() {
   const [watchInterval, setWatchInterval] = useState('60')
   const [watchBuckets, setWatchBuckets] = useState('')
 
+  // Notification Channel form
+  const [chName, setChName] = useState('')
+  const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord'>('slack')
+  const [chUrl, setChUrl] = useState('')
+  const [chMinSev, setChMinSev] = useState<'critical' | 'high' | 'medium' | 'info'>('medium')
+  const [chSecret, setChSecret] = useState('')
+
   const refreshAll = useCallback(async () => {
     if (!client) return
     setError(null)
     try {
-      const [a, p, j, w, al, au, ver] = await Promise.all([
+      const [a, p, j, w, al, ch, au, ver] = await Promise.all([
         client.get<{ accounts: AccountSummary[] }>('/v1/accounts'),
         client.get<{ plans: ChangePlan[] }>('/v1/plans'),
         client.get<{ jobs: BatchJob[] }>('/v1/jobs'),
         client.get<{ watches: WatchConfig[] }>('/v1/watches'),
         client.get<{ alerts: WatchAlert[] }>('/v1/alerts'),
+        client.get<{ channels: WatchChannel[] }>('/v1/watch-channels'),
         client.get<{ entries: AuditEntry[] }>('/v1/audit'),
         client.get<{ valid: boolean; count: number }>('/v1/audit/verify'),
       ])
@@ -187,6 +208,7 @@ export function App() {
       setJobs(j.jobs)
       setWatches(w.watches)
       setAlerts(al.alerts)
+      setChannels(ch.channels)
       setAudit(au.entries)
       setAuditChain(ver)
     } catch (err) {
@@ -255,6 +277,26 @@ export function App() {
       })
       setWatchName('')
       setWatchBuckets('')
+      await refreshAll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const addChannel = async () => {
+    if (!client || !chName.trim() || !chUrl.trim()) return
+    setError(null)
+    try {
+      await client.post('/v1/watch-channels', {
+        name: chName.trim(),
+        kind: chKind,
+        url: chUrl.trim(),
+        minSeverity: chMinSev,
+        signingSecret: chSecret.trim() || undefined,
+      })
+      setChName('')
+      setChUrl('')
+      setChSecret('')
       await refreshAll()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -795,8 +837,9 @@ export function App() {
                   type="button"
                   className="btn primary"
                   onClick={async () => {
+                    if (!client) return
                     setDiagOutput(
-                      await client?.post('/v1/diagnose', {
+                      await client.post('/v1/diagnose', {
                         kind: 'net_probe',
                         url: probeUrl,
                         method: 'HEAD',
@@ -806,6 +849,31 @@ export function App() {
                 >
                   Run Unsigned Probe
                 </button>
+              </div>
+
+              <div className="card">
+                <h2>Multi-Account Fleet Posture Audit</h2>
+                <p style={{ color: 'var(--muted)', fontSize: 12, marginTop: 0 }}>
+                  Audits public exposure, default encryption, versioning, and stale multiparts
+                  across all configured AWS / MinIO / R2 / GCS / Azure accounts.
+                </p>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={async () => {
+                      if (!client) return
+                      setError(null)
+                      try {
+                        setDiagOutput(await client.post('/v1/fleet/audit', { saveMarkdown: true }))
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err))
+                      }
+                    }}
+                  >
+                    Run Fleet Posture Audit
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1139,6 +1207,130 @@ export function App() {
               ))}
               {alerts.length === 0 && (
                 <p style={{ color: 'var(--muted)' }}>No drift alerts recorded.</p>
+              )}
+            </div>
+
+            <div className="card">
+              <h2>Notification Channels (Webhook / Slack / Discord)</h2>
+              <div className="grid-2" style={{ marginBottom: 10 }}>
+                <input
+                  placeholder="Channel name (e.g. sre-slack)"
+                  value={chName}
+                  onChange={(e) => setChName(e.target.value)}
+                />
+                <select
+                  value={chKind}
+                  onChange={(e) => setChKind(e.target.value as 'webhook' | 'slack' | 'discord')}
+                >
+                  <option value="slack">Slack Incoming Webhook</option>
+                  <option value="discord">Discord Webhook</option>
+                  <option value="webhook">Generic JSON Webhook (HMAC-SHA256)</option>
+                </select>
+                <input
+                  placeholder="https://hooks.slack.com/services/..."
+                  value={chUrl}
+                  onChange={(e) => setChUrl(e.target.value)}
+                />
+                <select
+                  value={chMinSev}
+                  onChange={(e) =>
+                    setChMinSev(e.target.value as 'critical' | 'high' | 'medium' | 'info')
+                  }
+                >
+                  <option value="critical">Min severity: critical</option>
+                  <option value="high">Min severity: high</option>
+                  <option value="medium">Min severity: medium</option>
+                  <option value="info">Min severity: info</option>
+                </select>
+                <input
+                  type="password"
+                  placeholder="Optional HMAC-SHA256 signing secret (sealed in Vault)"
+                  value={chSecret}
+                  onChange={(e) => setChSecret(e.target.value)}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn primary"
+                style={{ marginBottom: 12 }}
+                onClick={() => void addChannel()}
+              >
+                Add Alert Channel
+              </button>
+
+              {channels.length > 0 && (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Kind</th>
+                      <th>Min Sev</th>
+                      <th>Signing</th>
+                      <th>Last Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {channels.map((ch) => (
+                      <tr key={ch.id}>
+                        <td>
+                          <strong>{ch.name}</strong>
+                        </td>
+                        <td>
+                          <code>{ch.kind}</code>
+                        </td>
+                        <td>{ch.minSeverity}</td>
+                        <td>{ch.hasSigningSecret ? 'HMAC-SHA256' : 'none'}</td>
+                        <td>
+                          <span
+                            className={`pill ${
+                              ch.lastDeliveryStatus === 'ok'
+                                ? 'ok'
+                                : ch.lastDeliveryStatus === 'error'
+                                  ? 'danger'
+                                  : ''
+                            }`}
+                          >
+                            {ch.lastDeliveryStatus}
+                          </span>
+                          {ch.lastError && (
+                            <div style={{ fontSize: 11, color: 'var(--danger)' }}>
+                              {ch.lastError}
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          <div className="row" style={{ gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={async () => {
+                                if (!client) return
+                                await client.post(
+                                  `/v1/watch-channels/${encodeURIComponent(ch.id)}/test`,
+                                )
+                                await refreshAll()
+                              }}
+                            >
+                              Test
+                            </button>
+                            <button
+                              type="button"
+                              className="btn danger"
+                              onClick={async () => {
+                                if (!client) return
+                                await client.del(`/v1/watch-channels/${encodeURIComponent(ch.id)}`)
+                                await refreshAll()
+                              }}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               )}
             </div>
           </>

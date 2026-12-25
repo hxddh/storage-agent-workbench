@@ -62,7 +62,7 @@ export class StorageAgentCore {
     ])
     this.plans = new ChangePlanEngine(this.db, this.broker)
     this.jobs = new BatchJobEngine(this.db, this.broker)
-    this.watches = new WatchDaemon(this.db, this.broker)
+    this.watches = new WatchDaemon(this.db, this.broker, this.vault)
     this.tools = createToolRegistry({
       broker: this.broker,
       nativeAdmin: this.nativeAdmin,

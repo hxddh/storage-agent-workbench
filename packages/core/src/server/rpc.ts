@@ -17,10 +17,11 @@ import {
   evaluateAccess,
 } from '../diagnose/access-graph'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim'
+import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe'
 import { createLlmClient, type LlmModelConfig } from '../kernel/providers'
 import type { AccountInput } from '../types'
-import type { CreateWatchInput } from '../watch/daemon'
+import type { CreateChannelInput, CreateWatchInput } from '../watch/daemon'
 
 export interface RpcServerOptions {
   port?: number
@@ -358,6 +359,49 @@ export async function startRpcServer(
       if (alertAckMatch && method === 'POST') {
         core.watches.acknowledgeAlert(decodeURIComponent(alertAckMatch[1]!))
         return sendJson(res, 200, { acknowledged: true })
+      }
+
+      // Notification Channels (Webhook / Slack / Discord)
+      if (path === '/v1/watch-channels' && method === 'GET') {
+        return sendJson(res, 200, { channels: core.watches.listChannels() })
+      }
+      if (path === '/v1/watch-channels' && method === 'POST') {
+        const body = (await readJson(req)) as CreateChannelInput
+        return sendJson(res, 201, { channel: core.watches.addChannel(body) })
+      }
+      const chTestMatch = /^\/v1\/watch-channels\/([^/]+)\/test$/.exec(path)
+      if (chTestMatch && method === 'POST') {
+        const id = decodeURIComponent(chTestMatch[1]!)
+        return sendJson(res, 200, { delivery: await core.watches.testChannel(id) })
+      }
+      const chDelMatch = /^\/v1\/watch-channels\/([^/]+)$/.exec(path)
+      if (chDelMatch && method === 'DELETE') {
+        core.watches.removeChannel(decodeURIComponent(chDelMatch[1]!))
+        return sendJson(res, 200, { deleted: true })
+      }
+
+      // Multi-Account Cross-Cloud Fleet Posture Audit
+      if (path === '/v1/fleet/audit' && method === 'POST') {
+        const body = (await readJson(req)) as {
+          accountIds?: string[]
+          staleMultipartDays?: number
+          saveMarkdown?: boolean
+        }
+        const report = await runFleetPostureAudit({
+          broker: core.broker,
+          nativeAdmin: core.nativeAdmin,
+          accountIds: body.accountIds,
+          staleMultipartDays: body.staleMultipartDays,
+          sessionId: 'rpc-fleet',
+        })
+        const markdown = renderFleetPostureMarkdown(report)
+        let savedPath: string | undefined
+        if (body.saveMarkdown) {
+          const ts = report.generatedAt.replaceAll(':', '-').slice(0, 19)
+          savedPath = `reports/fleet-posture-${ts}.md`
+          core.artifacts.write(savedPath, markdown)
+        }
+        return sendJson(res, 200, { report, markdown, ...(savedPath ? { savedPath } : {}) })
       }
 
       // Audit Log & Chain Integrity

@@ -17,6 +17,7 @@ import {
   evaluateAccess,
 } from '../diagnose/access-graph'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim'
+import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe'
 import {
   analyzeTableHealth,
@@ -363,16 +364,38 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       schema: {
         name: 'diagnose',
         description:
-          'Invoke deterministic object-storage truth engines instead of guessing: (1) "access_graph": exact multi-layer 403/public-access evaluation across SCP, VPCe, BPA, Bucket Policy, ACL/Ownership, IAM, and KMS; (2) "cost_sim": exact S3 Lifecycle & Storage Class ROI simulator (detects 128KiB billing trap, early-delete penalties, transition fees); (3) "table_health": Parquet/Iceberg/Delta small-file, orphan-file, and partition-skew analyzer; (4) "net_probe": DNS-pinned unsigned HTTP/CORS/TLS/latency probe; (5) "presigned_url": SigV4 presigned URL decoder & expiry/region/STS debugger.',
+          'Invoke deterministic object-storage truth engines instead of guessing: (1) "access_graph": exact multi-layer 403/public-access evaluation across SCP, VPCe, BPA, Bucket Policy, ACL/Ownership, IAM, and KMS; (2) "cost_sim": exact S3 Lifecycle & Storage Class ROI simulator (detects 128KiB billing trap, early-delete penalties, transition fees); (3) "table_health": Parquet/Iceberg/Delta small-file, orphan-file, and partition-skew analyzer (auto-parses Iceberg metadata.json and Delta _delta_log JSON); (4) "net_probe": DNS-pinned unsigned HTTP/CORS/TLS/latency probe; (5) "presigned_url": SigV4 presigned URL decoder & expiry/region/STS debugger; (6) "fleet_audit": multi-account cross-cloud posture audit across all configured accounts (AWS/MinIO/R2/Ceph/OSS/GCS/Azure).',
         parameters: {
           type: 'object',
           required: ['kind'],
           properties: {
             kind: {
               type: 'string',
-              enum: ['access_graph', 'cost_sim', 'table_health', 'net_probe', 'presigned_url'],
+              enum: [
+                'access_graph',
+                'cost_sim',
+                'table_health',
+                'net_probe',
+                'presigned_url',
+                'fleet_audit',
+              ],
             },
             account_id: { type: 'string' },
+            // fleet_audit
+            account_ids: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional subset of account IDs/names for fleet_audit.',
+            },
+            stale_multipart_days: {
+              type: 'integer',
+              description: 'Threshold in days for stale multipart detection in fleet_audit.',
+            },
+            save_markdown: {
+              type: 'boolean',
+              description:
+                'Save a Markdown executive report to workspace/reports/ for fleet_audit.',
+            },
             // access_graph
             request: { type: 'object', description: 'AccessRequestContext for access_graph.' },
             state: { type: 'object', description: 'AccessStateSnapshot for access_graph.' },
@@ -525,6 +548,32 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               'diagnose',
               diag,
               `Presigned URL: ${diag.issues.length} issue(s)`,
+            )
+          }
+          if (kind === 'fleet_audit') {
+            const report = await runFleetPostureAudit({
+              broker: deps.broker,
+              nativeAdmin: deps.nativeAdmin,
+              accountIds: Array.isArray(args.account_ids)
+                ? (args.account_ids as string[])
+                : undefined,
+              staleMultipartDays:
+                typeof args.stale_multipart_days === 'number'
+                  ? args.stale_multipart_days
+                  : undefined,
+              sessionId: ctx.sessionId,
+            })
+            let markdownReportPath: string | undefined
+            if (args.save_markdown) {
+              const ts = report.generatedAt.replaceAll(':', '-').slice(0, 19)
+              markdownReportPath = `reports/fleet-posture-${ts}.md`
+              deps.artifacts.write(markdownReportPath, renderFleetPostureMarkdown(report))
+            }
+            return wrapEvidence(
+              ctx,
+              'diagnose',
+              { ...report, ...(markdownReportPath ? { markdownReportPath } : {}) },
+              `Fleet Posture ${report.postureScore}/100 (${report.grade}): ${report.findings.length} finding(s) across ${report.summary.accountsAudited} account(s)`,
             )
           }
           throw new Error(`Unknown diagnose kind "${kind}".`)

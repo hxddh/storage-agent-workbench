@@ -9,7 +9,10 @@
  * 2. Scheduled Agent watches (`agent_prompt`): runs a bounded-token LLM investigation
  *    and records alerts when findings warrant human attention.
  */
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   ListBucketsCommand,
@@ -21,10 +24,22 @@ import {
   type PolicyDocument,
   type PublicAccessBlock,
 } from '../diagnose/access-graph'
+import { isPublicIp } from '../diagnose/net-probe'
 import { redactText } from '../security/redact'
+import { SecurityPolicyError } from '../security/scope'
+import type { Vault } from '../security/vault'
 import type { CapabilityBroker } from '../storage/broker'
 
 export type WatchKind = 'public_exposure' | 'multipart_leak' | 'version_bloat' | 'agent_prompt'
+export type AlertSeverity = 'critical' | 'high' | 'medium' | 'info'
+export type AlertChannelKind = 'webhook' | 'slack' | 'discord'
+
+const SEVERITY_RANK: Record<AlertSeverity, number> = {
+  info: 0,
+  medium: 1,
+  high: 2,
+  critical: 3,
+}
 
 export interface WatchConfig {
   id: string
@@ -49,12 +64,45 @@ export interface WatchAlert {
   watchId: string
   watchName: string
   accountId: string
-  severity: 'critical' | 'high' | 'medium' | 'info'
+  severity: AlertSeverity
   title: string
   body: string
   bucket?: string | null
   acknowledged: boolean
   createdAt: string
+}
+
+export interface WatchChannel {
+  id: string
+  name: string
+  kind: AlertChannelKind
+  url: string
+  minSeverity: AlertSeverity
+  enabled: boolean
+  hasSigningSecret: boolean
+  /** Opt-in flag allowing loopback 127.0.0.1/::1 delivery; private/IMDS IPs remain blocked. */
+  allowLoopback: boolean
+  lastDeliveryAt: string | null
+  lastDeliveryStatus: 'never' | 'ok' | 'error'
+  lastError: string | null
+  createdAt: string
+}
+
+export interface CreateChannelInput {
+  name: string
+  kind?: AlertChannelKind
+  url: string
+  minSeverity?: AlertSeverity
+  signingSecret?: string
+  allowLoopback?: boolean
+}
+
+export interface ChannelDeliveryResult {
+  channelId: string
+  channelName: string
+  ok: boolean
+  statusCode?: number
+  error?: string
 }
 
 export interface CreateWatchInput {
@@ -71,6 +119,7 @@ export interface WatchRunReport {
   status: 'ok' | 'alert' | 'error'
   summary: string
   alertsCreated: WatchAlert[]
+  deliveries?: ChannelDeliveryResult[]
   elapsedMs: number
 }
 
@@ -81,6 +130,7 @@ export class WatchDaemon {
   constructor(
     private readonly db: DatabaseSync,
     private readonly broker: CapabilityBroker,
+    private readonly vault?: Vault,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS watches (
@@ -110,6 +160,20 @@ export class WatchDaemon {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_watch_alerts_created ON watch_alerts(created_at DESC);
+      CREATE TABLE IF NOT EXISTS watch_channels (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL DEFAULT 'webhook',
+        url TEXT NOT NULL,
+        min_severity TEXT NOT NULL DEFAULT 'medium',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        secret_sealed TEXT,
+        allow_loopback INTEGER NOT NULL DEFAULT 0,
+        last_delivery_at TEXT,
+        last_delivery_status TEXT NOT NULL DEFAULT 'never',
+        last_error TEXT,
+        created_at TEXT NOT NULL
+      );
     `)
   }
 
@@ -380,11 +444,15 @@ export class WatchDaemon {
         detail: summary,
       })
 
+      const deliveries =
+        alertsCreated.length > 0 ? await this.dispatchAlerts(alertsCreated) : undefined
+
       return {
         watchId: watch.id,
         status,
         summary,
         alertsCreated,
+        ...(deliveries && deliveries.length > 0 ? { deliveries } : {}),
         elapsedMs: Date.now() - started,
       }
     } catch (err) {
@@ -397,6 +465,200 @@ export class WatchDaemon {
         alertsCreated,
         elapsedMs: Date.now() - started,
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Notification Channels (Webhook / Slack / Discord) — SSRF-hardened + HMAC
+  // ---------------------------------------------------------------------------
+
+  addChannel(input: CreateChannelInput): WatchChannel {
+    const parsed = parseAndValidateWebhookUrl(input.url)
+    const id = randomUUID()
+    const now = new Date().toISOString()
+    const kind: AlertChannelKind = input.kind ?? 'webhook'
+    const minSeverity: AlertSeverity = input.minSeverity ?? 'medium'
+    let sealedSecret: string | null = null
+    if (input.signingSecret?.trim()) {
+      if (!this.vault) {
+        throw new Error('Vault unavailable: cannot safely seal webhook signing secret.')
+      }
+      sealedSecret = this.vault.seal(input.signingSecret.trim())
+    }
+    this.db
+      .prepare(
+        `INSERT INTO watch_channels (
+          id, name, kind, url, min_severity, enabled, secret_sealed, allow_loopback,
+          last_delivery_at, last_delivery_status, last_error, created_at
+        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL, 'never', NULL, ?)`,
+      )
+      .run(
+        id,
+        redactText(input.name.trim()),
+        kind,
+        parsed.toString(),
+        minSeverity,
+        sealedSecret,
+        input.allowLoopback ? 1 : 0,
+        now,
+      )
+    return this.getChannel(id)!
+  }
+
+  getChannel(idOrName: string): WatchChannel | null {
+    const row = this.db
+      .prepare('SELECT * FROM watch_channels WHERE id = ? OR name = ?')
+      .get(idOrName, idOrName) as unknown as RawChannelRow | undefined
+    return row ? mapChannel(row) : null
+  }
+
+  listChannels(): WatchChannel[] {
+    const rows = this.db
+      .prepare('SELECT * FROM watch_channels ORDER BY created_at DESC')
+      .all() as unknown as RawChannelRow[]
+    return rows.map(mapChannel)
+  }
+
+  removeChannel(idOrName: string): void {
+    this.db.prepare('DELETE FROM watch_channels WHERE id = ? OR name = ?').run(idOrName, idOrName)
+  }
+
+  async testChannel(idOrName: string): Promise<ChannelDeliveryResult> {
+    const row = this.db
+      .prepare('SELECT * FROM watch_channels WHERE id = ? OR name = ?')
+      .get(idOrName, idOrName) as unknown as RawChannelRow | undefined
+    if (!row) throw new Error(`Alert channel "${idOrName}" not found.`)
+    const syntheticAlert: WatchAlert = {
+      id: `test-${randomUUID().slice(0, 8)}`,
+      watchId: 'test',
+      watchName: 'channel-connectivity-test',
+      accountId: 'system',
+      severity: 'info',
+      title: `Storage Agent v2 test notification for "${row.name}"`,
+      body: 'Connectivity and HMAC signature verification succeeded.',
+      bucket: null,
+      acknowledged: false,
+      createdAt: new Date().toISOString(),
+    }
+    return this.deliverToChannel(row, syntheticAlert)
+  }
+
+  async dispatchAlerts(alerts: WatchAlert[]): Promise<ChannelDeliveryResult[]> {
+    if (alerts.length === 0) return []
+    const rows = this.db
+      .prepare('SELECT * FROM watch_channels WHERE enabled = 1')
+      .all() as unknown as RawChannelRow[]
+    if (rows.length === 0) return []
+
+    const results: ChannelDeliveryResult[] = []
+    for (const alert of alerts) {
+      const alertRank = SEVERITY_RANK[alert.severity] ?? 0
+      for (const ch of rows) {
+        const minRank = SEVERITY_RANK[ch.min_severity as AlertSeverity] ?? 1
+        if (alertRank < minRank) continue
+        results.push(await this.deliverToChannel(ch, alert))
+      }
+    }
+    return results
+  }
+
+  private async deliverToChannel(
+    row: RawChannelRow,
+    alert: WatchAlert,
+  ): Promise<ChannelDeliveryResult> {
+    const now = new Date().toISOString()
+    try {
+      const parsed = parseAndValidateWebhookUrl(row.url)
+      const hostname = parsed.hostname.replace(/^\[|\]$/g, '')
+      const resolved = await lookup(hostname, { all: true })
+      const allowLoopback = row.allow_loopback === 1
+      const isPermittedIp = (addr: string): boolean => {
+        if (isPublicIp(addr)) return true
+        if (
+          allowLoopback &&
+          (addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1')
+        )
+          return true
+        return false
+      }
+      if (resolved.length === 0 || !resolved.every((r) => isPermittedIp(r.address))) {
+        throw new SecurityPolicyError(
+          'WEBHOOK_SSRF_BLOCKED',
+          `Webhook host "${parsed.hostname}" resolves to blocked non-public IP (${resolved.map((r) => r.address).join(', ')}).`,
+        )
+      }
+
+      const payloadObj = formatChannelPayload(row.kind as AlertChannelKind, alert)
+      const bodyStr = JSON.stringify(payloadObj)
+      const headers: Record<string, string> = {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(Buffer.byteLength(bodyStr)),
+        'user-agent': 'storage-agent-v2/2.0',
+      }
+
+      if (row.secret_sealed && this.vault) {
+        const secret = this.vault.open(row.secret_sealed)
+        const ts = String(Math.floor(Date.now() / 1000))
+        const sig = createHmac('sha256', secret).update(`${ts}.${bodyStr}`).digest('hex')
+        headers['x-sagent-timestamp'] = ts
+        headers['x-sagent-signature-256'] = `sha256=${sig}`
+      }
+
+      const pinned = resolved[0]!
+      const statusCode = await new Promise<number>((resolveStatus, rejectStatus) => {
+        const fn = parsed.protocol === 'https:' ? httpsRequest : httpRequest
+        const req = fn(
+          parsed,
+          {
+            method: 'POST',
+            headers,
+            timeout: 10_000,
+            lookup: (_host: string, opts: { all?: boolean }, cb: (...args: unknown[]) => void) =>
+              opts?.all
+                ? cb(null, [{ address: pinned.address, family: pinned.family }])
+                : cb(null, pinned.address, pinned.family),
+          } as never,
+          (res) => {
+            res.resume()
+            res.on('end', () => resolveStatus(res.statusCode ?? 0))
+          },
+        )
+        req.on('timeout', () => req.destroy(new Error('Webhook delivery timed out (10s).')))
+        req.on('error', rejectStatus)
+        req.end(bodyStr)
+      })
+
+      const ok = statusCode >= 200 && statusCode < 300
+      this.db
+        .prepare(
+          'UPDATE watch_channels SET last_delivery_at = ?, last_delivery_status = ?, last_error = ? WHERE id = ?',
+        )
+        .run(now, ok ? 'ok' : 'error', ok ? null : `HTTP ${statusCode}`, row.id)
+
+      return {
+        channelId: row.id,
+        channelName: row.name,
+        ok,
+        statusCode,
+        ...(ok ? {} : { error: `HTTP ${statusCode}` }),
+      }
+    } catch (err) {
+      const msg = redactText(err instanceof Error ? err.message : String(err))
+      this.db
+        .prepare(
+          'UPDATE watch_channels SET last_delivery_at = ?, last_delivery_status = ?, last_error = ? WHERE id = ?',
+        )
+        .run(now, 'error', msg.slice(0, 300), row.id)
+      // Re-throw SecurityPolicyError for direct testChannel calls so SSRF blocks are explicit
+      if (err instanceof SecurityPolicyError) {
+        return {
+          channelId: row.id,
+          channelName: row.name,
+          ok: false,
+          error: `[${err.code}] ${msg}`,
+        }
+      }
+      return { channelId: row.id, channelName: row.name, ok: false, error: msg }
     }
   }
 
@@ -436,6 +698,61 @@ export class WatchDaemon {
   }
 }
 
+function parseAndValidateWebhookUrl(rawUrl: string): URL {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl.trim())
+  } catch {
+    throw new SecurityPolicyError('WEBHOOK_INVALID_URL', `Invalid webhook URL "${rawUrl}".`)
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new SecurityPolicyError(
+      'WEBHOOK_SCHEME',
+      'Webhook URL must use https:// or http:// scheme.',
+    )
+  }
+  if (parsed.username || parsed.password) {
+    throw new SecurityPolicyError(
+      'WEBHOOK_CREDENTIALS',
+      'Webhook URL must not embed user:pass credentials.',
+    )
+  }
+  return parsed
+}
+
+function formatChannelPayload(kind: AlertChannelKind, alert: WatchAlert): Record<string, unknown> {
+  const sev = alert.severity.toUpperCase()
+  const bucketTag = alert.bucket ? ` [bucket: ${alert.bucket}]` : ''
+  if (kind === 'slack') {
+    return {
+      text: `[${sev}] ${alert.title}${bucketTag}`,
+      blocks: [
+        {
+          type: 'header',
+          text: { type: 'plain_text', text: `[${sev}] ${alert.title}`.slice(0, 150) },
+        },
+        {
+          type: 'section',
+          text: {
+            type: 'mrkdwn',
+            text: `*Watch:* \`${alert.watchName}\`${bucketTag}\n${alert.body}`,
+          },
+        },
+      ],
+    }
+  }
+  if (kind === 'discord') {
+    return {
+      content: `**[${sev}] ${alert.title}**${bucketTag}\nWatch: \`${alert.watchName}\`\n${alert.body}`,
+    }
+  }
+  return {
+    event: 'storage_alert',
+    timestamp: alert.createdAt,
+    alert,
+  }
+}
+
 interface RawWatchRow {
   id: string
   name: string
@@ -461,6 +778,21 @@ interface RawAlertRow {
   body: string
   bucket: string | null
   acknowledged: number
+  created_at: string
+}
+
+interface RawChannelRow {
+  id: string
+  name: string
+  kind: string
+  url: string
+  min_severity: string
+  enabled: number
+  secret_sealed: string | null
+  allow_loopback: number
+  last_delivery_at: string | null
+  last_delivery_status: string
+  last_error: string | null
   created_at: string
 }
 
@@ -492,6 +824,23 @@ function mapAlert(r: RawAlertRow): WatchAlert {
     body: r.body,
     bucket: r.bucket,
     acknowledged: r.acknowledged === 1,
+    createdAt: r.created_at,
+  }
+}
+
+function mapChannel(r: RawChannelRow): WatchChannel {
+  return {
+    id: r.id,
+    name: r.name,
+    kind: r.kind as AlertChannelKind,
+    url: r.url,
+    minSeverity: r.min_severity as AlertSeverity,
+    enabled: r.enabled === 1,
+    hasSigningSecret: Boolean(r.secret_sealed),
+    allowLoopback: r.allow_loopback === 1,
+    lastDeliveryAt: r.last_delivery_at,
+    lastDeliveryStatus: r.last_delivery_status as WatchChannel['lastDeliveryStatus'],
+    lastError: r.last_error,
     createdAt: r.created_at,
   }
 }

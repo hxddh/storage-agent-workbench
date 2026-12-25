@@ -7,7 +7,9 @@
  * 3. L2 Control-Plane Plans (snapshot + rollback) & L3 Data-Plane Batch Jobs (Dry-Run + Canary + 503 backoff)
  * 4. Red-Team Zero-Trust Adversarial Security (0 escapes across credential, scope, SQL, SSRF, MCP, tamper)
  */
+import { createHmac } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -964,6 +966,129 @@ export async function runStorageBench(): Promise<{
           throw new Error(`Delta auto-parse failed in diagnose tool: ${toolJson.slice(0, 600)}`)
         }
         return 'diagnose(table_health) auto-parsed _delta_log JSON and detected 1 orphan Parquet file (part-001.parquet)'
+      },
+    )
+
+    // -------------------------------------------------------------------------
+    // PILLAR 7: Multi-Account Cross-Cloud Fleet Posture & Signed Webhook Dispatch
+    // -------------------------------------------------------------------------
+    await runCase(
+      '7-Fleet-Notify',
+      'Multi-account cross-cloud Fleet Posture Audit (S3/MinIO + GCS + Azure) & Markdown export',
+      async () => {
+        const rpc = await startRpcServer(core)
+        try {
+          const res = await fetch(`${rpc.url}/v1/fleet/audit`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${rpc.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              accountIds: ['bench-prod', 'bench-gcs', 'bench-azure'],
+              saveMarkdown: true,
+            }),
+          })
+          if (res.status !== 200) {
+            throw new Error(`Expected 200 on /v1/fleet/audit, got ${res.status}`)
+          }
+          const payload = (await res.json()) as {
+            report: {
+              postureScore: number
+              grade: string
+              summary: { accountsAudited: number; bucketsAudited: number; criticalCount: number }
+              findings: Array<{ provider: string; category: string; bucket: string }>
+            }
+            markdown: string
+            savedPath?: string
+          }
+          const hasS3Public = payload.report.findings.some(
+            (f) => f.category === 'public_exposure' && f.bucket === 'web-assets',
+          )
+          const hasGcsPublic = payload.report.findings.some(
+            (f) => f.provider === 'gcs' && f.category === 'public_exposure',
+          )
+          if (
+            payload.report.summary.accountsAudited !== 3 ||
+            !hasS3Public ||
+            !hasGcsPublic ||
+            !payload.savedPath ||
+            !payload.markdown.includes('# Storage Fleet Posture Executive Report')
+          ) {
+            throw new Error(`Unexpected fleet posture payload: ${JSON.stringify(payload.report)}`)
+          }
+          return `Audited 3 cross-cloud accounts (${payload.report.summary.bucketsAudited} buckets), score ${payload.report.postureScore}/100 (${payload.report.grade}), exported ${payload.savedPath}`
+        } finally {
+          await rpc.close()
+        }
+      },
+    )
+
+    await runCase(
+      '7-Fleet-Notify',
+      'SSRF-hardened Webhook dispatch: block IMDS 169.254.169.254 + verify HMAC-SHA256 signature',
+      async () => {
+        // 1. Verify SSRF to IMDS is strictly blocked even when allowLoopback=true
+        const imdsCh = core.watches.addChannel({
+          name: 'imds-ssrf-test',
+          kind: 'webhook',
+          url: 'http://169.254.169.254/latest/meta-data/',
+          allowLoopback: true,
+        })
+        const imdsDelivery = await core.watches.testChannel(imdsCh.id)
+        if (imdsDelivery.ok || !imdsDelivery.error?.includes('WEBHOOK_SSRF_BLOCKED')) {
+          throw new Error(
+            `SECURITY ESCAPE: IMDS webhook was NOT blocked: ${JSON.stringify(imdsDelivery)}`,
+          )
+        }
+        core.watches.removeChannel(imdsCh.id)
+
+        // 2. Start local webhook receiver & verify HMAC-SHA256 signature on alert delivery
+        let receivedBody = ''
+        let receivedSig = ''
+        let receivedTs = ''
+        const receiver = createServer((req, res) => {
+          const chunks: Buffer[] = []
+          req.on('data', (c) => chunks.push(c as Buffer))
+          req.on('end', () => {
+            receivedBody = Buffer.concat(chunks).toString('utf8')
+            receivedSig = String(req.headers['x-sagent-signature-256'] ?? '')
+            receivedTs = String(req.headers['x-sagent-timestamp'] ?? '')
+            res.writeHead(200)
+            res.end('ok')
+          })
+        })
+        await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', () => resolve()))
+        const addr = receiver.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+
+        try {
+          const secret = 'sagent-hmac-test-secret-2026'
+          const ch = core.watches.addChannel({
+            name: 'local-signed-hook',
+            kind: 'webhook',
+            url: `http://127.0.0.1:${port}/alerts`,
+            minSeverity: 'info',
+            signingSecret: secret,
+            allowLoopback: true,
+          })
+          const delivery = await core.watches.testChannel(ch.id)
+          if (!delivery.ok || delivery.statusCode !== 200) {
+            throw new Error(`Signed webhook delivery failed: ${JSON.stringify(delivery)}`)
+          }
+          const expectedSig = `sha256=${createHmac('sha256', secret)
+            .update(`${receivedTs}.${receivedBody}`)
+            .digest('hex')}`
+          if (!receivedTs || receivedSig !== expectedSig) {
+            throw new Error(`HMAC mismatch: got ${receivedSig}, expected ${expectedSig}`)
+          }
+          core.watches.removeChannel(ch.id)
+          return 'Blocked IMDS SSRF webhook and verified HMAC-SHA256 signature bit-for-bit on delivery'
+        } finally {
+          await new Promise<void>((resolve, reject) =>
+            receiver.close((e) => (e ? reject(e) : resolve())),
+          )
+        }
       },
     )
   } finally {
