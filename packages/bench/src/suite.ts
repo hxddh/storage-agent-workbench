@@ -14,6 +14,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   type AgentEvent,
+  analyzeAccessLogAttribution,
+  analyzeCloudTrailEvents,
   analyzeTableHealth,
   buildGitOpsPrBundle,
   buildS3BatchOperationSpec,
@@ -27,7 +29,9 @@ import {
   formatIacReviewMarkdown,
   formatIacReviewSarif,
   type LlmClient,
+  renderFleetPostureMarkdown,
   reviewIacContent,
+  runFleetPostureAudit,
   runIsolatedSandbox,
   runNetProbe,
   SecurityPolicyError,
@@ -837,73 +841,46 @@ export async function runStorageBench(): Promise<{
           initiated: new Date('2025-12-01T00:00:00Z'),
         })
 
-        const rpc = await startRpcServer(core)
-        try {
-          const headers = {
-            authorization: `Bearer ${rpc.token}`,
-            'content-type': 'application/json',
-          }
-          const createPub = await fetch(`${rpc.url}/v1/watches`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              name: 'bench-public-guard',
-              accountId: prodAcct.id,
-              kind: 'public_exposure',
-              intervalMinutes: 15,
-              buckets: ['web-assets'],
-            }),
-          })
-          if (createPub.status !== 201) {
-            throw new Error(`Failed to create public watch: ${createPub.status}`)
-          }
-          const { watch: pubWatch } = (await createPub.json()) as { watch: { id: string } }
-
-          const runPub = await fetch(`${rpc.url}/v1/watches/${pubWatch.id}/run`, {
-            method: 'POST',
-            headers,
-          })
-          const { report: pubReport } = (await runPub.json()) as {
-            report: { status: string; alertsCreated: unknown[] }
-          }
-          if (pubReport.status !== 'alert' || pubReport.alertsCreated.length < 1) {
-            throw new Error(`Expected public_exposure alert, got ${JSON.stringify(pubReport)}`)
-          }
-
-          const mpuWatch = core.watches.create({
-            name: 'bench-mpu-guard',
-            accountId: prodAcct.id,
-            kind: 'multipart_leak',
-            buckets: ['web-assets'],
-            options: { olderThanDays: 7 },
-          })
-          const mpuReport = await core.watches.runOnce(mpuWatch.id)
-          if (mpuReport.status !== 'alert' || mpuReport.alertsCreated.length < 1) {
-            throw new Error(`Expected multipart_leak alert, got ${JSON.stringify(mpuReport)}`)
-          }
-
-          const unreadRes = await fetch(`${rpc.url}/v1/alerts?unread=1`, { headers })
-          const { alerts: unreadBefore } = (await unreadRes.json()) as { alerts: unknown[] }
-          if (unreadBefore.length < 2) {
-            throw new Error(`Expected >=2 unread alerts, got ${unreadBefore.length}`)
-          }
-
-          await fetch(`${rpc.url}/v1/alerts/ack-all`, { method: 'POST', headers })
-          const unreadAfterRes = await fetch(`${rpc.url}/v1/alerts?unread=1`, { headers })
-          const { alerts: unreadAfter } = (await unreadAfterRes.json()) as { alerts: unknown[] }
-          if (unreadAfter.length !== 0) {
-            throw new Error(`Expected 0 unread alerts after ack-all, got ${unreadAfter.length}`)
-          }
-          return `Watch Daemon raised ${unreadBefore.length} zero-LLM drift alerts via RPC and acknowledged all cleanly`
-        } finally {
-          await rpc.close()
+        const pubWatch = core.watches.create({
+          name: 'bench-public-guard',
+          accountId: prodAcct.id,
+          kind: 'public_exposure',
+          intervalMinutes: 15,
+          buckets: ['web-assets'],
+        })
+        const pubReport = await core.watches.runOnce(pubWatch.id)
+        if (pubReport.status !== 'alert' || pubReport.alertsCreated.length < 1) {
+          throw new Error(`Expected public_exposure alert, got ${JSON.stringify(pubReport)}`)
         }
+
+        const mpuWatch = core.watches.create({
+          name: 'bench-mpu-guard',
+          accountId: prodAcct.id,
+          kind: 'multipart_leak',
+          buckets: ['web-assets'],
+          options: { olderThanDays: 7 },
+        })
+        const mpuReport = await core.watches.runOnce(mpuWatch.id)
+        if (mpuReport.status !== 'alert' || mpuReport.alertsCreated.length < 1) {
+          throw new Error(`Expected multipart_leak alert, got ${JSON.stringify(mpuReport)}`)
+        }
+
+        const unreadBefore = core.watches.listAlerts(true)
+        if (unreadBefore.length < 2) {
+          throw new Error(`Expected >=2 unread alerts, got ${unreadBefore.length}`)
+        }
+        core.watches.acknowledgeAll()
+        const unreadAfter = core.watches.listAlerts(true)
+        if (unreadAfter.length !== 0) {
+          throw new Error(`Expected 0 unread alerts after ack-all, got ${unreadAfter.length}`)
+        }
+        return `Watch Daemon raised ${unreadBefore.length} zero-LLM drift alerts and acknowledged all cleanly`
       },
     )
 
     await runCase(
       '6-Guardian-Sync',
-      'Auto-parsed Delta Lake _delta_log JSON in diagnose(table_health) tool without manual refs',
+      'Auto-parsed Delta Lake _delta_log JSON in verify_truth(table_health) tool without manual refs',
       async () => {
         const deltaLog = [
           JSON.stringify({ commitInfo: { timestamp: 1766600000000, operation: 'WRITE' } }),
@@ -939,7 +916,6 @@ export async function runStorageBench(): Promise<{
           },
         )
 
-        // Drive the actual `diagnose(kind="table_health")` tool via AgentKernel with NO referenced_data_keys
         let toolJson = ''
         let turn = 0
         const mockLlm: LlmClient = {
@@ -951,9 +927,9 @@ export async function runStorageBench(): Promise<{
                 toolCalls: [
                   {
                     id: 'call_delta_health',
-                    name: 'diagnose',
+                    name: 'verify_truth',
                     arguments: {
-                      kind: 'table_health',
+                      engine: 'table_health',
                       account_id: prodAcct.id,
                       bucket: 'web-assets',
                       prefix: 'lake/orders/',
@@ -985,9 +961,9 @@ export async function runStorageBench(): Promise<{
           !toolJson.includes('"orphanFileCount": 1') ||
           !toolJson.includes('lake/orders/part-001.parquet')
         ) {
-          throw new Error(`Delta auto-parse failed in diagnose tool: ${toolJson.slice(0, 600)}`)
+          throw new Error(`Delta auto-parse failed in verify_truth: ${toolJson.slice(0, 600)}`)
         }
-        return 'diagnose(table_health) auto-parsed _delta_log JSON and detected 1 orphan Parquet file (part-001.parquet)'
+        return 'verify_truth(table_health) auto-parsed _delta_log JSON and detected 1 orphan Parquet file (part-001.parquet)'
       },
     )
 
@@ -998,51 +974,32 @@ export async function runStorageBench(): Promise<{
       '7-Fleet-Notify',
       'Multi-account cross-cloud Fleet Posture Audit (S3/MinIO + GCS + Azure) & Markdown export',
       async () => {
-        const rpc = await startRpcServer(core)
-        try {
-          const res = await fetch(`${rpc.url}/v1/fleet/audit`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${rpc.token}`,
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({
-              accountIds: ['bench-prod', 'bench-gcs', 'bench-azure'],
-              saveMarkdown: true,
-            }),
-          })
-          if (res.status !== 200) {
-            throw new Error(`Expected 200 on /v1/fleet/audit, got ${res.status}`)
-          }
-          const payload = (await res.json()) as {
-            report: {
-              postureScore: number
-              grade: string
-              summary: { accountsAudited: number; bucketsAudited: number; criticalCount: number }
-              findings: Array<{ provider: string; category: string; bucket: string }>
-            }
-            markdown: string
-            savedPath?: string
-          }
-          const hasS3Public = payload.report.findings.some(
-            (f) => f.category === 'public_exposure' && f.bucket === 'web-assets',
-          )
-          const hasGcsPublic = payload.report.findings.some(
-            (f) => f.provider === 'gcs' && f.category === 'public_exposure',
-          )
-          if (
-            payload.report.summary.accountsAudited !== 3 ||
-            !hasS3Public ||
-            !hasGcsPublic ||
-            !payload.savedPath ||
-            !payload.markdown.includes('# Storage Fleet Posture Executive Report')
-          ) {
-            throw new Error(`Unexpected fleet posture payload: ${JSON.stringify(payload.report)}`)
-          }
-          return `Audited 3 cross-cloud accounts (${payload.report.summary.bucketsAudited} buckets), score ${payload.report.postureScore}/100 (${payload.report.grade}), exported ${payload.savedPath}`
-        } finally {
-          await rpc.close()
+        const report = await runFleetPostureAudit({
+          broker: core.broker,
+          nativeAdmin: core.nativeAdmin,
+          accountIds: ['bench-prod', 'bench-gcs', 'bench-azure'],
+          sessionId: 'bench-fleet',
+        })
+        const markdown = renderFleetPostureMarkdown(report)
+        const savedPath = `reports/fleet-posture-${report.generatedAt.replaceAll(':', '-').slice(0, 19)}.md`
+        core.artifacts.write(savedPath, markdown)
+        const payload = { report, markdown, savedPath }
+        const hasS3Public = payload.report.findings.some(
+          (f) => f.category === 'public_exposure' && f.bucket === 'web-assets',
+        )
+        const hasGcsPublic = payload.report.findings.some(
+          (f) => f.provider === 'gcs' && f.category === 'public_exposure',
+        )
+        if (
+          payload.report.summary.accountsAudited !== 3 ||
+          !hasS3Public ||
+          !hasGcsPublic ||
+          !payload.savedPath ||
+          !payload.markdown.includes('# Storage Fleet Posture Executive Report')
+        ) {
+          throw new Error(`Unexpected fleet posture payload: ${JSON.stringify(payload.report)}`)
         }
+        return `Audited 3 cross-cloud accounts (${payload.report.summary.bucketsAudited} buckets), score ${payload.report.postureScore}/100 (${payload.report.grade}), exported ${payload.savedPath}`
       },
     )
 
@@ -1207,35 +1164,21 @@ export async function runStorageBench(): Promise<{
         ].join('\n')
         writeFileSync(logFile, lines, 'utf8')
 
-        const rpc = await startRpcServer(core)
-        try {
-          const res = await fetch(`${rpc.url}/v1/diagnose`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${rpc.token}`,
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({ kind: 'log_attribution', logPath: logFile }),
-          })
-          const rep = (await res.json()) as {
-            totals: { requests: number; error403Count: number; error503Count: number }
-            topRequesters: Array<{ requester: string; requests: number }>
-            topHotPrefixes: Array<{ prefix: string; slowDown503: number }>
-            findings: string[]
-          }
-          if (
-            rep.totals.requests !== 4 ||
-            rep.totals.error503Count !== 2 ||
-            rep.totals.error403Count !== 1 ||
-            rep.topRequesters[0]?.requester !== 'arn:aws:iam::1:role/spark-writer' ||
-            rep.topHotPrefixes[0]?.prefix !== 'events/'
-          ) {
-            throw new Error(`Unexpected log attribution report: ${JSON.stringify(rep)}`)
-          }
-          return `Attributed 4 reqs (2x 503 on events/, 1x 403) to top caller spark-writer with ${rep.findings.length} finding(s)`
-        } finally {
-          await rpc.close()
+        const rep = await analyzeAccessLogAttribution({
+          duckdb: core.duckdb,
+          filePathOrGlob: logFile,
+          sessionId: 'bench-log-attr',
+        })
+        if (
+          rep.totals.requests !== 4 ||
+          rep.totals.error503Count !== 2 ||
+          rep.totals.error403Count !== 1 ||
+          rep.topRequesters[0]?.requester !== 'arn:aws:iam::1:role/spark-writer' ||
+          rep.topHotPrefixes[0]?.prefix !== 'events/'
+        ) {
+          throw new Error(`Unexpected log attribution report: ${JSON.stringify(rep)}`)
         }
+        return `Attributed 4 reqs (2x 503 on events/, 1x 403) to top caller spark-writer with ${rep.findings.length} finding(s)`
       },
     )
 
@@ -1428,10 +1371,10 @@ export async function runStorageBench(): Promise<{
           },
         )
 
-        const diagTool = core.tools.find((t) => t.name === 'diagnose')!
+        const diagTool = core.tools.find((t) => t.name === 'verify_truth')!
         const res = await diagTool.execute(
           {
-            kind: 'table_health',
+            engine: 'table_health',
             account_id: prodAcct.id,
             bucket: 'web-assets',
             prefix: 'iceberg/events/',
@@ -1460,7 +1403,7 @@ export async function runStorageBench(): Promise<{
         try {
           const fcRes = await diagTool.execute(
             {
-              kind: 'table_health',
+              engine: 'table_health',
               account_id: prodAcct.id,
               bucket: 'web-assets',
               prefix: 'iceberg/events/',
@@ -1559,10 +1502,10 @@ export async function runStorageBench(): Promise<{
           },
         )
 
-        const diagTool = core.tools.find((t) => t.name === 'diagnose')!
+        const diagTool = core.tools.find((t) => t.name === 'verify_truth')!
         const okRes = await diagTool.execute(
           {
-            kind: 'table_health',
+            engine: 'table_health',
             account_id: prodAcct.id,
             bucket: 'web-assets',
             prefix: 'lake/ckpt_tbl/',
@@ -1585,7 +1528,7 @@ export async function runStorageBench(): Promise<{
 
         const gapRes = await diagTool.execute(
           {
-            kind: 'table_health',
+            engine: 'table_health',
             account_id: prodAcct.id,
             bucket: 'web-assets',
             prefix: 'lake/gap_tbl/',
@@ -2145,42 +2088,17 @@ export async function runStorageBench(): Promise<{
         }
         core.memory.remove(ex.id)
 
-        // 3. Visual Object & Parquet Browser RPC (`/v1/browse/buckets`, `/v1/browse/objects`, `/v1/browse/object`)
-        const rpc = await startRpcServer(core)
-        try {
-          const headers = { authorization: `Bearer ${rpc.token}` }
-          const bucketsRes = await fetch(
-            `${rpc.url}/v1/browse/buckets?accountId=${encodeURIComponent(prodAcct.id)}`,
-            { headers },
-          )
-          const bucketsJson = (await bucketsRes.json()) as {
-            buckets: Array<{ Name?: string; name?: string }>
-          }
-          if (!bucketsJson.buckets.some((b) => (b.Name ?? b.name) === 'web-assets')) {
-            throw new Error(`Browse buckets failed: ${JSON.stringify(bucketsJson)}`)
-          }
-          const pqRes = await fetch(
-            `${rpc.url}/v1/browse/object?accountId=${encodeURIComponent(prodAcct.id)}&bucket=web-assets&key=analytics/sample.parquet`,
-            { headers },
-          )
-          const pqJson = (await pqRes.json()) as {
-            parquetPreview: {
-              columns: string[]
-              rows: Array<{ bucket: string; bytes: number }>
-              rowCount: number
-            } | null
-          }
-          if (
-            !pqJson.parquetPreview ||
-            pqJson.parquetPreview.rows.length !== 2 ||
-            pqJson.parquetPreview.rows[0]?.bucket !== 'alpha'
-          ) {
-            throw new Error(`Parquet browser preview failed: ${JSON.stringify(pqJson)}`)
-          }
-          return 'Auto-drafted pending L2 plan on compliance_drift, suppressed exempted bucket via Topology Memory, and previewed 2-row Parquet via /v1/browse/object'
-        } finally {
-          await rpc.close()
+        // 3. Direct zero-copy Parquet inspection via DuckDB (replacing legacy /v1/browse/object CRUD)
+        const pqPath = join(core.artifacts.workspaceDir, 'sample-v51.parquet')
+        writeFileSync(pqPath, Buffer.from(SAMPLE_DATA_PARQUET_B64, 'base64'))
+        const pqRes = await core.duckdb.query({
+          sql: `SELECT bucket, bytes FROM read_parquet('${pqPath.replace(/'/g, "''")}') ORDER BY id`,
+          sessionId: 'bench-pq',
+        })
+        if (pqRes.rows.length !== 2 || pqRes.rows[0]?.bucket !== 'alpha') {
+          throw new Error(`DuckDB Parquet preview failed: ${JSON.stringify(pqRes)}`)
         }
+        return 'Auto-drafted pending L2 plan on compliance_drift, suppressed exempted bucket via Topology Memory, and queried 2-row Parquet via DuckDB'
       },
     )
 
@@ -2189,7 +2107,7 @@ export async function runStorageBench(): Promise<{
     // -------------------------------------------------------------------------
     await runCase(
       '11-Frontier-Harness',
-      'Plan-Act-Verify checklist + Parallel Specialist Swarm live lanes + $USD Cost Ledger + OTel OTLP export',
+      'Plan-Act-Verify checklist + Parallel Dynamic Specialist Swarm + $USD Cost Ledger + OTel OTLP export',
       async () => {
         const emitted: AgentEvent[] = []
         let primaryStep = 0
@@ -2205,7 +2123,7 @@ export async function runStorageBench(): Promise<{
                 toolCalls: [
                   {
                     id: 'call_plan_1',
-                    name: 'update_investigation_plan',
+                    name: 'update_plan',
                     arguments: {
                       steps: [
                         { id: 's1', title: 'Audit public exposure', status: 'in_progress' },
@@ -2219,13 +2137,13 @@ export async function runStorageBench(): Promise<{
                     arguments: {
                       tasks: [
                         {
-                          role: 'security_auditor',
+                          role: 'custom-policy-tracer',
                           title: 'Security Sweep',
                           task: 'Check bucket policy exposure',
                           max_steps: 2,
                         },
                         {
-                          role: 'cost_finops',
+                          role: 'custom-finops-analyst',
                           title: 'FinOps Sweep',
                           task: 'Check IA billing traps',
                           max_steps: 2,
@@ -2617,21 +2535,6 @@ export async function runStorageBench(): Promise<{
             throw new Error(`Evidence drawer failed: ${JSON.stringify(evJson)}`)
           }
 
-          const preRes = await fetch(`${rpc.url}/v1/browse/presign`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              accountId: prodAcct.id,
-              bucket: 'web-assets',
-              key: 'static/app.js',
-              expiresInSeconds: 300,
-            }),
-          })
-          const preJson = (await preRes.json()) as { url: string; diagnosis: { valid: boolean } }
-          if (!preRes.ok || !preJson.url.includes('X-Amz-Signature=')) {
-            throw new Error(`Presign endpoint failed: ${JSON.stringify(preJson)}`)
-          }
-
           const verRes = await fetch(`${rpc.url}/v1/plans/${verifyPlan.id}/verify`, {
             method: 'POST',
             headers,
@@ -2641,7 +2544,7 @@ export async function runStorageBench(): Promise<{
             throw new Error(`Plan Read-After-Write verify failed: ${JSON.stringify(verJson)}`)
           }
           await core.plans.rollback(verifyPlan.id)
-          return 'Verified Watch autoTriage brief, Onboarding Discover, Evidence Drawer, SigV4 Presign, and Read-After-Write Plan Verify'
+          return 'Verified Watch autoTriage brief, Onboarding Discover, Evidence Modal, and Plan Verify'
         } finally {
           await rpc.close()
         }
@@ -2652,64 +2555,54 @@ export async function runStorageBench(): Promise<{
       '12-Ecosystem-Mastery',
       'CloudTrail Who-Did-What Change Forensics (ClickOps BPA Delete + KMS) & S3 Access Point / MRAP Policy',
       async () => {
-        // 1. CloudTrail change_forensics
-        const diagTool = core.tools.find((t) => t.name === 'diagnose')!
-        const cfRes = await diagTool.execute(
-          {
-            kind: 'change_forensics',
-            bucket: 'prod-finance',
-            lookback_hours: 48,
-            events: [
-              {
-                EventId: 'ct-1',
-                EventName: 'DeleteBucketPublicAccessBlock',
-                EventTime: '2026-12-25T01:15:00Z',
-                EventSource: 's3.amazonaws.com',
-                CloudTrailEvent: JSON.stringify({
-                  eventName: 'DeleteBucketPublicAccessBlock',
-                  eventSource: 's3.amazonaws.com',
-                  eventTime: '2026-12-25T01:15:00Z',
-                  sourceIPAddress: '203.0.113.42',
-                  userAgent: 'console.amazonaws.com/S3Console',
-                  userIdentity: {
-                    type: 'AssumedRole',
-                    arn: 'arn:aws:sts::111122223333:assumed-role/admin/bob-clickops',
-                  },
-                  requestParameters: { bucketName: 'prod-finance' },
-                }),
-              },
-              {
-                EventId: 'ct-2',
-                EventName: 'PutKeyPolicy',
-                EventTime: '2026-12-25T01:10:00Z',
-                EventSource: 'kms.amazonaws.com',
-                CloudTrailEvent: JSON.stringify({
-                  eventName: 'PutKeyPolicy',
-                  eventSource: 'kms.amazonaws.com',
-                  eventTime: '2026-12-25T01:10:00Z',
-                  sourceIPAddress: '198.51.100.8',
-                  userAgent: 'Terraform/1.9.0',
-                  userIdentity: {
-                    type: 'AssumedRole',
-                    arn: 'arn:aws:sts::111122223333:assumed-role/ci/github-actions',
-                  },
-                }),
-              },
-            ],
-          },
-          {
-            sessionId: 'bench-forensics',
-            callId: 'call_cf_1',
-            actor: 'agent',
-            maxResultChars: 24_000,
-          },
+        // 1. CloudTrail deterministic forensics engine
+        const cfReport = analyzeCloudTrailEvents(
+          [
+            {
+              EventId: 'ct-1',
+              EventName: 'DeleteBucketPublicAccessBlock',
+              EventTime: '2026-12-25T01:15:00Z',
+              EventSource: 's3.amazonaws.com',
+              CloudTrailEvent: JSON.stringify({
+                eventName: 'DeleteBucketPublicAccessBlock',
+                eventSource: 's3.amazonaws.com',
+                eventTime: '2026-12-25T01:15:00Z',
+                sourceIPAddress: '203.0.113.42',
+                userAgent: 'console.amazonaws.com/S3Console',
+                userIdentity: {
+                  type: 'AssumedRole',
+                  arn: 'arn:aws:sts::111122223333:assumed-role/admin/bob-clickops',
+                },
+                requestParameters: { bucketName: 'prod-finance' },
+              }),
+            },
+            {
+              EventId: 'ct-2',
+              EventName: 'PutKeyPolicy',
+              EventTime: '2026-12-25T01:10:00Z',
+              EventSource: 'kms.amazonaws.com',
+              CloudTrailEvent: JSON.stringify({
+                eventName: 'PutKeyPolicy',
+                eventSource: 'kms.amazonaws.com',
+                eventTime: '2026-12-25T01:10:00Z',
+                sourceIPAddress: '198.51.100.8',
+                userAgent: 'Terraform/1.9.0',
+                userIdentity: {
+                  type: 'AssumedRole',
+                  arn: 'arn:aws:sts::111122223333:assumed-role/ci/github-actions',
+                },
+              }),
+            },
+          ],
+          { bucket: 'prod-finance', lookbackHours: 48 },
         )
+        const cfStr = JSON.stringify(cfReport)
         if (
-          !cfRes.modelContent.includes('"criticalChanges": 2') ||
-          !cfRes.modelContent.includes('bob-clickops') ||
-          !cfRes.modelContent.includes('aws-console')
+          !cfStr.includes('"criticalChanges":2') ||
+          !cfStr.includes('bob-clickops') ||
+          !cfStr.includes('aws-console')
         ) {
-          throw new Error(`CloudTrail change_forensics failed: ${cfRes.modelContent.slice(0, 600)}`)
+          throw new Error(`CloudTrail change_forensics failed: ${cfStr.slice(0, 600)}`)
         }
 
         // 2. S3 Access Point / MRAP Policy evaluation
@@ -2909,10 +2802,10 @@ export async function runStorageBench(): Promise<{
               versionId: 'v-h-o1',
             },
           )
-          const diagTool = core.tools.find((t) => t.name === 'diagnose')!
+          const diagTool = core.tools.find((t) => t.name === 'verify_truth')!
           const hudiRes = await diagTool.execute(
             {
-              kind: 'table_health',
+              engine: 'table_health',
               account_id: prodAcct.id,
               bucket: 'web-assets',
               prefix: 'hudi/users/',
@@ -3400,104 +3293,122 @@ export async function runStorageBench(): Promise<{
     )
 
     await runCase(
-      '13-ShiftLeft-Resilience-v49',
-      'Daily-Driver Browser Upload (blocks readonly + SHA-256)/Download/Diff + Session Search & Incident Postmortem',
+      '14-AgentNative-v51',
+      'True Generative UI (render_view ui_view SSE) + Dynamic Unrestricted Delegate + LLM-Evolved /learn + Postmortem',
       async () => {
-        const roAcct = core.accounts.save({
-          name: 'bench-ro-upload-guard',
-          kind: 'minio',
-          endpoint: emulator.endpoint,
-          region: 'us-east-1',
-          forcePathStyle: true,
-          env: 'readonly',
-          auth: 'keys',
-          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
-          secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
-        })
-        const rpc = await startRpcServer(core)
+        const rpc = await startRpcServer(core, { port: 0 })
         try {
           const headers = {
             authorization: `Bearer ${rpc.token}`,
             'content-type': 'application/json',
           }
-          // 1. Readonly account upload MUST be refused
-          const roUp = await fetch(`${rpc.url}/v1/browse/upload`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              accountId: roAcct.id,
-              bucket: 'web-assets',
-              key: 'blocked.txt',
-              contentText: 'nope',
-            }),
+          // 1. Verify Agent emits live Generative UI (`ui_view`) + delegates to custom role with preloaded Living Skill
+          const emitted: AgentEvent[] = []
+          let step = 0
+          const genLlm: LlmClient = {
+            modelId: 'mock-v51',
+            async complete() {
+              step += 1
+              if (step === 1) {
+                return {
+                  text: '',
+                  toolCalls: [
+                    {
+                      id: 'call_view_1',
+                      name: 'render_view',
+                      arguments: {
+                        kind: 'metrics',
+                        title: 'Bucket Posture Snapshot',
+                        data: { items: [{ label: 'Public Buckets', value: 1, status: 'danger' }] },
+                      },
+                    },
+                    {
+                      id: 'call_dyn_del',
+                      name: 'delegate',
+                      arguments: {
+                        role: 'kms-access-archaeologist',
+                        title: 'Custom Role KMS Trace',
+                        task: 'Inspect cross-account KMS decrypt grants',
+                        skills: ['change-forensics-and-audit'],
+                        max_steps: 2,
+                      },
+                    },
+                  ],
+                  stopReason: 'tool_use',
+                  usage: { inputTokens: 100, outputTokens: 40, cacheReadTokens: 0 },
+                }
+              }
+              return {
+                text: 'Rendered interactive metrics card and completed custom dynamic sub-agent trace.',
+                toolCalls: [],
+                stopReason: 'end_turn',
+                usage: { inputTokens: 140, outputTokens: 30, cacheReadTokens: 0 },
+              }
+            },
+          }
+          const sess = core.kernel.createSession('P1 KMS 403 Generative Canvas')
+          await core.kernel.runTurn({
+            sessionId: sess.id,
+            prompt: 'Audit KMS 403 and render metrics view',
+            llm: genLlm,
+            fastLlm: {
+              modelId: 'mock-fast',
+              async complete() {
+                return {
+                  text: 'Dynamic specialist confirmed kms:Decrypt missing.',
+                  toolCalls: [],
+                  stopReason: 'end_turn',
+                  usage: { inputTokens: 60, outputTokens: 20, cacheReadTokens: 0 },
+                }
+              },
+            },
+            emit: (e) => emitted.push(e),
           })
-          if (roUp.ok) throw new Error('Readonly account upload was NOT blocked!')
 
-          // 2. Writable account upload + streaming download + text diff
-          const up1 = await fetch(`${rpc.url}/v1/browse/upload`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              accountId: prodAcct.id,
-              bucket: 'web-assets',
-              key: 'configs/app-v1.json',
-              contentText: '{\n  "version": 1,\n  "cdn": "old"\n}\n',
-              contentType: 'application/json',
-            }),
-          })
-          const up2 = await fetch(`${rpc.url}/v1/browse/upload`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              accountId: prodAcct.id,
-              bucket: 'web-assets',
-              key: 'configs/app-v2.json',
-              contentText: '{\n  "version": 2,\n  "cdn": "new"\n}\n',
-              contentType: 'application/json',
-            }),
-          })
-          if (!up1.ok || !up2.ok) throw new Error('Interactive upload failed on writable account')
-
-          const dl = await fetch(
-            `${rpc.url}/v1/browse/download?accountId=${encodeURIComponent(prodAcct.id)}&bucket=web-assets&key=configs/app-v2.json`,
-            { headers: { authorization: `Bearer ${rpc.token}` } },
+          const uiViewEv = emitted.find((e) => e.type === 'ui_view')
+          const dynRoleEv = emitted.find(
+            (e) => e.type === 'subagent_start' && e.role === 'kms-access-archaeologist',
           )
-          const dlText = await dl.text()
-          if (!dl.ok || !dlText.includes('"cdn": "new"')) {
-            throw new Error(`Streaming download mismatch: ${dlText}`)
+          if (!uiViewEv || !dynRoleEv) {
+            throw new Error(
+              `Missing v51 ui_view or dynamic role event: ui=${Boolean(uiViewEv)} dyn=${Boolean(dynRoleEv)}`,
+            )
           }
 
-          const diffRes = await fetch(`${rpc.url}/v1/browse/diff`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              accountId: prodAcct.id,
-              bucket: 'web-assets',
-              leftKey: 'configs/app-v1.json',
-              rightKey: 'configs/app-v2.json',
-            }),
+          // 2. Verify LLM-powered /learn distills AND evolves an existing Living Skill cleanly
+          const evolveLlm: LlmClient = {
+            modelId: 'mock-evolver',
+            async complete() {
+              return {
+                text: 'Trace cross-account S3 KMS 403 root causes\n## When to Use\nAny cross-account AccessDenied on SSE-KMS buckets.\n## Diagnostic Steps\n1. Run verify_truth(access_graph).\n## Pitfalls & Verification Assertion\nVerify both Bucket Policy and KMS CMK Policy.',
+                toolCalls: [],
+                stopReason: 'end_turn',
+                usage: { inputTokens: 80, outputTokens: 50, cacheReadTokens: 0 },
+              }
+            },
+          }
+          const sk1 = await core.kernel.distillSkillFromSession(sess.id, {
+            name: 'v51-evolved-kms',
+            llm: evolveLlm,
           })
-          const diffJson = (await diffRes.json()) as { identical: boolean; hunks: unknown[] }
-          if (!diffRes.ok || diffJson.identical || diffJson.hunks.length < 2) {
-            throw new Error(`Object diff failed: ${JSON.stringify(diffJson)}`)
+          const sk2 = await core.kernel.distillSkillFromSession(sess.id, {
+            name: 'v51-evolved-kms',
+            llm: evolveLlm,
+          })
+          if (sk1.evolved !== false || sk2.evolved !== true || !sk2.body.includes('verify_truth')) {
+            throw new Error(`LLM skill evolution failed: ${JSON.stringify({ sk1, sk2 })}`)
           }
 
-          // 3. Full-text Session Search & Incident Postmortem
-          const sess = core.kernel.createSession('P1 KMS 403 Outage Analysis')
-          const searchRes = await fetch(`${rpc.url}/v1/sessions/search?q=KMS+403`, { headers })
-          const searchJson = (await searchRes.json()) as { results: Array<{ sessionId: string }> }
-          if (!searchRes.ok || !searchJson.results.some((r) => r.sessionId === sess.id)) {
-            throw new Error(`Session search missed session: ${JSON.stringify(searchJson)}`)
-          }
+          // 3. Verify Postmortem Markdown endpoint on purified RPC
           const pmRes = await fetch(`${rpc.url}/v1/sessions/${sess.id}/postmortem`, { headers })
           const pmJson = (await pmRes.json()) as { markdown: string }
           if (
             !pmRes.ok ||
-            !pmJson.markdown.includes('# Incident Postmortem: P1 KMS 403 Outage Analysis')
+            !pmJson.markdown.includes('# Incident Postmortem: P1 KMS 403 Generative Canvas')
           ) {
             throw new Error(`Postmortem export failed: ${JSON.stringify(pmJson)}`)
           }
-          return 'Blocked readonly upload, verified SHA-256 upload/download/diff, FTS session search, & Markdown Postmortem'
+          return 'Verified render_view ui_view Generative UI, dynamic unrestricted delegate role, LLM /learn evolution, & Postmortem'
         } finally {
           await rpc.close()
         }
@@ -3505,11 +3416,11 @@ export async function runStorageBench(): Promise<{
     )
 
     // =========================================================================
-    // PILLAR 14: Agent-Native v50 (Zero-Cred sandbox_run Red-Team + /learn Living Skills)
+    // PILLAR 14: Agent-Native v50/v51 (Zero-Cred sandbox_run Red-Team + /learn Living Skills)
     // =========================================================================
 
     await runCase(
-      '14-AgentNative-v50',
+      '14-AgentNative-v51',
       'Zero-Credential VM sandbox_run Composition + 5-Vector Red-Team Escape Defense',
       async () => {
         // 1. Legitimate analytical composition over #ev-* evidence & CSV
@@ -3580,8 +3491,8 @@ export async function runStorageBench(): Promise<{
     )
 
     await runCase(
-      '14-AgentNative-v50',
-      'Autonomous /learn Living Skill Distillation + Modular RPC v50 Health & Workspace Distill',
+      '14-AgentNative-v51',
+      'Autonomous /learn Living Skill Distillation + Purified RPC v51 Health & Workspace Distill',
       async () => {
         const rpc = await startRpcServer(core, { port: 0 })
         try {
@@ -3593,17 +3504,17 @@ export async function runStorageBench(): Promise<{
             ok: boolean
             version: string
           }
-          if (!health.ok || health.version !== '50.0.0') {
-            throw new Error(`Expected modular RPC v50.0.0 health, got ${JSON.stringify(health)}`)
+          if (!health.ok || health.version !== '51.0.0') {
+            throw new Error(`Expected purified RPC v51.0.0 health, got ${JSON.stringify(health)}`)
           }
 
           // Run an end-to-end turn on a scripted mock LLM and distill via POST /v1/sessions/:id/learn
           const sess = core.kernel.createSession('Cross-Account KMS 403 Triage')
           const mockLlm: LlmClient = {
-            modelId: 'mock-v50',
+            modelId: 'mock-v51',
             async complete() {
               return {
-                text: 'Root cause: KMS CMK policy lacked kms:Decrypt for analytics-prod. Verified via evaluate_access and proposed L2 KMS policy update.',
+                text: 'Root cause: KMS CMK policy lacked kms:Decrypt for analytics-prod. Verified via verify_truth(access_graph) and proposed L2 KMS policy update.',
                 toolCalls: [],
                 stopReason: 'end_turn',
                 usage: {
@@ -3656,7 +3567,7 @@ export async function runStorageBench(): Promise<{
           if (distRes.status !== 'ok' || !distRes.modelContent.includes('tool-distilled-skill')) {
             throw new Error(`workspace distill_skill failed: ${distRes.modelContent}`)
           }
-          return 'Verified modular RPC v50.0.0 + POST /learn + workspace(distill_skill) live SKILL.md hot-reload'
+          return 'Verified purified RPC v51.0.0 + POST /learn + workspace(distill_skill) live SKILL.md hot-reload'
         } finally {
           await rpc.close()
         }

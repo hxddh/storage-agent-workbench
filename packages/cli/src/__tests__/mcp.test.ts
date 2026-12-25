@@ -15,9 +15,11 @@ describe('Policy-Controlled MCP Server', () => {
       expect(names).toContain('storage_read')
       expect(names).toContain('sql_query')
       expect(names).toContain('sandbox_run')
-      expect(names).toContain('diagnose')
+      expect(names).toContain('verify_truth')
+      expect(names).toContain('workspace')
       expect(names).not.toContain('shell')
-      expect(names).not.toContain('plan_change')
+      expect(names).not.toContain('propose_change')
+      expect(names).not.toContain('render_view')
 
       const sbxOk = await mcp.callTool('sandbox_run', { code: 'return 21 * 2' })
       expect(sbxOk.isError).toBe(false)
@@ -28,8 +30,8 @@ describe('Policy-Controlled MCP Server', () => {
       })
       expect(sbxBlockedWrite.isError).toBe(true)
 
-      const blockedPlan = await mcp.callTool('plan_change', {
-        kind: 'control_plane',
+      const blockedPlan = await mcp.callTool('propose_change', {
+        action: 'propose_plan',
         title: 'evil',
       })
       expect(blockedPlan.isError).toBe(true)

@@ -356,6 +356,7 @@ export type AgentEvent =
       manifest: DryRunManifest
     }
   | { type: 'ask'; sessionId: string; question: string; options: string[] }
+  | { type: 'ui_view'; sessionId: string; view: GenerativeViewSpec }
   | { type: 'turn_cancelled'; sessionId: string; reason: string }
   | {
       type: 'turn_end'
@@ -365,6 +366,14 @@ export type AgentEvent =
       estimatedCostUsd?: number
     }
   | { type: 'error'; sessionId: string; message: string }
+
+export interface GenerativeViewSpec {
+  id: string
+  kind: 'metrics' | 'table' | 'bar_chart' | 'diff' | 'access_graph' | 'timeline'
+  title: string
+  subtitle?: string
+  data: Record<string, unknown>
+}
 
 export interface TokenUsage {
   inputTokens: number

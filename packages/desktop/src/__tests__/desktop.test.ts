@@ -6,11 +6,11 @@ import { describe, expect, it } from 'vitest'
 import { DesktopRpcClient, parseSseFrame } from '../rpc.js'
 import { startDesktopSidecar } from '../sidecar.js'
 
-describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
-  it('parses SSE frames safely and drives full /v1/* desktop contract', async () => {
-    expect(parseSseFrame('data: {"type":"tool_end","status":"ok"}')).toEqual({
-      type: 'tool_end',
-      status: 'ok',
+describe('NSH Desktop Shell — Ultra-Thin Agent-Native RPC Client & Sidecar Supervisor', () => {
+  it('parses SSE frames safely and drives purified v51 Agent-Native RPC contract', async () => {
+    expect(parseSseFrame('data: {"type":"ui_view","view":{"kind":"metrics"}}')).toEqual({
+      type: 'ui_view',
+      view: { kind: 'metrics' },
     })
     expect(parseSseFrame('event: ping\n: keepalive')).toBeNull()
 
@@ -21,9 +21,9 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       const client = new DesktopRpcClient({ baseUrl: rpc.url, token: rpc.token })
       const health = await client.health()
       expect(health.ok).toBe(true)
-      expect(health.version).toBe('50.0.0')
+      expect(health.version).toBe('51.0.0')
 
-      // v49 Shift-Left IaC Review & Atomic Vault Key Rotation
+      // Shift-Left IaC Review & Atomic Vault Key Rotation
       const iac = await client.reviewIac(
         `resource "aws_s3_bucket" "pub" { bucket = "pub" \n acl = "public-read" }`,
         'main.tf',
@@ -33,7 +33,7 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       const rot = await client.rotateVaultKey()
       expect(rot.rotation.keyFingerprint.length).toBe(12)
 
-      // v48 Day-0 Onboarding Discovery & Dynamic Custom Skills
+      // Day-0 Onboarding Discovery & Living Skills
       const disc = await client.discoverOnboarding()
       expect(Array.isArray(disc.discovered.awsProfiles)).toBe(true)
       await client.saveSkill({
@@ -46,7 +46,7 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       )
       await client.deleteSkill('desk-test-skill')
 
-      // v47 LLM Config Center round-trip
+      // Vault-Sealed LLM Settings
       const savedLlm = await client.saveLlmSettings({
         provider: 'openai',
         modelId: 'gpt-4.1',
@@ -55,39 +55,25 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       })
       expect(savedLlm.settings.configured).toBe(true)
       expect(savedLlm.settings.hasApiKey).toBe(true)
-      expect(savedLlm.settings.fastModelId).toBe('gpt-4.1-mini')
       const clearedLlm = await client.del<{ settings: { configured: boolean } }>('/v1/settings/llm')
       expect(clearedLlm.settings.configured).toBe(false)
 
-      // v47 Topology Memory & Compliance Exemption round-trip
-      const mem = await client.upsertMemory({
-        bucket: 'cdn-public',
-        category: 'exemption',
-        key: 'public_exposure',
-        value: 'Intentional CDN origin',
-      })
-      expect(mem.item.bucket).toBe('cdn-public')
-      expect((await client.listMemory()).items.length).toBe(1)
-      await client.deleteMemory(mem.item.id)
-      expect((await client.listMemory()).items.length).toBe(0)
-
-      const { session } = await client.createSession('Desktop Session 403 Investigation')
+      // Sessions, Postmortem, /learn Evolution, Fork & Audit Chain
+      const { session } = await client.createSession('Desktop 403 Investigation')
       expect((await client.listSessions()).sessions.some((s) => s.id === session.id)).toBe(true)
-      const searchRes = await client.searchSessions('403 Investigation')
-      expect(searchRes.results.some((r) => r.sessionId === session.id)).toBe(true)
       const pm = await client.getPostmortem(session.id)
       expect(pm.markdown).toContain('# Incident Postmortem:')
-      const learned = await client.learnSession(session.id, 'desk-learned-skill')
-      expect(learned.skill.name).toBe('desk-learned-skill')
-      await client.deleteSkill('desk-learned-skill')
+
+      const firstLearn = await client.learnSession(session.id, 'desk-evolve-skill')
+      expect(firstLearn.skill.name).toBe('desk-evolve-skill')
+      expect(firstLearn.skill.evolved).toBe(false)
+      const secondLearn = await client.learnSession(session.id, 'desk-evolve-skill')
+      expect(secondLearn.skill.evolved).toBe(true)
+      await client.deleteSkill('desk-evolve-skill')
+
       const forked = await client.forkSession(session.id, 'Desktop Fork')
       expect(forked.session.title).toBe('Desktop Fork')
       await client.deleteSession(forked.session.id)
-
-      const fleet = await client.runFleetAudit(true)
-      expect(fleet.report.postureScore).toBe(100)
-      expect(fleet.report.grade).toBe('A')
-      expect(fleet.savedPath).toMatch(/^reports\/fleet-posture-/)
 
       const audit = await client.verifyAudit()
       expect(audit.valid).toBe(true)
@@ -118,10 +104,8 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       expect(saved.token).toBe(sidecar.token)
 
       const client = new DesktopRpcClient({ baseUrl: saved.baseUrl, token: saved.token })
-      const health = await client.health()
-      expect(health.ok).toBe(true)
-      const audit = await client.verifyAudit()
-      expect(audit.valid).toBe(true)
+      expect((await client.health()).ok).toBe(true)
+      expect((await client.verifyAudit()).valid).toBe(true)
     } finally {
       await sidecar.stop()
       expect(existsSync(sidecar.sessionFile)).toBe(false)

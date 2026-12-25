@@ -1,38 +1,35 @@
 /**
- * Local Headless HTTP + SSE RPC Server (`v50` Modular Dispatcher).
+ * Minimal Localhost HTTP + SSE Agent Runtime Server (`v51.0.0`, pure Agent-Native routes).
  *
- * Binds strictly to `127.0.0.1` with constant-time Bearer auth and delegates
- * to 3 crisp domain route modules: `routes/agent.ts`, `routes/storage.ts`,
- * and `routes/governance.ts`. Optionally serves static Agent-Native Canvas assets.
+ * Security invariants:
+ * - Binds STRICTLY to `127.0.0.1` by default.
+ * - Requires 256-bit Bearer token (timing-safe) on every `/v1/*` route except `/v1/health`.
+ * - Serves the static Generative Web Canvas when `webDistDir` is configured.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { createServer, type IncomingMessage, type Server } from 'node:http'
-import { resolve } from 'node:path'
-import type { StorageAgentCore } from '../core.js'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { StorageAgentCore } from '../index.js'
 import { discoverLocalEnvironment } from '../kernel/onboarding.js'
 import type { LlmModelConfig } from '../kernel/providers.js'
 import { handleAgentRoutes } from './routes/agent.js'
+import { handleConfigRoutes } from './routes/config.js'
 import { handleGovernanceRoutes } from './routes/governance.js'
 import { sendJson, serveStatic } from './routes/helpers.js'
-import { handleStorageRoutes } from './routes/storage.js'
 
 export interface RpcServerOptions {
-  port?: number
   host?: string
+  port?: number
   token?: string
-  defaultModel?: () => LlmModelConfig | null
-  /** Optional directory holding built static Agent-Native Canvas files (`packages/web/dist`). */
+  webDistDir?: string
   staticDir?: string
-  /** Start the background WatchDaemon loop while the server is running. */
+  defaultModel?: LlmModelConfig
   enableWatchLoop?: boolean
 }
 
 export interface RunningRpcServer {
-  server: Server
   url: string
   token: string
-  close: () => Promise<void>
+  close(): Promise<void>
 }
 
 export async function startRpcServer(
@@ -41,91 +38,70 @@ export async function startRpcServer(
 ): Promise<RunningRpcServer> {
   const host = options.host ?? '127.0.0.1'
   const port = options.port ?? 0
-  const token = options.token ?? randomBytes(24).toString('hex')
-  const tokenBuf = Buffer.from(token)
-  const staticRoot = options.staticDir ? resolve(options.staticDir) : null
+  const token = options.token ?? randomBytes(32).toString('hex')
+  const staticRoot = options.webDistDir ?? options.staticDir
+  const expectedBuf = Buffer.from(`Bearer ${token}`)
 
   const checkAuth = (req: IncomingMessage): boolean => {
     const auth = req.headers.authorization ?? ''
-    if (!auth.startsWith('Bearer ')) return false
-    const provided = Buffer.from(auth.slice(7))
-    if (provided.length !== tokenBuf.length) return false
-    return timingSafeEqual(provided, tokenBuf)
+    const actualBuf = Buffer.from(auth)
+    if (actualBuf.length !== expectedBuf.length) return false
+    return timingSafeEqual(actualBuf, expectedBuf)
   }
 
-  const server = createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`)
-      const path = url.pathname
-      const method = req.method ?? 'GET'
+  const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const url = new URL(req.url ?? '/', `http://${host}`)
+    const path = url.pathname
+    const method = (req.method ?? 'GET').toUpperCase()
 
-      // Allow local Web/Desktop clients over loopback only
-      const origin = req.headers.origin
-      if (origin && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-        res.setHeader('access-control-allow-origin', origin)
-        res.setHeader('access-control-allow-headers', 'authorization, content-type')
-        res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
-      }
-      if (method === 'OPTIONS') {
-        res.writeHead(204)
-        res.end()
-        return
-      }
+    res.setHeader('access-control-allow-origin', `http://${host}`)
+    res.setHeader('access-control-allow-headers', 'authorization, content-type')
+    res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
+    if (method === 'OPTIONS') {
+      res.writeHead(204)
+      res.end()
+      return
+    }
 
-      if (path === '/v1/health' && method === 'GET') {
-        const llmSummary = core.llmSettings.getSummary()
-        return sendJson(res, 200, {
-          ok: true,
-          version: '50.0.0',
-          hasModel: Boolean(llmSummary.configured || options.defaultModel?.()),
-          vaultBackend: core.vault.keyBackend,
-          mcpServersCount: core.mcpClient.listServers().length,
-          customSkillsCount: core.playbooks.list().filter((p) => p.source === 'user').length,
-          eventSubscribers: core.events.subscriberCount,
-        })
-      }
+    if (path === '/v1/health' && method === 'GET') {
+      const llmSummary = core.llmSettings.getSummary()
+      return sendJson(res, 200, {
+        ok: true,
+        version: '51.0.0',
+        hasModel: Boolean(options.defaultModel || llmSummary.configured),
+        accountsCount: core.accounts.list().length,
+        skillsCount: core.playbooks.list().length,
+        mcpServersCount: core.mcpClient.listServers().length,
+      })
+    }
 
-      // Serve static Agent-Native Web Canvas for non-/v1 routes when configured
-      if (!path.startsWith('/v1/')) {
-        if (staticRoot && existsSync(staticRoot)) {
-          return serveStatic(staticRoot, path, res)
-        }
-        return sendJson(res, 404, { error: `Route not found: ${method} ${path}` })
-      }
-
+    if (path.startsWith('/v1/')) {
       if (!checkAuth(req)) {
-        return sendJson(res, 401, { error: 'Unauthorized: missing or invalid Bearer token.' })
+        return sendJson(res, 401, { error: 'Unauthorized: valid Bearer token required.' })
       }
+    } else if (staticRoot) {
+      return serveStatic(staticRoot, path, res)
+    } else {
+      return sendJson(res, 404, { error: 'Not found' })
+    }
 
-      // Global Real-Time SSE Event Hub
+    try {
       if (path === '/v1/events' && method === 'GET') {
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
           connection: 'keep-alive',
         })
-        res.write(
-          `event: connected\ndata: ${JSON.stringify({ timestamp: new Date().toISOString(), recent: core.events.getRecent(15) })}\n\n`,
-        )
-        const unsub = core.events.subscribe((evt) => {
-          res.write(`id: ${evt.id}\nevent: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`)
+        res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, version: '51.0.0' })}\n\n`)
+        const unsub = core.events.subscribe((ev) => {
+          res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`)
         })
-        const hb = setInterval(() => {
-          try {
-            res.write(': heartbeat\n\n')
-          } catch {
-            // closed
-          }
-        }, 20_000)
+        const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 20_000)
         req.on('close', () => {
-          clearInterval(hb)
+          clearInterval(heartbeat)
           unsub()
         })
         return
-      }
-
-      if (path === '/v1/vault/rotate' && method === 'POST') {
-        return sendJson(res, 200, { rotation: core.rotateVaultKey() })
       }
 
       if (path === '/v1/onboarding/discover' && method === 'GET') {
@@ -135,44 +111,39 @@ export async function startRpcServer(
         })
       }
 
-      const routeCtx = { core, req, res, url, path, method, defaultModel: options.defaultModel }
-      if (await handleAgentRoutes(routeCtx)) return
-      if (await handleStorageRoutes(routeCtx)) return
-      if (await handleGovernanceRoutes(routeCtx)) return
-
-      return sendJson(res, 404, { error: `Route not found: ${method} ${path}` })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      const status = msg.includes('not found') ? 404 : 400
-      if (!res.headersSent) {
-        sendJson(res, status, { error: msg })
-      } else {
-        res.end()
+      if (path === '/v1/vault/rotate' && method === 'POST') {
+        return sendJson(res, 200, { rotation: core.rotateVaultKey() })
       }
+
+      if (await handleAgentRoutes(core, req, res, url, path, method, options.defaultModel)) return
+      if (await handleGovernanceRoutes(core, req, res, url, path, method)) return
+      if (await handleConfigRoutes(core, req, res, path, method)) return
+
+      return sendJson(res, 404, { error: `Unknown endpoint: ${method} ${path}` })
+    } catch (err) {
+      return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
     }
-  })
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen)
-    server.listen(port, host, () => resolveListen())
-  })
-
-  if (options.enableWatchLoop) {
-    core.watches.startLoop()
   }
+
+  const server = createServer((req, res) => {
+    void handler(req, res)
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, host, () => resolve())
+  })
+  if (options.enableWatchLoop) core.watches.startLoop()
 
   const addr = server.address()
   const actualPort = typeof addr === 'object' && addr ? addr.port : port
-
   return {
-    server,
     url: `http://${host}:${actualPort}`,
     token,
-    close: () => {
-      if (options.enableWatchLoop) core.watches.stopLoop()
-      return new Promise<void>((resolveClose, rejectClose) =>
-        server.close((e) => (e ? rejectClose(e) : resolveClose())),
-      )
-    },
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        if (options.enableWatchLoop) core.watches.stopLoop()
+        server.close((err) => (err ? reject(err) : resolve()))
+      }),
   }
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RpcClient } from './api'
 import { type CommandAction, CommandPalette } from './components/CommandPalette'
-import { type AccountItem, ContextDrawer, type DrawerMode } from './components/ContextDrawer'
+import { GenerativeView, type GenerativeViewPayload } from './components/GenerativeView'
 import {
   type BatchJobView,
   type ChangePlanView,
@@ -15,6 +15,7 @@ import {
 } from './components/InlineCards'
 import { MarkdownView } from './components/MarkdownView'
 import { OnboardingWizard } from './components/OnboardingWizard'
+import { type AccountItem, RuntimeModal } from './components/RuntimeModal'
 
 interface SessionSummary {
   id: string
@@ -22,31 +23,32 @@ interface SessionSummary {
   updatedAt: string
 }
 
-interface ThreadMessage {
-  role: 'user' | 'assistant'
-  text: string
+interface ThreadItem {
+  kind: 'user' | 'assistant' | 'view'
+  text?: string
+  view?: GenerativeViewPayload
 }
 
 const STARTER_PROMPTS = [
   {
-    title: 'Fleet Security & Cost Audit',
+    title: 'Audit Multi-Cloud Exposure & Waste',
     prompt:
-      'Audit all connected buckets for public access, missing encryption, stale multipart uploads, and lifecycle savings. Propose a safe L2 plan if needed.',
+      'Audit all connected buckets for public exposure, missing encryption, stale multiparts, and 128KiB lifecycle traps. Render a metrics summary and bar chart, then propose a reversible L2 plan if needed.',
   },
   {
-    title: 'Debug 403 AccessDenied',
+    title: 'Trace 403 AccessDenied Root Cause',
     prompt:
-      'Help me trace why a principal is getting HTTP 403 AccessDenied on S3. Inspect bucket policy, KMS, BPA, and recent CloudTrail changes.',
+      'Diagnose why a principal receives HTTP 403 AccessDenied. Use verify_truth(access_graph) and render an interactive access_graph view showing the exact deciding layer.',
   },
   {
-    title: 'Query Logs via DuckDB + Sandbox',
+    title: 'Lakehouse & Access Log Forensics',
     prompt:
-      'Use sql_query and sandbox_run to find top 4xx/5xx error prefixes and bandwidth spikes in my access logs without downloading files.',
+      'Inspect my Iceberg/Delta/Hudi tables or access logs with sql_query + sandbox_run and render a table of top anomalies without downloading data locally.',
   },
   {
-    title: 'Review Terraform / IaC Storage Diff',
+    title: 'Review Terraform / CloudFormation Diff',
     prompt:
-      'Review my Terraform storage configuration for public exposure, missing versioning, SSE-KMS, and lifecycle waste.',
+      'Run verify_truth(iac_review) on my storage Terraform/CloudFormation template and render a diff view of the exact security fixes.',
   },
 ]
 
@@ -63,20 +65,15 @@ export function App() {
   })
   const [tokenInput, setTokenInput] = useState('')
   const [connected, setConnected] = useState(false)
-  const [version, setVersion] = useState('50.0.0')
-  const [sseLive, setSseLive] = useState(false)
+  const [version, setVersion] = useState('51.0.0')
 
-  // Core state
   const [accounts, setAccounts] = useState<AccountItem[]>([])
   const [sessions, setSessions] = useState<SessionSummary[]>([])
-  const [sessionSearch, setSessionSearch] = useState('')
   const [sessionId, setSessionId] = useState<string | null>(null)
-  const [messages, setMessages] = useState<ThreadMessage[]>([])
+  const [items, setItems] = useState<ThreadItem[]>([])
   const [plans, setPlans] = useState<ChangePlanView[]>([])
   const [jobs, setJobs] = useState<BatchJobView[]>([])
-  const [unreadAlerts, setUnreadAlerts] = useState(0)
 
-  // Live turn state
   const [prompt, setPrompt] = useState('')
   const [steerInput, setSteerInput] = useState('')
   const [running, setRunning] = useState(false)
@@ -88,15 +85,15 @@ export function App() {
   const [banner, setBanner] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  // On-demand Right Contextual Drawer & Modals
-  const [drawerOpen, setDrawerOpen] = useState(false)
-  const [drawerMode, setDrawerMode] = useState<DrawerMode>('evidence')
-  const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null)
-  const [drawerSql, setDrawerSql] = useState('')
+  // Compact modals (zero persistent drawer/tab chrome)
+  const [evidenceModal, setEvidenceModal] = useState<{ title: string; content: string } | null>(
+    null,
+  )
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [wizardOpen, setWizardOpen] = useState(false)
 
-  const streamEndRef = useRef<HTMLDivElement>(null)
+  const endRef = useRef<HTMLDivElement>(null)
   const client = useMemo(
     () => (token ? new RpcClient({ baseUrl: window.location.origin, token }) : null),
     [token],
@@ -105,13 +102,12 @@ export function App() {
   const refreshCore = useCallback(async () => {
     if (!client) return
     try {
-      const [health, acctRes, sessRes, planRes, jobRes, alertRes] = await Promise.all([
+      const [health, acctRes, sessRes, planRes, jobRes] = await Promise.all([
         client.get<{ ok: boolean; version?: string }>('/v1/health'),
         client.get<{ accounts: AccountItem[] }>('/v1/accounts'),
         client.get<{ sessions: SessionSummary[] }>('/v1/sessions'),
         client.get<{ plans: ChangePlanView[] }>('/v1/plans'),
         client.get<{ jobs: BatchJobView[] }>('/v1/jobs'),
-        client.get<{ alerts: Array<{ acknowledged?: boolean }> }>('/v1/alerts?unread=1'),
       ])
       setConnected(Boolean(health.ok))
       if (health.version) setVersion(health.version)
@@ -119,7 +115,6 @@ export function App() {
       setSessions(sessRes.sessions ?? [])
       setPlans(planRes.plans ?? [])
       setJobs(jobRes.jobs ?? [])
-      setUnreadAlerts((alertRes.alerts ?? []).filter((a) => !a.acknowledged).length)
       setError(null)
     } catch (e) {
       setConnected(false)
@@ -130,17 +125,9 @@ export function App() {
   useEffect(() => {
     if (!client) return
     void refreshCore()
-    setSseLive(true)
-    const unsub = client.subscribeEvents(() => {
-      void refreshCore()
-    })
-    return () => {
-      setSseLive(false)
-      unsub()
-    }
+    return client.subscribeEvents(() => void refreshCore())
   }, [client, refreshCore])
 
-  // Global Cmd+K / Ctrl+K Command Palette shortcut
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -162,10 +149,10 @@ export function App() {
       setPlanTasks([])
       setPendingQuestion(null)
       try {
-        const res = await client.get<{
-          messages: Array<{ role: string; content: unknown }>
-        }>(`/v1/sessions/${encodeURIComponent(id)}/messages`)
-        const mapped: ThreadMessage[] = []
+        const res = await client.get<{ messages: Array<{ role: string; content: unknown }> }>(
+          `/v1/sessions/${encodeURIComponent(id)}/messages`,
+        )
+        const next: ThreadItem[] = []
         for (const m of res.messages ?? []) {
           if (m.role !== 'user' && m.role !== 'assistant') continue
           const text =
@@ -179,9 +166,9 @@ export function App() {
                     .filter(Boolean)
                     .join('\n')
                 : ''
-          if (text.trim()) mapped.push({ role: m.role, text })
+          if (text.trim()) next.push({ kind: m.role, text })
         }
-        setMessages(mapped)
+        setItems(next)
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e))
       }
@@ -195,7 +182,7 @@ export function App() {
       title: 'New Investigation',
     })
     setSessionId(created.session.id)
-    setMessages([])
+    setItems([])
     setThinking('')
     setTraces([])
     setPlanTasks([])
@@ -204,23 +191,33 @@ export function App() {
     return created.session.id
   }, [client, refreshCore])
 
-  const openDrawer = useCallback((mode: DrawerMode, evidenceId?: string, sql?: string) => {
-    setDrawerMode(mode)
-    if (evidenceId) setSelectedEvidenceId(evidenceId)
-    if (sql) setDrawerSql(sql)
-    setDrawerOpen(true)
-  }, [])
+  const openEvidence = useCallback(
+    async (callId: string) => {
+      if (!client || !sessionId) return
+      try {
+        const ev = await client.get<{ text?: string }>(
+          `/v1/evidence/${encodeURIComponent(sessionId)}/${encodeURIComponent(callId)}`,
+        )
+        setEvidenceModal({ title: `Evidence #ev-${callId}`, content: ev.text ?? '(empty)' })
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e))
+      }
+    },
+    [client, sessionId],
+  )
 
   const distillSkill = useCallback(
     async (customName?: string) => {
       if (!client || !sessionId) return
       setError(null)
       try {
-        const res = await client.post<{ skill: { name: string; path: string } }>(
+        const res = await client.post<{ skill: { name: string; path: string; evolved?: boolean } }>(
           `/v1/sessions/${encodeURIComponent(sessionId)}/learn`,
           customName ? { name: customName } : {},
         )
-        setBanner(`Distilled Living Skill "${res.skill.name}" -> ${res.skill.path}`)
+        setBanner(
+          `${res.skill.evolved ? 'Evolved' : 'Distilled'} Living Skill "${res.skill.name}" -> ${res.skill.path}`,
+        )
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e))
       }
@@ -234,25 +231,14 @@ export function App() {
       const text = (overridePrompt ?? prompt).trim()
       if (!text) return
 
-      // Native slash shortcuts in Composer
       if (text.startsWith('/learn')) {
         setPrompt('')
         await distillSkill(text.slice(6).trim() || undefined)
         return
       }
-      if (text === '/browse') {
-        setPrompt('')
-        openDrawer('browse')
-        return
-      }
-      if (text === '/sql') {
-        setPrompt('')
-        openDrawer('sql')
-        return
-      }
       if (text === '/settings') {
         setPrompt('')
-        openDrawer('settings')
+        setSettingsOpen(true)
         return
       }
       if (text === '/new' || text === '/clear') {
@@ -270,16 +256,13 @@ export function App() {
       setTraces([])
       setPendingQuestion(null)
 
-      let activeId = sessionId
-      if (!activeId) {
-        activeId = await newThread()
-      }
+      const activeId = sessionId ?? (await newThread())
       if (!activeId) {
         setRunning(false)
         return
       }
 
-      setMessages((prev) => [...prev, { role: 'user', text }])
+      setItems((prev) => [...prev, { kind: 'user', text }])
       let finalAnswer = ''
 
       try {
@@ -290,10 +273,18 @@ export function App() {
             setStreamText(finalAnswer)
           } else if (type === 'thinking_delta') {
             setThinking((t) => t + String(ev.delta ?? ''))
-          } else if (type === 'plan_update' && Array.isArray(ev.tasks)) {
-            setPlanTasks(ev.tasks as PlanTaskItem[])
+          } else if (type === 'ui_view' && ev.view) {
+            setItems((prev) => [...prev, { kind: 'view', view: ev.view as GenerativeViewPayload }])
+          } else if (type === 'plan_progress' && Array.isArray(ev.steps)) {
+            setPlanTasks(
+              (ev.steps as Array<{ id: string; title: string; status: string }>).map((s) => ({
+                id: s.id,
+                content: s.title,
+                status: s.status === 'done' ? 'completed' : (s.status as PlanTaskItem['status']),
+              })),
+            )
           } else if (type === 'tool_start') {
-            const name = String(ev.name ?? 'tool')
+            const name = String(ev.tool ?? ev.name ?? 'tool')
             const callId = String(ev.callId ?? Math.random())
             setTraces((prev) => [
               ...prev,
@@ -312,33 +303,40 @@ export function App() {
                 t.id === callId
                   ? {
                       ...t,
-                      status: ev.ok === false ? 'error' : 'done',
+                      status: ev.status === 'ok' ? 'done' : 'error',
                       detail: String(ev.summary ?? ''),
                     }
                   : t,
               ),
             )
           } else if (type === 'subagent_start') {
-            const id = String(ev.subagentId ?? ev.role ?? Math.random())
+            const id = String(ev.parentCallId ?? Math.random()) + String(ev.role ?? '')
             setTraces((prev) => [
               ...prev,
               {
                 id,
                 kind: 'subagent',
                 label: `swarm:${String(ev.role ?? 'worker')}`,
+                detail: String(ev.title ?? ''),
                 status: 'running',
               },
             ])
-          } else if (type === 'subagent_done') {
-            const id = String(ev.subagentId ?? ev.role ?? '')
+          } else if (type === 'subagent_end') {
+            const id = String(ev.parentCallId ?? '') + String(ev.role ?? '')
             setTraces((prev) =>
               prev.map((t) =>
-                t.id === id ? { ...t, status: 'done', detail: String(ev.summary ?? '') } : t,
+                t.id === id
+                  ? {
+                      ...t,
+                      status: ev.status === 'ok' ? 'done' : 'error',
+                      detail: String(ev.summary ?? ''),
+                    }
+                  : t,
               ),
             )
-          } else if (type === 'question') {
+          } else if (type === 'ask') {
             setPendingQuestion({
-              id: String(ev.id ?? ''),
+              id: 'ask',
               question: String(ev.question ?? ''),
               options: Array.isArray(ev.options) ? (ev.options as string[]) : undefined,
             })
@@ -346,11 +344,11 @@ export function App() {
             finalAnswer = ev.answer
             setStreamText(finalAnswer)
           } else if (type === 'error') {
-            setError(String(ev.error ?? 'Agent turn failed'))
+            setError(String(ev.message ?? ev.error ?? 'Agent turn failed'))
           }
         })
         if (finalAnswer.trim()) {
-          setMessages((prev) => [...prev, { role: 'assistant', text: finalAnswer }])
+          setItems((prev) => [...prev, { kind: 'assistant', text: finalAnswer }])
         }
         setStreamText('')
         await refreshCore()
@@ -358,10 +356,10 @@ export function App() {
         setError(e instanceof Error ? e.message : String(e))
       } finally {
         setRunning(false)
-        setTimeout(() => streamEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60)
+        setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60)
       }
     },
-    [client, running, prompt, sessionId, newThread, refreshCore, distillSkill, openDrawer],
+    [client, running, prompt, sessionId, newThread, refreshCore, distillSkill],
   )
 
   const pendingPlans = plans.filter(
@@ -370,11 +368,7 @@ export function App() {
   const pendingJobs = jobs.filter(
     (j) => j.status === 'pending_approval' || j.status === 'dry_run' || j.status === 'running',
   )
-  const inboxCount = pendingPlans.length + pendingJobs.length + unreadAlerts
-
-  const filteredSessions = sessionSearch.trim()
-    ? sessions.filter((s) => s.title.toLowerCase().includes(sessionSearch.trim().toLowerCase()))
-    : sessions
+  const inboxCount = pendingPlans.length + pendingJobs.length
 
   const paletteActions: CommandAction[] = [
     {
@@ -387,7 +381,7 @@ export function App() {
     {
       id: 'learn',
       group: 'Skill',
-      label: 'Distill Thread into Living Skill (/learn)',
+      label: 'Distill / Evolve Living Skill (/learn)',
       run: () => void distillSkill(),
     },
     {
@@ -397,34 +391,14 @@ export function App() {
       run: () => setWizardOpen(true),
     },
     {
-      id: 'ev',
-      group: 'Drawer',
-      label: 'Inspect Evidence & Postmortem',
-      run: () => openDrawer('evidence'),
-    },
-    {
-      id: 'browse',
-      group: 'Drawer',
-      label: 'Open Object Browser Drawer',
-      hint: '/browse',
-      run: () => openDrawer('browse'),
-    },
-    {
-      id: 'sql',
-      group: 'Drawer',
-      label: 'Open DuckDB SQL Drawer',
-      hint: '/sql',
-      run: () => openDrawer('sql'),
-    },
-    {
       id: 'settings',
-      group: 'Drawer',
-      label: 'Settings: Clouds, Models, MCP, Vault',
+      group: 'Runtime',
+      label: 'Runtime Settings (Clouds, LLM, Skills, MCP, Vault)',
       hint: '/settings',
-      run: () => openDrawer('settings'),
+      run: () => setSettingsOpen(true),
     },
     ...sessions.slice(0, 8).map((s) => ({
-      id: `sess-${s.id}`,
+      id: `s-${s.id}`,
       group: 'Thread',
       label: s.title || s.id.slice(0, 12),
       run: () => void openSession(s.id),
@@ -436,8 +410,7 @@ export function App() {
       <div className="auth-gate inline-card">
         <h1 style={{ marginTop: 0 }}>Storage Agent v{version}</h1>
         <p style={{ color: 'var(--muted)', fontSize: 13 }}>
-          Paste your local Bearer token from <code>sagent serve</code> to open the Agent-Native
-          Canvas.
+          Paste your local Bearer token from <code>sagent serve</code> to open the Agent Canvas.
         </p>
         {error && (
           <div className="error-banner" style={{ marginBottom: 10 }}>
@@ -470,12 +443,11 @@ export function App() {
   }
 
   return (
-    <div className={`canvas-shell ${drawerOpen ? 'with-drawer' : ''}`}>
-      {/* Left Rail: Threads + Action Inbox */}
+    <div className="canvas-shell">
       <aside className="rail">
         <div className="brand">
           <span>Storage Agent</span>
-          <span className={`pill ${sseLive ? 'ok' : 'warn'}`}>v{version}</span>
+          <span className="pill ok">v{version}</span>
         </div>
 
         <div className="row" style={{ gap: 6 }}>
@@ -487,12 +459,7 @@ export function App() {
           >
             + New Thread
           </button>
-          <button
-            type="button"
-            className="btn"
-            title="Command Palette"
-            onClick={() => setPaletteOpen(true)}
-          >
+          <button type="button" className="btn" onClick={() => setPaletteOpen(true)}>
             ⌘K
           </button>
         </div>
@@ -500,27 +467,20 @@ export function App() {
         {inboxCount > 0 && (
           <div
             className="inline-card"
-            style={{ padding: 8, margin: 0, borderColor: 'rgba(251, 191, 36, 0.5)' }}
+            style={{ padding: 8, margin: 0, borderColor: 'var(--warn)' }}
           >
             <div className="row" style={{ justifyContent: 'space-between' }}>
-              <strong style={{ fontSize: 12, color: 'var(--warn)' }}>Action Inbox</strong>
+              <strong style={{ fontSize: 12, color: 'var(--warn)' }}>Approval Inbox</strong>
               <span className="pill warn">{inboxCount}</span>
             </div>
-            <div className="muted-mono" style={{ marginTop: 4 }}>
-              {pendingPlans.length} plans · {pendingJobs.length} jobs · {unreadAlerts} alerts
+            <div className="muted-mono" style={{ marginTop: 2 }}>
+              {pendingPlans.length} L2 plans · {pendingJobs.length} L3 jobs
             </div>
           </div>
         )}
 
-        <input
-          value={sessionSearch}
-          onChange={(e) => setSessionSearch(e.target.value)}
-          placeholder="Search threads…"
-          style={{ width: '100%', padding: '6px 8px' }}
-        />
-
         <div className="rail-scroll">
-          {filteredSessions.map((s) => (
+          {sessions.map((s) => (
             <button
               key={s.id}
               type="button"
@@ -533,22 +493,17 @@ export function App() {
         </div>
 
         <div className="rail-footer">
-          <button type="button" className="nav-pill" onClick={() => openDrawer('browse')}>
-            Browse
-          </button>
-          <button type="button" className="nav-pill" onClick={() => openDrawer('sql')}>
-            SQL
-          </button>
-          <button type="button" className="nav-pill" onClick={() => openDrawer('evidence')}>
-            Evidence
-          </button>
-          <button type="button" className="nav-pill" onClick={() => openDrawer('settings')}>
-            Settings ({accounts.length})
+          <button
+            type="button"
+            className="btn"
+            style={{ width: '100%' }}
+            onClick={() => setSettingsOpen(true)}
+          >
+            Runtime &amp; Clouds ({accounts.length})
           </button>
         </div>
       </aside>
 
-      {/* Center Stage: Live Agent-Native Investigation Canvas */}
       <main className="stage">
         <header className="stage-header">
           <div className="row" style={{ gap: 8 }}>
@@ -561,7 +516,20 @@ export function App() {
             {sessionId && (
               <>
                 <button type="button" className="btn" onClick={() => void distillSkill()}>
-                  /learn Skill
+                  /learn
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    if (!client || !sessionId) return
+                    const pm = await client.get<{ markdown: string }>(
+                      `/v1/sessions/${encodeURIComponent(sessionId)}/postmortem`,
+                    )
+                    setEvidenceModal({ title: 'Incident Postmortem', content: pm.markdown })
+                  }}
+                >
+                  Postmortem
                 </button>
                 <button
                   type="button"
@@ -579,9 +547,6 @@ export function App() {
                 </button>
               </>
             )}
-            <button type="button" className="btn" onClick={() => setDrawerOpen((v) => !v)}>
-              {drawerOpen ? 'Hide Inspector' : 'Inspector'}
-            </button>
           </div>
         </header>
 
@@ -593,7 +558,6 @@ export function App() {
           )}
           {error && <div className="error-banner">{error}</div>}
 
-          {/* Pending Approvals always surface inline as Generative Cards */}
           {client &&
             pendingPlans.map((p) => (
               <PlanApprovalCard key={p.id} plan={p} client={client} onMutated={refreshCore} />
@@ -603,13 +567,13 @@ export function App() {
               <JobApprovalCard key={j.id} job={j} client={client} onMutated={refreshCore} />
             ))}
 
-          {messages.length === 0 && !running && (
+          {items.length === 0 && !running && (
             <div className="hero">
-              <h1>Autonomous Object Storage Agent</h1>
+              <h1>Agent-Native Object Storage Canvas</h1>
               <p style={{ color: 'var(--muted)', maxWidth: 560, margin: '0 auto 14px' }}>
-                Zero-trust multi-cloud investigation with DuckDB SQL, zero-credential{' '}
-                <code>sandbox_run</code>, pre-apply impact simulation, and <code>/learn</code>{' '}
-                Living Skills.
+                7 orthogonal primitives · Zero-credential <code>sandbox_run</code> · Dynamic Swarm ·
+                Live <code>render_view</code> Generative UI · Self-evolving <code>/learn</code>{' '}
+                Skills.
               </p>
               {accounts.length === 0 && (
                 <button type="button" className="btn primary" onClick={() => setWizardOpen(true)}>
@@ -632,17 +596,23 @@ export function App() {
             </div>
           )}
 
-          {messages.map((m, i) =>
-            m.role === 'user' ? (
+          {items.map((item, i) =>
+            item.kind === 'user' ? (
               <div key={i} className="msg-user">
-                {m.text}
+                {item.text}
               </div>
+            ) : item.kind === 'view' && item.view ? (
+              <GenerativeView key={item.view.id || i} view={item.view} />
             ) : (
               <div key={i} className="msg-assistant">
                 <MarkdownView
-                  text={m.text}
-                  onOpenEvidence={(id) => openDrawer('evidence', id)}
-                  onRunSql={(q) => openDrawer('sql', undefined, q)}
+                  text={item.text ?? ''}
+                  onOpenEvidence={(id) => void openEvidence(id)}
+                  onRunSql={(sql) =>
+                    void sendPrompt(
+                      `Run this DuckDB SQL query and visualize the results:\n\`\`\`sql\n${sql}\n\`\`\``,
+                    )
+                  }
                 />
               </div>
             ),
@@ -652,36 +622,27 @@ export function App() {
             thinking={thinking}
             planTasks={planTasks}
             traces={traces}
-            onOpenEvidence={(id) => openDrawer('evidence', id)}
+            onOpenEvidence={(id) => void openEvidence(id)}
           />
 
-          {pendingQuestion && client && sessionId && (
+          {pendingQuestion && (
             <DecisionCard
               question={pendingQuestion}
-              onAnswer={async (ans) => {
-                await client.post(
-                  `/v1/sessions/${encodeURIComponent(sessionId)}/questions/${encodeURIComponent(pendingQuestion.id)}`,
-                  { answer: ans },
-                )
+              onAnswer={(ans) => {
                 setPendingQuestion(null)
+                void sendPrompt(ans)
               }}
             />
           )}
 
           {running && streamText && (
             <div className="msg-assistant">
-              <MarkdownView
-                text={streamText}
-                onOpenEvidence={(id) => openDrawer('evidence', id)}
-                onRunSql={(q) => openDrawer('sql', undefined, q)}
-              />
+              <MarkdownView text={streamText} onOpenEvidence={(id) => void openEvidence(id)} />
             </div>
           )}
-
-          <div ref={streamEndRef} />
+          <div ref={endRef} />
         </div>
 
-        {/* Composer + Mid-Turn Steer & Stop */}
         <div className="composer-wrap">
           <div className="composer">
             {running && client && sessionId ? (
@@ -727,7 +688,7 @@ export function App() {
                       void sendPrompt()
                     }
                   }}
-                  placeholder="Ask anything about your buckets, logs, IAM, costs, or Terraform… (try /learn, /browse, /sql, /settings)"
+                  placeholder="Ask anything about buckets, 403s, Iceberg/Delta, costs, or Terraform… (/learn, /settings, /new)"
                   style={{ flex: 1, resize: 'vertical' }}
                 />
                 <button
@@ -745,24 +706,31 @@ export function App() {
         </div>
       </main>
 
-      {/* On-Demand Contextual Right Drawer */}
-      {drawerOpen && client && (
-        <ContextDrawer
-          mode={drawerMode}
-          onModeChange={setDrawerMode}
-          onClose={() => setDrawerOpen(false)}
+      {settingsOpen && client && (
+        <RuntimeModal
           client={client}
-          sessionId={sessionId}
           accounts={accounts}
-          selectedEvidenceId={selectedEvidenceId}
-          initialSql={drawerSql}
-          onAskAgent={(p) => {
-            setDrawerOpen(false)
-            void sendPrompt(p)
+          onClose={() => setSettingsOpen(false)}
+          onOpenWizard={() => {
+            setSettingsOpen(false)
+            setWizardOpen(true)
           }}
-          onOpenWizard={() => setWizardOpen(true)}
-          onReloadCore={refreshCore}
+          onReload={refreshCore}
         />
+      )}
+
+      {evidenceModal && (
+        <div className="modal-backdrop">
+          <dialog open aria-label={evidenceModal.title} className="inline-card modal-box">
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+              <strong>{evidenceModal.title}</strong>
+              <button type="button" className="btn" onClick={() => setEvidenceModal(null)}>
+                Close
+              </button>
+            </div>
+            <pre style={{ maxHeight: '70vh' }}>{evidenceModal.content}</pre>
+          </dialog>
+        </div>
       )}
 
       <CommandPalette

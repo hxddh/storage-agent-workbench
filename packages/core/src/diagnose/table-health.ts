@@ -444,3 +444,222 @@ export function parseHudiCommitJson(commitJsonList: string[]): {
   }
   return { commitCount: commitJsonList.length, activePaths: [...active] }
 }
+
+/**
+ * Live Lakehouse collector that auto-discovers & decodes Delta Lake (.checkpoint.parquet + JSON),
+ * Apache Iceberg (metadata.json + deflate Avro OCF manifests), or Apache Hudi (.hoodie commits)
+ * directly from a bucket prefix with strict fail-closed orphan guards.
+ */
+export async function inspectLiveTableHealth(
+  deps: {
+    broker: {
+      listObjectsParallel: (input: {
+        accountId?: string
+        bucket: string
+        prefix?: string
+        sessionId: string
+        signal?: AbortSignal
+      }) => Promise<{ objects: InspectTableInput['objects'] }>
+      getObjectBytes: (input: {
+        accountId?: string
+        bucket: string
+        key: string
+        sessionId: string
+        actor: 'agent' | 'mcp' | 'daemon'
+        signal?: AbortSignal
+      }) => Promise<Uint8Array>
+    }
+    duckdb: DuckDbEngine
+    workspaceDir: string
+  },
+  input: {
+    accountId?: string
+    bucket: string
+    prefix?: string
+    referencedDataKeys?: string[]
+    snapshotCount?: number
+    sessionId: string
+    actor: 'agent' | 'mcp' | 'daemon'
+    signal?: AbortSignal
+  },
+): Promise<TableHealthReport> {
+  const prefix = input.prefix ?? ''
+  const listed = await deps.broker.listObjectsParallel({
+    accountId: input.accountId,
+    bucket: input.bucket,
+    prefix,
+    sessionId: input.sessionId,
+    signal: input.signal,
+  })
+
+  let referencedDataKeys = input.referencedDataKeys
+  let snapshotCount = input.snapshotCount
+  let lineageComplete: boolean | undefined = referencedDataKeys ? true : undefined
+  let lineageSource: LineageSource | undefined = referencedDataKeys ? 'explicit' : undefined
+  let lineageReason: string | undefined
+
+  if (!referencedDataKeys) {
+    const icebergMetas = listed.objects
+      .filter((o) => /(?:^|\/)metadata\/.*\.metadata\.json$/i.test(o.key))
+      .sort((a, b) => a.key.localeCompare(b.key))
+    const deltaJsonLogs = listed.objects
+      .filter((o) => /(?:^|\/)_delta_log\/\d+\.json$/i.test(o.key))
+      .map((o) => ({ obj: o, ver: extractDeltaLogVersion(o.key) ?? -1 }))
+      .filter((x) => x.ver >= 0)
+      .sort((a, b) => a.ver - b.ver)
+    const deltaCheckpoints = listed.objects
+      .filter((o) => /(?:^|\/)_delta_log\/\d+\.checkpoint(?:\.\d+\.\d+)?\.parquet$/i.test(o.key))
+      .map((o) => ({ obj: o, ver: extractDeltaLogVersion(o.key) ?? -1 }))
+      .filter((x) => x.ver >= 0)
+      .sort((a, b) => a.ver - b.ver)
+
+    if (deltaJsonLogs.length > 0 || deltaCheckpoints.length > 0) {
+      try {
+        let baseActive: string[] = []
+        let startAfterVer = -1
+        if (deltaCheckpoints.length > 0) {
+          const maxCkptVer = deltaCheckpoints.at(-1)!.ver
+          const ckptBuffers: Uint8Array[] = []
+          for (const part of deltaCheckpoints.filter((c) => c.ver === maxCkptVer)) {
+            ckptBuffers.push(
+              await deps.broker.getObjectBytes({
+                accountId: input.accountId,
+                bucket: input.bucket,
+                key: part.obj.key,
+                sessionId: input.sessionId,
+                actor: input.actor,
+                signal: input.signal,
+              }),
+            )
+          }
+          baseActive = await parseDeltaCheckpointParquet(
+            deps.duckdb,
+            ckptBuffers,
+            deps.workspaceDir,
+            input.sessionId,
+          )
+          startAfterVer = maxCkptVer
+        }
+        const replayLogs = deltaJsonLogs.filter((l) => l.ver > startAfterVer)
+        if (startAfterVer < 0 && replayLogs.length > 0 && replayLogs[0]!.ver > 0) {
+          lineageComplete = false
+          lineageSource = 'incomplete'
+          lineageReason = `Delta _delta_log starts at v${replayLogs[0]!.ver} without checkpoint.parquet.`
+        } else {
+          const commits: string[] = []
+          for (const entry of replayLogs) {
+            const bytes = await deps.broker.getObjectBytes({
+              accountId: input.accountId,
+              bucket: input.bucket,
+              key: entry.obj.key,
+              sessionId: input.sessionId,
+              actor: input.actor,
+              signal: input.signal,
+            })
+            commits.push(Buffer.from(bytes).toString('utf8'))
+          }
+          referencedDataKeys = parseDeltaLogCommits(commits, baseActive).activePaths
+          snapshotCount ??= (replayLogs.at(-1)?.ver ?? startAfterVer) + 1
+          lineageComplete = true
+          lineageSource = startAfterVer >= 0 ? 'delta_checkpoint_and_json' : 'delta_json_only'
+        }
+      } catch (err) {
+        lineageComplete = false
+        lineageSource = 'incomplete'
+        lineageReason = `Delta lineage decode error: ${err instanceof Error ? err.message : String(err)}`
+      }
+    } else if (icebergMetas.length > 0) {
+      try {
+        const metaBytes = await deps.broker.getObjectBytes({
+          accountId: input.accountId,
+          bucket: input.bucket,
+          key: icebergMetas.at(-1)!.key,
+          sessionId: input.sessionId,
+          actor: input.actor,
+          signal: input.signal,
+        })
+        const parsedIce = parseIcebergMetadataJson(Buffer.from(metaBytes).toString('utf8'))
+        snapshotCount ??= parsedIce.snapshotCount
+        if (parsedIce.manifestListPaths.length > 0) {
+          const allRefs = new Set<string>(parsedIce.referencedPaths)
+          const manifestPaths = new Set<string>()
+          for (const mlPath of parsedIce.manifestListPaths) {
+            const mlBytes = await deps.broker.getObjectBytes({
+              accountId: input.accountId,
+              bucket: input.bucket,
+              key: normalizeStorageUriToKey(mlPath, prefix),
+              sessionId: input.sessionId,
+              actor: input.actor,
+              signal: input.signal,
+            })
+            for (const mp of parseIcebergManifestListAvro(mlBytes)) manifestPaths.add(mp)
+          }
+          for (const mPath of manifestPaths) {
+            const mBytes = await deps.broker.getObjectBytes({
+              accountId: input.accountId,
+              bucket: input.bucket,
+              key: normalizeStorageUriToKey(mPath, prefix),
+              sessionId: input.sessionId,
+              actor: input.actor,
+              signal: input.signal,
+            })
+            for (const dp of parseIcebergManifestAvro(mBytes)) allRefs.add(dp)
+          }
+          referencedDataKeys = [...allRefs]
+          lineageComplete = true
+          lineageSource = 'iceberg_avro'
+        } else if (parsedIce.referencedPaths.length > 0 || parsedIce.snapshotCount === 0) {
+          referencedDataKeys = parsedIce.referencedPaths
+          lineageComplete = true
+          lineageSource = 'iceberg_json'
+        } else {
+          lineageComplete = false
+          lineageSource = 'incomplete'
+          lineageReason = 'Iceberg metadata has snapshots without readable Avro manifest lists.'
+        }
+      } catch (err) {
+        lineageComplete = false
+        lineageSource = 'incomplete'
+        lineageReason = `Iceberg lineage decode error: ${err instanceof Error ? err.message : String(err)}`
+      }
+    } else {
+      const hudiCommits = listed.objects
+        .filter((o) => /(?:^|\/)\.hoodie\/\d+\.(?:commit|deltacommit)$/i.test(o.key))
+        .sort((a, b) => a.key.localeCompare(b.key))
+      if (hudiCommits.length > 0) {
+        try {
+          const contents: string[] = []
+          for (const hc of hudiCommits.slice(-30)) {
+            const rawBytes = await deps.broker.getObjectBytes({
+              accountId: input.accountId,
+              bucket: input.bucket,
+              key: hc.key,
+              sessionId: input.sessionId,
+              actor: input.actor,
+              signal: input.signal,
+            })
+            contents.push(Buffer.from(rawBytes).toString('utf8'))
+          }
+          referencedDataKeys = parseHudiCommitJson(contents).activePaths
+          snapshotCount = hudiCommits.length
+          lineageComplete = hudiCommits.length <= 30
+          lineageSource = lineageComplete ? 'hudi_commits' : 'incomplete'
+        } catch (err) {
+          lineageComplete = false
+          lineageSource = 'incomplete'
+          lineageReason = `Hudi commit decode error: ${err instanceof Error ? err.message : String(err)}`
+        }
+      }
+    }
+  }
+
+  return analyzeTableHealth({
+    prefix,
+    objects: listed.objects,
+    referencedDataKeys,
+    snapshotCount,
+    lineageComplete,
+    lineageSource,
+    lineageReason,
+  })
+}

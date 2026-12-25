@@ -1,15 +1,25 @@
 /**
- * The 9 orthogonal high-leverage tools of Storage Agent v2.
+ * Purified Agent-Native Tool Registry (v51).
  *
- * Notice what is intentionally ABSENT:
- * - NO raw `shell` with cloud credentials injected into env.
- * - NO single-call write escape hatch outside ChangePlanEngine / BatchJobEngine.
+ * 7 Orthogonal High-Leverage Primitives + 3 Native Canvas/Harness Signals:
+ *   1. `storage_read`   — Universal read-only multi-cloud API & parallel listing
+ *   2. `sql_query`      — Zero-copy hardened multi-cloud DuckDB SQL analytics
+ *   3. `sandbox_run`    — Zero-credential, zero-network JS VM over #ev-* & workspace
+ *   4. `verify_truth`   — Strictly non-hallucinable deterministic kernels:
+ *                         `access_graph` | `iac_review` | `table_health` | `net_probe`
+ *   5. `propose_change` — Unified L2 Control-Plane Plan + L3 Data-Plane Batch Job governance
+ *   6. `delegate`       — Unrestricted dynamic parallel read-only sub-agent swarm (NO hardcoded roles)
+ *   7. `workspace`      — Evidence slicing (`#ev-*`), workspace files & Living Skills (`/learn`)
+ *   + `render_view`     — True Agent-Native Generative UI (metrics, table, bar_chart, diff, access_graph, timeline)
+ *   + `ask`             — Interactive human decision card
+ *   + `update_plan`     — Live investigation checklist
  *
- * Every tool output is:
- * 1. Redacted whole (preserving identifiers, scrubbing secrets).
- * 2. Stored on disk under the session's evidence directory for `inspect`.
- * 3. Sliced to the model's context budget and wrapped in `<untrusted-data-<nonce>>`.
+ * Notice what is structurally ABSENT:
+ * - NO raw `shell` with cloud credentials in env.
+ * - NO direct mutation tool outside human-approved `propose_change`.
+ * - NO bloated 11-way hardcoded workflow switches or rigid sub-agent role enums.
  */
+import { randomUUID } from 'node:crypto'
 import type { DuckDbEngine } from '../analytics/duckdb.js'
 import {
   type AccessRequestContext,
@@ -18,40 +28,16 @@ import {
   evaluateAccess,
   type PolicyDocument,
 } from '../diagnose/access-graph.js'
-import {
-  analyzeCloudTrailEvents,
-  type RawCloudTrailEvent,
-  runLiveChangeForensics,
-} from '../diagnose/change-forensics.js'
-import {
-  type LifecyclePrefixStat,
-  type LifecycleSimulationInput,
-  simulateLifecycle,
-  synthesizeLifecyclePolicy,
-} from '../diagnose/cost-sim.js'
-import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
 import { reviewIacContent } from '../diagnose/iac-review.js'
-import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
-import {
-  analyzeTableHealth,
-  extractDeltaLogVersion,
-  type LineageSource,
-  normalizeStorageUriToKey,
-  parseDeltaCheckpointParquet,
-  parseDeltaLogCommits,
-  parseHudiCommitJson,
-  parseIcebergManifestAvro,
-  parseIcebergManifestListAvro,
-  parseIcebergMetadataJson,
-} from '../diagnose/table-health.js'
+import { inspectLiveTableHealth } from '../diagnose/table-health.js'
 import type { ChangePlanEngine } from '../plans/change-plan.js'
 import type { BatchJobEngine, CreateJobInput } from '../plans/job-engine.js'
 import { redactText, wrapUntrusted } from '../security/redact.js'
 import { SecurityPolicyError } from '../security/scope.js'
 import type { NativeAdminAction, NativeCloudAdmin } from '../storage/admin-apis.js'
 import { type CapabilityBroker, describeAwsError, SUPPORTED_SERVICES } from '../storage/broker.js'
-import type { AgentEvent, BatchJobKind, InvestigationStep } from '../types.js'
+import type { AgentEvent, BatchJobKind, GenerativeViewSpec, InvestigationStep } from '../types.js'
 import type { ArtifactWorkspace } from './artifacts.js'
 import type { PlaybookStore } from './playbooks.js'
 import type { LlmToolSchema } from './providers.js'
@@ -74,12 +60,10 @@ export interface ToolExecutionContext {
 }
 
 export interface ToolExecutionResult {
-  /** Text returned to the model (already wrapped in untrusted-data envelope when external). */
   modelContent: string
   status: 'ok' | 'refused' | 'error'
   evidenceId?: string
   summary: string
-  /** If true, end the current agent turn cleanly (waiting for human approval or answer). */
   terminateTurn?: boolean
   raw?: unknown
 }
@@ -138,126 +122,64 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
     }
   }
 
-  const tools: AgentTool[] = [
-    // 1. storage_read
+  return [
+    // 1. storage_read — Universal read-only multi-cloud API & parallel listing
     {
       name: 'storage_read',
       readOnly: true,
       schema: {
         name: 'storage_read',
-        description: `Read-only control-plane, multi-cloud native admin, and object-listing tool across AWS S3 (${SUPPORTED_SERVICES.join(', ')}), MinIO, Cloudflare R2, Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS), and Azure Blob. Actions: "call" (one AWS/S3 read operation), "list_parallel" (high-throughput prefix-split object listing), "native_admin" (GCS/Azure/R2/MinIO/Ceph native read APIs), "probe_capabilities" (auto-detect endpoint feature matrix), "discover" (list supported services or read operations).`,
+        description: `Read-only multi-cloud storage API across AWS S3 (${SUPPORTED_SERVICES.join(', ')}), MinIO, Cloudflare R2, Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS), and Azure Blob. Actions: "call" (one read operation), "list_parallel" (prefix-split listing), "native_admin" (GCS/Azure/R2/MinIO/Ceph native reads), "probe_capabilities", "discover".`,
         parameters: {
           type: 'object',
           properties: {
             action: {
               type: 'string',
               enum: ['call', 'list_parallel', 'native_admin', 'probe_capabilities', 'discover'],
-              description: 'Default "call".',
             },
-            account_id: {
-              type: 'string',
-              description: 'Account id or name (optional if only one configured).',
-            },
-            service: {
-              type: 'string',
-              description: `Service name for "call"/"discover": ${SUPPORTED_SERVICES.join(', ')}.`,
-            },
-            operation: {
-              type: 'string',
-              description:
-                'Read-only SDK operation (for action="call") OR native_admin action (gcs_list_buckets, gcs_get_bucket, gcs_get_iam_policy, gcs_list_objects, azure_list_containers, azure_list_blobs, r2_list_buckets, r2_get_public_domains, minio_health, ceph_rgw_info).',
-            },
-            tenant_id: {
-              type: 'string',
-              description: 'GCP Project ID or Cloudflare Account ID for native_admin.',
-            },
-            input: { type: 'object', description: 'Operation input matching SDK member names.' },
-            region: { type: 'string', description: 'Optional region override.' },
-            max_bytes: {
-              type: 'integer',
-              description: 'Max bytes for GetObject body streaming (default 2 MiB).',
-            },
-            bucket: {
-              type: 'string',
-              description:
-                'Bucket or container name for list_parallel, native_admin, or probe_capabilities.',
-            },
-            prefix: {
-              type: 'string',
-              description: 'Optional prefix for list_parallel or native_admin.',
-            },
-            max_keys: {
-              type: 'integer',
-              description: 'Max objects for list_parallel (default 100000).',
-            },
+            account_id: { type: 'string' },
+            service: { type: 'string' },
+            operation: { type: 'string' },
+            params: { type: 'object' },
+            bucket: { type: 'string' },
+            prefix: { type: 'string' },
+            max_objects: { type: 'integer' },
           },
         },
       },
       async execute(args, ctx) {
         const action = String(args.action ?? 'call')
+        const accountId = typeof args.account_id === 'string' ? args.account_id : undefined
         try {
-          if (action === 'native_admin') {
-            if (!deps.nativeAdmin) throw new Error('Native multi-cloud admin adapter unavailable.')
-            const op = String(args.operation ?? '') as NativeAdminAction
-            const res = await deps.nativeAdmin.read({
-              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-              action: op,
-              tenantId: typeof args.tenant_id === 'string' ? args.tenant_id : undefined,
-              bucket: typeof args.bucket === 'string' ? args.bucket : undefined,
-              prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
-              maxResults: typeof args.max_keys === 'number' ? args.max_keys : undefined,
-              sessionId: ctx.sessionId,
-              actor: ctx.actor,
-              signal: ctx.signal,
-            })
-            return wrapEvidence(ctx, 'native_admin', res, `native:${op}`)
-          }
-
           if (action === 'discover') {
-            const svc = typeof args.service === 'string' ? args.service.toLowerCase() : ''
-            if (!svc)
-              return wrapEvidence(
-                ctx,
-                'discover',
-                { services: SUPPORTED_SERVICES },
-                'Listed services',
-              )
-            const ops = deps.broker.listReadOperations(svc)
-            const op = typeof args.operation === 'string' ? args.operation : ''
-            if (op) {
-              return wrapEvidence(
-                ctx,
-                'discover',
-                { service: svc, operation: op, ...deps.broker.operationMembers(svc, op) },
-                `Members of ${svc}:${op}`,
-              )
-            }
             return wrapEvidence(
               ctx,
-              'discover',
-              { service: svc, operations: ops },
-              `${ops.length} read ops in ${svc}`,
+              'storage',
+              {
+                services: SUPPORTED_SERVICES,
+                accounts: deps.broker.registry.list().map((a) => ({
+                  id: a.id,
+                  name: a.name,
+                  kind: a.kind,
+                  env: a.env,
+                  region: a.region,
+                  scope: a.scope,
+                })),
+              },
+              'Discovered supported storage services and configured accounts',
             )
           }
-
           if (action === 'probe_capabilities') {
-            const acct = deps.broker.registry.resolve(
-              typeof args.account_id === 'string' ? args.account_id : undefined,
-            )
-            const caps = await deps.broker.probeCapabilities(
-              acct.id,
-              typeof args.bucket === 'string' ? args.bucket : undefined,
-            )
+            const acct = deps.broker.registry.resolve(accountId)
+            const caps = await deps.broker.probeCapabilities(acct.id, ctx.sessionId)
             return wrapEvidence(ctx, 'storage', caps, `Probed capabilities for ${acct.name}`)
           }
-
           if (action === 'list_parallel') {
-            const bucket = String(args.bucket ?? '')
             const listed = await deps.broker.listObjectsParallel({
-              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-              bucket,
+              accountId,
+              bucket: String(args.bucket ?? ''),
               prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
-              maxKeys: typeof args.max_keys === 'number' ? args.max_keys : undefined,
+              maxKeys: typeof args.max_objects === 'number' ? args.max_objects : 5000,
               sessionId: ctx.sessionId,
               signal: ctx.signal,
             })
@@ -265,23 +187,31 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               ctx,
               'storage',
               listed,
-              `${listed.objects.length} objects across ${listed.prefixesScanned} prefix(es)`,
+              `Listed ${listed.objects.length} objects in ${String(args.bucket ?? '')}`,
             )
           }
-
-          // Default: "call"
+          if (action === 'native_admin') {
+            if (!deps.nativeAdmin) throw new Error('Native cloud admin client unavailable.')
+            const op = String(args.operation ?? '') as NativeAdminAction
+            const res = await deps.nativeAdmin.read({
+              accountId,
+              action: op,
+              bucket: typeof args.bucket === 'string' ? args.bucket : undefined,
+              prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
+              sessionId: ctx.sessionId,
+              actor: ctx.actor,
+            })
+            return wrapEvidence(ctx, 'native_admin', res, `native:${op}`)
+          }
           const service = String(args.service ?? 's3')
-          const operation = String(args.operation ?? '')
+          const operation = String(args.operation ?? 'ListBuckets')
           const result = await deps.broker.read({
-            accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+            accountId,
             service,
             operation,
-            input: (args.input as Record<string, unknown> | undefined) ?? {},
-            region: typeof args.region === 'string' ? args.region : undefined,
-            maxBytes: typeof args.max_bytes === 'number' ? args.max_bytes : undefined,
+            input: (args.params as Record<string, unknown>) ?? {},
             sessionId: ctx.sessionId,
             actor: ctx.actor,
-            bodyDir: deps.artifacts.sessionDir(ctx.sessionId),
             signal: ctx.signal,
           })
           return wrapEvidence(ctx, 'storage', result, `${service}:${operation}`)
@@ -291,111 +221,40 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       },
     },
 
-    // 2. sql_query (DuckDB zero-copy analytical engine)
+    // 2. sql_query — Hardened zero-copy multi-cloud DuckDB SQL
     {
       name: 'sql_query',
       readOnly: true,
       schema: {
         name: 'sql_query',
         description:
-          'Run read-only DuckDB analytical SQL directly over remote s3:// Parquet/CSV/JSONL/Inventory files (zero-copy HTTP Range scan), local workspace files, S3 Server Access Logs (mode="access_logs"), or a live parallel bucket listing (mode="bucket_listing", querying table `objects(key, size, last_modified, etag, storage_class, prefix1, prefix2)`).',
+          'Run read-only DuckDB SQL directly over s3://, gs://, az:// Parquet/CSV/JSONL/Access Logs/S3 Inventory, or live bucket object metadata (`bucket` param registers an `objects` table). Enforces memory/thread/timeout caps and bucket scope.',
         parameters: {
           type: 'object',
           required: ['sql'],
           properties: {
-            mode: {
-              type: 'string',
-              enum: ['sql', 'bucket_listing', 'access_logs', 'inventory'],
-              description:
-                'Default "sql". Use "inventory" for zero-LIST analytics over S3 Inventory manifests (100M+ objects).',
-            },
-            sql: {
-              type: 'string',
-              description: 'Read-only DuckDB SELECT/WITH/DESCRIBE/SUMMARIZE query.',
-            },
-            account_id: {
-              type: 'string',
-              description:
-                'Account id/name when querying s3:// URIs, bucket_listing, or inventory.',
-            },
+            sql: { type: 'string' },
+            account_id: { type: 'string' },
             bucket: {
               type: 'string',
-              description: 'Bucket name for mode="bucket_listing" or mode="inventory".',
+              description: 'Optional bucket to materialize as `objects` table.',
             },
-            prefix: { type: 'string', description: 'Optional prefix for mode="bucket_listing".' },
-            manifest_key: {
-              type: 'string',
-              description: 'S3 object key of S3 Inventory manifest.json for mode="inventory".',
-            },
-            file_path: {
-              type: 'string',
-              description:
-                'Local workspace file path/glob for mode="access_logs" or local manifest.json for mode="inventory".',
-            },
-            max_rows: { type: 'integer', description: 'Max rows to return (default 5000).' },
+            prefix: { type: 'string' },
+            max_rows: { type: 'integer' },
           },
         },
       },
       async execute(args, ctx) {
-        const mode = String(args.mode ?? 'sql')
         const sql = String(args.sql ?? '')
-        const maxRows = typeof args.max_rows === 'number' ? args.max_rows : 5000
+        const accountId = typeof args.account_id === 'string' ? args.account_id : undefined
+        const maxRows = typeof args.max_rows === 'number' ? args.max_rows : 200
         try {
-          if (mode === 'inventory') {
-            let manifestRaw: string
-            let localBaseDir: string | undefined
-            if (typeof args.file_path === 'string' && args.file_path.trim()) {
-              const resolved = deps.artifacts.resolveWorkspacePath(args.file_path.trim())
-              const { readFileSync } = await import('node:fs')
-              const { dirname } = await import('node:path')
-              manifestRaw = readFileSync(resolved, 'utf8')
-              localBaseDir = dirname(resolved)
-            } else {
-              const bucket = String(args.bucket ?? '')
-              const manifestKey = String(args.manifest_key ?? '')
-              if (!bucket || !manifestKey) {
-                throw new Error(
-                  'mode="inventory" requires either (bucket + manifest_key) or file_path.',
-                )
-              }
-              const bytes = await deps.broker.getObjectBytes({
-                accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-                bucket,
-                key: manifestKey,
-                sessionId: ctx.sessionId,
-                actor: ctx.actor,
-                signal: ctx.signal,
-              })
-              manifestRaw = Buffer.from(bytes).toString('utf8')
-            }
-            const manifest = JSON.parse(manifestRaw) as {
-              destinationBucket?: string
-              fileFormat?: string
-              fileSchema?: string
-              files: Array<{ key: string }>
-            }
-            const res = await deps.duckdb.queryS3Inventory({
-              manifest,
-              localBaseDir,
-              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-              sql,
-              sessionId: ctx.sessionId,
-              maxRows,
-            })
-            return wrapEvidence(
-              ctx,
-              'duckdb',
-              { ...res, inventoryFiles: manifest.files?.length ?? 0 },
-              `${res.rowCount} inventory row(s) from ${manifest.files?.length ?? 0} file(s) (${res.elapsedMs}ms)`,
-            )
-          }
-
-          if (mode === 'bucket_listing') {
-            const bucket = String(args.bucket ?? '')
+          if (typeof args.bucket === 'string' && args.bucket) {
             const listed = await deps.broker.listObjectsParallel({
-              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-              bucket,
+              accountId,
+              bucket: args.bucket,
               prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
+              maxKeys: 25_000,
               sessionId: ctx.sessionId,
               signal: ctx.signal,
             })
@@ -405,34 +264,11 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               sessionId: ctx.sessionId,
               maxRows,
             })
-            return wrapEvidence(
-              ctx,
-              'duckdb',
-              { ...res, objectsScanned: listed.objects.length, truncatedListing: listed.truncated },
-              `${res.rowCount} row(s) from ${listed.objects.length} objects (${res.elapsedMs}ms)`,
-            )
+            return wrapEvidence(ctx, 'duckdb', res, `${res.rowCount} row(s) (${res.elapsedMs}ms)`)
           }
-
-          if (mode === 'access_logs') {
-            const rel = String(args.file_path ?? '')
-            const resolved = deps.artifacts.resolveWorkspacePath(rel)
-            const res = await deps.duckdb.queryAccessLogs({
-              filePathOrGlob: resolved,
-              sql,
-              sessionId: ctx.sessionId,
-              maxRows,
-            })
-            return wrapEvidence(
-              ctx,
-              'duckdb',
-              res,
-              `${res.rowCount} access-log row(s) (${res.elapsedMs}ms)`,
-            )
-          }
-
           const res = await deps.duckdb.query({
             sql,
-            accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+            accountId,
             sessionId: ctx.sessionId,
             maxRows,
           })
@@ -443,760 +279,257 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       },
     },
 
-    // 3. diagnose (4 Deterministic Truth Engines)
+    // 3. sandbox_run — Zero-credential, zero-network analytical JS VM
     {
-      name: 'diagnose',
+      name: 'sandbox_run',
       readOnly: true,
       schema: {
-        name: 'diagnose',
+        name: 'sandbox_run',
         description:
-          'Invoke deterministic object-storage truth engines instead of guessing: (1) "access_graph": exact multi-layer 403/public-access evaluation across SCP, VPCe, BPA, Bucket Policy, ACL/Ownership, IAM, and KMS; (2) "cost_sim": exact S3 Lifecycle & Storage Class ROI simulator (detects 128KiB billing trap, early-delete penalties, transition fees); (3) "table_health": Parquet/Iceberg/Delta small-file, orphan-file, and partition-skew analyzer (auto-parses Iceberg metadata.json and Delta _delta_log JSON); (4) "net_probe": DNS-pinned unsigned HTTP/CORS/TLS/latency probe; (5) "presigned_url": SigV4 presigned URL decoder & expiry/region/STS debugger; (6) "fleet_audit": multi-account cross-cloud posture audit across all configured accounts (AWS/MinIO/R2/Ceph/OSS/GCS/Azure).',
+          'Run pure JavaScript inside a zero-credential, zero-network VM sandbox (3s CPU cap) over session #ev-* evidence and workspace files for ANY custom cost math, log correlation, CloudTrail attribution, JSON/CSV/XML reconciliation, or lifecycle synthesis. Globals: readEvidence(callId), readEvidenceJson(callId), readWorkspace(path), listWorkspace(), writeWorkspace(path, content), parseCsv(text), sha256(text), bytesToHuman(n), console.log(...).',
         parameters: {
           type: 'object',
-          required: ['kind'],
+          required: ['code'],
           properties: {
-            kind: {
-              type: 'string',
-              enum: [
-                'access_graph',
-                'access_live',
-                'cost_sim',
-                'synthesize_lifecycle',
-                'iac_review',
-                'table_health',
-                'net_probe',
-                'presigned_url',
-                'fleet_audit',
-                'log_attribution',
-                'change_forensics',
-              ],
-            },
-            account_id: { type: 'string' },
-            // iac_review
-            iac_content: {
-              type: 'string',
-              description:
-                'Raw Terraform Plan JSON, .tf HCL, or CloudFormation YAML/JSON for iac_review.',
-            },
-            filename: { type: 'string', description: 'Optional source filename for iac_review.' },
-            // synthesize_lifecycle
-            prefixes: {
-              type: 'array',
-              items: { type: 'object' },
-              description:
-                'Optional prefix size stats for synthesize_lifecycle (auto-computed from bucket if omitted).',
-            },
-            target_class: {
-              type: 'string',
-              enum: ['STANDARD_IA', 'GLACIER_IR', 'INTELLIGENT_TIERING'],
-            },
-            transition_days: { type: 'integer' },
-            abort_multipart_days: { type: 'integer' },
-            noncurrent_expire_days: { type: 'integer' },
-            // change_forensics
-            lookback_hours: {
-              type: 'integer',
-              description: 'Hours to look back in CloudTrail for change_forensics (default 24).',
-            },
-            events: {
-              type: 'array',
-              items: { type: 'object' },
-              description: 'Optional offline CloudTrail events array for change_forensics.',
-            },
-            // log_attribution
-            log_path: {
-              type: 'string',
-              description: 'Local workspace path/glob or s3:// URI of S3 Server Access Logs.',
-            },
-            // fleet_audit
-            account_ids: {
-              type: 'array',
-              items: { type: 'string' },
-              description: 'Optional subset of account IDs/names for fleet_audit.',
-            },
-            stale_multipart_days: {
-              type: 'integer',
-              description: 'Threshold in days for stale multipart detection in fleet_audit.',
-            },
-            save_markdown: {
-              type: 'boolean',
-              description:
-                'Save a Markdown executive report to workspace/reports/ for fleet_audit.',
-            },
-            // access_graph & access_live
-            key: { type: 'string', description: 'Optional object key for access_live.' },
-            request: {
-              type: 'object',
-              description: 'AccessRequestContext for access_graph or access_live.',
-            },
-            state: { type: 'object', description: 'AccessStateSnapshot for access_graph.' },
-            identity_policy: {
-              type: 'object',
-              description: 'Optional IAM identity policy for access_live.',
-            },
-            permission_boundary: {
-              type: 'object',
-              description: 'Optional IAM permission boundary for access_live.',
-            },
-            session_policy: {
-              type: 'object',
-              description: 'Optional STS session policy for access_live.',
-            },
-            scp_policy: {
-              type: 'object',
-              description: 'Optional AWS Organizations SCP for access_live.',
-            },
-            vpce_policy: {
-              type: 'object',
-              description: 'Optional VPC Endpoint policy for access_live.',
-            },
-            // cost_sim
-            simulation: { type: 'object', description: 'LifecycleSimulationInput for cost_sim.' },
-            // table_health
-            bucket: { type: 'string', description: 'Bucket for table_health or access_live.' },
-            prefix: { type: 'string', description: 'Table prefix for table_health.' },
-            referenced_data_keys: {
-              type: 'array',
-              items: { type: 'string' },
-              description: 'Optional active manifest/delta data keys for exact orphan detection.',
-            },
-            snapshot_count: { type: 'integer' },
-            // net_probe & presigned_url
-            url: { type: 'string', description: 'Target URL for net_probe or presigned_url.' },
-            method: { type: 'string', enum: ['HEAD', 'GET', 'OPTIONS'] },
-            headers: {
-              type: 'object',
-              description: 'Request headers for net_probe (no credential headers).',
-            },
+            code: { type: 'string', description: 'JS function body ending with `return ...`.' },
+            timeout_ms: { type: 'integer' },
           },
         },
       },
       async execute(args, ctx) {
-        const kind = String(args.kind ?? '')
-        try {
-          if (kind === 'access_graph') {
-            const evalResult = evaluateAccess(
-              args.request as AccessRequestContext,
-              args.state as AccessStateSnapshot,
-            )
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              evalResult,
-              `Access decision: ${evalResult.decision} (public=${evalResult.isPubliclyReachable})`,
-            )
+        const res = runIsolatedSandbox(
+          { artifacts: deps.artifacts, audit: deps.broker.audit },
+          {
+            code: String(args.code ?? ''),
+            sessionId: ctx.sessionId,
+            actor: ctx.actor,
+            timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
+            allowWorkspaceWrite: ctx.actor !== 'mcp',
+          },
+        )
+        if (!res.ok) {
+          return {
+            modelContent: `Sandbox error (${res.elapsedMs}ms): ${res.error ?? 'Execution failed'}`,
+            status: 'error',
+            summary: `sandbox_run failed: ${(res.error ?? '').slice(0, 100)}`,
           }
-          if (kind === 'access_live') {
-            const bucket = String(args.bucket ?? '')
-            if (!bucket) throw new Error('diagnose(kind="access_live") requires bucket.')
-            const liveRes = await diagnoseLiveAccess(deps.broker, {
-              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-              bucket,
-              key: typeof args.key === 'string' ? args.key : undefined,
-              request: (args.request as Partial<AccessRequestContext>) ?? {},
-              identityPolicy: (args.identity_policy as PolicyDocument | undefined) ?? null,
-              permissionBoundary: (args.permission_boundary as PolicyDocument | undefined) ?? null,
-              sessionPolicy: (args.session_policy as PolicyDocument | undefined) ?? null,
-              scpPolicy: (args.scp_policy as PolicyDocument | undefined) ?? null,
-              vpcePolicy: (args.vpce_policy as PolicyDocument | undefined) ?? null,
-              sessionId: ctx.sessionId,
-              actor: ctx.actor,
-              signal: ctx.signal,
-            })
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              liveRes,
-              `Live access (${bucket}): ${liveRes.evaluation.decision} across ${liveRes.collectedLayers.length} layers`,
-            )
-          }
-          if (kind === 'cost_sim') {
-            const sim = simulateLifecycle(args.simulation as LifecycleSimulationInput)
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              sim,
-              `Cost sim: $${sim.currentMonthlyUsd} -> $${sim.projectedMonthlyUsd}/mo (savings $${sim.monthlySavingsUsd}/mo)`,
-            )
-          }
-          if (kind === 'iac_review') {
-            const raw = String(args.iac_content ?? '')
-            if (!raw.trim()) throw new Error('diagnose(kind="iac_review") requires iac_content.')
-            const report = reviewIacContent(
-              raw,
-              typeof args.filename === 'string' ? args.filename : 'input.tf',
-            )
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              report,
-              `IaC review (${report.format}): score ${report.summary.score}/100, ${report.summary.critical} critical, ${report.summary.high} high`,
-            )
-          }
-          if (kind === 'synthesize_lifecycle') {
-            const bucket = String(args.bucket ?? '')
-            if (!bucket) throw new Error('diagnose(kind="synthesize_lifecycle") requires bucket.')
-            let prefixes = Array.isArray(args.prefixes)
-              ? (args.prefixes as LifecyclePrefixStat[])
-              : undefined
-            if (!prefixes) {
-              const listed = await deps.broker.listObjectsParallel({
-                accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-                bucket,
-                prefix: typeof args.prefix === 'string' ? args.prefix : '',
-                sessionId: ctx.sessionId,
-                signal: ctx.signal,
-              })
-              const byPrefix = new Map<string, LifecyclePrefixStat>()
-              for (const obj of listed.objects) {
-                const top = obj.key.includes('/') ? `${obj.key.split('/')[0]}/` : ''
-                let stat = byPrefix.get(top)
-                if (!stat) {
-                  stat = {
-                    prefix: top,
-                    totalObjects: 0,
-                    smallObjectCount: 0,
-                    smallBytes: 0,
-                    largeObjectCount: 0,
-                    largeBytes: 0,
-                  }
-                  byPrefix.set(top, stat)
-                }
-                stat.totalObjects++
-                if (obj.size < 131_072) {
-                  stat.smallObjectCount++
-                  stat.smallBytes += obj.size
-                } else {
-                  stat.largeObjectCount++
-                  stat.largeBytes += obj.size
-                }
-              }
-              prefixes = [...byPrefix.values()]
-            }
-            const synth = synthesizeLifecyclePolicy({
-              bucket,
-              prefixes,
-              targetClass:
-                (args.target_class as
-                  | 'STANDARD_IA'
-                  | 'GLACIER_IR'
-                  | 'INTELLIGENT_TIERING'
-                  | undefined) ?? 'STANDARD_IA',
-              transitionDays:
-                typeof args.transition_days === 'number' ? args.transition_days : undefined,
-              abortMultipartDays:
-                typeof args.abort_multipart_days === 'number'
-                  ? args.abort_multipart_days
-                  : undefined,
-              noncurrentExpireDays:
-                typeof args.noncurrent_expire_days === 'number'
-                  ? args.noncurrent_expire_days
-                  : undefined,
-            })
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              synth,
-              `Lifecycle synthesis (${bucket}): ${synth.rulesCount} rules, est. savings $${synth.estimatedMonthlySavingsUsd}/mo (protected ${synth.skippedSmallObjects} small objects)`,
-            )
-          }
-          if (kind === 'table_health') {
-            const bucket = String(args.bucket ?? '')
-            const prefix = String(args.prefix ?? '')
-            const accountId = typeof args.account_id === 'string' ? args.account_id : undefined
-            const listed = await deps.broker.listObjectsParallel({
-              accountId,
-              bucket,
-              prefix,
-              sessionId: ctx.sessionId,
-              signal: ctx.signal,
-            })
-
-            let referencedDataKeys = Array.isArray(args.referenced_data_keys)
-              ? (args.referenced_data_keys as string[])
-              : undefined
-            let snapshotCount =
-              typeof args.snapshot_count === 'number' ? args.snapshot_count : undefined
-            let lineageComplete: boolean | undefined = referencedDataKeys ? true : undefined
-            let lineageSource: LineageSource | undefined = referencedDataKeys
-              ? 'explicit'
-              : undefined
-            let lineageReason: string | undefined
-
-            // Auto-parse REAL Iceberg Avro manifests or Delta Lake Parquet checkpoints + JSON logs
-            if (!referencedDataKeys) {
-              const icebergMetas = listed.objects
-                .filter((o) => /(?:^|\/)metadata\/.*\.metadata\.json$/i.test(o.key))
-                .sort((a, b) => a.key.localeCompare(b.key))
-              const deltaJsonLogs = listed.objects
-                .filter((o) => /(?:^|\/)_delta_log\/\d+\.json$/i.test(o.key))
-                .map((o) => ({ obj: o, ver: extractDeltaLogVersion(o.key) ?? -1 }))
-                .filter((x) => x.ver >= 0)
-                .sort((a, b) => a.ver - b.ver)
-              const deltaCheckpoints = listed.objects
-                .filter((o) =>
-                  /(?:^|\/)_delta_log\/\d+\.checkpoint(?:\.\d+\.\d+)?\.parquet$/i.test(o.key),
-                )
-                .map((o) => ({ obj: o, ver: extractDeltaLogVersion(o.key) ?? -1 }))
-                .filter((x) => x.ver >= 0)
-                .sort((a, b) => a.ver - b.ver)
-
-              if (deltaJsonLogs.length > 0 || deltaCheckpoints.length > 0) {
-                try {
-                  let baseActive: string[] = []
-                  let startAfterVer = -1
-                  if (deltaCheckpoints.length > 0) {
-                    const maxCkptVer = deltaCheckpoints.at(-1)!.ver
-                    const latestCkptParts = deltaCheckpoints.filter((c) => c.ver === maxCkptVer)
-                    const ckptBuffers: Uint8Array[] = []
-                    for (const part of latestCkptParts) {
-                      ckptBuffers.push(
-                        await deps.broker.getObjectBytes({
-                          accountId,
-                          bucket,
-                          key: part.obj.key,
-                          sessionId: ctx.sessionId,
-                          actor: ctx.actor,
-                          signal: ctx.signal,
-                        }),
-                      )
-                    }
-                    baseActive = await parseDeltaCheckpointParquet(
-                      deps.duckdb,
-                      ckptBuffers,
-                      deps.artifacts.workspaceDir,
-                      ctx.sessionId,
-                    )
-                    startAfterVer = maxCkptVer
-                  }
-
-                  const replayLogs = deltaJsonLogs.filter((l) => l.ver > startAfterVer)
-                  // Fail-closed check: if no checkpoint exists and earliest JSON commit > 0, history is truncated!
-                  if (startAfterVer < 0 && replayLogs.length > 0 && replayLogs[0]!.ver > 0) {
-                    lineageComplete = false
-                    lineageSource = 'incomplete'
-                    lineageReason = `Delta _delta_log starts at version ${replayLogs[0]!.ver} without a checkpoint.parquet; earlier active files cannot be verified.`
-                  } else {
-                    const commits: string[] = []
-                    for (const entry of replayLogs) {
-                      const bytes = await deps.broker.getObjectBytes({
-                        accountId,
-                        bucket,
-                        key: entry.obj.key,
-                        sessionId: ctx.sessionId,
-                        actor: ctx.actor,
-                        signal: ctx.signal,
-                      })
-                      commits.push(Buffer.from(bytes).toString('utf8'))
-                    }
-                    const parsedDelta = parseDeltaLogCommits(commits, baseActive)
-                    referencedDataKeys = parsedDelta.activePaths
-                    snapshotCount ??= (replayLogs.at(-1)?.ver ?? startAfterVer) + 1
-                    lineageComplete = true
-                    lineageSource =
-                      startAfterVer >= 0 ? 'delta_checkpoint_and_json' : 'delta_json_only'
-                  }
-                } catch (err) {
-                  lineageComplete = false
-                  lineageSource = 'incomplete'
-                  lineageReason = `Failed to decode complete Delta Lake checkpoint/log lineage: ${err instanceof Error ? err.message : String(err)}`
-                }
-              } else if (icebergMetas.length > 0) {
-                try {
-                  const latestMeta = icebergMetas.at(-1)!
-                  const metaBytes = await deps.broker.getObjectBytes({
-                    accountId,
-                    bucket,
-                    key: latestMeta.key,
-                    sessionId: ctx.sessionId,
-                    actor: ctx.actor,
-                    signal: ctx.signal,
-                  })
-                  const parsedIce = parseIcebergMetadataJson(
-                    Buffer.from(metaBytes).toString('utf8'),
-                  )
-                  snapshotCount ??= parsedIce.snapshotCount
-
-                  if (parsedIce.manifestListPaths.length > 0) {
-                    const allRefs = new Set<string>(parsedIce.referencedPaths)
-                    const manifestPaths = new Set<string>()
-                    for (const mlPath of parsedIce.manifestListPaths) {
-                      const mlKey = normalizeStorageUriToKey(mlPath, prefix)
-                      const mlBytes = await deps.broker.getObjectBytes({
-                        accountId,
-                        bucket,
-                        key: mlKey,
-                        sessionId: ctx.sessionId,
-                        actor: ctx.actor,
-                        signal: ctx.signal,
-                      })
-                      for (const mp of parseIcebergManifestListAvro(mlBytes)) {
-                        manifestPaths.add(mp)
-                      }
-                    }
-                    for (const mPath of manifestPaths) {
-                      const mKey = normalizeStorageUriToKey(mPath, prefix)
-                      const mBytes = await deps.broker.getObjectBytes({
-                        accountId,
-                        bucket,
-                        key: mKey,
-                        sessionId: ctx.sessionId,
-                        actor: ctx.actor,
-                        signal: ctx.signal,
-                      })
-                      for (const dp of parseIcebergManifestAvro(mBytes)) {
-                        allRefs.add(dp)
-                      }
-                    }
-                    referencedDataKeys = [...allRefs]
-                    lineageComplete = true
-                    lineageSource = 'iceberg_avro'
-                  } else if (parsedIce.referencedPaths.length > 0) {
-                    referencedDataKeys = parsedIce.referencedPaths
-                    lineageComplete = true
-                    lineageSource = 'iceberg_json'
-                  } else if (parsedIce.snapshotCount === 0) {
-                    referencedDataKeys = []
-                    lineageComplete = true
-                    lineageSource = 'iceberg_json'
-                  } else {
-                    lineageComplete = false
-                    lineageSource = 'incomplete'
-                    lineageReason =
-                      'Iceberg metadata has snapshots without readable Avro manifest-list paths; orphan cleanup fail-closed.'
-                  }
-                } catch (err) {
-                  lineageComplete = false
-                  lineageSource = 'incomplete'
-                  lineageReason = `Failed to decode complete Iceberg Avro manifest lineage: ${err instanceof Error ? err.message : String(err)}`
-                }
-              } else {
-                const hudiCommits = listed.objects
-                  .filter((o) => /(?:^|\/)\.hoodie\/\d+\.(?:commit|deltacommit)$/i.test(o.key))
-                  .sort((a, b) => a.key.localeCompare(b.key))
-                if (hudiCommits.length > 0) {
-                  try {
-                    const contents: string[] = []
-                    for (const hc of hudiCommits.slice(-30)) {
-                      const rawBytes = await deps.broker.getObjectBytes({
-                        accountId,
-                        bucket,
-                        key: hc.key,
-                        sessionId: ctx.sessionId,
-                        actor: ctx.actor,
-                        signal: ctx.signal,
-                      })
-                      contents.push(Buffer.from(rawBytes).toString('utf8'))
-                    }
-                    const parsedHudi = parseHudiCommitJson(contents)
-                    referencedDataKeys = parsedHudi.activePaths
-                    snapshotCount = hudiCommits.length
-                    lineageComplete = hudiCommits.length <= 30
-                    lineageSource = lineageComplete ? 'hudi_commits' : 'incomplete'
-                    if (!lineageComplete) {
-                      lineageReason = `Hudi table has ${hudiCommits.length} commits (capped at 30); orphan cleanup fail-closed.`
-                    }
-                  } catch (err) {
-                    lineageComplete = false
-                    lineageSource = 'incomplete'
-                    lineageReason = `Failed to read Hudi .hoodie commits: ${err instanceof Error ? err.message : String(err)}`
-                  }
-                }
-              }
-            }
-
-            const report = analyzeTableHealth({
-              prefix,
-              objects: listed.objects,
-              referencedDataKeys,
-              snapshotCount,
-              lineageComplete,
-              lineageSource,
-              lineageReason,
-            })
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              report,
-              `Table (${report.tableFormat}, lineage=${report.lineageSource}): ${report.totalDataFiles} files, ${report.findings.length} finding(s)`,
-            )
-          }
-          if (kind === 'net_probe') {
-            let allowedPrivateHost: string | undefined
-            try {
-              const acct = deps.broker.registry.resolve(
-                typeof args.account_id === 'string' ? args.account_id : undefined,
-              )
-              if (acct.endpoint) allowedPrivateHost = new URL(acct.endpoint).hostname
-            } catch {
-              // No account configured — only public hosts allowed
-            }
-            const res = await runNetProbe({
-              url: String(args.url ?? ''),
-              method: (args.method as 'HEAD' | 'GET' | 'OPTIONS' | undefined) ?? 'HEAD',
-              headers: (args.headers as Record<string, string> | undefined) ?? {},
-              allowedPrivateHost,
-              signal: ctx.signal,
-            })
-            return wrapEvidence(ctx, 'probe', res, `HTTP ${res.status} (${res.timingMs.total}ms)`)
-          }
-          if (kind === 'presigned_url') {
-            const diag = diagnosePresignedUrl(String(args.url ?? ''))
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              diag,
-              `Presigned URL: ${diag.issues.length} issue(s)`,
-            )
-          }
-          if (kind === 'fleet_audit') {
-            const report = await runFleetPostureAudit({
-              broker: deps.broker,
-              nativeAdmin: deps.nativeAdmin,
-              accountIds: Array.isArray(args.account_ids)
-                ? (args.account_ids as string[])
-                : undefined,
-              staleMultipartDays:
-                typeof args.stale_multipart_days === 'number'
-                  ? args.stale_multipart_days
-                  : undefined,
-              sessionId: ctx.sessionId,
-            })
-            let markdownReportPath: string | undefined
-            if (args.save_markdown) {
-              const ts = report.generatedAt.replaceAll(':', '-').slice(0, 19)
-              markdownReportPath = `reports/fleet-posture-${ts}.md`
-              deps.artifacts.write(markdownReportPath, renderFleetPostureMarkdown(report))
-            }
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              { ...report, ...(markdownReportPath ? { markdownReportPath } : {}) },
-              `Fleet Posture ${report.postureScore}/100 (${report.grade}): ${report.findings.length} finding(s) across ${report.summary.accountsAudited} account(s)`,
-            )
-          }
-          if (kind === 'log_attribution') {
-            const rep = await analyzeAccessLogAttribution({
-              duckdb: deps.duckdb,
-              filePathOrGlob: String(args.log_path ?? ''),
-              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-              sessionId: ctx.sessionId,
-            })
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              rep,
-              `Access Logs: ${rep.totals.requests} reqs (${rep.totals.error403Count} 403s, ${rep.totals.error503Count} 503s)`,
-            )
-          }
-          if (kind === 'change_forensics') {
-            const bucket = typeof args.bucket === 'string' ? args.bucket : undefined
-            const lookbackHours = typeof args.lookback_hours === 'number' ? args.lookback_hours : 24
-            const rep = Array.isArray(args.events)
-              ? analyzeCloudTrailEvents(args.events as RawCloudTrailEvent[], {
-                  bucket,
-                  lookbackHours,
-                })
-              : await runLiveChangeForensics(deps.broker, {
-                  accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-                  bucket,
-                  lookbackHours,
-                  sessionId: ctx.sessionId,
-                  actor: ctx.actor,
-                  signal: ctx.signal,
-                })
-            return wrapEvidence(
-              ctx,
-              'diagnose',
-              rep,
-              `Change Forensics (${bucket ?? 'all'}): ${rep.matchingEvents} events, ${rep.criticalChanges} critical`,
-            )
-          }
-          throw new Error(`Unknown diagnose kind "${kind}".`)
-        } catch (err) {
-          return wrapError(ctx, 'diagnose', err)
         }
+        return wrapEvidence(
+          ctx,
+          'sandbox',
+          { result: res.result, logs: res.logs, elapsedMs: res.elapsedMs },
+          `sandbox_run ok (${res.elapsedMs}ms)`,
+        )
       },
     },
 
-    // 4. inspect (Evidence slices, object refs, playbooks, workspace files)
+    // 4. verify_truth — Strictly the 4 deterministic non-hallucinable truth engines
     {
-      name: 'inspect',
+      name: 'verify_truth',
       readOnly: true,
       schema: {
-        name: 'inspect',
+        name: 'verify_truth',
         description:
-          'Read any slice of stored evidence (`evidence:<id>`), streamed object body (`objects/<id>.bin`), bundled domain playbook (`playbook:<name>`), or workspace file (`workspace:<path>`).',
+          'Invoke a deterministic zero-hallucination storage truth engine. ONLY 4 engines exist (compose everything else via storage_read + sql_query + sandbox_run): "access_graph" (9-layer AWS S3/KMS/BPA/SCP/OAC/AccessPoint evaluator — pass live=true + bucket to auto-collect), "iac_review" (Terraform Plan JSON/HCL/CloudFormation security & cost audit), "table_health" (binary Apache Iceberg Avro OCF / Delta Lake Parquet checkpoint / Hudi lineage parser), "net_probe" (DNS-pinned SSRF-safe HTTP/CORS/TLS probe or SigV4 presigned URL decoder).',
         parameters: {
           type: 'object',
-          required: ['ref'],
+          required: ['engine'],
           properties: {
-            ref: {
+            engine: {
               type: 'string',
-              description:
-                'e.g. "playbook:403-access-denied-triage", "evidence:call_1", "objects/abc.bin", "workspace:notes/prod.md".',
+              enum: ['access_graph', 'iac_review', 'table_health', 'net_probe'],
             },
-            offset: { type: 'integer', description: 'Character offset (default 0).' },
-            length: { type: 'integer', description: 'Characters to read (default 16000).' },
-          },
-        },
-      },
-      async execute(args, ctx) {
-        const ref = String(args.ref ?? '')
-        const offset = typeof args.offset === 'number' ? args.offset : 0
-        const length = typeof args.length === 'number' ? args.length : 16_000
-        try {
-          if (ref.startsWith('playbook:')) {
-            const name = ref.slice('playbook:'.length)
-            const pb = deps.playbooks.get(name)
-            if (!pb) {
-              const names = deps.playbooks.list().map((p) => p.name)
-              throw new Error(`Playbook "${name}" not found. Available: ${names.join(', ')}.`)
-            }
-            return {
-              modelContent: `# Playbook: ${pb.name}\n\n${pb.body}`,
-              status: 'ok',
-              evidenceId: ctx.callId,
-              summary: `Loaded playbook ${pb.name}`,
-            }
-          }
-          if (ref.startsWith('evidence:')) {
-            const part = deps.artifacts.readEvidence(
-              ctx.sessionId,
-              ref.slice('evidence:'.length),
-              offset,
-              length,
-            )
-            return wrapEvidence(
-              ctx,
-              'evidence',
-              part,
-              `Read ${part.end - part.offset}/${part.total} chars`,
-            )
-          }
-          if (ref.startsWith('objects/')) {
-            const part = deps.artifacts.readObjectRef(ctx.sessionId, ref, offset, length)
-            return wrapEvidence(
-              ctx,
-              'object',
-              part,
-              `Read ${part.end - part.offset}/${part.total} chars`,
-            )
-          }
-          if (ref.startsWith('workspace:')) {
-            const part = deps.artifacts.read(ref.slice('workspace:'.length), offset, length)
-            return wrapEvidence(ctx, 'workspace', part, `Read workspace slice`)
-          }
-          throw new Error(
-            `Unsupported ref "${ref}". Use playbook:, evidence:, objects/, or workspace:.`,
-          )
-        } catch (err) {
-          return wrapError(ctx, 'inspect', err)
-        }
-      },
-    },
-
-    // 5. plan_change (L2 Multi-step Control-Plane Plan OR L3 Data-Plane Dry-Run Job)
-    {
-      name: 'plan_change',
-      readOnly: false,
-      schema: {
-        name: 'plan_change',
-        description:
-          'Propose a governed mutation for out-of-band human approval. NEVER executes writes itself; ends the turn so the user can review and approve/reject. Supports kind="control_plane" (L2 multi-step reversible bucket configuration plan with automatic snapshots & rollback) and kind="batch_job" (L3 data-plane Dry-Run blast-radius manifest for copy/sync/patch_metadata/re_tier/glacier_restore/cleanup_multipart/cleanup_delete_markers/cleanup_noncurrent).',
-        parameters: {
-          type: 'object',
-          required: ['kind', 'title'],
-          properties: {
-            kind: { type: 'string', enum: ['control_plane', 'batch_job'] },
             account_id: { type: 'string' },
-            title: { type: 'string' },
-            summary: {
-              type: 'string',
-              description: 'Summary of why this change is needed and any risks.',
-            },
-            // L2 control_plane fields
-            steps: {
-              type: 'array',
-              items: {
-                type: 'object',
-                required: ['service', 'operation', 'input', 'reason'],
-                properties: {
-                  service: { type: 'string' },
-                  operation: { type: 'string' },
-                  input: { type: 'object' },
-                  reason: { type: 'string' },
-                },
-              },
-            },
-            // L3 batch_job fields
-            job_kind: {
-              type: 'string',
-              enum: [
-                'copy',
-                'sync',
-                'patch_metadata',
-                're_tier',
-                'glacier_restore',
-                'cleanup_multipart',
-                'cleanup_delete_markers',
-                'cleanup_noncurrent',
-                'cleanup_lakehouse_orphans',
-              ],
-            },
             bucket: { type: 'string' },
             prefix: { type: 'string' },
-            target_account_id: {
-              type: 'string',
-              description:
-                'Optional destination account for cross-account/cross-cloud streaming copy/sync.',
-            },
-            target_bucket: { type: 'string' },
-            target_prefix: { type: 'string' },
-            verify_checksum: {
-              type: 'boolean',
-              description:
-                'Verify SHA-256 read-back on cross-account streaming transfers (default true).',
-            },
-            metadata_patch: { type: 'object' },
-            storage_class: { type: 'string' },
-            restore_days: { type: 'integer' },
-            restore_tier: { type: 'string', enum: ['Expedited', 'Standard', 'Bulk'] },
-            older_than_days: { type: 'number' },
-            orphan_keys: {
-              type: 'array',
-              items: { type: 'string' },
-              description:
-                'Exact unreferenced Iceberg/Delta keys for cleanup_lakehouse_orphans (from table_health).',
-            },
-            min_age_hours: {
-              type: 'number',
-              description:
-                'Safety retention window in hours (default 24) protecting in-flight writers.',
-            },
-            canary_size: { type: 'integer' },
-            concurrency: { type: 'integer' },
+            live: { type: 'boolean' },
+            request: { type: 'object' },
+            state: { type: 'object' },
+            content: { type: 'string' },
+            filename: { type: 'string' },
+            url: { type: 'string' },
+            method: { type: 'string', enum: ['HEAD', 'GET', 'OPTIONS'] },
+            headers: { type: 'object' },
+            decode_presigned: { type: 'boolean' },
+            referenced_data_keys: { type: 'array', items: { type: 'string' } },
           },
         },
       },
       async execute(args, ctx) {
-        if (ctx.isChild) {
-          return wrapError(
-            ctx,
-            'plan_change',
-            new SecurityPolicyError(
-              'CHILD_CANNOT_PROPOSE',
-              'Delegated child agents are read-only and cannot propose changes.',
-            ),
-          )
-        }
-        const kind = String(args.kind ?? '')
+        const engine = String(args.engine ?? '')
+        const accountId = typeof args.account_id === 'string' ? args.account_id : undefined
         try {
-          if (kind === 'control_plane') {
+          if (engine === 'access_graph') {
+            if (args.live && typeof args.bucket === 'string') {
+              const liveRes = await diagnoseLiveAccess(deps.broker, {
+                accountId,
+                bucket: args.bucket,
+                request: (args.request as Partial<AccessRequestContext>) ?? {},
+                identityPolicy: (args.state as Record<string, unknown> | undefined)
+                  ?.identityPolicy as PolicyDocument | undefined,
+                permissionBoundary: (args.state as Record<string, unknown> | undefined)
+                  ?.permissionBoundary as PolicyDocument | undefined,
+                sessionId: ctx.sessionId,
+                actor: ctx.actor,
+              })
+              return wrapEvidence(
+                ctx,
+                'verify_truth',
+                liveRes,
+                `Live 9-layer access: ${liveRes.evaluation.decision}`,
+              )
+            }
+            const evalRes = evaluateAccess(
+              args.request as AccessRequestContext,
+              (args.state as AccessStateSnapshot) ?? {},
+            )
+            return wrapEvidence(
+              ctx,
+              'verify_truth',
+              evalRes,
+              `Access graph: ${evalRes.decision} (public=${evalRes.isPubliclyReachable})`,
+            )
+          }
+
+          if (engine === 'iac_review') {
+            const report = reviewIacContent(
+              String(args.content ?? ''),
+              typeof args.filename === 'string' ? args.filename : 'main.tf',
+            )
+            return wrapEvidence(
+              ctx,
+              'verify_truth',
+              report,
+              `IaC review: score=${report.summary.score}, critical=${report.summary.critical}, high=${report.summary.high}`,
+            )
+          }
+
+          if (engine === 'table_health') {
+            const report = await inspectLiveTableHealth(
+              {
+                broker: deps.broker,
+                duckdb: deps.duckdb,
+                workspaceDir: deps.artifacts.workspaceDir,
+              },
+              {
+                accountId,
+                bucket: String(args.bucket ?? ''),
+                prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
+                referencedDataKeys: Array.isArray(args.referenced_data_keys)
+                  ? (args.referenced_data_keys as string[])
+                  : undefined,
+                sessionId: ctx.sessionId,
+                actor: ctx.actor,
+                signal: ctx.signal,
+              },
+            )
+            return wrapEvidence(
+              ctx,
+              'verify_truth',
+              report,
+              `Table (${report.tableFormat}, ${report.lineageSource}): ${report.totalDataFiles} files, ${report.findings.length} finding(s)`,
+            )
+          }
+
+          if (engine === 'net_probe') {
+            const url = String(args.url ?? '')
+            if (args.decode_presigned || url.includes('X-Amz-Signature=')) {
+              const decoded = diagnosePresignedUrl(url)
+              return wrapEvidence(
+                ctx,
+                'verify_truth',
+                decoded,
+                `Presigned URL (${decoded.scheme}): ${decoded.issues.length} issue(s)`,
+              )
+            }
+            let allowedPrivateHost: string | undefined
+            try {
+              const acct = deps.broker.registry.resolve(accountId)
+              if (acct.endpoint) allowedPrivateHost = new URL(acct.endpoint).hostname
+            } catch {
+              // optional
+            }
+            const probe = await runNetProbe({
+              url,
+              method: (args.method as 'HEAD' | 'GET' | 'OPTIONS') ?? 'HEAD',
+              headers: args.headers as Record<string, string> | undefined,
+              allowedPrivateHost,
+            })
+            return wrapEvidence(
+              ctx,
+              'verify_truth',
+              probe,
+              `HTTP ${probe.status} (${probe.timingMs.total}ms)`,
+            )
+          }
+
+          throw new Error(`Unknown verify_truth engine "${engine}".`)
+        } catch (err) {
+          return wrapError(ctx, 'verify_truth', err)
+        }
+      },
+    },
+
+    // 5. propose_change — Unified L2 Control-Plane Plan + L3 Data-Plane Batch Job governance
+    {
+      name: 'propose_change',
+      readOnly: false,
+      schema: {
+        name: 'propose_change',
+        description:
+          'Propose or inspect out-of-band human-approved mutations. Actions: "propose_plan" (reversible L2 bucket/policy/lifecycle/KMS plan with pre-change snapshot), "propose_job" (L3 data-plane dry-run batch job with canary & manifest), "list_plans", "list_jobs", "job_dlq". NEVER executes mutations directly — human approval out-of-band is mandatory.',
+        parameters: {
+          type: 'object',
+          required: ['action'],
+          properties: {
+            action: {
+              type: 'string',
+              enum: ['propose_plan', 'propose_job', 'list_plans', 'list_jobs', 'job_dlq'],
+            },
+            account_id: { type: 'string' },
+            title: { type: 'string' },
+            summary: { type: 'string' },
+            steps: { type: 'array', items: { type: 'object' } },
+            job_kind: { type: 'string' },
+            bucket: { type: 'string' },
+            prefix: { type: 'string' },
+            dest_bucket: { type: 'string' },
+            dest_prefix: { type: 'string' },
+            dest_account_id: { type: 'string' },
+            target_storage_class: { type: 'string' },
+            metadata: { type: 'object' },
+            older_than_days: { type: 'number' },
+            referenced_data_keys: { type: 'array', items: { type: 'string' } },
+            job_id: { type: 'string' },
+          },
+        },
+      },
+      async execute(args, ctx) {
+        const action = String(args.action ?? '')
+        try {
+          if (action === 'list_plans') {
+            const plans = deps.plans.list()
+            return wrapEvidence(ctx, 'propose_change', plans, `${plans.length} L2 plan(s)`)
+          }
+          if (action === 'list_jobs') {
+            const jobs = deps.jobs.list()
+            return wrapEvidence(ctx, 'propose_change', jobs, `${jobs.length} L3 job(s)`)
+          }
+          if (action === 'job_dlq') {
+            const dlq = deps.jobs.deadLetters(String(args.job_id ?? ''))
+            return wrapEvidence(ctx, 'propose_change', dlq, `${dlq.length} dead-letter item(s)`)
+          }
+          if (ctx.actor === 'mcp' || ctx.isChild) {
+            throw new SecurityPolicyError(
+              'MUTATION_PROPOSAL_FORBIDDEN',
+              'Mutation proposals are disabled in read-only MCP and sub-agent contexts.',
+            )
+          }
+          if (action === 'propose_plan') {
             const plan = await deps.plans.propose({
               sessionId: ctx.sessionId,
               accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-              title: String(args.title ?? 'Change Plan'),
+              title: String(args.title ?? 'Storage change plan'),
               summary: String(args.summary ?? ''),
               steps:
                 (args.steps as Array<{
@@ -1215,45 +548,36 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             })
             return wrapEvidence(
               ctx,
-              'plan',
-              {
-                planId: plan.id,
-                status: plan.status,
-                steps: plan.steps.length,
-                preflightNotes: plan.preflightNotes,
-                note: 'Waiting for out-of-band human approval. Turn ends here.',
-              },
-              `Proposed L2 plan "${plan.title}" (${plan.steps.length} step(s))`,
+              'propose_change',
+              plan,
+              `Proposed L2 plan ${plan.id} (${plan.steps.length} step(s)) — awaiting human approval`,
               true,
             )
           }
-
-          if (kind === 'batch_job') {
+          if (action === 'propose_job') {
             const jobInput: CreateJobInput = {
               sessionId: ctx.sessionId,
               accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
-              kind: String(args.job_kind ?? '') as BatchJobKind,
-              title: String(args.title ?? 'Batch Job'),
+              kind: String(args.job_kind ?? 'copy') as BatchJobKind,
+              title: String(args.title ?? 'Batch storage job'),
               bucket: String(args.bucket ?? ''),
               prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
+              targetBucket: typeof args.dest_bucket === 'string' ? args.dest_bucket : undefined,
+              targetPrefix: typeof args.dest_prefix === 'string' ? args.dest_prefix : undefined,
               targetAccountId:
-                typeof args.target_account_id === 'string' ? args.target_account_id : undefined,
-              targetBucket: typeof args.target_bucket === 'string' ? args.target_bucket : undefined,
-              targetPrefix: typeof args.target_prefix === 'string' ? args.target_prefix : undefined,
-              verifyChecksum:
-                typeof args.verify_checksum === 'boolean' ? args.verify_checksum : undefined,
-              metadataPatch: args.metadata_patch as CreateJobInput['metadataPatch'],
-              storageClass: typeof args.storage_class === 'string' ? args.storage_class : undefined,
-              restoreDays: typeof args.restore_days === 'number' ? args.restore_days : undefined,
-              restoreTier: args.restore_tier as CreateJobInput['restoreTier'],
+                typeof args.dest_account_id === 'string' ? args.dest_account_id : undefined,
+              storageClass:
+                typeof args.target_storage_class === 'string'
+                  ? args.target_storage_class
+                  : undefined,
+              metadataPatch: args.metadata
+                ? { metadata: args.metadata as Record<string, string> }
+                : undefined,
               olderThanDays:
                 typeof args.older_than_days === 'number' ? args.older_than_days : undefined,
-              orphanKeys: Array.isArray(args.orphan_keys)
-                ? (args.orphan_keys as string[])
+              orphanKeys: Array.isArray(args.referenced_data_keys)
+                ? (args.referenced_data_keys as string[])
                 : undefined,
-              minAgeHours: typeof args.min_age_hours === 'number' ? args.min_age_hours : undefined,
-              canarySize: typeof args.canary_size === 'number' ? args.canary_size : undefined,
-              concurrency: typeof args.concurrency === 'number' ? args.concurrency : undefined,
             }
             const job = await deps.jobs.proposeDryRun(jobInput)
             ctx.emit?.({
@@ -1265,185 +589,45 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             })
             return wrapEvidence(
               ctx,
-              'job',
-              {
-                jobId: job.id,
-                status: job.status,
-                manifest: job.manifest,
-                canarySize: job.canarySize,
-                note: 'Dry-Run complete. Waiting for out-of-band human approval. Turn ends here.',
-              },
-              `Proposed L3 job "${job.title}" (${job.manifest.objectCount} objects)`,
+              'propose_change',
+              job,
+              `Proposed L3 job ${job.id} (${job.manifest.objectCount} objs) — awaiting human approval`,
               true,
             )
           }
-
-          throw new Error(`Unknown plan_change kind "${kind}".`)
+          throw new Error(`Unknown propose_change action "${action}".`)
         } catch (err) {
-          return wrapError(ctx, 'plan_change', err)
+          return wrapError(ctx, 'propose_change', err)
         }
       },
     },
 
-    // 6. job (Inspect L3 batch job progress and dead-letter queue)
-    {
-      name: 'job',
-      readOnly: true,
-      schema: {
-        name: 'job',
-        description:
-          'Inspect L3 data-plane batch jobs: list jobs, get status/progress, or read failed dead-letter keys.',
-        parameters: {
-          type: 'object',
-          required: ['action'],
-          properties: {
-            action: { type: 'string', enum: ['list', 'status', 'dead_letters'] },
-            job_id: { type: 'string' },
-            limit: { type: 'integer' },
-          },
-        },
-      },
-      async execute(args, ctx) {
-        const action = String(args.action ?? 'list')
-        try {
-          if (action === 'list') {
-            const list = deps.jobs.list()
-            return wrapEvidence(ctx, 'job', list, `${list.length} batch job(s)`)
-          }
-          const id = String(args.job_id ?? '')
-          if (action === 'status') {
-            const job = deps.jobs.get(id)
-            if (!job) throw new Error(`Batch job "${id}" not found.`)
-            return wrapEvidence(
-              ctx,
-              'job',
-              job,
-              `Job ${job.status}: ${job.succeeded}/${job.manifest.objectCount}`,
-            )
-          }
-          if (action === 'dead_letters') {
-            const dlq = deps.jobs.deadLetters(id, typeof args.limit === 'number' ? args.limit : 50)
-            return wrapEvidence(ctx, 'job', dlq, `${dlq.length} dead-letter item(s)`)
-          }
-          throw new Error(`Unknown job action "${action}".`)
-        } catch (err) {
-          return wrapError(ctx, 'job', err)
-        }
-      },
-    },
-
-    // 7. workspace (Durable path-jailed notes, queries, exports)
-    {
-      name: 'workspace',
-      readOnly: false,
-      schema: {
-        name: 'workspace',
-        description:
-          'Read and manage durable files in the agent workspace (notes/, queries/, playbooks/, exports/). Paths are relative and path-jailed; secrets are redacted on write.',
-        parameters: {
-          type: 'object',
-          required: ['action'],
-          properties: {
-            action: {
-              type: 'string',
-              enum: ['list', 'read', 'write', 'search', 'delete', 'distill_skill'],
-            },
-            path: { type: 'string' },
-            name: { type: 'string', description: 'Skill slug name when action="distill_skill".' },
-            description: {
-              type: 'string',
-              description: 'Short one-line description when action="distill_skill".',
-            },
-            content: { type: 'string' },
-            query: { type: 'string' },
-          },
-        },
-      },
-      async execute(args, ctx) {
-        const action = String(args.action ?? 'list')
-        const path = typeof args.path === 'string' ? args.path : ''
-        try {
-          if (action === 'list') {
-            const list = deps.artifacts.list(path)
-            return wrapEvidence(ctx, 'workspace', list, `${list.length} workspace item(s)`)
-          }
-          if (action === 'read') {
-            const res = deps.artifacts.read(path)
-            return wrapEvidence(ctx, 'workspace', res, `Read ${path}`)
-          }
-          if (action === 'search') {
-            const hits = deps.artifacts.search(String(args.query ?? ''), path)
-            return wrapEvidence(ctx, 'workspace', hits, `${hits.length} match(es)`)
-          }
-          if (ctx.actor === 'mcp') {
-            throw new SecurityPolicyError(
-              'MCP_WORKSPACE_READONLY',
-              'Workspace mutations are disabled over MCP by default.',
-            )
-          }
-          if (action === 'write') {
-            const entry = deps.artifacts.write(path, String(args.content ?? ''))
-            return wrapEvidence(ctx, 'workspace', entry, `Wrote ${entry.path}`)
-          }
-          if (action === 'delete') {
-            deps.artifacts.delete(path)
-            return wrapEvidence(ctx, 'workspace', { deleted: path }, `Deleted ${path}`)
-          }
-          if (action === 'distill_skill') {
-            const name = String(args.name ?? path ?? '').trim()
-            const desc = String(args.description ?? name)
-            const body = String(args.content ?? '').trim()
-            if (!name || !body) {
-              throw new Error(
-                'workspace(action="distill_skill") requires name (or path) and content.',
-              )
-            }
-            const saved = deps.playbooks.saveUserSkill(name, desc, body)
-            return wrapEvidence(
-              ctx,
-              'workspace',
-              saved,
-              `Distilled living skill "${saved.name}" into skills/`,
-            )
-          }
-          throw new Error(`Unknown workspace action "${action}".`)
-        } catch (err) {
-          return wrapError(ctx, 'workspace', err)
-        }
-      },
-    },
-
-    // 8. delegate (Parallel Specialist Swarm — read-only child sub-agents with live event lanes)
+    // 6. delegate — Unrestricted Dynamic Parallel Sub-Agent Swarm (ZERO hardcoded role enums)
     {
       name: 'delegate',
       readOnly: true,
       schema: {
         name: 'delegate',
         description:
-          'Delegate one or more independent read-only investigations concurrently to specialist sub-agents (security_auditor, cost_finops, lakehouse_doctor, log_forensics, general). Sub-agents share read tools & scope, stream live progress lanes, and cannot propose mutations. Pass either { task, title, role } for one sub-agent OR { tasks: [{ role, title, task, max_steps }] } for a parallel swarm.',
+          'Spawn one or more concurrent read-only specialist sub-agents with ANY custom role name, objective, and optional Living Skill names. Sub-agents inherit read-only scope and stream live progress lanes. Pass `{ role, title, task, skills }` or `{ tasks: [{ role, title, task, skills, max_steps }] }`.',
         parameters: {
           type: 'object',
           properties: {
-            title: { type: 'string' },
             role: {
               type: 'string',
-              enum: [
-                'security_auditor',
-                'cost_finops',
-                'lakehouse_doctor',
-                'log_forensics',
-                'general',
-              ],
+              description:
+                'Free-form specialist role (e.g. "kms-policy-tracer", "iceberg-analyst").',
             },
-            task: {
-              type: 'string',
-              description: 'Self-contained investigation prompt (single mode).',
+            title: { type: 'string' },
+            task: { type: 'string' },
+            skills: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional Living Skill names to preload into this sub-agent.',
             },
-            goal: { type: 'string', description: 'Alias for task (single mode).' },
-            max_steps: { type: 'integer', description: 'Step budget per sub-agent (default 10).' },
+            max_steps: { type: 'integer' },
             tasks: {
               type: 'array',
-              description: 'Parallel specialist swarm batch (runs all items concurrently).',
               items: {
                 type: 'object',
                 required: ['task'],
@@ -1451,6 +635,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                   role: { type: 'string' },
                   title: { type: 'string' },
                   task: { type: 'string' },
+                  skills: { type: 'array', items: { type: 'string' } },
                   max_steps: { type: 'integer' },
                 },
               },
@@ -1467,16 +652,6 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           )
         }
         try {
-          const ROLE_HINTS: Record<string, string> = {
-            security_auditor:
-              '[Role: Security Auditor] Focus on 403 multi-layer access evaluation, BPA, KMS key policy, CloudFront OAC, and CloudTrail change forensics. Cite exact policy SIDs and ARNs.',
-            cost_finops:
-              '[Role: Storage FinOps] Focus on 128KiB IA billing traps, noncurrent versions, stale multipart uploads, DuckDB prefix cost rollups, and quantified $/mo savings.',
-            lakehouse_doctor:
-              '[Role: Lakehouse Doctor] Focus on Iceberg Avro manifest lineage, Delta checkpoints, Hudi timelines, small-file fragmentation, and fail-closed orphan detection.',
-            log_forensics:
-              '[Role: Log Forensics] Focus on DuckDB Access Log / CloudTrail SQL attribution for 503 SlowDown hot prefixes, 403 callers, and egress anomalies.',
-          }
           const batch =
             Array.isArray(args.tasks) && args.tasks.length > 0
               ? (
@@ -1484,41 +659,50 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                     role?: string
                     title?: string
                     task?: string
-                    goal?: string
+                    skills?: string[]
                     max_steps?: number
                   }>
                 ).slice(0, 6)
               : [
                   {
-                    role: typeof args.role === 'string' ? args.role : 'general',
+                    role: typeof args.role === 'string' ? args.role : 'specialist',
                     title: typeof args.title === 'string' ? args.title : 'Sub-investigation',
-                    task: String(args.task ?? args.goal ?? ''),
+                    task: String(args.task ?? ''),
+                    skills: Array.isArray(args.skills) ? (args.skills as string[]) : undefined,
                     max_steps: typeof args.max_steps === 'number' ? args.max_steps : undefined,
                   },
                 ]
 
           const runs = await Promise.all(
             batch.map(async (item, idx) => {
-              const role = item.role || 'general'
+              const role = (item.role || 'specialist').trim()
               const title = item.title || `${role} #${idx + 1}`
-              const rawTask = String(item.task ?? item.goal ?? '').trim()
-              const prompt = ROLE_HINTS[role] ? `${ROLE_HINTS[role]}\n\nTask: ${rawTask}` : rawTask
+              const skillContext = (item.skills ?? [])
+                .map((name) => deps.playbooks.get(name))
+                .filter(Boolean)
+                .map((pb) => `### Living Skill: ${pb!.name}\n${pb!.body}`)
+                .join('\n\n')
+              const prompt = [
+                `[Dynamic Specialist Role: ${role}]`,
+                skillContext ? `\n${skillContext}\n` : '',
+                `Objective: ${String(item.task ?? '').trim()}`,
+              ]
+                .filter(Boolean)
+                .join('\n')
               const maxSteps =
                 typeof item.max_steps === 'number' ? Math.max(1, Math.min(item.max_steps, 16)) : 10
               const res = await ctx.delegateRun!(prompt, title, role, maxSteps)
               return { role, title, ...res }
             }),
           )
-
           const totalCalls = runs.reduce((s, r) => s + r.toolCalls, 0)
-          const payload = runs.length === 1 ? runs[0] : { swarmSize: runs.length, results: runs }
           return wrapEvidence(
             ctx,
             'delegate',
-            payload,
+            runs.length === 1 ? runs[0] : { swarmSize: runs.length, results: runs },
             runs.length === 1
               ? `Child (${runs[0]!.role}) finished (${totalCalls} call(s))`
-              : `Swarm (${runs.length} specialists) finished (${totalCalls} call(s))`,
+              : `Swarm (${runs.length} dynamic specialists) finished (${totalCalls} call(s))`,
           )
         } catch (err) {
           return wrapError(ctx, 'delegate', err)
@@ -1526,13 +710,169 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       },
     },
 
-    // 9. ask (Structured user clarification)
+    // 7. workspace — Unified #ev-* evidence slicing, workspace files & Living Skills
+    {
+      name: 'workspace',
+      readOnly: true,
+      schema: {
+        name: 'workspace',
+        description:
+          'Inspect session evidence (`read_evidence` by callId + offset/length), manage workspace files (`list`/`read`/`write`/`search`/`delete`), and load or evolve Living Skills (`skill_list`/`skill_read`/`distill_skill`). Writes are refused over MCP.',
+        parameters: {
+          type: 'object',
+          required: ['action'],
+          properties: {
+            action: {
+              type: 'string',
+              enum: [
+                'read_evidence',
+                'list',
+                'read',
+                'write',
+                'search',
+                'delete',
+                'skill_list',
+                'skill_read',
+                'distill_skill',
+              ],
+            },
+            call_id: { type: 'string' },
+            offset: { type: 'integer' },
+            length: { type: 'integer' },
+            path: { type: 'string' },
+            name: { type: 'string' },
+            description: { type: 'string' },
+            content: { type: 'string' },
+            pattern: { type: 'string' },
+          },
+        },
+      },
+      async execute(args, ctx) {
+        const action = String(args.action ?? 'list')
+        try {
+          if (action === 'read_evidence') {
+            const callId = String(args.call_id ?? '').replace(/^#?ev-/, '')
+            const part = deps.artifacts.readEvidence(
+              ctx.sessionId,
+              callId,
+              typeof args.offset === 'number' ? args.offset : 0,
+              typeof args.length === 'number' ? args.length : 8000,
+            )
+            return wrapEvidence(ctx, 'workspace', part, `Read #ev-${callId} slice`)
+          }
+          if (action === 'skill_list') {
+            const list = deps.playbooks.list()
+            return wrapEvidence(ctx, 'workspace', list, `${list.length} Living Skill(s)`)
+          }
+          if (action === 'skill_read') {
+            const name = String(args.name ?? args.path ?? '')
+            const pb = deps.playbooks.get(name)
+            if (!pb) throw new Error(`Skill "${name}" not found.`)
+            return wrapEvidence(ctx, 'workspace', pb, `Loaded skill ${pb.name}`)
+          }
+          if (action === 'list') {
+            const list = deps.artifacts.list()
+            return wrapEvidence(ctx, 'workspace', list, `${list.length} workspace file(s)`)
+          }
+          if (action === 'read') {
+            const path = String(args.path ?? '')
+            return wrapEvidence(ctx, 'workspace', deps.artifacts.read(path), `Read ${path}`)
+          }
+          if (action === 'search') {
+            const hits = deps.artifacts.search(String(args.pattern ?? ''))
+            return wrapEvidence(ctx, 'workspace', hits, `${hits.length} match(es)`)
+          }
+          if (ctx.actor === 'mcp') {
+            throw new SecurityPolicyError(
+              'MCP_WRITE_FORBIDDEN',
+              'Workspace and skill writes are disabled over read-only MCP.',
+            )
+          }
+          if (action === 'write') {
+            const entry = deps.artifacts.write(
+              String(args.path ?? ''),
+              redactText(String(args.content ?? '')),
+            )
+            return wrapEvidence(ctx, 'workspace', entry, `Wrote ${entry.path}`)
+          }
+          if (action === 'delete') {
+            const path = String(args.path ?? '')
+            deps.artifacts.delete(path)
+            return wrapEvidence(ctx, 'workspace', { deleted: path }, `Deleted ${path}`)
+          }
+          if (action === 'distill_skill') {
+            const name = String(args.name ?? args.path ?? '').trim()
+            const content = redactText(String(args.content ?? '')).trim()
+            if (!name || !content) {
+              throw new Error('workspace(action="distill_skill") requires name and content.')
+            }
+            const saved = deps.playbooks.saveUserSkill(
+              name,
+              String(args.description ?? `Living Skill: ${name}`).slice(0, 160),
+              content,
+            )
+            return wrapEvidence(
+              ctx,
+              'workspace',
+              { skill: saved.name, path: `${saved.name}/SKILL.md`, source: saved.source },
+              `Distilled Living Skill "${saved.name}"`,
+            )
+          }
+          throw new Error(`Unknown workspace action "${action}".`)
+        } catch (err) {
+          return wrapError(ctx, 'workspace', err)
+        }
+      },
+    },
+
+    // 8. render_view — True Agent-Native Generative UI inside the live Canvas stream
+    {
+      name: 'render_view',
+      readOnly: true,
+      schema: {
+        name: 'render_view',
+        description:
+          'Render a rich interactive visual artifact directly inside the user conversation stream. Kinds: "metrics" ({ items: [{ label, value, status? }] }), "bar_chart" ({ columns: [labelCol, valueCol], rows: [...] }), "table" ({ columns: [...], rows: [...] }), "diff" ({ before, after, label? }), "access_graph" ({ decision, decidingLayer, layers: [{ name, decision, detail }] }), "timeline" ({ events: [{ time, actor, action, risk? }] }).',
+        parameters: {
+          type: 'object',
+          required: ['kind', 'title', 'data'],
+          properties: {
+            kind: {
+              type: 'string',
+              enum: ['metrics', 'table', 'bar_chart', 'diff', 'access_graph', 'timeline'],
+            },
+            title: { type: 'string' },
+            subtitle: { type: 'string' },
+            data: { type: 'object' },
+          },
+        },
+      },
+      async execute(args, ctx) {
+        const view: GenerativeViewSpec = {
+          id: `view_${randomUUID().slice(0, 8)}`,
+          kind: (args.kind as GenerativeViewSpec['kind']) ?? 'metrics',
+          title: String(args.title ?? 'Storage Insight'),
+          subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
+          data: (args.data as Record<string, unknown>) ?? {},
+        }
+        ctx.emit?.({ type: 'ui_view', sessionId: ctx.sessionId, view })
+        return {
+          modelContent: `Rendered interactive ${view.kind} view "${view.title}" (${view.id}) in user canvas.`,
+          status: 'ok',
+          summary: `Rendered ${view.kind}: ${view.title}`,
+          raw: view,
+        }
+      },
+    },
+
+    // 9. ask — Interactive decision prompt
     {
       name: 'ask',
       readOnly: true,
       schema: {
         name: 'ask',
-        description: 'Ask the user a focused question with optional choices and end the turn.',
+        description:
+          'Ask the operator one concise clarifying question with selectable choices when ambiguous before proposing a mutation.',
         parameters: {
           type: 'object',
           required: ['question'],
@@ -1543,29 +883,25 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         },
       },
       async execute(args, ctx) {
-        const question = redactText(String(args.question ?? ''))
-        const options = Array.isArray(args.options)
-          ? args.options.map((o) => redactText(String(o)))
-          : []
+        const question = String(args.question ?? '').trim()
+        const options = Array.isArray(args.options) ? args.options.map(String) : []
         ctx.emit?.({ type: 'ask', sessionId: ctx.sessionId, question, options })
         return {
-          modelContent: `Asked user: ${question}`,
+          modelContent: `Asked operator: ${question}`,
           status: 'ok',
-          evidenceId: ctx.callId,
-          summary: question.slice(0, 120),
+          summary: `Waiting for operator: ${question.slice(0, 80)}`,
           terminateTurn: true,
         }
       },
     },
 
-    // 10. update_investigation_plan (Structured Plan-Act-Verify Hypothesis Checklist)
+    // 10. update_plan — Concise live investigation checklist
     {
-      name: 'update_investigation_plan',
+      name: 'update_plan',
       readOnly: true,
       schema: {
-        name: 'update_investigation_plan',
-        description:
-          'Publish or update your structured Plan-Act-Verify investigation checklist/hypotheses so the operator sees live diagnostic progress (pending, in_progress, confirmed, ruled_out, done). Use for multi-step troubleshooting, cost audits, or compliance remediation.',
+        name: 'update_plan',
+        description: 'Publish or update a short live investigation checklist (3-6 steps).',
         parameters: {
           type: 'object',
           required: ['steps'],
@@ -1580,9 +916,8 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                   title: { type: 'string' },
                   status: {
                     type: 'string',
-                    enum: ['pending', 'in_progress', 'confirmed', 'ruled_out', 'done'],
+                    enum: ['pending', 'in_progress', 'done', 'blocked'],
                   },
-                  evidence_id: { type: 'string' },
                   note: { type: 'string' },
                 },
               },
@@ -1591,85 +926,22 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         },
       },
       async execute(args, ctx) {
-        const rawSteps = Array.isArray(args.steps) ? (args.steps as Record<string, unknown>[]) : []
-        const validStatuses = new Set(['pending', 'in_progress', 'confirmed', 'ruled_out', 'done'])
-        const steps: InvestigationStep[] = rawSteps.slice(0, 12).map((s, idx) => ({
-          id: String(s.id ?? `step-${idx + 1}`).slice(0, 40),
-          title: redactText(String(s.title ?? `Step ${idx + 1}`)).slice(0, 140),
-          status: (validStatuses.has(String(s.status))
-            ? String(s.status)
+        const rawSteps = Array.isArray(args.steps) ? (args.steps as InvestigationStep[]) : []
+        const steps = rawSteps.slice(0, 10).map((s, idx) => ({
+          id: String(s.id ?? idx + 1),
+          title: String(s.title ?? '').slice(0, 120),
+          status: (['pending', 'in_progress', 'done', 'blocked'].includes(String(s.status))
+            ? s.status
             : 'pending') as InvestigationStep['status'],
-          ...(typeof s.evidence_id === 'string' && s.evidence_id
-            ? { evidenceId: s.evidence_id.slice(0, 80) }
-            : {}),
-          ...(typeof s.note === 'string' && s.note
-            ? { note: redactText(s.note).slice(0, 200) }
-            : {}),
+          note: typeof s.note === 'string' ? s.note.slice(0, 160) : undefined,
         }))
         ctx.emit?.({ type: 'plan_progress', sessionId: ctx.sessionId, steps })
-        const doneCount = steps.filter(
-          (s) => s.status === 'done' || s.status === 'confirmed' || s.status === 'ruled_out',
-        ).length
         return {
-          modelContent: JSON.stringify({ ok: true, total: steps.length, resolved: doneCount }),
+          modelContent: `Investigation checklist updated (${steps.filter((s) => s.status === 'done').length}/${steps.length} done).`,
           status: 'ok',
-          evidenceId: ctx.callId,
-          summary: `Investigation plan updated (${doneCount}/${steps.length} resolved)`,
+          summary: `Plan: ${steps.filter((s) => s.status === 'done').length}/${steps.length} done`,
         }
-      },
-    },
-
-    // 11. sandbox_run (Zero-Credential, Zero-Network Computation Sandbox over Evidence & Workspace)
-    {
-      name: 'sandbox_run',
-      readOnly: true,
-      schema: {
-        name: 'sandbox_run',
-        description:
-          'Execute short, pure JavaScript analysis inside a zero-credential, zero-network VM sandbox (3s timeout) over session #ev-* evidence and workspace files. Use for novel JSON/CSV/XML parsing, multi-bucket reconciliation, exact billing math, or custom correlations instead of guessing. Available globals: readEvidence(callId), readEvidenceJson(callId), readWorkspace(relPath), listWorkspace(), writeWorkspace(relPath, content), parseCsv(text), sha256(text), bytesToHuman(n), console.log(...). Return your final value.',
-        parameters: {
-          type: 'object',
-          required: ['code'],
-          properties: {
-            code: {
-              type: 'string',
-              description: 'JavaScript function body ending with `return ...`.',
-            },
-            timeout_ms: {
-              type: 'integer',
-              description: 'Optional timeout in ms (200-5000, default 3000).',
-            },
-          },
-        },
-      },
-      async execute(args, ctx) {
-        const res = runIsolatedSandbox(
-          { artifacts: deps.artifacts, audit: deps.broker.audit },
-          {
-            code: String(args.code ?? ''),
-            sessionId: ctx.sessionId,
-            actor: ctx.actor,
-            timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
-            allowWorkspaceWrite: ctx.actor !== 'mcp',
-          },
-        )
-        if (!res.ok) {
-          return {
-            modelContent: `Sandbox error (${res.elapsedMs}ms): ${res.error ?? 'Unknown error'}`,
-            status: res.error?.includes('blocked') ? 'refused' : 'error',
-            evidenceId: ctx.callId,
-            summary: `Sandbox failed: ${(res.error ?? '').slice(0, 100)}`,
-          }
-        }
-        return wrapEvidence(
-          ctx,
-          'sandbox',
-          { result: res.result, logs: res.logs, elapsedMs: res.elapsedMs },
-          `Sandbox computed result in ${res.elapsedMs}ms`,
-        )
       },
     },
   ]
-
-  return tools
 }

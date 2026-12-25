@@ -1,6 +1,6 @@
 /**
- * Ultra-thin HTTP + SSE RPC client shared by the NSH Native Shell desktop app
- * and desktop integration tests. Talks exclusively to `sagent serve` on 127.0.0.1.
+ * Ultra-Thin Agent-Native HTTP + SSE RPC Client (`v51.0.0`) for the NSH Native Shell.
+ * Talks exclusively to the local 127.0.0.1 `sagent serve` Agent Runtime daemon.
  */
 
 export interface DesktopConnection {
@@ -12,18 +12,16 @@ export interface DesktopHealth {
   ok: boolean
   version: string
   hasModel: boolean
+  accountsCount?: number
+  skillsCount?: number
 }
 
 export interface DesktopAccount {
   id: string
   name: string
   kind: string
-  endpoint: string
   region: string
   env: string
-  scope: { buckets: string[] }
-  allowControlPlaneChanges: boolean
-  allowDataPlaneJobs: boolean
 }
 
 export interface DesktopSession {
@@ -31,20 +29,12 @@ export interface DesktopSession {
   title: string
   createdAt: string
   updatedAt: string
-  inputTokens: number
-  outputTokens: number
-}
-
-export interface DesktopMessage {
-  role: 'user' | 'assistant' | 'tool' | 'system'
-  content: string
 }
 
 export interface DesktopPlan {
   id: string
   title: string
   summary: string
-  accountName: string
   status: string
   steps: Array<{
     index: number
@@ -52,8 +42,6 @@ export interface DesktopPlan {
     operation: string
     reason: string
     status: string
-    input: unknown
-    snapshot: unknown
   }>
 }
 
@@ -64,92 +52,19 @@ export interface DesktopJob {
   status: string
   succeeded: number
   failed: number
-  manifest: {
-    objectCount: number
-    totalBytes: number
-    estimatedApiCostUsd: number
-    irreversible: boolean
-    warnings: string[]
-    sampleKeys: string[]
-  }
+  manifest: { objectCount: number; totalBytes: number; irreversible: boolean }
 }
 
-export interface DesktopWatch {
-  id: string
-  name: string
-  accountId: string
-  kind: string
-  intervalMinutes: number
-  enabled: boolean
-  lastStatus: string
-  lastSummary: string | null
+export interface DesktopLlmSettings {
+  configured: boolean
+  source: 'vault' | 'env' | 'none'
+  provider?: 'anthropic' | 'openai' | 'gemini' | 'compatible'
+  modelId?: string
+  fastModelId?: string | null
+  baseUrl?: string | null
+  hasApiKey: boolean
 }
 
-export interface DesktopAlert {
-  id: string
-  watchId: string
-  watchName: string
-  severity: 'critical' | 'high' | 'medium' | 'info'
-  title: string
-  body: string
-  bucket?: string | null
-  acknowledged: boolean
-  createdAt: string
-}
-
-export interface DesktopChannel {
-  id: string
-  name: string
-  kind: 'webhook' | 'slack' | 'discord'
-  url: string
-  minSeverity: string
-  hasSigningSecret: boolean
-  lastDeliveryStatus: string
-  lastError: string | null
-}
-
-export interface DesktopFleetAudit {
-  report: {
-    generatedAt: string
-    elapsedMs: number
-    postureScore: number
-    grade: string
-    summary: {
-      accountsAudited: number
-      bucketsAudited: number
-      criticalCount: number
-      highCount: number
-      mediumCount: number
-      lowCount: number
-    }
-    accounts: Array<{
-      accountName: string
-      provider: string
-      env: string
-      bucketsScanned: number
-      findingsCount: number
-      status: string
-    }>
-    findings: Array<{
-      severity: string
-      category: string
-      accountName: string
-      provider: string
-      bucket: string
-      title: string
-      recommendation: string
-    }>
-  }
-  markdown: string
-  savedPath?: string
-}
-
-export interface DesktopAuditState {
-  valid: boolean
-  count: number
-}
-
-/** Parse one Server-Sent Events frame into a JSON object if it carries `data:`. */
 export function parseSseFrame(frame: string): Record<string, unknown> | null {
   const dataLine = frame
     .split('\n')
@@ -165,10 +80,10 @@ export function parseSseFrame(frame: string): Record<string, unknown> | null {
 }
 
 export class DesktopRpcClient {
-  constructor(private readonly conn: DesktopConnection) {}
+  private readonly baseUrl: string
 
-  get baseUrl(): string {
-    return this.conn.baseUrl.replace(/\/+$/, '')
+  constructor(private readonly conn: DesktopConnection) {
+    this.baseUrl = conn.baseUrl.replace(/\/+$/, '')
   }
 
   private headers(): Record<string, string> {
@@ -180,9 +95,9 @@ export class DesktopRpcClient {
 
   async get<T>(path: string): Promise<T> {
     const res = await fetch(`${this.baseUrl}${path}`, { headers: this.headers() })
-    const data = (await res.json()) as T & { error?: string }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-    return data
+    const data = await res.json()
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`)
+    return data as T
   }
 
   async post<T>(path: string, body?: unknown): Promise<T> {
@@ -191,9 +106,9 @@ export class DesktopRpcClient {
       headers: this.headers(),
       body: body !== undefined ? JSON.stringify(body) : '{}',
     })
-    const data = (await res.json()) as T & { error?: string }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-    return data
+    const data = await res.json()
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`)
+    return data as T
   }
 
   async del<T>(path: string): Promise<T> {
@@ -201,39 +116,23 @@ export class DesktopRpcClient {
       method: 'DELETE',
       headers: this.headers(),
     })
-    const data = (await res.json()) as T & { error?: string }
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`)
-    return data
+    const data = await res.json()
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`)
+    return data as T
   }
 
   health(): Promise<DesktopHealth> {
-    return this.get<DesktopHealth>('/v1/health')
+    return this.get('/v1/health')
+  }
+
+  discoverOnboarding(probe = false): Promise<{
+    discovered: { awsProfiles: unknown[]; hasGcpAdc: boolean; hasAzureCli: boolean }
+  }> {
+    return this.get(`/v1/onboarding/discover?probe=${probe ? '1' : '0'}`)
   }
 
   listAccounts(): Promise<{ accounts: DesktopAccount[] }> {
     return this.get('/v1/accounts')
-  }
-
-  saveAccount(input: {
-    name: string
-    kind?: string
-    endpoint?: string
-    region?: string
-    env?: string
-    auth: 'keys' | 'profile'
-    profile?: string
-    accessKeyId?: string
-    secretAccessKey?: string
-    scope?: { buckets: string[] }
-    allowControlPlaneChanges?: boolean
-    allowDataPlaneJobs?: boolean
-    requireDualApproval?: boolean
-  }): Promise<{ account: DesktopAccount }> {
-    return this.post('/v1/accounts', input)
-  }
-
-  probeAccount(id: string): Promise<{ capabilities: Record<string, unknown> }> {
-    return this.post(`/v1/accounts/${encodeURIComponent(id)}/probe`)
   }
 
   listSessions(): Promise<{ sessions: DesktopSession[] }> {
@@ -241,22 +140,32 @@ export class DesktopRpcClient {
   }
 
   createSession(title?: string): Promise<{ session: DesktopSession }> {
-    return this.post('/v1/sessions', { title })
+    return this.post('/v1/sessions', title ? { title } : {})
   }
 
   deleteSession(id: string): Promise<{ deleted: boolean }> {
     return this.del(`/v1/sessions/${encodeURIComponent(id)}`)
   }
 
-  getMessages(sessionId: string): Promise<{ messages: DesktopMessage[] }> {
-    return this.get(`/v1/sessions/${encodeURIComponent(sessionId)}/messages`)
+  forkSession(id: string, title?: string): Promise<{ session: DesktopSession }> {
+    return this.post(`/v1/sessions/${encodeURIComponent(id)}/fork`, title ? { title } : {})
   }
 
-  /**
-   * Stream a live agent turn over SSE.
-   * Uses `res.body.getReader()` when available, or falls back to parsing `res.text()`
-   * cleanly on runtimes without incremental ReadableStream chunks.
-   */
+  getPostmortem(id: string): Promise<{ sessionId: string; title: string; markdown: string }> {
+    return this.get(`/v1/sessions/${encodeURIComponent(id)}/postmortem`)
+  }
+
+  learnSession(
+    sessionId: string,
+    name?: string,
+  ): Promise<{ skill: { name: string; description: string; path: string; evolved?: boolean } }> {
+    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/learn`, name ? { name } : {})
+  }
+
+  cancelTurn(sessionId: string): Promise<{ cancelled: boolean }> {
+    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/cancel`)
+  }
+
   async runTurnSse(
     sessionId: string,
     prompt: string,
@@ -267,10 +176,7 @@ export class DesktopRpcClient {
       headers: this.headers(),
       body: JSON.stringify({ prompt }),
     })
-    if (!res.ok) {
-      throw new Error((await res.text()) || `HTTP ${res.status}`)
-    }
-
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`)
     if (res.body && typeof res.body.getReader === 'function') {
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
@@ -292,9 +198,7 @@ export class DesktopRpcClient {
       }
       return
     }
-
-    const fullText = await res.text()
-    for (const frame of fullText.split('\n\n')) {
+    for (const frame of (await res.text()).split('\n\n')) {
       const parsed = parseSseFrame(frame)
       if (parsed) onEvent(parsed)
     }
@@ -304,37 +208,18 @@ export class DesktopRpcClient {
     return this.get('/v1/plans')
   }
 
-  approvePlan(id: string, approver?: string): Promise<{ plan: DesktopPlan }> {
-    return this.post(`/v1/plans/${encodeURIComponent(id)}/approve`, approver ? { approver } : {})
-  }
-
-  exportPlanIac(
-    id: string,
-    format: 'terraform' | 'cloudformation' = 'terraform',
-  ): Promise<{ planId: string; format: string; filename: string; content: string }> {
-    return this.get(`/v1/plans/${encodeURIComponent(id)}/iac?format=${format}`)
-  }
-
-  exportPlanGitOps(
-    id: string,
-    format: 'terraform' | 'cloudformation' = 'terraform',
-  ): Promise<{
-    planId: string
-    branchName: string
-    commitMessage: string
-    prTitle: string
-    prBody: string
-    files: Array<{ path: string; content: string }>
-  }> {
-    return this.get(`/v1/plans/${encodeURIComponent(id)}/gitops?format=${format}`)
+  approvePlan(id: string): Promise<{ plan: DesktopPlan }> {
+    return this.post(`/v1/plans/${encodeURIComponent(id)}/approve`)
   }
 
   rejectPlan(id: string): Promise<{ plan: DesktopPlan }> {
     return this.post(`/v1/plans/${encodeURIComponent(id)}/reject`)
   }
 
-  rollbackPlan(id: string): Promise<{ plan: DesktopPlan }> {
-    return this.post(`/v1/plans/${encodeURIComponent(id)}/rollback`)
+  simulatePlan(id: string): Promise<{
+    simulation: { overallRisk: string; warnings: string[]; steps: unknown[] }
+  }> {
+    return this.post(`/v1/plans/${encodeURIComponent(id)}/simulate`)
   }
 
   listJobs(): Promise<{ jobs: DesktopJob[] }> {
@@ -349,220 +234,25 @@ export class DesktopRpcClient {
     return this.post(`/v1/jobs/${encodeURIComponent(id)}/cancel`)
   }
 
-  runSql(params: {
-    sql: string
-    mode: 'sql' | 'bucket_listing'
-    bucket?: string
-    accountId?: string
-  }): Promise<{ columns: string[]; rows: Record<string, unknown>[]; elapsedMs: number }> {
-    return this.post('/v1/sql', params)
-  }
-
-  runFleetAudit(saveMarkdown = true): Promise<DesktopFleetAudit> {
-    return this.post('/v1/fleet/audit', { saveMarkdown })
-  }
-
-  listWatches(): Promise<{ watches: DesktopWatch[] }> {
-    return this.get('/v1/watches')
-  }
-
-  runWatch(id: string): Promise<{ report: { status: string; summary: string } }> {
-    return this.post(`/v1/watches/${encodeURIComponent(id)}/run`)
-  }
-
-  listAlerts(unreadOnly = false): Promise<{ alerts: DesktopAlert[] }> {
-    return this.get(unreadOnly ? '/v1/alerts?unread=1' : '/v1/alerts')
-  }
-
-  ackAlert(id: string): Promise<{ acknowledged: boolean }> {
-    return this.post(`/v1/alerts/${encodeURIComponent(id)}/ack`)
-  }
-
-  ackAllAlerts(): Promise<{ acknowledged: boolean }> {
-    return this.post('/v1/alerts/ack-all')
-  }
-
-  listChannels(): Promise<{ channels: DesktopChannel[] }> {
-    return this.get('/v1/watch-channels')
-  }
-
-  testChannel(id: string): Promise<{ delivery: { ok: boolean; error?: string } }> {
-    return this.post(`/v1/watch-channels/${encodeURIComponent(id)}/test`)
-  }
-
-  verifyAudit(): Promise<DesktopAuditState> {
-    return this.get('/v1/audit/verify')
-  }
-
-  // LLM Config Center (Vault-sealed)
-  getLlmSettings(): Promise<{ settings: DesktopLlmSettings }> {
-    return this.get('/v1/settings/llm')
-  }
-
   saveLlmSettings(input: {
     provider: 'anthropic' | 'openai' | 'gemini' | 'compatible'
     modelId: string
     apiKey?: string
-    baseUrl?: string
     fastModelId?: string
+    baseUrl?: string
   }): Promise<{ settings: DesktopLlmSettings }> {
     return this.post('/v1/settings/llm', input)
   }
 
-  testLlmConnection(override?: {
-    provider: 'anthropic' | 'openai' | 'gemini' | 'compatible'
-    modelId: string
-    apiKey?: string
-    baseUrl?: string
-  }): Promise<{
-    ok: boolean
-    provider: string
-    modelId: string
-    latencyMs: number
-    reply?: string
-    error?: string
-  }> {
-    return this.post('/v1/settings/llm/test', override ?? {})
-  }
-
-  // Topology & Exemption Memory
-  listMemory(): Promise<{ items: DesktopMemoryItem[] }> {
-    return this.get('/v1/memory')
-  }
-
-  upsertMemory(input: {
-    accountId?: string
-    bucket?: string
-    category: 'bucket_profile' | 'cost_baseline' | 'exemption' | 'note'
-    key: string
-    value: string
-    reason?: string
-  }): Promise<{ item: DesktopMemoryItem }> {
-    return this.post('/v1/memory', input)
-  }
-
-  deleteMemory(id: string): Promise<{ deleted: boolean }> {
-    return this.del(`/v1/memory/${encodeURIComponent(id)}`)
-  }
-
-  // Visual Bucket / Object / Parquet Browser
-  browseBuckets(
-    accountId?: string,
-  ): Promise<{ buckets: Array<{ Name?: string; CreationDate?: string }> }> {
-    const q = accountId ? `?accountId=${encodeURIComponent(accountId)}` : ''
-    return this.get(`/v1/browse/buckets${q}`)
-  }
-
-  browseObjects(
-    bucket: string,
-    prefix = '',
-    accountId?: string,
-  ): Promise<{
-    bucket: string
-    prefix: string
-    folders: string[]
-    objects: DesktopBrowseObject[]
-    truncated: boolean
-  }> {
-    const parts = [`bucket=${encodeURIComponent(bucket)}`]
-    if (prefix) parts.push(`prefix=${encodeURIComponent(prefix)}`)
-    if (accountId) parts.push(`accountId=${encodeURIComponent(accountId)}`)
-    return this.get(`/v1/browse/objects?${parts.join('&')}`)
-  }
-
-  inspectObject(bucket: string, key: string, accountId?: string): Promise<DesktopObjectDetail> {
-    const parts = [`bucket=${encodeURIComponent(bucket)}`, `key=${encodeURIComponent(key)}`]
-    if (accountId) parts.push(`accountId=${encodeURIComponent(accountId)}`)
-    return this.get(`/v1/browse/object?${parts.join('&')}`)
-  }
-
-  presignObject(
-    bucket: string,
-    key: string,
-    accountId?: string,
-    expiresInSeconds = 300,
-  ): Promise<{ url: string; expiresInSeconds: number }> {
-    return this.post('/v1/browse/presign', { accountId, bucket, key, expiresInSeconds })
-  }
-
-  discoverOnboarding(): Promise<{ discovered: Record<string, unknown> }> {
-    return this.get('/v1/onboarding/discover')
-  }
-
-  getEvidence(
-    sessionId: string,
-    callId: string,
-  ): Promise<{ text: string; offset: number; end: number; total: number }> {
-    return this.get(`/v1/evidence/${encodeURIComponent(sessionId)}/${encodeURIComponent(callId)}`)
-  }
-
-  cancelTurn(
-    sessionId: string,
-    reason = 'Cancelled from Desktop',
-  ): Promise<{ cancelled: boolean }> {
-    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/cancel`, { reason })
-  }
-
-  steerTurn(sessionId: string, note: string): Promise<{ queued: boolean }> {
-    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/steer`, { note })
-  }
-
-  forkSession(sessionId: string, title?: string): Promise<{ session: DesktopSession }> {
-    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/fork`, { title })
-  }
-
-  getTraces(sessionId: string): Promise<{ spans: Array<Record<string, unknown>> }> {
-    return this.get(`/v1/sessions/${encodeURIComponent(sessionId)}/traces`)
-  }
-
-  verifyPlan(id: string): Promise<{ planId: string; verified: boolean; checks: unknown[] }> {
-    return this.post(`/v1/plans/${encodeURIComponent(id)}/verify`)
-  }
-
-  listMcpServers(): Promise<{
-    servers: Array<{
-      id: string
-      name: string
-      transport: string
-      discoveredToolCount: number
-      lastError?: string | null
-    }>
-    activeTools: Array<{ name: string; description: string; readOnly: boolean }>
-  }> {
-    return this.get('/v1/mcp/servers')
-  }
-
-  addMcpServer(input: {
-    name: string
-    transport: 'http' | 'stdio'
-    url?: string
-    command?: string
-    args?: string[]
-    allowLoopback?: boolean
-    autoSync?: boolean
-  }): Promise<{ server: Record<string, unknown>; tools?: string[] }> {
-    return this.post('/v1/mcp/servers', input)
-  }
-
-  syncMcpAll(): Promise<{ synced: number; tools: string[]; errors: Record<string, string> }> {
-    return this.post('/v1/mcp/sync')
-  }
-
-  removeMcpServer(id: string): Promise<{ deleted: boolean }> {
-    return this.del(`/v1/mcp/servers/${encodeURIComponent(id)}`)
-  }
-
-  listSkills(): Promise<{
-    skills: Array<{ name: string; description: string; source: string }>
-  }> {
+  listSkills(): Promise<{ skills: Array<{ name: string; description: string; source: string }> }> {
     return this.get('/v1/skills')
   }
 
   saveSkill(input: {
     name: string
-    description?: string
+    description: string
     body: string
-  }): Promise<{ skill: unknown }> {
+  }): Promise<{ skill: { name: string } }> {
     return this.post('/v1/skills', input)
   }
 
@@ -570,42 +260,9 @@ export class DesktopRpcClient {
     return this.del(`/v1/skills/${encodeURIComponent(name)}`)
   }
 
-  simulatePlan(planId: string): Promise<{
-    simulation: {
-      planId: string
-      overallRisk: 'safe' | 'caution' | 'danger'
-      warnings: string[]
-      steps: Array<{
-        stepId: string
-        action: string
-        bucket: string
-        publicBefore: boolean
-        publicAfter: boolean
-        summary: string
-      }>
-    }
-  }> {
-    return this.get(`/v1/plans/${encodeURIComponent(planId)}/simulate`)
-  }
-
-  searchSessions(query: string): Promise<{
-    results: Array<{ sessionId: string; title: string; matchCount: number; snippet: string }>
-  }> {
-    return this.get(`/v1/sessions/search?q=${encodeURIComponent(query)}`)
-  }
-
-  getPostmortem(sessionId: string): Promise<{
-    sessionId: string
-    title: string
-    markdown: string
-    evidenceIds: string[]
-  }> {
-    return this.get(`/v1/sessions/${encodeURIComponent(sessionId)}/postmortem`)
-  }
-
   reviewIac(
     content: string,
-    filename = 'input.tf',
+    filename = 'main.tf',
   ): Promise<{
     report: { summary: { critical: number; high: number; score: number; passed: boolean } }
     markdown: string
@@ -614,25 +271,13 @@ export class DesktopRpcClient {
   }
 
   rotateVaultKey(): Promise<{
-    rotation: {
-      rotatedAt: string
-      backend: string
-      reencryptedCount: number
-      keyFingerprint: string
-    }
+    rotation: { rotatedAt: string; reencryptedCount: number; keyFingerprint: string }
   }> {
     return this.post('/v1/vault/rotate')
   }
 
-  learnSession(
-    sessionId: string,
-    name?: string,
-  ): Promise<{ skill: { name: string; description: string; path: string } }> {
-    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/learn`, name ? { name } : {})
-  }
-
-  abortSession(sessionId: string): Promise<{ cancelled: boolean }> {
-    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/cancel`)
+  verifyAudit(): Promise<{ valid: boolean; count: number }> {
+    return this.get('/v1/audit/verify')
   }
 
   subscribeEvents(onEvent: (type: string, data: Record<string, unknown>) => void): () => void {
@@ -671,45 +316,4 @@ export class DesktopRpcClient {
     void run()
     return () => ac.abort()
   }
-}
-
-export interface DesktopLlmSettings {
-  configured: boolean
-  source: 'vault' | 'env' | 'none'
-  provider?: 'anthropic' | 'openai' | 'gemini' | 'compatible'
-  modelId?: string
-  fastModelId?: string | null
-  baseUrl?: string | null
-  hasApiKey: boolean
-  apiKeyMasked?: string
-  updatedAt?: string | null
-}
-
-export interface DesktopMemoryItem {
-  id: string
-  accountId: string | null
-  bucket: string | null
-  category: 'bucket_profile' | 'cost_baseline' | 'exemption' | 'note'
-  key: string
-  value: string
-  reason?: string | null
-  updatedAt: string
-}
-
-export interface DesktopBrowseObject {
-  key: string
-  size: number
-  lastModified: string | null
-  storageClass: string
-  etag: string | null
-}
-
-export interface DesktopObjectDetail {
-  bucket: string
-  key: string
-  head: Record<string, unknown> | null
-  acl: Record<string, unknown> | null
-  versions: Record<string, unknown> | null
-  parquetPreview: { columns: string[]; rows: Record<string, unknown>[]; rowCount: number } | null
-  textPreview: string | null
 }
