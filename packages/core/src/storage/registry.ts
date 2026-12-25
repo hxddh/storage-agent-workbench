@@ -18,8 +18,8 @@ import { S3Client } from '@aws-sdk/client-s3'
 import { S3ControlClient } from '@aws-sdk/client-s3-control'
 import { STSClient } from '@aws-sdk/client-sts'
 import { fromIni } from '@aws-sdk/credential-provider-ini'
-import { maskAccessKey } from '../security/redact'
-import type { Vault } from '../security/vault'
+import { maskAccessKey } from '../security/redact.js'
+import type { Vault } from '../security/vault.js'
 import type {
   AccountInput,
   AccountRecord,
@@ -29,8 +29,8 @@ import type {
   EnvironmentTier,
   ProviderKind,
   ResolvedCredentials,
-} from '../types'
-import { defaultCapabilitiesFor, inferProviderKind } from './capabilities'
+} from '../types.js'
+import { defaultCapabilitiesFor, inferProviderKind } from './capabilities.js'
 
 export interface GenericSdkClient {
   send(command: unknown, options?: { abortSignal?: AbortSignal }): Promise<unknown>

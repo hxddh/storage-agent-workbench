@@ -23,7 +23,7 @@ import {
   simulateLifecycle,
   startRpcServer,
 } from '@storage-agent/core'
-import { startS3Emulator } from './emulator'
+import { startS3Emulator } from './emulator.js'
 
 export interface BenchResult {
   pillar: string

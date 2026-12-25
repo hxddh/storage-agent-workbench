@@ -8,7 +8,7 @@
  * - Snapshot / transaction log retention bloat
  * - Partition skew detection
  */
-import type { ListObjectsItem } from '../storage/broker'
+import type { ListObjectsItem } from '../storage/broker.js'
 
 export interface TableHealthReport {
   tableFormat: 'iceberg' | 'delta' | 'parquet_prefix' | 'unknown'

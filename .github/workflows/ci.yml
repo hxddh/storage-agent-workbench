@@ -42,3 +42,6 @@ jobs:
 
       - name: Storage-Bench Evaluation Suite
         run: pnpm bench
+
+      - name: Native ESM CLI Smoke Test (sagent doctor)
+        run: SAGENT_DATA_DIR=/tmp/ci-sagent-doctor node packages/cli/dist/index.js doctor

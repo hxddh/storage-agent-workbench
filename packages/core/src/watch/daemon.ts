@@ -23,12 +23,12 @@ import {
   evaluateAccess,
   type PolicyDocument,
   type PublicAccessBlock,
-} from '../diagnose/access-graph'
-import { isPublicIp } from '../diagnose/net-probe'
-import { redactText } from '../security/redact'
-import { SecurityPolicyError } from '../security/scope'
-import type { Vault } from '../security/vault'
-import type { CapabilityBroker } from '../storage/broker'
+} from '../diagnose/access-graph.js'
+import { isPublicIp } from '../diagnose/net-probe.js'
+import { redactText } from '../security/redact.js'
+import { SecurityPolicyError } from '../security/scope.js'
+import type { Vault } from '../security/vault.js'
+import type { CapabilityBroker } from '../storage/broker.js'
 
 export type WatchKind = 'public_exposure' | 'multipart_leak' | 'version_bloat' | 'agent_prompt'
 export type AlertSeverity = 'critical' | 'high' | 'medium' | 'info'

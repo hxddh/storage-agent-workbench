@@ -13,20 +13,20 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { redactText } from '../security/redact'
+import { redactText } from '../security/redact.js'
 import {
   assertCallInScope,
   assertModelledInput,
   assertMutationPolicy,
   SecurityPolicyError,
-} from '../security/scope'
+} from '../security/scope.js'
 import {
   type CapabilityBroker,
   describeAwsError,
   issueWriteGrant,
   SERVICE_MODULES,
-} from '../storage/broker'
-import type { ChangePlan, ChangeStep } from '../types'
+} from '../storage/broker.js'
+import type { ChangePlan, ChangeStep } from '../types.js'
 
 interface ReversibleSpec {
   readOperation: string

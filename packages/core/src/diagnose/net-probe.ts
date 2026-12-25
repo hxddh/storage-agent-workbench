@@ -9,8 +9,8 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP } from 'node:net'
 import type { TLSSocket } from 'node:tls'
-import { redactValue } from '../security/redact'
-import { SecurityPolicyError } from '../security/scope'
+import { redactValue } from '../security/redact.js'
+import { SecurityPolicyError } from '../security/scope.js'
 
 const PRIVATE_RANGES = new BlockList()
 for (const [net, bits] of [

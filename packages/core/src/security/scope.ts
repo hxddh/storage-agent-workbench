@@ -9,8 +9,8 @@
  * - Validates input member names against SDK models so unknown members can never
  *   spoof a scope check.
  */
-import type { AccountScope, EnvironmentTier } from '../types'
-import { SECRET_FIELD_NAME } from './redact'
+import type { AccountScope, EnvironmentTier } from '../types.js'
+import { SECRET_FIELD_NAME } from './redact.js'
 
 export class SecurityPolicyError extends Error {
   readonly code: string

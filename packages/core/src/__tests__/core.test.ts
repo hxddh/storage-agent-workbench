@@ -14,7 +14,7 @@ import {
   simulateLifecycle,
   Vault,
   wrapUntrusted,
-} from '../index'
+} from '../index.js'
 
 describe('Security & Zero-Trust Boundaries', () => {
   it('Vault seals and opens secrets with AES-256-GCM and rejects tampering', () => {
@@ -192,6 +192,22 @@ describe('Deterministic Truth Engines', () => {
           ],
         }),
       ).rejects.toThrow(SecurityPolicyError)
+    } finally {
+      core.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists, retrieves, lists, and deletes sessions cleanly', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sagent-sess-'))
+    const core = new StorageAgentCore({ dataDir: dir })
+    try {
+      expect(core.playbooks.list().length).toBeGreaterThanOrEqual(9)
+      const s = core.kernel.createSession('Cross-cloud Audit')
+      expect(core.kernel.getSession(s.id)?.title).toBe('Cross-cloud Audit')
+      expect(core.kernel.listSessions().some((x) => x.id === s.id)).toBe(true)
+      core.kernel.deleteSession(s.id)
+      expect(core.kernel.getSession(s.id)).toBeNull()
     } finally {
       core.close()
       rmSync(dir, { recursive: true, force: true })

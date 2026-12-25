@@ -12,10 +12,10 @@
  */
 import { resolve, sep } from 'node:path'
 import { DuckDBInstance } from '@duckdb/node-api'
-import { redactValue } from '../security/redact'
-import { assertBucketInScope, assertPrefixInScope, SecurityPolicyError } from '../security/scope'
-import type { CapabilityBroker, ListObjectsItem } from '../storage/broker'
-import type { AccountRecord } from '../types'
+import { redactValue } from '../security/redact.js'
+import { assertBucketInScope, assertPrefixInScope, SecurityPolicyError } from '../security/scope.js'
+import type { CapabilityBroker, ListObjectsItem } from '../storage/broker.js'
+import type { AccountRecord } from '../types.js'
 
 const FORBIDDEN_SQL_RE =
   /\b(ATTACH|DETACH|COPY|INSTALL|LOAD|EXPORT|IMPORT|PRAGMA\s+database_list|SET\s+allow_|CREATE\s+SECRET|DROP\s+SECRET|CALL\s+pragma_)/i

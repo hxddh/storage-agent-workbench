@@ -6,10 +6,10 @@
  * and exports actionable executive reports in JSON or Markdown.
  */
 import { ListBucketsCommand, ListMultipartUploadsCommand } from '@aws-sdk/client-s3'
-import type { NativeCloudAdmin } from '../storage/admin-apis'
-import type { CapabilityBroker } from '../storage/broker'
-import type { ProviderKind } from '../types'
-import { evaluateAccess, type PolicyDocument, type PublicAccessBlock } from './access-graph'
+import type { NativeCloudAdmin } from '../storage/admin-apis.js'
+import type { CapabilityBroker } from '../storage/broker.js'
+import type { ProviderKind } from '../types.js'
+import { evaluateAccess, type PolicyDocument, type PublicAccessBlock } from './access-graph.js'
 
 export type FleetFindingSeverity = 'critical' | 'high' | 'medium' | 'low'
 

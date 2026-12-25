@@ -10,30 +10,30 @@
  * 2. Stored on disk under the session's evidence directory for `inspect`.
  * 3. Sliced to the model's context budget and wrapped in `<untrusted-data-<nonce>>`.
  */
-import type { DuckDbEngine } from '../analytics/duckdb'
+import type { DuckDbEngine } from '../analytics/duckdb.js'
 import {
   type AccessRequestContext,
   type AccessStateSnapshot,
   evaluateAccess,
-} from '../diagnose/access-graph'
-import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim'
-import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit'
-import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe'
+} from '../diagnose/access-graph.js'
+import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
+import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
+import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
 import {
   analyzeTableHealth,
   parseDeltaLogCommits,
   parseIcebergMetadataJson,
-} from '../diagnose/table-health'
-import type { ChangePlanEngine } from '../plans/change-plan'
-import type { BatchJobEngine, CreateJobInput } from '../plans/job-engine'
-import { redactText, wrapUntrusted } from '../security/redact'
-import { SecurityPolicyError } from '../security/scope'
-import type { NativeAdminAction, NativeCloudAdmin } from '../storage/admin-apis'
-import { type CapabilityBroker, describeAwsError, SUPPORTED_SERVICES } from '../storage/broker'
-import type { AgentEvent, BatchJobKind } from '../types'
-import type { ArtifactWorkspace } from './artifacts'
-import type { PlaybookStore } from './playbooks'
-import type { LlmToolSchema } from './providers'
+} from '../diagnose/table-health.js'
+import type { ChangePlanEngine } from '../plans/change-plan.js'
+import type { BatchJobEngine, CreateJobInput } from '../plans/job-engine.js'
+import { redactText, wrapUntrusted } from '../security/redact.js'
+import { SecurityPolicyError } from '../security/scope.js'
+import type { NativeAdminAction, NativeCloudAdmin } from '../storage/admin-apis.js'
+import { type CapabilityBroker, describeAwsError, SUPPORTED_SERVICES } from '../storage/broker.js'
+import type { AgentEvent, BatchJobKind } from '../types.js'
+import type { ArtifactWorkspace } from './artifacts.js'
+import type { PlaybookStore } from './playbooks.js'
+import type { LlmToolSchema } from './providers.js'
 
 export interface ToolExecutionContext {
   sessionId: string

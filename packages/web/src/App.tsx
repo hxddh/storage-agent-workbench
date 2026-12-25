@@ -102,6 +102,20 @@ interface AuditEntry {
   hash: string
 }
 
+interface SessionSummary {
+  id: string
+  title: string
+  createdAt: string
+  updatedAt: string
+  inputTokens: number
+  outputTokens: number
+}
+
+interface SessionMessage {
+  role: 'user' | 'assistant' | 'tool' | 'system'
+  content: string
+}
+
 function bootstrapToken(): string {
   const hash = window.location.hash
   const match = /token=([^&]+)/.exec(hash)
@@ -130,11 +144,13 @@ export function App() {
   const [watches, setWatches] = useState<WatchConfig[]>([])
   const [alerts, setAlerts] = useState<WatchAlert[]>([])
   const [channels, setChannels] = useState<WatchChannel[]>([])
+  const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [auditChain, setAuditChain] = useState<{ valid: boolean; count: number } | null>(null)
 
   // Agent Console state
   const [sessionId, setSessionId] = useState<string | null>(null)
+  const [sessionMessages, setSessionMessages] = useState<SessionMessage[]>([])
   const [prompt, setPrompt] = useState('')
   const [running, setRunning] = useState(false)
   const [events, setEvents] = useState<Record<string, unknown>[]>([])
@@ -193,13 +209,14 @@ export function App() {
     if (!client) return
     setError(null)
     try {
-      const [a, p, j, w, al, ch, au, ver] = await Promise.all([
+      const [a, p, j, w, al, ch, se, au, ver] = await Promise.all([
         client.get<{ accounts: AccountSummary[] }>('/v1/accounts'),
         client.get<{ plans: ChangePlan[] }>('/v1/plans'),
         client.get<{ jobs: BatchJob[] }>('/v1/jobs'),
         client.get<{ watches: WatchConfig[] }>('/v1/watches'),
         client.get<{ alerts: WatchAlert[] }>('/v1/alerts'),
         client.get<{ channels: WatchChannel[] }>('/v1/watch-channels'),
+        client.get<{ sessions: SessionSummary[] }>('/v1/sessions'),
         client.get<{ entries: AuditEntry[] }>('/v1/audit'),
         client.get<{ valid: boolean; count: number }>('/v1/audit/verify'),
       ])
@@ -209,6 +226,7 @@ export function App() {
       setWatches(w.watches)
       setAlerts(al.alerts)
       setChannels(ch.channels)
+      setSessions(se.sessions)
       setAudit(au.entries)
       setAuditChain(ver)
     } catch (err) {
@@ -303,6 +321,21 @@ export function App() {
     }
   }
 
+  const loadSession = async (sid: string) => {
+    if (!client) return
+    setSessionId(sid)
+    setEvents([])
+    setAnswer('')
+    try {
+      const res = await client.get<{ messages: SessionMessage[] }>(
+        `/v1/sessions/${encodeURIComponent(sid)}/messages`,
+      )
+      setSessionMessages(res.messages)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const sendPrompt = async () => {
     if (!client || !prompt.trim() || running) return
     setRunning(true)
@@ -331,7 +364,7 @@ export function App() {
         }
       })
       setPrompt('')
-      await refreshAll()
+      await Promise.all([refreshAll(), loadSession(sid)])
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -470,7 +503,49 @@ export function App() {
 
         {tab === 'agent' && (
           <>
-            <h1>Agent Console</h1>
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+              <h1 style={{ margin: 0 }}>Agent Console</h1>
+              <div className="row" style={{ gap: 8 }}>
+                <select
+                  value={sessionId ?? ''}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    if (!val) {
+                      setSessionId(null)
+                      setSessionMessages([])
+                      setEvents([])
+                      setAnswer('')
+                    } else {
+                      void loadSession(val)
+                    }
+                  }}
+                >
+                  <option value="">New Session ({sessions.length} saved)</option>
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title} ({s.inputTokens + s.outputTokens} tok)
+                    </option>
+                  ))}
+                </select>
+                {sessionId && (
+                  <button
+                    type="button"
+                    className="btn danger"
+                    onClick={async () => {
+                      if (!client) return
+                      await client.del(`/v1/sessions/${encodeURIComponent(sessionId)}`)
+                      setSessionId(null)
+                      setSessionMessages([])
+                      setEvents([])
+                      setAnswer('')
+                      await refreshAll()
+                    }}
+                  >
+                    Delete
+                  </button>
+                )}
+              </div>
+            </div>
             <div className="card">
               <div className="row" style={{ marginBottom: 10 }}>
                 <textarea
@@ -493,6 +568,22 @@ export function App() {
                 {sessionId && <span className="pill">session: {sessionId.slice(0, 8)}</span>}
               </div>
             </div>
+
+            {sessionMessages.length > 0 && (
+              <div className="card">
+                <h2>Session Transcript</h2>
+                {sessionMessages
+                  .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
+                  .map((m, idx) => (
+                    <div key={`${m.role}-${idx}`} className="trace-item">
+                      <span className={`pill ${m.role === 'user' ? 'warn' : 'ok'}`}>
+                        {m.role.toUpperCase()}
+                      </span>
+                      <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap' }}>{m.content}</pre>
+                    </div>
+                  ))}
+              </div>
+            )}
 
             {events.length > 0 && (
               <div className="card">
@@ -906,11 +997,38 @@ export function App() {
                   <p style={{ color: 'var(--muted)', margin: '6px 0' }}>{p.summary}</p>
                   {p.steps.map((s) => (
                     <div key={s.index} className="trace-item">
-                      Step {s.index + 1}:{' '}
-                      <strong>
-                        {s.service}:{s.operation}
-                      </strong>{' '}
-                      — {s.reason} [{s.status}]
+                      <div>
+                        Step {s.index + 1}:{' '}
+                        <strong>
+                          {s.service}:{s.operation}
+                        </strong>{' '}
+                        — {s.reason} <span className="pill">{s.status}</span>
+                      </div>
+                      <details style={{ marginTop: 6 }}>
+                        <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--muted)' }}>
+                          Inspect Before Snapshot vs. Proposed Change Diff
+                        </summary>
+                        <div className="grid-2" style={{ marginTop: 6 }}>
+                          <div>
+                            <div style={{ fontSize: 11, color: 'var(--danger)', marginBottom: 4 }}>
+                              - BEFORE (Captured Pre-Change Snapshot)
+                            </div>
+                            <pre style={{ maxHeight: 220, overflow: 'auto', fontSize: 11 }}>
+                              {s.snapshot === null
+                                ? '(absent / no prior configuration)'
+                                : JSON.stringify(s.snapshot, null, 2)}
+                            </pre>
+                          </div>
+                          <div>
+                            <div style={{ fontSize: 11, color: 'var(--ok)', marginBottom: 4 }}>
+                              + AFTER (Proposed API Input)
+                            </div>
+                            <pre style={{ maxHeight: 220, overflow: 'auto', fontSize: 11 }}>
+                              {JSON.stringify(s.input, null, 2)}
+                            </pre>
+                          </div>
+                        </div>
+                      </details>
                     </div>
                   ))}
                   <div className="row" style={{ marginTop: 10 }}>
@@ -964,7 +1082,8 @@ export function App() {
                 <div key={j.id} className="card" style={{ background: 'var(--bg)' }}>
                   <div className="row" style={{ justifyContent: 'space-between' }}>
                     <strong>
-                      [{j.kind}] {j.title}
+                      [{j.kind}] {j.title}{' '}
+                      {j.manifest.irreversible && <span className="pill danger">IRREVERSIBLE</span>}
                     </strong>
                     <span
                       className={`pill ${j.status === 'completed' ? 'ok' : j.status === 'pending_approval' ? 'warn' : ''}`}
@@ -977,6 +1096,27 @@ export function App() {
                     Cost: ${j.manifest.estimatedApiCostUsd} · Progress: {j.succeeded}/
                     {j.manifest.objectCount} (failed: {j.failed})
                   </p>
+                  {j.manifest.warnings.length > 0 && (
+                    <div
+                      style={{
+                        color: 'var(--warn)',
+                        fontSize: 12,
+                        marginBottom: 6,
+                      }}
+                    >
+                      Warnings: {j.manifest.warnings.join(' · ')}
+                    </div>
+                  )}
+                  {j.manifest.sampleKeys.length > 0 && (
+                    <details style={{ marginBottom: 8 }}>
+                      <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--muted)' }}>
+                        Preview Blast-Radius Sample Keys ({j.manifest.sampleKeys.length})
+                      </summary>
+                      <pre style={{ maxHeight: 160, overflow: 'auto', fontSize: 11 }}>
+                        {j.manifest.sampleKeys.join('\n')}
+                      </pre>
+                    </details>
+                  )}
                   <div className="row">
                     {j.status === 'pending_approval' && (
                       <>

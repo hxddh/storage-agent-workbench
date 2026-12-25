@@ -6,7 +6,7 @@
  * - OpenAI Chat Completions & compatible endpoints (`openai`, `compatible`, Ollama, vLLM, OpenRouter)
  * - Google Gemini GenerateContent API (`gemini`)
  */
-import type { TokenUsage } from '../types'
+import type { TokenUsage } from '../types.js'
 
 export type LlmProviderKind = 'anthropic' | 'openai' | 'gemini' | 'compatible'
 

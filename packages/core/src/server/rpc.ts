@@ -10,18 +10,18 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { extname, resolve, sep } from 'node:path'
-import type { StorageAgentCore } from '../core'
+import type { StorageAgentCore } from '../core.js'
 import {
   type AccessRequestContext,
   type AccessStateSnapshot,
   evaluateAccess,
-} from '../diagnose/access-graph'
-import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim'
-import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit'
-import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe'
-import { createLlmClient, type LlmModelConfig } from '../kernel/providers'
-import type { AccountInput } from '../types'
-import type { CreateChannelInput, CreateWatchInput } from '../watch/daemon'
+} from '../diagnose/access-graph.js'
+import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
+import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
+import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
+import { createLlmClient, type LlmModelConfig } from '../kernel/providers.js'
+import type { AccountInput } from '../types.js'
+import type { CreateChannelInput, CreateWatchInput } from '../watch/daemon.js'
 
 export interface RpcServerOptions {
   port?: number
@@ -225,6 +225,11 @@ export async function startRpcServer(
       if (path === '/v1/sessions' && method === 'POST') {
         const body = (await readJson(req)) as { title?: string }
         return sendJson(res, 201, { session: core.kernel.createSession(body.title) })
+      }
+      const sessionDelMatch = /^\/v1\/sessions\/([^/]+)$/.exec(path)
+      if (sessionDelMatch && method === 'DELETE') {
+        core.kernel.deleteSession(decodeURIComponent(sessionDelMatch[1]!))
+        return sendJson(res, 200, { deleted: true })
       }
       const msgMatch = /^\/v1\/sessions\/([^/]+)\/messages$/.exec(path)
       if (msgMatch && method === 'GET') {

@@ -7,8 +7,8 @@ import {
   type LlmProviderKind,
   StorageAgentCore,
 } from '@storage-agent/core'
-import { startS3Emulator } from './emulator'
-import { runStorageBench } from './suite'
+import { startS3Emulator } from './emulator.js'
+import { runStorageBench } from './suite.js'
 
 const liveMode = process.argv.includes('--live')
 

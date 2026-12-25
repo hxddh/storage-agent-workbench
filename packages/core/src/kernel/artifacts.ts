@@ -19,8 +19,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
-import { redactText } from '../security/redact'
-import { SecurityPolicyError } from '../security/scope'
+import { redactText } from '../security/redact.js'
+import { SecurityPolicyError } from '../security/scope.js'
 
 export interface WorkspaceEntry {
   path: string

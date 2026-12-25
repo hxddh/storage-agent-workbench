@@ -25,7 +25,7 @@ import {
   startRpcServer,
   type WatchKind,
 } from '@storage-agent/core'
-import { startMcpStdio } from './mcp'
+import { startMcpStdio } from './mcp.js'
 
 function defaultDataDir(): string {
   return process.env.SAGENT_DATA_DIR || join(homedir(), '.sagent')
@@ -94,7 +94,7 @@ function printHelp(): void {
   console.log(`Storage Agent v2 (sagent) — Top-Tier Object Storage Agent
 
 Usage:
-  sagent chat                                 Interactive terminal workbench (live traces + approvals)
+  sagent chat [--session <id>]                Interactive terminal workbench (live traces + approvals)
   sagent ask "<question>" [--json]            Run one investigation turn (pipe/CI-friendly)
   sagent sql "<SELECT ...>" [--bucket B]      Run DuckDB SQL over S3 or live bucket listing
   sagent fleet audit [--md] [--accounts a,b]  Multi-account cross-cloud posture audit & report
@@ -105,6 +105,7 @@ Usage:
   sagent plan list|show|approve|reject|rollback  Manage L2 control-plane change plans
   sagent job list|show|approve|retry|cancel|dlq  Manage L3 data-plane batch jobs
   sagent audit [verify]                       Inspect or verify tamper-evident audit chain
+  sagent doctor [--probe]                     Check runtime, DuckDB, Vault, Audit chain & accounts
   sagent serve [--port 7420]                  Start local 127.0.0.1 HTTP+SSE RPC daemon
   sagent mcp                                  Start policy-scoped read-only MCP server (stdio)
 
@@ -401,6 +402,61 @@ async function main(): Promise<void> {
       return
     }
 
+    if (cmd === 'doctor') {
+      const { existsSync, statSync } = await import('node:fs')
+      const dataDir = defaultDataDir()
+      const keyFile = join(dataDir, 'vault.key')
+      let vaultPerm = 'not-created-yet'
+      if (existsSync(keyFile)) {
+        const mode = statSync(keyFile).mode & 0o777
+        vaultPerm = `0${mode.toString(8)}${mode === 0o600 ? ' (ok)' : ' (WARN: expected 0600)'}`
+      }
+      let duckdbOk = false
+      let duckdbError: string | undefined
+      try {
+        const r = await core.duckdb.query({ sql: 'SELECT 1 AS ok', sessionId: 'doctor' })
+        duckdbOk = Number(r.rows[0]?.ok) === 1
+      } catch (err) {
+        duckdbError = err instanceof Error ? err.message : String(err)
+      }
+      const auditChain = core.audit.verifyChain()
+      const modelCfg = resolveModelFromEnv()
+      const accounts = core.accounts.list()
+      const probes: Array<{ name: string; ok: boolean; detail?: string }> = []
+      if (flags.probe) {
+        for (const a of accounts) {
+          try {
+            const caps = await core.broker.probeCapabilities(a.id)
+            const enabledCount = Object.values(caps).filter((v) => v === true).length
+            probes.push({ name: a.name, ok: true, detail: `${a.kind} (${enabledCount} caps)` })
+          } catch (err) {
+            probes.push({
+              name: a.name,
+              ok: false,
+              detail: err instanceof Error ? err.message : String(err),
+            })
+          }
+        }
+      }
+      const report = {
+        ok: duckdbOk && auditChain.valid,
+        nodeVersion: process.version,
+        dataDir,
+        vaultKeyPermissions: vaultPerm,
+        duckdb: duckdbOk ? { ok: true } : { ok: false, error: duckdbError },
+        auditChain,
+        playbooksLoaded: core.playbooks.list().length,
+        llmConfigured: modelCfg ? `${modelCfg.provider}/${modelCfg.modelId}` : null,
+        accountsCount: accounts.length,
+        watchesCount: core.watches.list().length,
+        unreadAlerts: core.watches.listAlerts(true).length,
+        ...(flags.probe ? { accountProbes: probes } : {}),
+      }
+      console.log(JSON.stringify(report, null, 2))
+      if (!report.ok) process.exitCode = 1
+      return
+    }
+
     if (cmd === 'ask') {
       const prompt = positional.slice(1).join(' ').trim()
       if (!prompt) throw new Error('Provide a question: sagent ask "Which buckets are public?"')
@@ -432,7 +488,7 @@ async function main(): Promise<void> {
     }
 
     if (cmd === 'chat') {
-      await runInteractiveChat(core)
+      await runInteractiveChat(core, typeof flags.session === 'string' ? flags.session : undefined)
       return
     }
 
@@ -444,7 +500,7 @@ async function main(): Promise<void> {
   }
 }
 
-async function runInteractiveChat(core: StorageAgentCore): Promise<void> {
+async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Promise<void> {
   const modelCfg = resolveModelFromEnv()
   if (!modelCfg) {
     console.error(
@@ -454,10 +510,14 @@ async function runInteractiveChat(core: StorageAgentCore): Promise<void> {
     return
   }
   const llm = createLlmClient(modelCfg)
-  const session = core.kernel.createSession('Interactive CLI')
+  let session =
+    (resumeId
+      ? core.kernel.listSessions(100).find((s) => s.id === resumeId || s.id.startsWith(resumeId))
+      : undefined) ?? core.kernel.createSession('Interactive CLI')
   const rl = createInterface({ input: process.stdin, output: process.stdout })
 
   console.log(`Storage Agent v2 — model ${modelCfg.provider}/${modelCfg.modelId}`)
+  console.log(`Session: ${session.id.slice(0, 8)} (${session.title})`)
   console.log(
     `Accounts: ${
       core.accounts
@@ -466,13 +526,63 @@ async function runInteractiveChat(core: StorageAgentCore): Promise<void> {
         .join(', ') || '(none)'
     }`,
   )
-  console.log('Type your storage question, or /exit to quit.\n')
+  console.log('Commands: /sessions, /resume <id>, /new [title], /fleet, /alerts, /exit\n')
 
   try {
     while (true) {
-      const line = (await rl.question('sagent> ')).trim()
+      const line = (await rl.question(`sagent[${session.id.slice(0, 6)}]> `)).trim()
       if (!line) continue
       if (line === '/exit' || line === '/quit') break
+      if (line === '/sessions') {
+        for (const s of core.kernel.listSessions(20)) {
+          const mark = s.id === session.id ? '*' : ' '
+          console.log(
+            `${mark} ${s.id.slice(0, 8)}  ${s.title}  (${s.inputTokens + s.outputTokens} tok, ${s.updatedAt.slice(0, 19)})`,
+          )
+        }
+        continue
+      }
+      if (line.startsWith('/resume ')) {
+        const prefix = line.slice('/resume '.length).trim()
+        const match = core.kernel
+          .listSessions(100)
+          .find((s) => s.id === prefix || s.id.startsWith(prefix))
+        if (!match) {
+          console.log(`Session matching "${prefix}" not found.`)
+        } else {
+          session = match
+          const msgs = core.kernel.getMessages(session.id)
+          console.log(`Resumed session ${session.id.slice(0, 8)} (${msgs.length} messages).`)
+        }
+        continue
+      }
+      if (line === '/new' || line.startsWith('/new ')) {
+        const title = line.slice('/new'.length).trim() || 'Interactive CLI'
+        session = core.kernel.createSession(title)
+        console.log(`Started new session ${session.id.slice(0, 8)} (${session.title}).`)
+        continue
+      }
+      if (line === '/fleet') {
+        const rep = await runFleetPostureAudit({
+          broker: core.broker,
+          nativeAdmin: core.nativeAdmin,
+          sessionId: session.id,
+          actor: 'user',
+        })
+        console.log(renderFleetPostureMarkdown(rep))
+        continue
+      }
+      if (line === '/alerts') {
+        const alerts = core.watches.listAlerts(true, 20)
+        if (alerts.length === 0) {
+          console.log('No unread alerts.')
+        } else {
+          for (const a of alerts) {
+            console.log(`  [${a.severity.toUpperCase()}] ${a.title} (${a.watchName})`)
+          }
+        }
+        continue
+      }
 
       let proposedPlanId: string | null = null
       let proposedJobId: string | null = null

@@ -10,11 +10,11 @@
  *
  * All calls enforce bucket scope, full secret redaction, and tamper-evident audit logging.
  */
-import type { AuditLog } from '../security/audit'
-import { redactValue } from '../security/redact'
-import { assertBucketInScope, SecurityPolicyError } from '../security/scope'
-import type { AccountRecord } from '../types'
-import type { AccountRegistry } from './registry'
+import type { AuditLog } from '../security/audit.js'
+import { redactValue } from '../security/redact.js'
+import { assertBucketInScope, SecurityPolicyError } from '../security/scope.js'
+import type { AccountRecord } from '../types.js'
+import type { AccountRegistry } from './registry.js'
 
 export type NativeAdminAction =
   | 'gcs_list_buckets'

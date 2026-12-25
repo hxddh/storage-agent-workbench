@@ -11,12 +11,12 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { AccountRegistry } from '../storage/registry'
-import type { AgentEvent, TokenUsage } from '../types'
-import type { ArtifactWorkspace } from './artifacts'
-import type { PlaybookStore } from './playbooks'
-import type { LlmClient, LlmMessage } from './providers'
-import type { AgentTool } from './tools'
+import type { AccountRegistry } from '../storage/registry.js'
+import type { AgentEvent, TokenUsage } from '../types.js'
+import type { ArtifactWorkspace } from './artifacts.js'
+import type { PlaybookStore } from './playbooks.js'
+import type { LlmClient, LlmMessage } from './providers.js'
+import type { AgentTool } from './tools.js'
 
 export interface SessionSummary {
   id: string
@@ -91,6 +91,33 @@ export class AgentKernel {
       inputTokens: r.input_tokens,
       outputTokens: r.output_tokens,
     }))
+  }
+
+  getSession(sessionId: string): SessionSummary | null {
+    const r = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(sessionId) as
+      | {
+          id: string
+          title: string
+          created_at: string
+          updated_at: string
+          input_tokens: number
+          output_tokens: number
+        }
+      | undefined
+    if (!r) return null
+    return {
+      id: r.id,
+      title: r.title,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      inputTokens: r.input_tokens,
+      outputTokens: r.output_tokens,
+    }
+  }
+
+  deleteSession(sessionId: string): void {
+    this.db.prepare('DELETE FROM session_messages WHERE session_id = ?').run(sessionId)
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId)
   }
 
   getMessages(sessionId: string): LlmMessage[] {

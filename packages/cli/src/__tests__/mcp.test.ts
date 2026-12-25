@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { StorageAgentCore } from '@storage-agent/core'
 import { describe, expect, it } from 'vitest'
-import { createMcpToolHandler } from '../mcp'
+import { createMcpToolHandler } from '../mcp.js'
 
 describe('Policy-Controlled MCP Server', () => {
   it('Exposes only read-only tools and blocks shell, plan_change, and workspace writes', async () => {

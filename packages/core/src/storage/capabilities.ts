@@ -5,7 +5,7 @@
  * or Alibaba OSS and burning turns on NotImplemented errors, each provider kind
  * starts with an accurate baseline CapabilityMatrix and can refine it live.
  */
-import type { CapabilityMatrix, ProviderKind } from '../types'
+import type { CapabilityMatrix, ProviderKind } from '../types.js'
 
 export function defaultCapabilitiesFor(kind: ProviderKind): CapabilityMatrix {
   switch (kind) {

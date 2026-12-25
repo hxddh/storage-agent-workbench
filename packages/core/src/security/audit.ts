@@ -6,8 +6,8 @@
  */
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { AuditEntry, RiskLevel } from '../types'
-import { redactText } from './redact'
+import type { AuditEntry, RiskLevel } from '../types.js'
+import { redactText } from './redact.js'
 
 const GENESIS_HASH = '0'.repeat(64)
 

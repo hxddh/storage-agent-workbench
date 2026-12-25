@@ -22,8 +22,8 @@ import * as organizations from '@aws-sdk/client-organizations'
 import * as s3 from '@aws-sdk/client-s3'
 import * as s3control from '@aws-sdk/client-s3-control'
 import * as sts from '@aws-sdk/client-sts'
-import type { AuditLog } from '../security/audit'
-import { redactText, redactValue } from '../security/redact'
+import type { AuditLog } from '../security/audit.js'
+import { redactText, redactValue } from '../security/redact.js'
 import {
   assertBucketInScope,
   assertCallInScope,
@@ -35,9 +35,9 @@ import {
   NEVER_READ_OPERATIONS,
   READ_OPERATION_RE,
   SecurityPolicyError,
-} from '../security/scope'
-import type { AccountRecord, CapabilityMatrix } from '../types'
-import type { AccountRegistry } from './registry'
+} from '../security/scope.js'
+import type { AccountRecord, CapabilityMatrix } from '../types.js'
+import type { AccountRegistry } from './registry.js'
 
 export const SERVICE_MODULES: Record<string, Record<string, unknown>> = {
   s3,

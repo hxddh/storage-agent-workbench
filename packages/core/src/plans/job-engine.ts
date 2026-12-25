@@ -29,10 +29,14 @@ import {
   PutObjectCommand,
   RestoreObjectCommand,
 } from '@aws-sdk/client-s3'
-import { redactText } from '../security/redact'
-import { assertBucketInScope, assertMutationPolicy, assertPrefixInScope } from '../security/scope'
-import { type CapabilityBroker, describeAwsError, issueWriteGrant } from '../storage/broker'
-import type { BatchJob, BatchJobKind, DryRunManifest } from '../types'
+import { redactText } from '../security/redact.js'
+import {
+  assertBucketInScope,
+  assertMutationPolicy,
+  assertPrefixInScope,
+} from '../security/scope.js'
+import { type CapabilityBroker, describeAwsError, issueWriteGrant } from '../storage/broker.js'
+import type { BatchJob, BatchJobKind, DryRunManifest } from '../types.js'
 
 export interface CreateJobInput {
   sessionId: string
