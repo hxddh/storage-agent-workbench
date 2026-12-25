@@ -1,6 +1,6 @@
 {
   "name": "@storage-agent/bench",
-  "version": "46.0.0",
+  "version": "46.0.1",
   "type": "module",
   "private": true,
   "scripts": {

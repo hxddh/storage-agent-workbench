@@ -97,14 +97,14 @@ declare module 'nsh' {
   }): unknown
 
   export function Text(props: { style?: StyleProp; class?: string; children?: unknown }): unknown
-
-  export function If(props: { when: boolean; fallback?: unknown; children?: unknown }): unknown
-
-  export function Each<T>(props: {
-    of: readonly T[]
-    children: (item: () => T, index: () => number) => unknown
-  }): unknown
 }
+
+declare function If(props: { when: boolean; fallback?: unknown; children?: unknown }): unknown
+
+declare function Each<T>(props: {
+  of: readonly T[]
+  children: (item: () => T, index: () => number) => unknown
+}): unknown
 
 declare module 'nsh/base' {
   import type { StyleProp } from 'nsh'

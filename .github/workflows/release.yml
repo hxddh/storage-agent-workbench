@@ -31,9 +31,10 @@ jobs:
       - run: pnpm bench
       - name: Pack npm tarballs
         run: |
-          mkdir -p release-artifacts
-          pnpm --filter @storage-agent/core pack --pack-destination ../../release-artifacts
-          pnpm --filter @storage-agent/cli pack --pack-destination ../../release-artifacts
+          mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
+          pnpm --filter @storage-agent/core pack --pack-destination "$GITHUB_WORKSPACE/release-artifacts"
+          pnpm --filter @storage-agent/cli pack --pack-destination "$GITHUB_WORKSPACE/release-artifacts"
+          ls -la "$GITHUB_WORKSPACE/release-artifacts"
       - uses: actions/upload-artifact@v4
         with:
           name: npm-tarballs
@@ -108,23 +109,32 @@ jobs:
       - name: Package NSH Desktop Bundle
         working-directory: packages/desktop
         run: nsh package --target ${{ matrix.target }}
+      - name: Archive NSH Desktop Output (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        working-directory: packages/desktop
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/nsh-out"
+          if [ -d build ]; then tar -czf "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-${{ matrix.target }}.tar.gz" build; fi
+          if [ -d dist ]; then tar -czf "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-${{ matrix.target }}-dist.tar.gz" dist; fi
       - uses: actions/upload-artifact@v4
         with:
           name: nsh-desktop-${{ matrix.target }}
-          path: packages/desktop/dist/
-          if-no-files-found: warn
+          path: nsh-out/*
+          if-no-files-found: ignore
 
   github-release:
     name: Publish GitHub Release
-    needs: [verify-and-pack-npm, docker]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-and-pack-npm, docker, nsh-desktop]
+    if: always() && needs.verify-and-pack-npm.result == 'success' && needs.docker.result == 'success' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: npm-tarballs
           merge-multiple: true
           path: dist-release
+      - name: List Release Artifacts
+        run: ls -la dist-release || true
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

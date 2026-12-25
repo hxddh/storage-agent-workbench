@@ -91,7 +91,7 @@ export async function startRpcServer(
       if (path === '/v1/health' && method === 'GET') {
         return sendJson(res, 200, {
           ok: true,
-          version: '46.0.0',
+          version: '46.0.1',
           hasModel: Boolean(options.defaultModel?.()),
         })
       }
