@@ -12,12 +12,16 @@ import {
   type AgentEvent,
   type AlertChannelKind,
   type AlertSeverity,
+  type AuthKind,
   analyzeAccessLogAttribution,
+  buildGitOpsPrBundle,
   createLlmClient,
+  diagnoseLiveAccess,
   diagnosePresignedUrl,
   type EnvironmentTier,
   type LlmModelConfig,
   type LlmProviderKind,
+  type MemoryCategory,
   type ProviderKind,
   renderFleetPostureMarkdown,
   runFleetPostureAudit,
@@ -101,9 +105,12 @@ Usage:
   sagent fleet audit [--md] [--accounts a,b]  Multi-account cross-cloud posture audit & report
   sagent diagnose presigned <url>             Decode & diagnose a SigV4 presigned URL
   sagent diagnose probe <url> [--method GET]  Run DNS-pinned unsigned HTTP/CORS/TLS probe
-  sagent account list|add|remove|probe        Manage encrypted storage accounts
+  sagent diagnose access-live --bucket B      Auto-collect 8-layer evidence & diagnose 403
+  sagent account list|add|remove|probe        Manage encrypted/keyless storage accounts
+  sagent llm show|set|test|clear              Configure Vault-sealed primary & fast LLM models
+  sagent memory list|set|exempt|rm            Manage topology memory & compliance exemptions
   sagent watch list|add|run|remove|alerts|ack|channel  Zero-LLM drift watches, alerts & webhooks
-  sagent plan list|show|approve|reject|rollback  Manage L2 control-plane change plans
+  sagent plan list|show|approve|reject|rollback|gitops  Manage L2 plans & GitOps PR bundles
   sagent job list|show|approve|retry|cancel|dlq  Manage L3 data-plane batch jobs
   sagent audit [verify]                       Inspect or verify tamper-evident audit chain
   sagent doctor [--probe]                     Check runtime, DuckDB, Vault, Audit chain & accounts
@@ -112,6 +119,7 @@ Usage:
 
 Env vars:
   SAGENT_DATA_DIR    Data directory (default ~/.sagent)
+  SAGENT_USE_KEYCHAIN Set to 1 to store Vault master key in OS native Keychain
   SAGENT_PROVIDER    anthropic | openai | gemini | compatible
   SAGENT_MODEL       Model id
   SAGENT_API_KEY     API key (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY)
@@ -177,19 +185,31 @@ async function main(): Promise<void> {
         return
       }
       if (sub === 'add') {
+        const auth: AuthKind =
+          (flags.auth as AuthKind | undefined) ??
+          (flags['role-arn']
+            ? 'assume_role'
+            : flags.profile
+              ? 'profile'
+              : flags['sas-token']
+                ? 'azure_sas'
+                : 'keys')
         const acct = core.accounts.save({
           name: String(flags.name ?? positional[2] ?? 'default'),
           kind: flags.kind as ProviderKind | undefined,
           endpoint: typeof flags.endpoint === 'string' ? flags.endpoint : '',
           region: typeof flags.region === 'string' ? flags.region : undefined,
           env: (flags.env as EnvironmentTier | undefined) ?? 'readonly',
-          auth: flags.profile ? 'profile' : 'keys',
+          auth,
           profile: typeof flags.profile === 'string' ? flags.profile : undefined,
+          roleArn: typeof flags['role-arn'] === 'string' ? flags['role-arn'] : undefined,
+          externalId: typeof flags['external-id'] === 'string' ? flags['external-id'] : undefined,
           accessKeyId: typeof flags['access-key'] === 'string' ? flags['access-key'] : undefined,
           secretAccessKey:
             typeof flags['secret-key'] === 'string' ? flags['secret-key'] : undefined,
           sessionToken:
             typeof flags['session-token'] === 'string' ? flags['session-token'] : undefined,
+          sasToken: typeof flags['sas-token'] === 'string' ? flags['sas-token'] : undefined,
           scope: {
             buckets:
               typeof flags.buckets === 'string' ? flags.buckets.split(',').filter(Boolean) : [],
@@ -213,6 +233,72 @@ async function main(): Promise<void> {
         return
       }
       throw new Error(`Unknown account subcommand "${sub}".`)
+    }
+
+    if (cmd === 'llm') {
+      const sub = positional[1] ?? 'show'
+      if (sub === 'show') {
+        console.log(JSON.stringify(core.llmSettings.getSummary(), null, 2))
+        return
+      }
+      if (sub === 'set') {
+        const provider = (flags.provider as LlmProviderKind | undefined) ?? 'anthropic'
+        const modelId = String(flags.model ?? positional[2] ?? '').trim()
+        if (!modelId) throw new Error('Provide --model <model-id>')
+        const saved = core.llmSettings.save({
+          provider,
+          modelId,
+          apiKey: typeof flags['api-key'] === 'string' ? flags['api-key'] : undefined,
+          baseUrl: typeof flags['base-url'] === 'string' ? flags['base-url'] : undefined,
+          fastModelId: typeof flags['fast-model'] === 'string' ? flags['fast-model'] : undefined,
+        })
+        console.log(JSON.stringify(saved, null, 2))
+        return
+      }
+      if (sub === 'test') {
+        console.log(JSON.stringify(await core.llmSettings.testConnection(), null, 2))
+        return
+      }
+      if (sub === 'clear') {
+        core.llmSettings.clear()
+        console.log('Cleared Vault LLM settings.')
+        return
+      }
+      throw new Error(`Unknown llm subcommand "${sub}". Use show, set, test, or clear.`)
+    }
+
+    if (cmd === 'memory') {
+      const sub = positional[1] ?? 'list'
+      if (sub === 'list') {
+        console.log(JSON.stringify(core.memory.list(), null, 2))
+        return
+      }
+      if (sub === 'set' || sub === 'exempt') {
+        const category: MemoryCategory =
+          sub === 'exempt'
+            ? 'exemption'
+            : ((flags.category as MemoryCategory | undefined) ?? 'note')
+        const key = String(flags.key ?? positional[2] ?? '').trim()
+        const value = String(
+          flags.value ?? (sub === 'exempt' ? 'exempt' : (positional[3] ?? '')),
+        ).trim()
+        if (!key) throw new Error('Provide --key <key>')
+        const item = core.memory.upsert({
+          accountId: typeof flags.account === 'string' ? flags.account : undefined,
+          bucket: typeof flags.bucket === 'string' ? flags.bucket : undefined,
+          category,
+          key,
+          value,
+          reason: typeof flags.reason === 'string' ? flags.reason : undefined,
+        })
+        console.log(JSON.stringify(item, null, 2))
+        return
+      }
+      if (sub === 'rm' || sub === 'remove') {
+        console.log(JSON.stringify({ deleted: core.memory.remove(String(positional[2] ?? '')) }))
+        return
+      }
+      throw new Error(`Unknown memory subcommand "${sub}". Use list, set, exempt, or rm.`)
     }
 
     if (cmd === 'sql') {
@@ -261,7 +347,26 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(rep, null, 2))
         return
       }
-      throw new Error(`Unknown diagnose subcommand "${sub}". Use presigned, probe, or logs.`)
+      if (sub === 'access-live') {
+        const bucket = String(flags.bucket ?? positional[2] ?? '').trim()
+        if (!bucket) throw new Error('Provide --bucket <bucket-name>')
+        const liveRes = await diagnoseLiveAccess(core.broker, {
+          accountId: typeof flags.account === 'string' ? flags.account : undefined,
+          bucket,
+          key: typeof flags.key === 'string' ? flags.key : undefined,
+          request: {
+            principalArn: typeof flags.principal === 'string' ? flags.principal : '*',
+            action: typeof flags.action === 'string' ? flags.action : 's3:GetObject',
+          },
+          sessionId: 'cli-access-live',
+          actor: 'user',
+        })
+        console.log(JSON.stringify(liveRes, null, 2))
+        return
+      }
+      throw new Error(
+        `Unknown diagnose subcommand "${sub}". Use presigned, probe, logs, or access-live.`,
+      )
     }
 
     if (cmd === 'plan') {
@@ -276,6 +381,14 @@ async function main(): Promise<void> {
             : 'terraform'
         const exp = await core.plans.exportIac(id, fmt)
         console.log(exp.content)
+      } else if (sub === 'gitops') {
+        const plan = core.plans.get(id)
+        if (!plan) throw new Error(`Change plan "${id}" not found.`)
+        const fmt =
+          flags.format === 'cloudformation' || flags.format === 'cfn'
+            ? 'cloudformation'
+            : 'terraform'
+        console.log(JSON.stringify(buildGitOpsPrBundle(plan, fmt), null, 2))
       } else if (sub === 'approve') {
         const approver = typeof flags.approver === 'string' ? flags.approver : undefined
         console.log(JSON.stringify(await core.plans.approve(id, approver), null, 2))
@@ -442,7 +555,7 @@ async function main(): Promise<void> {
         duckdbError = err instanceof Error ? err.message : String(err)
       }
       const auditChain = core.audit.verifyChain()
-      const modelCfg = resolveModelFromEnv()
+      const llmSummary = core.llmSettings.getSummary()
       const accounts = core.accounts.list()
       const probes: Array<{ name: string; ok: boolean; detail?: string }> = []
       if (flags.probe) {
@@ -464,12 +577,16 @@ async function main(): Promise<void> {
         ok: duckdbOk && auditChain.valid,
         nodeVersion: process.version,
         dataDir,
+        vaultBackend: core.vault.keyBackend,
         vaultKeyPermissions: vaultPerm,
         duckdb: duckdbOk ? { ok: true } : { ok: false, error: duckdbError },
         auditChain,
         playbooksLoaded: core.playbooks.list().length,
-        llmConfigured: modelCfg ? `${modelCfg.provider}/${modelCfg.modelId}` : null,
+        llmConfigured: llmSummary.configured
+          ? `${llmSummary.provider}/${llmSummary.modelId} (${llmSummary.source})`
+          : null,
         accountsCount: accounts.length,
+        memoryItemsCount: core.memory.list().length,
         watchesCount: core.watches.list().length,
         unreadAlerts: core.watches.listAlerts(true).length,
         ...(flags.probe ? { accountProbes: probes } : {}),
@@ -482,27 +599,36 @@ async function main(): Promise<void> {
     if (cmd === 'ask') {
       const prompt = positional.slice(1).join(' ').trim()
       if (!prompt) throw new Error('Provide a question: sagent ask "Which buckets are public?"')
-      const modelCfg = resolveModelFromEnv()
-      if (!modelCfg) {
+      const resolved = core.llmSettings.resolveClients()
+      const envCfg = resolveModelFromEnv()
+      const primaryLlm = resolved?.primary ?? (envCfg ? createLlmClient(envCfg) : null)
+      if (!primaryLlm) {
         throw new Error(
-          'No model configured. Set SAGENT_PROVIDER + SAGENT_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY).',
+          'No model configured. Run `sagent llm set --provider anthropic --model claude-sonnet-4-5 --api-key ...` or set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY.',
         )
       }
       const session = core.kernel.createSession(prompt.slice(0, 60))
       const events: AgentEvent[] = []
+      let streamedAny = false
       const res = await core.kernel.runTurn({
         sessionId: session.id,
         prompt,
-        llm: createLlmClient(modelCfg),
+        llm: primaryLlm,
+        fastLlm: resolved?.fast,
         emit: (e) => {
           events.push(e)
           if (!flags.json && e.type === 'tool_end') {
             console.error(`  [${e.status}] ${e.tool}: ${e.summary} (${e.ms}ms)`)
+          } else if (!flags.json && e.type === 'text_delta') {
+            streamedAny = true
+            process.stdout.write(e.delta)
           }
         },
       })
       if (flags.json) {
         console.log(JSON.stringify({ ...res, events }, null, 2))
+      } else if (streamedAny) {
+        process.stdout.write('\n')
       } else {
         console.log(res.answer)
       }
@@ -523,22 +649,24 @@ async function main(): Promise<void> {
 }
 
 async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Promise<void> {
-  const modelCfg = resolveModelFromEnv()
-  if (!modelCfg) {
+  const resolved = core.llmSettings.resolveClients()
+  const envCfg = resolveModelFromEnv()
+  const llm = resolved?.primary ?? (envCfg ? createLlmClient(envCfg) : null)
+  const activeCfg = resolved?.config ?? envCfg
+  if (!llm || !activeCfg) {
     console.error(
-      'Set SAGENT_PROVIDER + SAGENT_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY) before running `sagent chat`.',
+      'Run `sagent llm set --provider anthropic --model claude-sonnet-4-5 --api-key ...` or set API key env vars before running `sagent chat`.',
     )
     process.exitCode = 1
     return
   }
-  const llm = createLlmClient(modelCfg)
   let session =
     (resumeId
       ? core.kernel.listSessions(100).find((s) => s.id === resumeId || s.id.startsWith(resumeId))
       : undefined) ?? core.kernel.createSession('Interactive CLI')
   const rl = createInterface({ input: process.stdin, output: process.stdout })
 
-  console.log(`Storage Agent v2 — model ${modelCfg.provider}/${modelCfg.modelId}`)
+  console.log(`Storage Agent v47 — model ${activeCfg.provider}/${activeCfg.modelId}`)
   console.log(`Session: ${session.id.slice(0, 8)} (${session.title})`)
   console.log(
     `Accounts: ${

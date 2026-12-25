@@ -315,6 +315,20 @@ export class DesktopRpcClient {
     return this.get(`/v1/plans/${encodeURIComponent(id)}/iac?format=${format}`)
   }
 
+  exportPlanGitOps(
+    id: string,
+    format: 'terraform' | 'cloudformation' = 'terraform',
+  ): Promise<{
+    planId: string
+    branchName: string
+    commitMessage: string
+    prTitle: string
+    prBody: string
+    files: Array<{ path: string; content: string }>
+  }> {
+    return this.get(`/v1/plans/${encodeURIComponent(id)}/gitops?format=${format}`)
+  }
+
   rejectPlan(id: string): Promise<{ plan: DesktopPlan }> {
     return this.post(`/v1/plans/${encodeURIComponent(id)}/reject`)
   }
@@ -379,4 +393,127 @@ export class DesktopRpcClient {
   verifyAudit(): Promise<DesktopAuditState> {
     return this.get('/v1/audit/verify')
   }
+
+  // LLM Config Center (Vault-sealed)
+  getLlmSettings(): Promise<{ settings: DesktopLlmSettings }> {
+    return this.get('/v1/settings/llm')
+  }
+
+  saveLlmSettings(input: {
+    provider: 'anthropic' | 'openai' | 'gemini' | 'compatible'
+    modelId: string
+    apiKey?: string
+    baseUrl?: string
+    fastModelId?: string
+  }): Promise<{ settings: DesktopLlmSettings }> {
+    return this.post('/v1/settings/llm', input)
+  }
+
+  testLlmConnection(override?: {
+    provider: 'anthropic' | 'openai' | 'gemini' | 'compatible'
+    modelId: string
+    apiKey?: string
+    baseUrl?: string
+  }): Promise<{
+    ok: boolean
+    provider: string
+    modelId: string
+    latencyMs: number
+    reply?: string
+    error?: string
+  }> {
+    return this.post('/v1/settings/llm/test', override ?? {})
+  }
+
+  // Topology & Exemption Memory
+  listMemory(): Promise<{ items: DesktopMemoryItem[] }> {
+    return this.get('/v1/memory')
+  }
+
+  upsertMemory(input: {
+    accountId?: string
+    bucket?: string
+    category: 'bucket_profile' | 'cost_baseline' | 'exemption' | 'note'
+    key: string
+    value: string
+    reason?: string
+  }): Promise<{ item: DesktopMemoryItem }> {
+    return this.post('/v1/memory', input)
+  }
+
+  deleteMemory(id: string): Promise<{ deleted: boolean }> {
+    return this.del(`/v1/memory/${encodeURIComponent(id)}`)
+  }
+
+  // Visual Bucket / Object / Parquet Browser
+  browseBuckets(
+    accountId?: string,
+  ): Promise<{ buckets: Array<{ Name?: string; CreationDate?: string }> }> {
+    const q = accountId ? `?accountId=${encodeURIComponent(accountId)}` : ''
+    return this.get(`/v1/browse/buckets${q}`)
+  }
+
+  browseObjects(
+    bucket: string,
+    prefix = '',
+    accountId?: string,
+  ): Promise<{
+    bucket: string
+    prefix: string
+    folders: string[]
+    objects: DesktopBrowseObject[]
+    truncated: boolean
+  }> {
+    const parts = [`bucket=${encodeURIComponent(bucket)}`]
+    if (prefix) parts.push(`prefix=${encodeURIComponent(prefix)}`)
+    if (accountId) parts.push(`accountId=${encodeURIComponent(accountId)}`)
+    return this.get(`/v1/browse/objects?${parts.join('&')}`)
+  }
+
+  inspectObject(bucket: string, key: string, accountId?: string): Promise<DesktopObjectDetail> {
+    const parts = [`bucket=${encodeURIComponent(bucket)}`, `key=${encodeURIComponent(key)}`]
+    if (accountId) parts.push(`accountId=${encodeURIComponent(accountId)}`)
+    return this.get(`/v1/browse/object?${parts.join('&')}`)
+  }
+}
+
+export interface DesktopLlmSettings {
+  configured: boolean
+  source: 'vault' | 'env' | 'none'
+  provider?: 'anthropic' | 'openai' | 'gemini' | 'compatible'
+  modelId?: string
+  fastModelId?: string | null
+  baseUrl?: string | null
+  hasApiKey: boolean
+  apiKeyMasked?: string
+  updatedAt?: string | null
+}
+
+export interface DesktopMemoryItem {
+  id: string
+  accountId: string | null
+  bucket: string | null
+  category: 'bucket_profile' | 'cost_baseline' | 'exemption' | 'note'
+  key: string
+  value: string
+  reason?: string | null
+  updatedAt: string
+}
+
+export interface DesktopBrowseObject {
+  key: string
+  size: number
+  lastModified: string | null
+  storageClass: string
+  etag: string | null
+}
+
+export interface DesktopObjectDetail {
+  bucket: string
+  key: string
+  head: Record<string, unknown> | null
+  acl: Record<string, unknown> | null
+  versions: Record<string, unknown> | null
+  parquetPreview: { columns: string[]; rows: Record<string, unknown>[]; rowCount: number } | null
+  textPreview: string | null
 }

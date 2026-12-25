@@ -9,6 +9,7 @@
  * - Bucket configs: PublicAccessBlock, BucketPolicy, Encryption, Versioning, Lifecycle, CORS
  * - Optional transient 503 SlowDown injection to test adaptive backoff
  */
+import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 
 export interface EmulatedObject {
@@ -371,6 +372,72 @@ export async function startS3Emulator(seed?: {
 
     // Object-level operations
     if (key) {
+      // CreateMultipartUpload (POST ?uploads)
+      if (method === 'POST' && url.searchParams.has('uploads')) {
+        const uploadId = `mpu-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        bucket.multiparts.push({ key, uploadId, initiated: new Date() })
+        ;(bucket as unknown as { _parts?: Map<string, Map<number, Buffer>> })._parts ??= new Map()
+        ;(bucket as unknown as { _parts: Map<string, Map<number, Buffer>> })._parts.set(
+          uploadId,
+          new Map(),
+        )
+        return xml(
+          res,
+          200,
+          `<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>${esc(bucket.name)}</Bucket><Key>${esc(key)}</Key><UploadId>${esc(uploadId)}</UploadId></InitiateMultipartUploadResult>`,
+        )
+      }
+
+      // UploadPart (PUT ?partNumber=N&uploadId=U)
+      if (
+        method === 'PUT' &&
+        url.searchParams.has('uploadId') &&
+        url.searchParams.has('partNumber')
+      ) {
+        const uid = url.searchParams.get('uploadId') ?? ''
+        const partNum = Number(url.searchParams.get('partNumber') ?? 1)
+        const partsMap = (
+          bucket as unknown as { _parts?: Map<string, Map<number, Buffer>> }
+        )._parts?.get(uid)
+        if (!partsMap) return xmlError(res, 404, 'NoSuchUpload', 'Upload not found.')
+        partsMap.set(partNum, body)
+        const etag = `"${createHash('md5').update(body).digest('hex')}"`
+        const shaB64 = createHash('sha256').update(body).digest('base64')
+        res.writeHead(200, { ETag: etag, 'x-amz-checksum-sha256': shaB64 })
+        res.end()
+        return
+      }
+
+      // CompleteMultipartUpload (POST ?uploadId=U)
+      if (method === 'POST' && url.searchParams.has('uploadId')) {
+        const uid = url.searchParams.get('uploadId') ?? ''
+        const partsMap = (
+          bucket as unknown as { _parts?: Map<string, Map<number, Buffer>> }
+        )._parts?.get(uid)
+        if (!partsMap) return xmlError(res, 404, 'NoSuchUpload', 'Upload not found.')
+        const ordered = [...partsMap.entries()].sort((a, b) => a[0] - b[0]).map(([, buf]) => buf)
+        const fullBody = Buffer.concat(ordered)
+        if (bucket.versioning !== 'Enabled') {
+          bucket.objects = bucket.objects.filter((o) => o.key !== key)
+        }
+        bucket.objects.push({
+          key,
+          body: fullBody,
+          contentType: 'application/octet-stream',
+          storageClass: 'STANDARD',
+          lastModified: new Date(),
+          versionId: `v-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        })
+        bucket.multiparts = bucket.multiparts.filter((u) => !(u.key === key && u.uploadId === uid))
+        ;(bucket as unknown as { _parts?: Map<string, Map<number, Buffer>> })._parts?.delete(uid)
+        const etag = `"${createHash('md5').update(fullBody).digest('hex')}-${ordered.length}"`
+        return xml(
+          res,
+          200,
+          `<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>${esc(bucket.name)}</Bucket><Key>${esc(key)}</Key><ETag>${etag}</ETag></CompleteMultipartUploadResult>`,
+        )
+      }
+
       // AbortMultipartUpload
       if (method === 'DELETE' && url.searchParams.has('uploadId')) {
         const uid = url.searchParams.get('uploadId')

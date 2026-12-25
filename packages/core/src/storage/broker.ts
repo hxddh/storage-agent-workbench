@@ -222,6 +222,71 @@ export class CapabilityBroker {
   }
 
   /**
+   * Scoped, bounded binary object read (used internally for binary Avro Iceberg manifests,
+   * Delta Lake Parquet checkpoints, and Parquet object previews). Enforces bucket/prefix scope
+   * and records an L1 audit entry.
+   */
+  async getObjectBytes(params: {
+    accountId?: string
+    bucket: string
+    key: string
+    maxBytes?: number
+    sessionId: string
+    actor?: 'agent' | 'user' | 'mcp' | 'daemon'
+    signal?: AbortSignal
+  }): Promise<Uint8Array> {
+    const actor = params.actor ?? 'agent'
+    const account = this.registry.resolve(params.accountId)
+    assertBucketInScope(account.scope, params.bucket)
+    assertPrefixInScope(account.scope, params.key)
+    const maxBytes = Math.min(params.maxBytes ?? 16 * 1024 * 1024, 64 * 1024 * 1024)
+    const target = `s3:GetObject/${params.bucket}/${params.key}`
+    try {
+      const client = this.registry.s3Client(account, undefined, false)
+      const res = await client.send(
+        new s3.GetObjectCommand({ Bucket: params.bucket, Key: params.key }),
+        { abortSignal: params.signal },
+      )
+      const chunks: Buffer[] = []
+      let total = 0
+      const body = res.Body as AsyncIterable<Uint8Array> | undefined
+      if (body && typeof body[Symbol.asyncIterator] === 'function') {
+        for await (const chunk of body) {
+          const b = Buffer.from(chunk)
+          if (total + b.length > maxBytes) {
+            throw new Error(`Object ${params.key} exceeds maxBytes limit (${maxBytes} bytes).`)
+          }
+          chunks.push(b)
+          total += b.length
+        }
+      }
+      this.audit.record({
+        sessionId: params.sessionId,
+        accountId: account.id,
+        risk: 'L1',
+        actor,
+        action: 's3:GetObjectBytes',
+        target,
+        outcome: 'ok',
+        detail: `${total} bytes`,
+      })
+      return Buffer.concat(chunks)
+    } catch (error) {
+      this.audit.record({
+        sessionId: params.sessionId,
+        accountId: account.id,
+        risk: 'L1',
+        actor,
+        action: 's3:GetObjectBytes',
+        target,
+        outcome: error instanceof SecurityPolicyError ? 'refused' : 'error',
+        detail: describeAwsError(error),
+      })
+      throw error
+    }
+  }
+
+  /**
    * Execute an approved write operation. Requires an unforgeable `WriteGrant`
    * issued exclusively by the out-of-band approval engines.
    */

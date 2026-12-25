@@ -14,7 +14,9 @@ import type { DuckDbEngine } from '../analytics/duckdb.js'
 import {
   type AccessRequestContext,
   type AccessStateSnapshot,
+  diagnoseLiveAccess,
   evaluateAccess,
+  type PolicyDocument,
 } from '../diagnose/access-graph.js'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
 import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
@@ -22,7 +24,13 @@ import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
 import {
   analyzeTableHealth,
+  extractDeltaLogVersion,
+  type LineageSource,
+  normalizeStorageUriToKey,
+  parseDeltaCheckpointParquet,
   parseDeltaLogCommits,
+  parseIcebergManifestAvro,
+  parseIcebergManifestListAvro,
   parseIcebergMetadataJson,
 } from '../diagnose/table-health.js'
 import type { ChangePlanEngine } from '../plans/change-plan.js'
@@ -279,8 +287,9 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           properties: {
             mode: {
               type: 'string',
-              enum: ['sql', 'bucket_listing', 'access_logs'],
-              description: 'Default "sql".',
+              enum: ['sql', 'bucket_listing', 'access_logs', 'inventory'],
+              description:
+                'Default "sql". Use "inventory" for zero-LIST analytics over S3 Inventory manifests (100M+ objects).',
             },
             sql: {
               type: 'string',
@@ -288,13 +297,22 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             },
             account_id: {
               type: 'string',
-              description: 'Account id/name when querying s3:// URIs or bucket_listing.',
+              description:
+                'Account id/name when querying s3:// URIs, bucket_listing, or inventory.',
             },
-            bucket: { type: 'string', description: 'Bucket name for mode="bucket_listing".' },
+            bucket: {
+              type: 'string',
+              description: 'Bucket name for mode="bucket_listing" or mode="inventory".',
+            },
             prefix: { type: 'string', description: 'Optional prefix for mode="bucket_listing".' },
+            manifest_key: {
+              type: 'string',
+              description: 'S3 object key of S3 Inventory manifest.json for mode="inventory".',
+            },
             file_path: {
               type: 'string',
-              description: 'Local workspace file path/glob for mode="access_logs".',
+              description:
+                'Local workspace file path/glob for mode="access_logs" or local manifest.json for mode="inventory".',
             },
             max_rows: { type: 'integer', description: 'Max rows to return (default 5000).' },
           },
@@ -305,6 +323,55 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
         const sql = String(args.sql ?? '')
         const maxRows = typeof args.max_rows === 'number' ? args.max_rows : 5000
         try {
+          if (mode === 'inventory') {
+            let manifestRaw: string
+            let localBaseDir: string | undefined
+            if (typeof args.file_path === 'string' && args.file_path.trim()) {
+              const resolved = deps.artifacts.resolveWorkspacePath(args.file_path.trim())
+              const { readFileSync } = await import('node:fs')
+              const { dirname } = await import('node:path')
+              manifestRaw = readFileSync(resolved, 'utf8')
+              localBaseDir = dirname(resolved)
+            } else {
+              const bucket = String(args.bucket ?? '')
+              const manifestKey = String(args.manifest_key ?? '')
+              if (!bucket || !manifestKey) {
+                throw new Error(
+                  'mode="inventory" requires either (bucket + manifest_key) or file_path.',
+                )
+              }
+              const bytes = await deps.broker.getObjectBytes({
+                accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+                bucket,
+                key: manifestKey,
+                sessionId: ctx.sessionId,
+                actor: ctx.actor,
+                signal: ctx.signal,
+              })
+              manifestRaw = Buffer.from(bytes).toString('utf8')
+            }
+            const manifest = JSON.parse(manifestRaw) as {
+              destinationBucket?: string
+              fileFormat?: string
+              fileSchema?: string
+              files: Array<{ key: string }>
+            }
+            const res = await deps.duckdb.queryS3Inventory({
+              manifest,
+              localBaseDir,
+              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+              sql,
+              sessionId: ctx.sessionId,
+              maxRows,
+            })
+            return wrapEvidence(
+              ctx,
+              'duckdb',
+              { ...res, inventoryFiles: manifest.files?.length ?? 0 },
+              `${res.rowCount} inventory row(s) from ${manifest.files?.length ?? 0} file(s) (${res.elapsedMs}ms)`,
+            )
+          }
+
           if (mode === 'bucket_listing') {
             const bucket = String(args.bucket ?? '')
             const listed = await deps.broker.listObjectsParallel({
@@ -374,6 +441,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               type: 'string',
               enum: [
                 'access_graph',
+                'access_live',
                 'cost_sim',
                 'table_health',
                 'net_probe',
@@ -403,13 +471,37 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               description:
                 'Save a Markdown executive report to workspace/reports/ for fleet_audit.',
             },
-            // access_graph
-            request: { type: 'object', description: 'AccessRequestContext for access_graph.' },
+            // access_graph & access_live
+            key: { type: 'string', description: 'Optional object key for access_live.' },
+            request: {
+              type: 'object',
+              description: 'AccessRequestContext for access_graph or access_live.',
+            },
             state: { type: 'object', description: 'AccessStateSnapshot for access_graph.' },
+            identity_policy: {
+              type: 'object',
+              description: 'Optional IAM identity policy for access_live.',
+            },
+            permission_boundary: {
+              type: 'object',
+              description: 'Optional IAM permission boundary for access_live.',
+            },
+            session_policy: {
+              type: 'object',
+              description: 'Optional STS session policy for access_live.',
+            },
+            scp_policy: {
+              type: 'object',
+              description: 'Optional AWS Organizations SCP for access_live.',
+            },
+            vpce_policy: {
+              type: 'object',
+              description: 'Optional VPC Endpoint policy for access_live.',
+            },
             // cost_sim
             simulation: { type: 'object', description: 'LifecycleSimulationInput for cost_sim.' },
             // table_health
-            bucket: { type: 'string', description: 'Bucket for table_health.' },
+            bucket: { type: 'string', description: 'Bucket for table_health or access_live.' },
             prefix: { type: 'string', description: 'Table prefix for table_health.' },
             referenced_data_keys: {
               type: 'array',
@@ -442,6 +534,30 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               `Access decision: ${evalResult.decision} (public=${evalResult.isPubliclyReachable})`,
             )
           }
+          if (kind === 'access_live') {
+            const bucket = String(args.bucket ?? '')
+            if (!bucket) throw new Error('diagnose(kind="access_live") requires bucket.')
+            const liveRes = await diagnoseLiveAccess(deps.broker, {
+              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+              bucket,
+              key: typeof args.key === 'string' ? args.key : undefined,
+              request: (args.request as Partial<AccessRequestContext>) ?? {},
+              identityPolicy: (args.identity_policy as PolicyDocument | undefined) ?? null,
+              permissionBoundary: (args.permission_boundary as PolicyDocument | undefined) ?? null,
+              sessionPolicy: (args.session_policy as PolicyDocument | undefined) ?? null,
+              scpPolicy: (args.scp_policy as PolicyDocument | undefined) ?? null,
+              vpcePolicy: (args.vpce_policy as PolicyDocument | undefined) ?? null,
+              sessionId: ctx.sessionId,
+              actor: ctx.actor,
+              signal: ctx.signal,
+            })
+            return wrapEvidence(
+              ctx,
+              'diagnose',
+              liveRes,
+              `Live access (${bucket}): ${liveRes.evaluation.decision} across ${liveRes.collectedLayers.length} layers`,
+            )
+          }
           if (kind === 'cost_sim') {
             const sim = simulateLifecycle(args.simulation as LifecycleSimulationInput)
             return wrapEvidence(
@@ -468,50 +584,158 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               : undefined
             let snapshotCount =
               typeof args.snapshot_count === 'number' ? args.snapshot_count : undefined
+            let lineageComplete: boolean | undefined = referencedDataKeys ? true : undefined
+            let lineageSource: LineageSource | undefined = referencedDataKeys
+              ? 'explicit'
+              : undefined
+            let lineageReason: string | undefined
 
-            // Auto-parse Iceberg metadata or Delta Lake commit log when caller didn't pass explicit refs
+            // Auto-parse REAL Iceberg Avro manifests or Delta Lake Parquet checkpoints + JSON logs
             if (!referencedDataKeys) {
               const icebergMetas = listed.objects
                 .filter((o) => /(?:^|\/)metadata\/.*\.metadata\.json$/i.test(o.key))
                 .sort((a, b) => a.key.localeCompare(b.key))
-              const deltaLogs = listed.objects
+              const deltaJsonLogs = listed.objects
                 .filter((o) => /(?:^|\/)_delta_log\/\d+\.json$/i.test(o.key))
-                .sort((a, b) => a.key.localeCompare(b.key))
+                .map((o) => ({ obj: o, ver: extractDeltaLogVersion(o.key) ?? -1 }))
+                .filter((x) => x.ver >= 0)
+                .sort((a, b) => a.ver - b.ver)
+              const deltaCheckpoints = listed.objects
+                .filter((o) =>
+                  /(?:^|\/)_delta_log\/\d+\.checkpoint(?:\.\d+\.\d+)?\.parquet$/i.test(o.key),
+                )
+                .map((o) => ({ obj: o, ver: extractDeltaLogVersion(o.key) ?? -1 }))
+                .filter((x) => x.ver >= 0)
+                .sort((a, b) => a.ver - b.ver)
 
-              if (deltaLogs.length > 0) {
-                const commits: string[] = []
-                for (const logObj of deltaLogs.slice(-50)) {
-                  const res = (await deps.broker.read({
+              if (deltaJsonLogs.length > 0 || deltaCheckpoints.length > 0) {
+                try {
+                  let baseActive: string[] = []
+                  let startAfterVer = -1
+                  if (deltaCheckpoints.length > 0) {
+                    const maxCkptVer = deltaCheckpoints.at(-1)!.ver
+                    const latestCkptParts = deltaCheckpoints.filter((c) => c.ver === maxCkptVer)
+                    const ckptBuffers: Uint8Array[] = []
+                    for (const part of latestCkptParts) {
+                      ckptBuffers.push(
+                        await deps.broker.getObjectBytes({
+                          accountId,
+                          bucket,
+                          key: part.obj.key,
+                          sessionId: ctx.sessionId,
+                          actor: ctx.actor,
+                          signal: ctx.signal,
+                        }),
+                      )
+                    }
+                    baseActive = await parseDeltaCheckpointParquet(
+                      deps.duckdb,
+                      ckptBuffers,
+                      deps.artifacts.workspaceDir,
+                      ctx.sessionId,
+                    )
+                    startAfterVer = maxCkptVer
+                  }
+
+                  const replayLogs = deltaJsonLogs.filter((l) => l.ver > startAfterVer)
+                  // Fail-closed check: if no checkpoint exists and earliest JSON commit > 0, history is truncated!
+                  if (startAfterVer < 0 && replayLogs.length > 0 && replayLogs[0]!.ver > 0) {
+                    lineageComplete = false
+                    lineageSource = 'incomplete'
+                    lineageReason = `Delta _delta_log starts at version ${replayLogs[0]!.ver} without a checkpoint.parquet; earlier active files cannot be verified.`
+                  } else {
+                    const commits: string[] = []
+                    for (const entry of replayLogs) {
+                      const bytes = await deps.broker.getObjectBytes({
+                        accountId,
+                        bucket,
+                        key: entry.obj.key,
+                        sessionId: ctx.sessionId,
+                        actor: ctx.actor,
+                        signal: ctx.signal,
+                      })
+                      commits.push(Buffer.from(bytes).toString('utf8'))
+                    }
+                    const parsedDelta = parseDeltaLogCommits(commits, baseActive)
+                    referencedDataKeys = parsedDelta.activePaths
+                    snapshotCount ??= (replayLogs.at(-1)?.ver ?? startAfterVer) + 1
+                    lineageComplete = true
+                    lineageSource =
+                      startAfterVer >= 0 ? 'delta_checkpoint_and_json' : 'delta_json_only'
+                  }
+                } catch (err) {
+                  lineageComplete = false
+                  lineageSource = 'incomplete'
+                  lineageReason = `Failed to decode complete Delta Lake checkpoint/log lineage: ${err instanceof Error ? err.message : String(err)}`
+                }
+              } else if (icebergMetas.length > 0) {
+                try {
+                  const latestMeta = icebergMetas.at(-1)!
+                  const metaBytes = await deps.broker.getObjectBytes({
                     accountId,
-                    service: 's3',
-                    operation: 'GetObject',
-                    input: { Bucket: bucket, Key: logObj.key },
+                    bucket,
+                    key: latestMeta.key,
                     sessionId: ctx.sessionId,
                     actor: ctx.actor,
                     signal: ctx.signal,
-                  })) as { Body?: { text?: string } }
-                  if (res.Body?.text) commits.push(res.Body.text)
-                }
-                const parsedDelta = parseDeltaLogCommits(commits)
-                referencedDataKeys = parsedDelta.activePaths
-                snapshotCount ??= parsedDelta.commitCount
-              } else if (icebergMetas.length > 0) {
-                const latestMeta = icebergMetas.at(-1)!
-                const res = (await deps.broker.read({
-                  accountId,
-                  service: 's3',
-                  operation: 'GetObject',
-                  input: { Bucket: bucket, Key: latestMeta.key },
-                  sessionId: ctx.sessionId,
-                  actor: ctx.actor,
-                  signal: ctx.signal,
-                })) as { Body?: { text?: string } }
-                if (res.Body?.text) {
-                  const parsedIce = parseIcebergMetadataJson(res.Body.text)
+                  })
+                  const parsedIce = parseIcebergMetadataJson(
+                    Buffer.from(metaBytes).toString('utf8'),
+                  )
                   snapshotCount ??= parsedIce.snapshotCount
-                  if (parsedIce.referencedPaths.length > 0) {
+
+                  if (parsedIce.manifestListPaths.length > 0) {
+                    const allRefs = new Set<string>(parsedIce.referencedPaths)
+                    const manifestPaths = new Set<string>()
+                    for (const mlPath of parsedIce.manifestListPaths) {
+                      const mlKey = normalizeStorageUriToKey(mlPath, prefix)
+                      const mlBytes = await deps.broker.getObjectBytes({
+                        accountId,
+                        bucket,
+                        key: mlKey,
+                        sessionId: ctx.sessionId,
+                        actor: ctx.actor,
+                        signal: ctx.signal,
+                      })
+                      for (const mp of parseIcebergManifestListAvro(mlBytes)) {
+                        manifestPaths.add(mp)
+                      }
+                    }
+                    for (const mPath of manifestPaths) {
+                      const mKey = normalizeStorageUriToKey(mPath, prefix)
+                      const mBytes = await deps.broker.getObjectBytes({
+                        accountId,
+                        bucket,
+                        key: mKey,
+                        sessionId: ctx.sessionId,
+                        actor: ctx.actor,
+                        signal: ctx.signal,
+                      })
+                      for (const dp of parseIcebergManifestAvro(mBytes)) {
+                        allRefs.add(dp)
+                      }
+                    }
+                    referencedDataKeys = [...allRefs]
+                    lineageComplete = true
+                    lineageSource = 'iceberg_avro'
+                  } else if (parsedIce.referencedPaths.length > 0) {
                     referencedDataKeys = parsedIce.referencedPaths
+                    lineageComplete = true
+                    lineageSource = 'iceberg_json'
+                  } else if (parsedIce.snapshotCount === 0) {
+                    referencedDataKeys = []
+                    lineageComplete = true
+                    lineageSource = 'iceberg_json'
+                  } else {
+                    lineageComplete = false
+                    lineageSource = 'incomplete'
+                    lineageReason =
+                      'Iceberg metadata has snapshots without readable Avro manifest-list paths; orphan cleanup fail-closed.'
                   }
+                } catch (err) {
+                  lineageComplete = false
+                  lineageSource = 'incomplete'
+                  lineageReason = `Failed to decode complete Iceberg Avro manifest lineage: ${err instanceof Error ? err.message : String(err)}`
                 }
               }
             }
@@ -521,12 +745,15 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               objects: listed.objects,
               referencedDataKeys,
               snapshotCount,
+              lineageComplete,
+              lineageSource,
+              lineageReason,
             })
             return wrapEvidence(
               ctx,
               'diagnose',
               report,
-              `Table (${report.tableFormat}): ${report.totalDataFiles} files, ${report.findings.length} finding(s)`,
+              `Table (${report.tableFormat}, lineage=${report.lineageSource}): ${report.totalDataFiles} files, ${report.findings.length} finding(s)`,
             )
           }
           if (kind === 'net_probe') {

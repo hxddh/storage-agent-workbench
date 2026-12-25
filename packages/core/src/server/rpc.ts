@@ -7,20 +7,24 @@
  * Optionally serves static Web Workbench assets from `staticDir`.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { extname, resolve, sep } from 'node:path'
+import { extname, join, resolve, sep } from 'node:path'
 import type { StorageAgentCore } from '../core.js'
 import {
   type AccessRequestContext,
   type AccessStateSnapshot,
+  diagnoseLiveAccess,
   evaluateAccess,
 } from '../diagnose/access-graph.js'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
 import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
 import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
+import type { LlmSettingsInput } from '../kernel/llm-settings.js'
+import type { MemoryCategory, UpsertMemoryInput } from '../kernel/memory.js'
 import { createLlmClient, type LlmModelConfig } from '../kernel/providers.js'
+import { buildGitOpsPrBundle } from '../plans/iac-export.js'
 import type { AccountInput } from '../types.js'
 import type { CreateChannelInput, CreateWatchInput } from '../watch/daemon.js'
 
@@ -89,10 +93,12 @@ export async function startRpcServer(
       }
 
       if (path === '/v1/health' && method === 'GET') {
+        const llmSummary = core.llmSettings.getSummary()
         return sendJson(res, 200, {
           ok: true,
-          version: '46.0.2',
-          hasModel: Boolean(options.defaultModel?.()),
+          version: '47.0.0',
+          hasModel: Boolean(llmSummary.configured || options.defaultModel?.()),
+          vaultBackend: core.vault.keyBackend,
         })
       }
 
@@ -217,7 +223,224 @@ export async function startRpcServer(
             }),
           )
         }
+        if (body.kind === 'access_live') {
+          const liveBody = body as unknown as {
+            accountId?: string
+            bucket?: string
+            key?: string
+            request?: Partial<AccessRequestContext>
+          }
+          if (!liveBody.bucket) return sendJson(res, 400, { error: 'bucket is required.' })
+          return sendJson(
+            res,
+            200,
+            await diagnoseLiveAccess(core.broker, {
+              accountId: liveBody.accountId,
+              bucket: liveBody.bucket,
+              key: liveBody.key,
+              request: liveBody.request ?? {},
+              sessionId: 'rpc-access-live',
+              actor: 'user',
+            }),
+          )
+        }
         return sendJson(res, 400, { error: `Unknown diagnose kind "${String(body.kind)}".` })
+      }
+
+      // LLM Provider Config Center (Vault-sealed)
+      if (path === '/v1/settings/llm' && method === 'GET') {
+        return sendJson(res, 200, { settings: core.llmSettings.getSummary() })
+      }
+      if (path === '/v1/settings/llm' && method === 'POST') {
+        const body = (await readJson(req)) as LlmSettingsInput
+        return sendJson(res, 200, { settings: core.llmSettings.save(body) })
+      }
+      if (path === '/v1/settings/llm' && method === 'DELETE') {
+        core.llmSettings.clear()
+        return sendJson(res, 200, { settings: core.llmSettings.getSummary() })
+      }
+      if (path === '/v1/settings/llm/test' && method === 'POST') {
+        const body = (await readJson(req)) as Partial<LlmSettingsInput>
+        const override = body.provider && body.modelId ? (body as LlmSettingsInput) : undefined
+        return sendJson(res, 200, await core.llmSettings.testConnection(override))
+      }
+
+      // Persistent Topology & Compliance Exemption Memory
+      if (path === '/v1/memory' && method === 'GET') {
+        const accountId = url.searchParams.get('accountId') ?? undefined
+        const bucket = url.searchParams.get('bucket') ?? undefined
+        const category = (url.searchParams.get('category') as MemoryCategory | null) ?? undefined
+        return sendJson(res, 200, {
+          items: core.memory.list({ accountId, bucket, category }),
+        })
+      }
+      if (path === '/v1/memory' && method === 'POST') {
+        const body = (await readJson(req)) as UpsertMemoryInput
+        return sendJson(res, 201, { item: core.memory.upsert(body) })
+      }
+      const memDelMatch = /^\/v1\/memory\/([^/]+)$/.exec(path)
+      if (memDelMatch && method === 'DELETE') {
+        const deleted = core.memory.remove(decodeURIComponent(memDelMatch[1]!))
+        return sendJson(res, 200, { deleted })
+      }
+
+      // Visual Bucket / Object / Parquet Browser Endpoints
+      if (path === '/v1/browse/buckets' && method === 'GET') {
+        const accountId = url.searchParams.get('accountId') ?? undefined
+        const resBuckets = (await core.broker.read({
+          accountId,
+          service: 's3',
+          operation: 'ListBuckets',
+          input: {},
+          sessionId: 'rpc-browse',
+          actor: 'user',
+        })) as { Buckets?: Array<{ Name?: string; CreationDate?: string }> }
+        return sendJson(res, 200, { buckets: resBuckets.Buckets ?? [] })
+      }
+      if (path === '/v1/browse/objects' && method === 'GET') {
+        const accountId = url.searchParams.get('accountId') ?? undefined
+        const bucket = url.searchParams.get('bucket') ?? ''
+        const prefix = url.searchParams.get('prefix') ?? ''
+        const maxKeys = Math.min(Number(url.searchParams.get('maxKeys') ?? 200), 1000)
+        if (!bucket) return sendJson(res, 400, { error: 'bucket query param is required.' })
+        const resList = (await core.broker.read({
+          accountId,
+          service: 's3',
+          operation: 'ListObjectsV2',
+          input: { Bucket: bucket, Prefix: prefix, Delimiter: '/', MaxKeys: maxKeys },
+          sessionId: 'rpc-browse',
+          actor: 'user',
+        })) as {
+          CommonPrefixes?: Array<{ Prefix?: string }>
+          Contents?: Array<{
+            Key?: string
+            Size?: number
+            LastModified?: string
+            StorageClass?: string
+            ETag?: string
+          }>
+          IsTruncated?: boolean
+        }
+        return sendJson(res, 200, {
+          bucket,
+          prefix,
+          folders: (resList.CommonPrefixes ?? []).map((p) => p.Prefix ?? '').filter(Boolean),
+          objects: (resList.Contents ?? [])
+            .filter((o) => o.Key && o.Key !== prefix)
+            .map((o) => ({
+              key: o.Key!,
+              size: o.Size ?? 0,
+              lastModified: o.LastModified ?? null,
+              storageClass: o.StorageClass ?? 'STANDARD',
+              etag: o.ETag ?? null,
+            })),
+          truncated: Boolean(resList.IsTruncated),
+        })
+      }
+      if (path === '/v1/browse/object' && method === 'GET') {
+        const accountId = url.searchParams.get('accountId') ?? undefined
+        const bucket = url.searchParams.get('bucket') ?? ''
+        const key = url.searchParams.get('key') ?? ''
+        const preview = url.searchParams.get('preview') !== '0'
+        if (!bucket || !key) {
+          return sendJson(res, 400, { error: 'bucket and key query params are required.' })
+        }
+        const [head, acl, versions] = await Promise.all([
+          core.broker
+            .read({
+              accountId,
+              service: 's3',
+              operation: 'HeadObject',
+              input: { Bucket: bucket, Key: key },
+              sessionId: 'rpc-browse',
+              actor: 'user',
+            })
+            .catch(() => null),
+          core.broker
+            .read({
+              accountId,
+              service: 's3',
+              operation: 'GetObjectAcl',
+              input: { Bucket: bucket, Key: key },
+              sessionId: 'rpc-browse',
+              actor: 'user',
+            })
+            .catch(() => null),
+          core.broker
+            .read({
+              accountId,
+              service: 's3',
+              operation: 'ListObjectVersions',
+              input: { Bucket: bucket, Prefix: key, MaxKeys: 20 },
+              sessionId: 'rpc-browse',
+              actor: 'user',
+            })
+            .catch(() => null),
+        ])
+
+        let parquetPreview: {
+          columns: string[]
+          rows: Record<string, unknown>[]
+          rowCount: number
+        } | null = null
+        let textPreview: string | null = null
+        if (preview && /\.(parquet|pq)$/i.test(key)) {
+          const tmpDir = mkdtempSync(join(core.artifacts.workspaceDir, 'pq-preview-'))
+          try {
+            const bytes = await core.broker.getObjectBytes({
+              accountId,
+              bucket,
+              key,
+              maxBytes: 16 * 1024 * 1024,
+              sessionId: 'rpc-browse',
+              actor: 'user',
+            })
+            const pqPath = join(tmpDir, 'preview.parquet')
+            writeFileSync(pqPath, bytes)
+            const escaped = pqPath.replaceAll("'", "''")
+            const pqRes = await core.duckdb.query({
+              sql: `SELECT * FROM read_parquet('${escaped}') LIMIT 25`,
+              sessionId: 'rpc-browse',
+              maxRows: 25,
+            })
+            parquetPreview = {
+              columns: pqRes.columns,
+              rows: pqRes.rows,
+              rowCount: pqRes.rowCount,
+            }
+          } catch {
+            parquetPreview = null
+          } finally {
+            rmSync(tmpDir, { recursive: true, force: true })
+          }
+        } else if (
+          preview &&
+          /\.(json|jsonl|ndjson|csv|tsv|txt|md|log|yaml|yml|xml|sql)$/i.test(key)
+        ) {
+          try {
+            const bytes = await core.broker.getObjectBytes({
+              accountId,
+              bucket,
+              key,
+              maxBytes: 64 * 1024,
+              sessionId: 'rpc-browse',
+              actor: 'user',
+            })
+            textPreview = Buffer.from(bytes).toString('utf8').slice(0, 8000)
+          } catch {
+            textPreview = null
+          }
+        }
+
+        return sendJson(res, 200, {
+          bucket,
+          key,
+          head,
+          acl,
+          versions,
+          parquetPreview,
+          textPreview,
+        })
       }
 
       // Playbooks & Workspace inspection
@@ -254,13 +477,18 @@ export async function startRpcServer(
       if (turnMatch && method === 'POST') {
         const sessionId = decodeURIComponent(turnMatch[1]!)
         const body = (await readJson(req)) as { prompt: string; model?: LlmModelConfig }
-        const modelCfg = body.model ?? options.defaultModel?.()
+        const vaultClients = body.model ? null : core.llmSettings.resolveClients()
+        const modelCfg = body.model ?? vaultClients?.config ?? options.defaultModel?.()
         if (!modelCfg) {
           return sendJson(res, 400, {
             error:
-              'No LLM model configured. Pass `model` in body or set SAGENT_PROVIDER + API key.',
+              'No LLM model configured. Configure one in Settings (LLM Config Center) or set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY.',
           })
         }
+        const primaryLlm = body.model
+          ? createLlmClient(body.model)
+          : (vaultClients?.primary ?? createLlmClient(modelCfg))
+        const fastLlm = body.model ? undefined : vaultClients?.fast
 
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
@@ -274,7 +502,8 @@ export async function startRpcServer(
           const result = await core.kernel.runTurn({
             sessionId,
             prompt: body.prompt,
-            llm: createLlmClient(modelCfg),
+            llm: primaryLlm,
+            fastLlm,
             contextWindow: modelCfg.contextWindow,
             signal: ac.signal,
             emit: (event) => {
@@ -291,11 +520,13 @@ export async function startRpcServer(
         return
       }
 
-      // L2 Change Plans (Out-of-Band Approval Surface + IaC Patch Export)
+      // L2 Change Plans (Out-of-Band Approval Surface + IaC Patch & GitOps PR Export)
       if (path === '/v1/plans' && method === 'GET') {
         return sendJson(res, 200, { plans: core.plans.list() })
       }
-      const planMatch = /^\/v1\/plans\/([^/]+)(?:\/(approve|reject|rollback|iac))?$/.exec(path)
+      const planMatch = /^\/v1\/plans\/([^/]+)(?:\/(approve|reject|rollback|iac|gitops))?$/.exec(
+        path,
+      )
       if (planMatch) {
         const id = decodeURIComponent(planMatch[1]!)
         const action = planMatch[2]
@@ -307,6 +538,13 @@ export async function startRpcServer(
           const format =
             url.searchParams.get('format') === 'cloudformation' ? 'cloudformation' : 'terraform'
           return sendJson(res, 200, await core.plans.exportIac(id, format))
+        }
+        if (action === 'gitops' && method === 'GET') {
+          const plan = core.plans.get(id)
+          if (!plan) return sendJson(res, 404, { error: 'Not found' })
+          const format =
+            url.searchParams.get('format') === 'cloudformation' ? 'cloudformation' : 'terraform'
+          return sendJson(res, 200, buildGitOpsPrBundle(plan, format))
         }
         if (action === 'approve' && method === 'POST') {
           const body = (await readJson(req)) as { approver?: string }

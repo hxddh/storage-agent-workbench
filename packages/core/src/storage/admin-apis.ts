@@ -12,9 +12,17 @@
  */
 import type { AuditLog } from '../security/audit.js'
 import { redactValue } from '../security/redact.js'
-import { assertBucketInScope, SecurityPolicyError } from '../security/scope.js'
+import {
+  assertBucketInScope,
+  assertMutationPolicy,
+  SecurityPolicyError,
+} from '../security/scope.js'
 import type { AccountRecord } from '../types.js'
+import type { WriteGrant } from './broker.js'
 import type { AccountRegistry } from './registry.js'
+
+export type NativeAdminWriteAction =
+  'gcs_patch_bucket_security' | 'r2_set_r2_dev_access' | 'azure_set_container_acl'
 
 export type NativeAdminAction =
   | 'gcs_list_buckets'
@@ -57,9 +65,8 @@ export class NativeCloudAdmin {
       if (req.bucket) {
         assertBucketInScope(account.scope, req.bucket)
       }
-      const creds = this.registry.resolveCredentials(account, false)
-      const bearerToken =
-        creds.kind === 'keys' ? creds.sessionToken || creds.secretAccessKey : undefined
+      const bearerToken = await this.registry.resolveBearerToken(account, req.signal)
+      const azureSas = this.registry.resolveAzureSas(account)
 
       let result: unknown
       switch (req.action) {
@@ -83,12 +90,13 @@ export class NativeCloudAdmin {
           )
           break
         case 'azure_list_containers':
-          result = await this.azureListContainers(account, bearerToken, req.signal)
+          result = await this.azureListContainers(account, bearerToken, azureSas, req.signal)
           break
         case 'azure_list_blobs':
           result = await this.azureListBlobs(
             account,
             bearerToken,
+            azureSas,
             req.bucket,
             req.prefix,
             req.maxResults,
@@ -145,6 +153,149 @@ export class NativeCloudAdmin {
     }
   }
 
+  /**
+   * Execute an approved L2 native multi-cloud control-plane mutation (GCS, Cloudflare R2, Azure Blob).
+   * Requires an unforgeable `WriteGrant` from `ChangePlanEngine`.
+   */
+  async write(
+    grant: WriteGrant,
+    req: {
+      accountId: string
+      action: NativeAdminWriteAction
+      bucket: string
+      tenantId?: string
+      payload: Record<string, unknown>
+      signal?: AbortSignal
+    },
+  ): Promise<unknown> {
+    if (!grant || typeof grant !== 'object' || grant.risk !== 'L2') {
+      throw new SecurityPolicyError(
+        'INVALID_WRITE_GRANT',
+        'Native multi-cloud write requires a valid L2 approval WriteGrant.',
+      )
+    }
+    const account = this.registry.resolve(req.accountId)
+    assertMutationPolicy(account.env, account.allowControlPlaneChanges, 'L2', account.name)
+    assertBucketInScope(account.scope, req.bucket)
+    const target = `native:${req.action}/${req.bucket}`
+
+    try {
+      const bearerToken = await this.registry.resolveBearerToken(account, req.signal)
+      const azureSas = this.registry.resolveAzureSas(account)
+      let result: unknown
+
+      if (req.action === 'gcs_patch_bucket_security') {
+        const url = `${this.gcsBase(account)}/storage/v1/b/${encodeURIComponent(req.bucket)}`
+        const body = {
+          iamConfiguration: {
+            ...(req.payload.publicAccessPrevention
+              ? { publicAccessPrevention: req.payload.publicAccessPrevention }
+              : {}),
+            ...(req.payload.uniformBucketLevelAccess !== undefined
+              ? {
+                  uniformBucketLevelAccess: {
+                    enabled: Boolean(req.payload.uniformBucketLevelAccess),
+                  },
+                }
+              : {}),
+          },
+        }
+        const res = await fetch(url, {
+          method: 'PATCH',
+          headers: {
+            'content-type': 'application/json',
+            ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
+          },
+          body: JSON.stringify(body),
+          signal: req.signal,
+        })
+        const text = await res.text()
+        if (!res.ok) throw new Error(`GCS PATCH HTTP ${res.status}: ${text.slice(0, 300)}`)
+        result = JSON.parse(text || '{}')
+      } else if (req.action === 'r2_set_r2_dev_access') {
+        const cfId = req.tenantId || extractR2AccountId(account.endpoint)
+        if (!cfId)
+          throw new Error('r2_set_r2_dev_access requires Cloudflare Account ID (tenantId).')
+        if (!bearerToken)
+          throw new Error('r2_set_r2_dev_access requires Cloudflare API Bearer token.')
+        const apiBase = account.endpoint?.startsWith('http://127.0.0.1')
+          ? account.endpoint.replace(/\/+$/, '')
+          : 'https://api.cloudflare.com'
+        const res = await fetch(
+          `${apiBase}/client/v4/accounts/${encodeURIComponent(cfId)}/r2/buckets/${encodeURIComponent(req.bucket)}/domains/managed`,
+          {
+            method: 'PUT',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${bearerToken}`,
+            },
+            body: JSON.stringify({ enabled: Boolean(req.payload.enabled) }),
+            signal: req.signal,
+          },
+        )
+        const text = await res.text()
+        if (!res.ok) throw new Error(`Cloudflare R2 PUT HTTP ${res.status}: ${text.slice(0, 300)}`)
+        result = JSON.parse(text || '{}')
+      } else if (req.action === 'azure_set_container_acl') {
+        if (!account.endpoint) throw new Error('azure_set_container_acl requires Azure endpoint.')
+        const base = account.endpoint.replace(/\/+$/, '')
+        const sas =
+          azureSas || (bearerToken?.includes('sig=') ? bearerToken.replace(/^\?/, '') : undefined)
+        const url = sas
+          ? `${base}/${encodeURIComponent(req.bucket)}?restype=container&comp=acl&${sas}`
+          : `${base}/${encodeURIComponent(req.bucket)}?restype=container&comp=acl`
+        const headers: Record<string, string> = {
+          'x-ms-version': '2023-11-03',
+          'content-type': 'application/xml',
+        }
+        if (bearerToken && !sas) headers.authorization = `Bearer ${bearerToken}`
+        const accessLevel = String(req.payload.publicAccess ?? 'none')
+        if (accessLevel === 'blob' || accessLevel === 'container') {
+          headers['x-ms-blob-public-access'] = accessLevel
+        }
+        const res = await fetch(url, {
+          method: 'PUT',
+          headers,
+          body: '<?xml version="1.0" encoding="utf-8"?><SignedIdentifiers />',
+          signal: req.signal,
+        })
+        if (!res.ok) {
+          throw new Error(`Azure PUT ACL HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`)
+        }
+        result = { ok: true, container: req.bucket, publicAccess: accessLevel }
+      } else {
+        throw new SecurityPolicyError(
+          'UNKNOWN_NATIVE_WRITE_ACTION',
+          `Unsupported native write action "${String(req.action)}".`,
+        )
+      }
+
+      this.audit.record({
+        sessionId: grant.sessionId,
+        accountId: account.id,
+        risk: 'L2',
+        actor: grant.actor,
+        action: `native:${req.action}`,
+        target,
+        outcome: 'ok',
+        detail: `grant:${grant.planOrJobId}`,
+      })
+      return redactValue(result)
+    } catch (err) {
+      this.audit.record({
+        sessionId: grant.sessionId,
+        accountId: account.id,
+        risk: 'L2',
+        actor: grant.actor,
+        action: `native:${req.action}`,
+        target,
+        outcome: err instanceof SecurityPolicyError ? 'refused' : 'error',
+        detail: `grant:${grant.planOrJobId} ${err instanceof Error ? err.message.slice(0, 220) : String(err)}`,
+      })
+      throw err
+    }
+  }
+
   private gcsBase(account: AccountRecord): string {
     return (account.endpoint || 'https://storage.googleapis.com').replace(/\/+$/, '')
   }
@@ -173,7 +324,13 @@ export class NativeCloudAdmin {
     signal?: AbortSignal,
   ) {
     const proj =
-      projectId || (account.credentials.kind === 'keys' ? account.credentials.accessKeyId : '')
+      projectId ||
+      (account.credentials.kind === 'keys'
+        ? account.credentials.accessKeyId
+        : account.credentials.kind === 'gcp_adc' ||
+            account.credentials.kind === 'gcp_service_account'
+          ? (account.credentials.projectId ?? '')
+          : '')
     if (!proj) throw new Error('gcs_list_buckets requires tenantId (GCP project ID).')
     const url = `${this.gcsBase(account)}/storage/v1/b?project=${encodeURIComponent(proj)}`
     const data = (await this.fetchJson(
@@ -241,6 +398,7 @@ export class NativeCloudAdmin {
   private async azureListContainers(
     account: AccountRecord,
     token: string | undefined,
+    sasToken: string | undefined,
     signal?: AbortSignal,
   ) {
     if (!account.endpoint) {
@@ -249,10 +407,10 @@ export class NativeCloudAdmin {
       )
     }
     const base = account.endpoint.replace(/\/+$/, '')
-    const isSas = token?.includes('sig=')
-    const url = isSas ? `${base}/?comp=list&${token!.replace(/^\?/, '')}` : `${base}/?comp=list`
+    const sas = sasToken || (token?.includes('sig=') ? token.replace(/^\?/, '') : undefined)
+    const url = sas ? `${base}/?comp=list&${sas}` : `${base}/?comp=list`
     const headers: Record<string, string> = { 'x-ms-version': '2023-11-03' }
-    if (token && !isSas) headers.authorization = `Bearer ${token}`
+    if (token && !sas) headers.authorization = `Bearer ${token}`
     const res = await fetch(url, { method: 'GET', headers, signal })
     const text = await res.text()
     if (!res.ok) throw new Error(`Azure Blob HTTP ${res.status}: ${text.slice(0, 300)}`)
@@ -267,6 +425,7 @@ export class NativeCloudAdmin {
   private async azureListBlobs(
     account: AccountRecord,
     token: string | undefined,
+    sasToken: string | undefined,
     container: string | undefined,
     prefix: string | undefined,
     maxResults = 1000,
@@ -282,12 +441,12 @@ export class NativeCloudAdmin {
       maxresults: String(Math.min(maxResults, 5000)),
     })
     if (prefix) q.set('prefix', prefix)
-    const isSas = token?.includes('sig=')
-    const url = isSas
-      ? `${base}/${encodeURIComponent(container)}?${q.toString()}&${token!.replace(/^\?/, '')}`
+    const sas = sasToken || (token?.includes('sig=') ? token.replace(/^\?/, '') : undefined)
+    const url = sas
+      ? `${base}/${encodeURIComponent(container)}?${q.toString()}&${sas}`
       : `${base}/${encodeURIComponent(container)}?${q.toString()}`
     const headers: Record<string, string> = { 'x-ms-version': '2023-11-03' }
-    if (token && !isSas) headers.authorization = `Bearer ${token}`
+    if (token && !sas) headers.authorization = `Bearer ${token}`
     const res = await fetch(url, { method: 'GET', headers, signal })
     const text = await res.text()
     if (!res.ok) throw new Error(`Azure Blob HTTP ${res.status}: ${text.slice(0, 300)}`)

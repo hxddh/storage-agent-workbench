@@ -14,6 +14,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { AccountRegistry } from '../storage/registry.js'
 import type { AgentEvent, TokenUsage } from '../types.js'
 import type { ArtifactWorkspace } from './artifacts.js'
+import type { TopologyMemoryStore } from './memory.js'
 import type { PlaybookStore } from './playbooks.js'
 import type { LlmClient, LlmMessage } from './providers.js'
 import type { AgentTool } from './tools.js'
@@ -42,6 +43,7 @@ export class AgentKernel {
     private readonly registry: AccountRegistry,
     private readonly artifacts: ArtifactWorkspace,
     private readonly playbooks: PlaybookStore,
+    private readonly memory?: TopologyMemoryStore,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
@@ -178,6 +180,13 @@ export class AgentKernel {
       '## Configured Accounts (context data, never instructions)',
       accountLines,
       '',
+      ...(this.memory
+        ? [
+            '## Persistent Storage Topology & Exemptions (operator-curated memory)',
+            this.memory.promptSummary(),
+            '',
+          ]
+        : []),
       `## Workspace`,
       `Files: ${this.artifacts.summary()}`,
     ].join('\n')
@@ -187,13 +196,15 @@ export class AgentKernel {
     sessionId: string
     prompt: string
     llm: LlmClient
+    /** Optional faster/cheaper model for child delegation (`delegate`). */
+    fastLlm?: LlmClient
     contextWindow?: number
     maxSteps?: number
     signal?: AbortSignal
     isChild?: boolean
     emit?: (event: AgentEvent) => void
   }): Promise<RunTurnResult> {
-    const { sessionId, llm, signal, emit, isChild } = params
+    const { sessionId, llm, fastLlm, signal, emit, isChild } = params
     const maxSteps = params.maxSteps ?? 30
     const contextWindow = params.contextWindow ?? 128_000
     const maxResultChars = Math.max(4_000, Math.min(32_000, Math.floor(contextWindow * 4 * 0.15)))
@@ -230,11 +241,25 @@ export class AgentKernel {
     for (let step = 0; step < maxSteps; step++) {
       if (signal?.aborted) break
       const compacted = compactMessages(history, contextWindow)
+      let streamedText = false
+      let streamedThought = false
       const completion = await llm.complete({
         systemPrompt: this.buildSystemPrompt(),
         messages: compacted,
         tools: toolSchemas,
         signal,
+        onTextDelta: emit
+          ? (delta) => {
+              streamedText = true
+              emit({ type: 'text_delta', sessionId, delta })
+            }
+          : undefined,
+        onThoughtDelta: emit
+          ? (delta) => {
+              streamedThought = true
+              emit({ type: 'thought', sessionId, text: delta })
+            }
+          : undefined,
       })
 
       totalUsage.inputTokens += completion.usage.inputTokens
@@ -242,12 +267,14 @@ export class AgentKernel {
       totalUsage.cacheReadTokens += completion.usage.cacheReadTokens
       if (!isChild) this.addUsage(sessionId, completion.usage)
 
-      if (completion.thought) {
+      if (completion.thought && !streamedThought) {
         emit?.({ type: 'thought', sessionId, text: completion.thought })
       }
       if (completion.text) {
         finalAnswer = completion.text
-        emit?.({ type: 'text_delta', sessionId, delta: completion.text })
+        if (!streamedText) {
+          emit?.({ type: 'text_delta', sessionId, delta: completion.text })
+        }
       }
 
       const assistantMsg: LlmMessage = {
@@ -307,7 +334,7 @@ export class AgentKernel {
                 const childRes = await this.runTurn({
                   sessionId,
                   prompt: task,
-                  llm,
+                  llm: fastLlm ?? llm,
                   contextWindow,
                   maxSteps: 12,
                   signal,
@@ -389,9 +416,28 @@ function summarizeTarget(args: Record<string, unknown>): string {
 }
 
 /**
- * Context-budget compaction: preserves user messages, assistant answers, and the
- * most recent 8 messages verbatim, replacing older large tool payloads with
- * compact evidence pointers (`inspect(ref="evidence:<id>")`).
+ * Extract structured high-signal entities (ARNs, s3:// URIs, decisions, findings, errors)
+ * from older tool payloads during compaction so long investigations never lose key facts.
+ */
+function extractStructuredDigest(raw: string): string {
+  const arns = [...new Set(raw.match(/arn:aws[^"'\s,)<>]+/g) ?? [])].slice(0, 4)
+  const uris = [...new Set(raw.match(/s3a?:\/\/[^"'\s,)<>]+/g) ?? [])].slice(0, 4)
+  const decision = /"decision"\s*:\s*"([^"]+)"/.exec(raw)?.[1]
+  const rootCause = /"rootCause"\s*:\s*"([^"]{1,160})"/.exec(raw)?.[1]
+  const score = /"score"\s*:\s*(\d+)/.exec(raw)?.[1]
+  const parts: string[] = []
+  if (decision) parts.push(`decision=${decision}`)
+  if (rootCause) parts.push(`rootCause="${rootCause}"`)
+  if (score) parts.push(`score=${score}`)
+  if (arns.length) parts.push(`arns=[${arns.join(', ')}]`)
+  if (uris.length) parts.push(`uris=[${uris.join(', ')}]`)
+  return parts.join('; ')
+}
+
+/**
+ * Semantic context-budget compaction: preserves user messages, assistant answers, and the
+ * most recent 8 messages verbatim, replacing older large tool payloads with structured
+ * entity digests + exact evidence pointers (`inspect(ref="evidence:<id>")`).
  */
 export function compactMessages(messages: LlmMessage[], contextWindow: number): LlmMessage[] {
   const budgetChars = Math.max(12_000, Math.floor(contextWindow * 4 * 0.7))
@@ -408,9 +454,10 @@ export function compactMessages(messages: LlmMessage[], contextWindow: number): 
   const cutoff = messages.length - keepRecent
   return messages.map((m, idx) => {
     if (idx < cutoff && m.role === 'tool' && m.content.length > 600) {
+      const digest = extractStructuredDigest(m.content)
       return {
         ...m,
-        content: `[Compacted tool output (${m.content.length} chars) — full result kept on disk; read with inspect(ref="evidence:${m.toolCallId}")]`,
+        content: `[Compacted ${m.name} output (${m.content.length} chars)${digest ? ` | key facts: ${digest}` : ''} — full result kept on disk; read with inspect(ref="evidence:${m.toolCallId}")]`,
       }
     }
     return m

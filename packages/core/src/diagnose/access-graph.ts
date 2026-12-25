@@ -1,14 +1,21 @@
 /**
  * Deterministic Truth Engine #1: Effective Access Graph & 403 AccessDenied Explainer.
  *
- * LLMs routinely mis-evaluate AWS S3 multi-layer access logic (especially the
- * interaction between Account BPA, Bucket BPA, Bucket Policy Conditions, Object
- * Ownership, ACLs, Same-Account vs Cross-Account Allow rules, SCPs, VPCe Policies,
- * and KMS Key Policies).
+ * Evaluates full AWS S3 multi-layer authorization semantics deterministically:
+ * - AWS Organizations SCP
+ * - VPC Endpoint Policy
+ * - IAM Permission Boundary & STS Session Policy (intersection caps)
+ * - Account + Bucket Block Public Access (effective OR)
+ * - Bucket Policy (Principal / NotPrincipal / Service / Assumed-Role / full Condition operators)
+ * - Object Ownership & Bucket/Object ACLs
+ * - IAM Identity Policy (same-account OR vs cross-account AND)
+ * - SSE-KMS Key Policy (`kms:Decrypt` / `kms:GenerateDataKey`)
+ * - CloudFront OAC / OAI reachability
  *
- * This engine evaluates the exact AWS authorization semantics deterministically
- * and outputs a full layer-by-layer trace + minimal remediation suggestions.
+ * Also exposes `diagnoseLiveAccess()` which deterministically collects all available
+ * control-plane layers in parallel from a live account and feeds them directly into `evaluateAccess`.
  */
+import type { CapabilityBroker } from '../storage/broker.js'
 
 export interface PublicAccessBlock {
   BlockPublicAcls?: boolean
@@ -42,14 +49,25 @@ export interface AclGrant {
 export interface AccessRequestContext {
   /** Principal making the request, e.g. "*" (anonymous), "arn:aws:iam::111122223333:role/app". */
   principalArn: string
+  /** Optional AWS Service principal (e.g. "cloudfront.amazonaws.com"). */
+  servicePrincipal?: string
   principalAccountId?: string
   principalOrgId?: string
+  resourceOrgId?: string
+  principalTags?: Record<string, string>
   action: string // e.g. "s3:GetObject", "s3:ListBucket", "s3:PutObject"
   bucket: string
   key?: string
   sourceIp?: string
   sourceVpc?: string
   sourceVpce?: string
+  sourceArn?: string
+  sourceAccount?: string
+  viaAwsService?: boolean
+  secureTransport?: boolean
+  s3Prefix?: string
+  s3Acl?: string
+  s3Encryption?: string
   /** Whether the object uses SSE-KMS encryption. */
   kmsKeyArn?: string
 }
@@ -64,6 +82,10 @@ export interface AccessStateSnapshot {
   objectAcl?: { Grants?: AclGrant[] } | null
   /** Optional identity-side IAM policy (for the caller principal). */
   identityPolicy?: PolicyDocument | null
+  /** Optional IAM Permission Boundary attached to the caller role/user. */
+  permissionBoundary?: PolicyDocument | null
+  /** Optional STS Session Policy attached to temporary assumed-role credentials. */
+  sessionPolicy?: PolicyDocument | null
   /** Optional AWS Organizations SCP applied to the caller's account. */
   scpPolicy?: PolicyDocument | null
   /** Optional VPC Endpoint policy if traffic traverses a VPCe. */
@@ -99,9 +121,12 @@ export function evaluateAccess(
 ): AccessEvaluation {
   const layers: LayerVerdict[] = []
   const minimalFixes: string[] = []
-  const isAnonymous = req.principalArn === '*' || req.principalArn === 'anonymous'
+  const isServiceCaller = Boolean(req.servicePrincipal)
+  const isAnonymous =
+    !isServiceCaller && (req.principalArn === '*' || req.principalArn === 'anonymous')
   const isCrossAccount =
     !isAnonymous &&
+    !isServiceCaller &&
     Boolean(req.principalAccountId) &&
     req.principalAccountId !== state.bucketOwnerAccountId
 
@@ -123,10 +148,11 @@ export function evaluateAccess(
     ),
   }
 
-  // 1. Evaluate SCP (if provided, applies to non-anonymous AWS principals)
   let explicitDeny: LayerVerdict | null = null
+
+  // 1. Evaluate SCP (if provided, applies to non-anonymous non-service AWS principals)
   let scpAllows = true
-  if (!isAnonymous && state.scpPolicy) {
+  if (!isAnonymous && !isServiceCaller && state.scpPolicy) {
     const scp = evalPolicy(state.scpPolicy, req, resourceArn, false)
     if (scp.denied) {
       const v: LayerVerdict = {
@@ -188,7 +214,73 @@ export function evaluateAccess(
     }
   }
 
-  // 3. Evaluate Bucket Policy + RestrictPublicBuckets
+  // 3. Evaluate IAM Permission Boundary (intersection cap on non-anonymous IAM principals)
+  let boundaryAllows = true
+  if (!isAnonymous && !isServiceCaller && state.permissionBoundary) {
+    const pb = evalPolicy(state.permissionBoundary, req, resourceArn, false)
+    if (pb.denied) {
+      const v: LayerVerdict = {
+        layer: 'IAM Permission Boundary',
+        effect: 'EXPLICIT_DENY',
+        reason: `Explicitly denied by IAM Permission Boundary statement ${pb.denySid ?? '(unnamed)'}.`,
+        matchedStatementSid: pb.denySid,
+      }
+      layers.push(v)
+      explicitDeny ??= v
+    } else if (!pb.allowed) {
+      boundaryAllows = false
+      layers.push({
+        layer: 'IAM Permission Boundary',
+        effect: 'NEUTRAL',
+        reason: `IAM Permission Boundary does not permit ${req.action} on ${resourceArn}.`,
+      })
+      minimalFixes.push(
+        `Extend the caller's IAM Permission Boundary to allow ${req.action} on ${resourceArn}.`,
+      )
+    } else {
+      layers.push({
+        layer: 'IAM Permission Boundary',
+        effect: 'ALLOW',
+        reason: `Within IAM Permission Boundary (${pb.allowSid ?? '(unnamed)'}).`,
+        matchedStatementSid: pb.allowSid,
+      })
+    }
+  }
+
+  // 4. Evaluate STS Session Policy (intersection cap when temporary credentials carry a session policy)
+  let sessionAllows = true
+  if (!isAnonymous && !isServiceCaller && state.sessionPolicy) {
+    const sp = evalPolicy(state.sessionPolicy, req, resourceArn, false)
+    if (sp.denied) {
+      const v: LayerVerdict = {
+        layer: 'STS Session Policy',
+        effect: 'EXPLICIT_DENY',
+        reason: `Explicitly denied by STS Session Policy statement ${sp.denySid ?? '(unnamed)'}.`,
+        matchedStatementSid: sp.denySid,
+      }
+      layers.push(v)
+      explicitDeny ??= v
+    } else if (!sp.allowed) {
+      sessionAllows = false
+      layers.push({
+        layer: 'STS Session Policy',
+        effect: 'NEUTRAL',
+        reason: `STS Session Policy does not permit ${req.action} on ${resourceArn}.`,
+      })
+      minimalFixes.push(
+        `Include ${req.action} on ${resourceArn} in the STS AssumeRole session policy.`,
+      )
+    } else {
+      layers.push({
+        layer: 'STS Session Policy',
+        effect: 'ALLOW',
+        reason: `Within STS Session Policy (${sp.allowSid ?? '(unnamed)'}).`,
+        matchedStatementSid: sp.allowSid,
+      })
+    }
+  }
+
+  // 5. Evaluate Bucket Policy + RestrictPublicBuckets
   const bucketEval = state.bucketPolicy
     ? evalPolicy(state.bucketPolicy, req, resourceArn, true)
     : {
@@ -210,7 +302,6 @@ export function evaluateAccess(
     layers.push(v)
     explicitDeny ??= v
   } else if (bucketEval.allowed && bucketEval.matchedPublic && effectiveBpa.RestrictPublicBuckets) {
-    // RestrictPublicBuckets restricts public policy access to owner account & AWS services only
     if (isAnonymous || isCrossAccount) {
       bucketPolicyAllows = false
       layers.push({
@@ -223,7 +314,7 @@ export function evaluateAccess(
       layers.push({
         layer: 'Bucket Policy',
         effect: 'ALLOW',
-        reason: `Allowed by bucket policy statement ${bucketEval.allowSid ?? '(unnamed)'} (same-account owner unaffected by RestrictPublicBuckets).`,
+        reason: `Allowed by bucket policy statement ${bucketEval.allowSid ?? '(unnamed)'} (owner/service unaffected by RestrictPublicBuckets).`,
         matchedStatementSid: bucketEval.allowSid,
       })
     }
@@ -244,7 +335,7 @@ export function evaluateAccess(
     })
   }
 
-  // 4. Evaluate ACLs + Object Ownership + IgnorePublicAcls
+  // 6. Evaluate ACLs + Object Ownership + IgnorePublicAcls
   let aclAllows = false
   if (state.ownershipControls === 'BucketOwnerEnforced') {
     layers.push({
@@ -290,9 +381,9 @@ export function evaluateAccess(
     }
   }
 
-  // 5. Evaluate Identity Policy (non-anonymous callers)
+  // 7. Evaluate Identity Policy (non-anonymous, non-service callers)
   let identityAllows = false
-  if (!isAnonymous) {
+  if (!isAnonymous && !isServiceCaller) {
     if (state.identityPolicy) {
       const idEval = evalPolicy(state.identityPolicy, req, resourceArn, false)
       if (idEval.denied) {
@@ -328,7 +419,7 @@ export function evaluateAccess(
     }
   }
 
-  // 6. Evaluate KMS Key Policy (required for SSE-KMS GetObject / PutObject!)
+  // 8. Evaluate KMS Key Policy (required for SSE-KMS GetObject / PutObject!)
   let kmsAllows = true
   if (req.kmsKeyArn && /^s3:(GetObject|PutObject|CopyObject)/i.test(req.action)) {
     const kmsAction = /^s3:GetObject/i.test(req.action) ? 'kms:Decrypt' : 'kms:GenerateDataKey'
@@ -357,10 +448,10 @@ export function evaluateAccess(
         layers.push({
           layer: 'KMS Key Policy',
           effect: 'NEUTRAL',
-          reason: `KMS key policy for ${req.kmsKeyArn} does not grant ${kmsAction} to ${req.principalArn} (classic cross-account SSE-KMS 403!).`,
+          reason: `KMS key policy for ${req.kmsKeyArn} does not grant ${kmsAction} to ${req.servicePrincipal ?? req.principalArn} (classic SSE-KMS 403!).`,
         })
         minimalFixes.push(
-          `Grant ${kmsAction} to ${req.principalArn} in KMS key policy (${req.kmsKeyArn}) AND caller's IAM policy.`,
+          `Grant ${kmsAction} to ${req.servicePrincipal ?? req.principalArn} in KMS key policy (${req.kmsKeyArn})${isServiceCaller ? '' : " AND caller's IAM policy"}.`,
         )
       } else {
         layers.push({
@@ -388,21 +479,30 @@ export function evaluateAccess(
   } else if (!vpceAllows) {
     decision = 'IMPLICIT_DENY'
     rootCause = `Blocked by VPC Endpoint (${req.sourceVpce}) policy.`
+  } else if (!boundaryAllows) {
+    decision = 'IMPLICIT_DENY'
+    rootCause = 'Blocked by IAM Permission Boundary (missing Allow).'
+  } else if (!sessionAllows) {
+    decision = 'IMPLICIT_DENY'
+    rootCause = 'Blocked by STS Session Policy (missing Allow).'
   } else if (!kmsAllows) {
     decision = 'IMPLICIT_DENY'
     rootCause = `S3 layer check passed, but SSE-KMS key (${req.kmsKeyArn}) denied decryption/encryption.`
-  } else if (isAnonymous) {
+  } else if (isAnonymous || isServiceCaller) {
     if (resourceAllows) {
       decision = 'ALLOW'
-      rootCause = bucketPolicyAllows
-        ? 'Anonymous access allowed via Bucket Policy.'
-        : 'Anonymous access allowed via Public ACL.'
+      rootCause = isServiceCaller
+        ? `AWS Service principal (${req.servicePrincipal}) allowed via Bucket Policy.`
+        : bucketPolicyAllows
+          ? 'Anonymous access allowed via Bucket Policy.'
+          : 'Anonymous access allowed via Public ACL.'
     } else {
       decision = 'IMPLICIT_DENY'
-      rootCause = 'No public Bucket Policy or active Public ACL grants anonymous access.'
+      rootCause = isServiceCaller
+        ? `Bucket policy does not grant ${req.action} to service principal ${req.servicePrincipal} (check Principal.Service and aws:SourceArn / aws:SourceAccount conditions).`
+        : 'No public Bucket Policy or active Public ACL grants anonymous access.'
     }
   } else if (isCrossAccount) {
-    // Cross-account REQUIRES BOTH identity Allow AND resource Allow
     if (identityAllows && resourceAllows) {
       decision = 'ALLOW'
       rootCause = 'Cross-account access allowed by both IAM Identity Policy and Bucket Policy/ACL.'
@@ -427,7 +527,6 @@ export function evaluateAccess(
       )
     }
   } else {
-    // Same-account: Identity Allow OR Resource Allow suffices
     if (identityAllows || resourceAllows) {
       decision = 'ALLOW'
       rootCause = identityAllows
@@ -447,7 +546,7 @@ export function evaluateAccess(
   if (!effectiveBpa.RestrictPublicBuckets && state.bucketPolicy) {
     const anonCheck = evalPolicy(
       state.bucketPolicy,
-      { ...req, principalArn: '*', principalAccountId: undefined },
+      { ...req, principalArn: '*', servicePrincipal: undefined, principalAccountId: undefined },
       resourceArn,
       true,
     )
@@ -478,6 +577,250 @@ export function evaluateAccess(
   }
 }
 
+export interface LiveAccessDiagnosisResult {
+  bucket: string
+  key?: string
+  collectedLayers: string[]
+  missingLayers: Array<{ layer: string; reason: string }>
+  detectedKmsKeyArn?: string
+  evaluation: AccessEvaluation
+}
+
+/**
+ * End-to-end automated multi-layer evidence collector + deterministic 403 evaluator.
+ * Fetches Account BPA, Bucket BPA, Ownership, Bucket Policy, ACLs, Bucket/Object KMS
+ * encryption + KMS Key Policy, and CloudFront OAC distributions in parallel, then evaluates.
+ */
+export async function diagnoseLiveAccess(
+  broker: CapabilityBroker,
+  params: {
+    accountId?: string
+    bucket: string
+    key?: string
+    request: Partial<AccessRequestContext>
+    identityPolicy?: PolicyDocument | null
+    permissionBoundary?: PolicyDocument | null
+    sessionPolicy?: PolicyDocument | null
+    scpPolicy?: PolicyDocument | null
+    vpcePolicy?: PolicyDocument | null
+    sessionId: string
+    actor?: 'agent' | 'user' | 'mcp' | 'daemon'
+    signal?: AbortSignal
+  },
+): Promise<LiveAccessDiagnosisResult> {
+  const actor = params.actor ?? 'agent'
+  const collectedLayers: string[] = []
+  const missingLayers: Array<{ layer: string; reason: string }> = []
+
+  const tryRead = async (
+    layer: string,
+    service: string,
+    operation: string,
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | null> => {
+    try {
+      const res = (await broker.read({
+        accountId: params.accountId,
+        service,
+        operation,
+        input,
+        sessionId: params.sessionId,
+        actor,
+        signal: params.signal,
+      })) as Record<string, unknown>
+      collectedLayers.push(layer)
+      return res
+    } catch (err) {
+      missingLayers.push({
+        layer,
+        reason: err instanceof Error ? err.message.slice(0, 160) : String(err),
+      })
+      return null
+    }
+  }
+
+  const [sts, bucketBpaRes, ownershipRes, policyRes, aclRes, encRes, headObjRes, cfRes] =
+    await Promise.all([
+      tryRead('STS CallerIdentity', 'sts', 'GetCallerIdentity', {}),
+      tryRead('Bucket BPA', 's3', 'GetPublicAccessBlock', { Bucket: params.bucket }),
+      tryRead('Object Ownership', 's3', 'GetBucketOwnershipControls', { Bucket: params.bucket }),
+      tryRead('Bucket Policy', 's3', 'GetBucketPolicy', { Bucket: params.bucket }),
+      tryRead('Bucket ACL', 's3', 'GetBucketAcl', { Bucket: params.bucket }),
+      tryRead('Bucket Encryption', 's3', 'GetBucketEncryption', { Bucket: params.bucket }),
+      params.key
+        ? tryRead('Object Metadata', 's3', 'HeadObject', {
+            Bucket: params.bucket,
+            Key: params.key,
+          })
+        : Promise.resolve(null),
+      tryRead('CloudFront Distributions', 'cloudfront', 'ListDistributions', { MaxItems: 50 }),
+    ])
+
+  const ownerAccountId =
+    typeof sts?.Account === 'string' && sts.Account ? sts.Account : '000000000000'
+
+  const accountBpaRes =
+    ownerAccountId !== '000000000000'
+      ? await tryRead('Account BPA', 's3control', 'GetPublicAccessBlock', {
+          AccountId: ownerAccountId,
+        })
+      : null
+
+  const objectAclRes = params.key
+    ? await tryRead('Object ACL', 's3', 'GetObjectAcl', {
+        Bucket: params.bucket,
+        Key: params.key,
+      })
+    : null
+
+  // Extract SSE-KMS key ARN from object metadata or default bucket encryption
+  let kmsKeyArn = params.request.kmsKeyArn
+  if (!kmsKeyArn && typeof headObjRes?.SSEKMSKeyId === 'string') {
+    kmsKeyArn = headObjRes.SSEKMSKeyId
+  }
+  if (!kmsKeyArn) {
+    const rules = (
+      encRes?.ServerSideEncryptionConfiguration as {
+        Rules?: Array<{
+          ApplyServerSideEncryptionByDefault?: { SSEAlgorithm?: string; KMSMasterKeyID?: string }
+        }>
+      }
+    )?.Rules
+    const kmsRule = rules?.find(
+      (r) => r.ApplyServerSideEncryptionByDefault?.SSEAlgorithm === 'aws:kms',
+    )
+    if (kmsRule?.ApplyServerSideEncryptionByDefault?.KMSMasterKeyID) {
+      kmsKeyArn = kmsRule.ApplyServerSideEncryptionByDefault.KMSMasterKeyID
+    }
+  }
+
+  let kmsKeyPolicy: PolicyDocument | null = null
+  if (kmsKeyArn) {
+    const kmsRes = await tryRead('KMS Key Policy', 'kms', 'GetKeyPolicy', {
+      KeyId: kmsKeyArn,
+      PolicyName: 'default',
+    })
+    if (typeof kmsRes?.Policy === 'string') {
+      try {
+        kmsKeyPolicy = JSON.parse(kmsRes.Policy) as PolicyDocument
+      } catch {
+        // malformed policy JSON
+      }
+    } else if (kmsRes?.Policy && typeof kmsRes.Policy === 'object') {
+      kmsKeyPolicy = kmsRes.Policy as PolicyDocument
+    }
+  }
+
+  let bucketPolicy: PolicyDocument | null = null
+  if (typeof policyRes?.Policy === 'string') {
+    try {
+      bucketPolicy = JSON.parse(policyRes.Policy) as PolicyDocument
+    } catch {
+      // malformed policy JSON
+    }
+  } else if (policyRes?.Policy && typeof policyRes.Policy === 'object') {
+    bucketPolicy = policyRes.Policy as PolicyDocument
+  }
+
+  const ownershipRule = (
+    ownershipRes?.OwnershipControls as { Rules?: Array<{ ObjectOwnership?: string }> }
+  )?.Rules?.[0]?.ObjectOwnership as AccessStateSnapshot['ownershipControls']
+
+  // Match CloudFront distributions fronting this bucket
+  const cfDists: Array<{ id: string; domain: string; usesOacOrOai: boolean }> = []
+  const distItems = (
+    cfRes?.DistributionList as {
+      Items?: Array<{
+        Id?: string
+        DomainName?: string
+        Origins?: {
+          Items?: Array<{
+            DomainName?: string
+            OriginAccessControlId?: string
+            S3OriginConfig?: { OriginAccessIdentity?: string }
+          }>
+        }
+      }>
+    }
+  )?.Items
+  for (const dist of distItems ?? []) {
+    const origins = dist.Origins?.Items ?? []
+    const match = origins.find(
+      (o) =>
+        typeof o.DomainName === 'string' &&
+        (o.DomainName.startsWith(`${params.bucket}.s3.`) ||
+          o.DomainName === `${params.bucket}.s3.amazonaws.com`),
+    )
+    if (match && dist.Id && dist.DomainName) {
+      cfDists.push({
+        id: dist.Id,
+        domain: dist.DomainName,
+        usesOacOrOai: Boolean(
+          match.OriginAccessControlId || match.S3OriginConfig?.OriginAccessIdentity,
+        ),
+      })
+    }
+  }
+
+  const req: AccessRequestContext = {
+    principalArn: params.request.principalArn ?? '*',
+    action: params.request.action ?? 's3:GetObject',
+    bucket: params.bucket,
+    ...(params.key ? { key: params.key } : {}),
+    ...(params.request.servicePrincipal
+      ? { servicePrincipal: params.request.servicePrincipal }
+      : {}),
+    ...(params.request.principalAccountId
+      ? { principalAccountId: params.request.principalAccountId }
+      : {}),
+    ...(params.request.principalOrgId ? { principalOrgId: params.request.principalOrgId } : {}),
+    ...(params.request.principalTags ? { principalTags: params.request.principalTags } : {}),
+    ...(params.request.sourceIp ? { sourceIp: params.request.sourceIp } : {}),
+    ...(params.request.sourceVpc ? { sourceVpc: params.request.sourceVpc } : {}),
+    ...(params.request.sourceVpce ? { sourceVpce: params.request.sourceVpce } : {}),
+    ...(params.request.sourceArn ? { sourceArn: params.request.sourceArn } : {}),
+    ...(params.request.sourceAccount ? { sourceAccount: params.request.sourceAccount } : {}),
+    ...(params.request.viaAwsService !== undefined
+      ? { viaAwsService: params.request.viaAwsService }
+      : {}),
+    ...(params.request.secureTransport !== undefined
+      ? { secureTransport: params.request.secureTransport }
+      : {}),
+    ...(params.request.s3Prefix ? { s3Prefix: params.request.s3Prefix } : {}),
+    ...(params.request.s3Acl ? { s3Acl: params.request.s3Acl } : {}),
+    ...(params.request.s3Encryption ? { s3Encryption: params.request.s3Encryption } : {}),
+    ...(kmsKeyArn ? { kmsKeyArn } : {}),
+  }
+
+  const state: AccessStateSnapshot = {
+    bucketOwnerAccountId: ownerAccountId,
+    accountBpa:
+      (accountBpaRes?.PublicAccessBlockConfiguration as PublicAccessBlock | undefined) ?? null,
+    bucketBpa:
+      (bucketBpaRes?.PublicAccessBlockConfiguration as PublicAccessBlock | undefined) ?? null,
+    ownershipControls: ownershipRule ?? null,
+    bucketPolicy,
+    bucketAcl: aclRes ? (aclRes as AccessStateSnapshot['bucketAcl']) : null,
+    objectAcl: objectAclRes ? (objectAclRes as AccessStateSnapshot['objectAcl']) : null,
+    identityPolicy: params.identityPolicy ?? null,
+    permissionBoundary: params.permissionBoundary ?? null,
+    sessionPolicy: params.sessionPolicy ?? null,
+    scpPolicy: params.scpPolicy ?? null,
+    vpcePolicy: params.vpcePolicy ?? null,
+    kmsKeyPolicy,
+    cloudfrontDistributions: cfDists,
+  }
+
+  return {
+    bucket: params.bucket,
+    ...(params.key ? { key: params.key } : {}),
+    collectedLayers,
+    missingLayers,
+    ...(kmsKeyArn ? { detectedKmsKeyArn: kmsKeyArn } : {}),
+    evaluation: evaluateAccess(req, state),
+  }
+}
+
 function evalPolicy(
   doc: PolicyDocument,
   req: AccessRequestContext,
@@ -500,9 +843,14 @@ function evalPolicy(
   for (const stmt of statements) {
     if (!stmt) continue
     if (checkPrincipal) {
-      const pMatch = principalMatches(stmt.Principal, req)
-      if (!pMatch.matched) continue
-      if (stmt.Effect === 'Allow' && pMatch.isWildcard) matchedPublic = true
+      if (stmt.NotPrincipal !== undefined) {
+        const notMatch = principalMatches(stmt.NotPrincipal, req)
+        if (notMatch.matched) continue
+      } else {
+        const pMatch = principalMatches(stmt.Principal, req)
+        if (!pMatch.matched) continue
+        if (stmt.Effect === 'Allow' && pMatch.isWildcard) matchedPublic = true
+      }
     }
     if (!actionMatches(stmt.Action, stmt.NotAction, req.action)) continue
     if (!resourceMatches(stmt.Resource, stmt.NotResource, resourceArn)) continue
@@ -520,18 +868,38 @@ function evalPolicy(
   return { allowed, denied, allowSid, denySid, matchedPublic }
 }
 
+/** Normalize STS assumed-role ARN (`arn:aws:sts::123:assumed-role/MyRole/sess`) to IAM role ARN for matching. */
+function canonicalRoleArn(arn: string): string | null {
+  const m = /^arn:([^:]+):sts::(\d{12}):assumed-role\/([^/]+)\/.+$/.exec(arn)
+  if (!m) return null
+  return `arn:${m[1]}:iam::${m[2]}:role/${m[3]}`
+}
+
 function principalMatches(
   principal: unknown,
   req: AccessRequestContext,
 ): { matched: boolean; isWildcard: boolean } {
   if (principal === '*') return { matched: true, isWildcard: true }
   if (!principal || typeof principal !== 'object') return { matched: false, isWildcard: false }
-  const aws = (principal as { AWS?: string | string[] }).AWS
+  const pObj = principal as { AWS?: string | string[]; Service?: string | string[] }
+
+  if (req.servicePrincipal && pObj.Service) {
+    const svcList = Array.isArray(pObj.Service) ? pObj.Service : [pObj.Service]
+    for (const entry of svcList) {
+      if (entry === '*' || entry.toLowerCase() === req.servicePrincipal.toLowerCase()) {
+        return { matched: true, isWildcard: entry === '*' }
+      }
+    }
+  }
+
+  const aws = pObj.AWS
   if (!aws) return { matched: false, isWildcard: false }
   const list = Array.isArray(aws) ? aws : [aws]
+  const roleArn = canonicalRoleArn(req.principalArn)
   for (const entry of list) {
     if (entry === '*') return { matched: true, isWildcard: true }
     if (entry === req.principalArn) return { matched: true, isWildcard: false }
+    if (roleArn && entry === roleArn) return { matched: true, isWildcard: false }
     if (req.principalAccountId) {
       if (
         entry === req.principalAccountId ||
@@ -544,12 +912,12 @@ function principalMatches(
   return { matched: false, isWildcard: false }
 }
 
-function wildcardToRegex(pattern: string): RegExp {
+function wildcardToRegex(pattern: string, caseInsensitive = true): RegExp {
   const escaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*/g, '.*')
     .replace(/\?/g, '.')
-  return new RegExp(`^${escaped}$`, 'i')
+  return new RegExp(`^${escaped}$`, caseInsensitive ? 'i' : '')
 }
 
 function actionMatches(
@@ -559,11 +927,11 @@ function actionMatches(
 ): boolean {
   if (action) {
     const list = Array.isArray(action) ? action : [action]
-    return list.some((p) => wildcardToRegex(p).test(target))
+    return list.some((p) => wildcardToRegex(p, true).test(target))
   }
   if (notAction) {
     const list = Array.isArray(notAction) ? notAction : [notAction]
-    return !list.some((p) => wildcardToRegex(p).test(target))
+    return !list.some((p) => wildcardToRegex(p, true).test(target))
   }
   return false
 }
@@ -575,11 +943,11 @@ function resourceMatches(
 ): boolean {
   if (resource) {
     const list = Array.isArray(resource) ? resource : [resource]
-    return list.some((p) => wildcardToRegex(p).test(target))
+    return list.some((p) => wildcardToRegex(p, false).test(target))
   }
   if (notResource) {
     const list = Array.isArray(notResource) ? notResource : [notResource]
-    return !list.some((p) => wildcardToRegex(p).test(target))
+    return !list.some((p) => wildcardToRegex(p, false).test(target))
   }
   return false
 }
@@ -590,7 +958,12 @@ function conditionsMatch(
 ): boolean {
   if (!condition) return true
   const lookupVar = (key: string): string | undefined => {
-    switch (key.toLowerCase()) {
+    const lower = key.toLowerCase()
+    if (lower.startsWith('aws:principaltag/')) {
+      const tagName = key.slice('aws:PrincipalTag/'.length)
+      return req.principalTags?.[tagName]
+    }
+    switch (lower) {
       case 'aws:sourceip':
         return req.sourceIp
       case 'aws:sourcevpc':
@@ -599,31 +972,88 @@ function conditionsMatch(
         return req.sourceVpce
       case 'aws:principalorgid':
         return req.principalOrgId
+      case 'aws:resourceorgid':
+        return req.resourceOrgId
       case 'aws:principalaccount':
         return req.principalAccountId
       case 'aws:securetransport':
-        return 'true'
+        return req.secureTransport === false ? 'false' : 'true'
+      case 'aws:sourcearn':
+        return req.sourceArn
+      case 'aws:sourceaccount':
+        return req.sourceAccount
+      case 'aws:viaawsservice':
+        return req.viaAwsService !== undefined ? String(req.viaAwsService) : undefined
+      case 's3:prefix':
+        return req.s3Prefix ?? req.key
+      case 's3:x-amz-acl':
+        return req.s3Acl
+      case 's3:x-amz-server-side-encryption':
+        return req.s3Encryption ?? (req.kmsKeyArn ? 'aws:kms' : undefined)
       default:
         return undefined
     }
   }
 
-  for (const [op, entries] of Object.entries(condition)) {
-    const opLower = op.toLowerCase()
+  for (const [rawOp, entries] of Object.entries(condition)) {
+    let opLower = rawOp.toLowerCase()
+    let setQuantifier: 'any' | 'all' | null = null
+    if (opLower.startsWith('foranyvalue:')) {
+      setQuantifier = 'any'
+      opLower = opLower.slice('foranyvalue:'.length)
+    } else if (opLower.startsWith('forallvalues:')) {
+      setQuantifier = 'all'
+      opLower = opLower.slice('forallvalues:'.length)
+    }
+    const ifExists = opLower.endsWith('ifexists')
+    if (ifExists) opLower = opLower.slice(0, -'ifexists'.length)
+
     for (const [condKey, expectedRaw] of Object.entries(entries)) {
       const actual = lookupVar(condKey)
       const expected = Array.isArray(expectedRaw) ? expectedRaw.map(String) : [String(expectedRaw)]
-      if (opLower === 'stringequals' || opLower === 'bool') {
-        if (!actual || !expected.some((e) => e.toLowerCase() === actual.toLowerCase())) return false
+
+      if (opLower === 'null') {
+        const expectNull = expected[0]?.toLowerCase() === 'true'
+        const isNull = actual === undefined
+        if (expectNull !== isNull) return false
+        continue
+      }
+
+      if (actual === undefined) {
+        if (ifExists || setQuantifier === 'all') continue
+        // Negative operators pass when key is absent in IAM unless strict
+        if (
+          opLower === 'stringnotequals' ||
+          opLower === 'stringnotlike' ||
+          opLower === 'arnnotlike' ||
+          opLower === 'notipaddress'
+        ) {
+          continue
+        }
+        return false
+      }
+
+      if (opLower === 'stringequals' || opLower === 'bool' || opLower === 'arnequals') {
+        if (
+          !expected.some(
+            (e) => e === actual || (opLower === 'bool' && e.toLowerCase() === actual.toLowerCase()),
+          )
+        ) {
+          return false
+        }
+      } else if (opLower === 'stringequalsignorecase') {
+        if (!expected.some((e) => e.toLowerCase() === actual.toLowerCase())) return false
       } else if (opLower === 'stringnotequals') {
-        if (actual && expected.some((e) => e.toLowerCase() === actual.toLowerCase())) return false
-      } else if (opLower === 'stringlike') {
-        if (!actual || !expected.some((e) => wildcardToRegex(e).test(actual))) return false
+        if (expected.some((e) => e === actual)) return false
+      } else if (opLower === 'stringlike' || opLower === 'arnlike') {
+        if (!expected.some((e) => wildcardToRegex(e, false).test(actual))) return false
+      } else if (opLower === 'stringnotlike' || opLower === 'arnnotlike') {
+        if (expected.some((e) => wildcardToRegex(e, false).test(actual))) return false
       } else if (opLower === 'ipaddress') {
         if (expected.includes('0.0.0.0/0')) continue
-        if (!actual || !expected.some((cidr) => ipInCidr(actual, cidr))) return false
+        if (!expected.some((cidr) => ipInCidr(actual, cidr))) return false
       } else if (opLower === 'notipaddress') {
-        if (actual && expected.some((cidr) => ipInCidr(actual, cidr))) return false
+        if (expected.some((cidr) => ipInCidr(actual, cidr))) return false
       }
     }
   }

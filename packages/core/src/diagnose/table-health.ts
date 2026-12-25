@@ -2,13 +2,30 @@
  * Deterministic Truth Engine #3: Lakehouse Table Format Health Inspector
  * (Parquet / Apache Iceberg / Delta Lake).
  *
- * Inspects object-level layouts and Iceberg/Delta metadata WITHOUT needing Spark/Trino:
- * - Small-file problem quantification (<16 MiB, <128 MiB vs optimal 128–512 MiB)
- * - Unreferenced orphan data file detection (data files not in active Iceberg/Delta metadata)
- * - Snapshot / transaction log retention bloat
- * - Partition skew detection
+ * Inspects object-level layouts and REAL production Iceberg/Delta metadata WITHOUT Spark/Trino:
+ * - Apache Iceberg v1/v2: parses `metadata/*.metadata.json` -> Avro `manifest-list` (`snap-*.avro`)
+ *   -> Avro `manifest` (`*-m*.avro`) across ALL retained snapshots to protect time-travel files.
+ * - Delta Lake: replays `_delta_log/*.checkpoint.parquet` (via embedded DuckDB) + subsequent
+ *   `_delta_log/*.json` commits in exact version order.
+ * - Fail-Closed Safety Guarantee: whenever complete metadata lineage cannot be proven (e.g.
+ *   corrupt/unreadable Avro manifest or missing Delta checkpoint version gap), `lineageComplete`
+ *   is set to `false` and `orphanFileCount` stays `null` so no live data file is EVER misclassified
+ *   as an orphan.
  */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { DuckDbEngine } from '../analytics/duckdb.js'
 import type { ListObjectsItem } from '../storage/broker.js'
+import { decodeAvroContainer } from './avro.js'
+
+export type LineageSource =
+  | 'explicit'
+  | 'iceberg_avro'
+  | 'iceberg_json'
+  | 'delta_checkpoint_and_json'
+  | 'delta_json_only'
+  | 'incomplete'
+  | 'not_applicable'
 
 export interface TableHealthReport {
   tableFormat: 'iceberg' | 'delta' | 'parquet_prefix' | 'unknown'
@@ -21,6 +38,10 @@ export interface TableHealthReport {
   smallFileRatioPct: number
   metadataFileCount: number
   snapshotCount: number | null
+  /** True only when complete table lineage was verified; fail-closed gate for orphan cleanup. */
+  lineageComplete: boolean
+  lineageSource: LineageSource
+  lineageReason?: string
   orphanFileCount: number | null
   orphanBytes: number | null
   orphanSampleKeys: string[]
@@ -38,13 +59,28 @@ export interface InspectTableInput {
   objects: ListObjectsItem[]
   /**
    * Optional list of data file keys referenced by active Iceberg manifests or
-   * Delta log `add` actions. When provided, orphan data files are computed exactly.
+   * Delta log `add` actions. When provided with `lineageComplete !== false`,
+   * orphan data files are computed deterministically.
    */
   referencedDataKeys?: string[]
   snapshotCount?: number
+  lineageComplete?: boolean
+  lineageSource?: LineageSource
+  lineageReason?: string
 }
 
 const MB = 1024 * 1024
+
+export function normalizeStorageUriToKey(raw: string, tablePrefix?: string): string {
+  let cleaned = raw.trim().replace(/^[a-z0-9+.-]+:\/\/[^/]+\//i, '')
+  cleaned = cleaned.replace(/^\/+/, '')
+  if (tablePrefix && !cleaned.startsWith(tablePrefix) && !cleaned.includes('://')) {
+    // Delta log stores paths relative to table root (e.g. "part-0001.parquet" or "dt=2026/a.parquet")
+    const p = tablePrefix.replace(/\/+$/, '')
+    return p ? `${p}/${cleaned}` : cleaned
+  }
+  return cleaned
+}
 
 export function analyzeTableHealth(input: InspectTableInput): TableHealthReport {
   const prefix = input.prefix.replace(/\/+$/, '')
@@ -54,7 +90,11 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
   const hasIcebergMeta = input.objects.some((o) =>
     /(?:^|\/)metadata\/.*\.metadata\.json$/i.test(o.key),
   )
-  const hasDeltaLog = input.objects.some((o) => /(?:^|\/)_delta_log\/\d+\.json$/i.test(o.key))
+  const hasDeltaLog = input.objects.some((o) =>
+    /(?:^|\/)_delta_log\/(?:\d+\.json|\d+\.checkpoint(?:\.\d+\.\d+)?\.parquet|_last_checkpoint)$/i.test(
+      o.key,
+    ),
+  )
   const parquetFiles = input.objects.filter((o) => /\.(parquet|pq)$/i.test(o.key))
 
   const tableFormat: TableHealthReport['tableFormat'] = hasIcebergMeta
@@ -66,7 +106,6 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
         : 'unknown'
 
   const metadataFiles = input.objects.filter((o) => /(?:^|\/)(metadata|_delta_log)\//i.test(o.key))
-
   const dataFiles = parquetFiles.filter((o) => !/(?:^|\/)(metadata|_delta_log)\//i.test(o.key))
   const sizes = dataFiles.map((f) => f.size).sort((a, b) => a - b)
   const totalDataBytes = sizes.reduce((sum, s) => sum + s, 0)
@@ -93,19 +132,51 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
     .sort((a, b) => b.files - a.files)
     .slice(0, 5)
 
-  // Orphan data file calculation (when active manifest/delta references are provided)
+  const lineageComplete =
+    input.lineageComplete !== undefined ? input.lineageComplete : Boolean(input.referencedDataKeys)
+  const lineageSource: LineageSource =
+    input.lineageSource ??
+    (input.referencedDataKeys
+      ? 'explicit'
+      : tableFormat === 'iceberg' || tableFormat === 'delta'
+        ? 'incomplete'
+        : 'not_applicable')
+
+  // Fail-closed orphan computation: ONLY compute orphans when lineageComplete is true!
   let orphanFileCount: number | null = null
   let orphanBytes: number | null = null
   let orphanSampleKeys: string[] = []
-  if (input.referencedDataKeys) {
-    const refSet = new Set(input.referencedDataKeys.map((k) => k.replace(/^s3a?:\/\/[^/]+\//, '')))
+  if (lineageComplete && input.referencedDataKeys) {
+    const refSet = new Set<string>()
+    for (const raw of input.referencedDataKeys) {
+      const stripped = raw
+        .trim()
+        .replace(/^[a-z0-9+.-]+:\/\/[^/]+\//i, '')
+        .replace(/^\/+/, '')
+      refSet.add(stripped)
+      if (prefix && !stripped.startsWith(`${prefix}/`)) {
+        refSet.add(`${prefix}/${stripped}`)
+      }
+    }
     const orphans = dataFiles.filter((f) => !refSet.has(f.key) && !refSet.has(rel(f.key)))
     orphanFileCount = orphans.length
     orphanBytes = orphans.reduce((sum, f) => sum + f.size, 0)
-    orphanSampleKeys = orphans.slice(0, 20).map((f) => f.key)
+    orphanSampleKeys = orphans.slice(0, 50).map((f) => f.key)
   }
 
   const findings: TableHealthReport['findings'] = []
+
+  if (!lineageComplete && (tableFormat === 'iceberg' || tableFormat === 'delta')) {
+    findings.push({
+      severity: 'medium',
+      title: 'Incomplete metadata lineage (orphan cleanup fail-closed)',
+      detail:
+        input.lineageReason ??
+        `Could not verify complete ${tableFormat} manifest/checkpoint lineage; orphan detection suppressed to prevent live data loss.`,
+      action:
+        'Ensure read access to all Iceberg Avro manifests or Delta _delta_log checkpoint Parquet files before running orphan cleanup.',
+    })
+  }
 
   if (dataFiles.length >= 20 && smallFileRatioPct >= 50) {
     findings.push({
@@ -136,11 +207,11 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
     findings.push({
       severity: orphanBytes && orphanBytes > 1024 * MB ? 'high' : 'medium',
       title: 'Unreferenced orphan data files detected',
-      detail: `${orphanFileCount} data files (${((orphanBytes ?? 0) / MB).toFixed(2)} MiB) exist in storage but are not referenced by active table metadata.`,
+      detail: `${orphanFileCount} data files (${((orphanBytes ?? 0) / MB).toFixed(2)} MiB) exist in storage but are not referenced by any active ${tableFormat} metadata (${lineageSource}).`,
       action:
         tableFormat === 'iceberg'
-          ? 'Run remove_orphan_files (with safe retention window >= 72h) after verifying no active writers.'
-          : 'Run Delta VACUUM (respecting retention threshold) to reclaim orphan storage.',
+          ? 'Propose cleanup_lakehouse_orphans (with >= 24h-72h safety retention guard) or run Iceberg remove_orphan_files.'
+          : 'Propose cleanup_lakehouse_orphans (with >= 24h-72h safety retention guard) or run Delta VACUUM.',
     })
   }
 
@@ -164,6 +235,9 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
     smallFileRatioPct: Math.round(smallFileRatioPct * 10) / 10,
     metadataFileCount: metadataFiles.length,
     snapshotCount: input.snapshotCount ?? null,
+    lineageComplete,
+    lineageSource,
+    ...(input.lineageReason ? { lineageReason: input.lineageReason } : {}),
     orphanFileCount,
     orphanBytes,
     orphanSampleKeys,
@@ -174,11 +248,13 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
 
 /**
  * Parse an Apache Iceberg `metadata/v*.metadata.json` document to extract
- * active snapshot count and any directly listed file references.
+ * snapshot count, ALL Avro `manifest-list` URIs (to protect time-travel snapshots),
+ * and any inline file references.
  */
 export function parseIcebergMetadataJson(raw: string): {
   snapshotCount: number
   currentSnapshotId: string | number | null
+  manifestListPaths: string[]
   referencedPaths: string[]
 } {
   try {
@@ -193,32 +269,79 @@ export function parseIcebergMetadataJson(raw: string): {
       'active-data-files'?: string[]
     }
     const snapshots = Array.isArray(parsed.snapshots) ? parsed.snapshots : []
+    const manifestLists = new Set<string>()
     const refs: string[] = []
     if (Array.isArray(parsed['active-data-files'])) {
       refs.push(...parsed['active-data-files'])
     }
     for (const s of snapshots) {
+      if (typeof s['manifest-list'] === 'string' && s['manifest-list'].trim()) {
+        manifestLists.add(s['manifest-list'].trim())
+      }
       if (Array.isArray(s.files)) refs.push(...s.files)
     }
     return {
       snapshotCount: snapshots.length,
       currentSnapshotId: parsed['current-snapshot-id'] ?? null,
+      manifestListPaths: [...manifestLists],
       referencedPaths: refs,
     }
   } catch {
-    return { snapshotCount: 0, currentSnapshotId: null, referencedPaths: [] }
+    return {
+      snapshotCount: 0,
+      currentSnapshotId: null,
+      manifestListPaths: [],
+      referencedPaths: [],
+    }
   }
 }
 
 /**
- * Replay Delta Lake `_delta_log/*.json` commit files (in version order) to compute
- * the exact set of currently active data file paths (`add` minus `remove`).
+ * Decode an Apache Iceberg Avro `manifest-list` (`snap-*.avro`) binary buffer
+ * and return all referenced manifest file paths (`manifest_path`).
  */
-export function parseDeltaLogCommits(commitContents: string[]): {
+export function parseIcebergManifestListAvro(buf: Uint8Array): string[] {
+  const decoded = decodeAvroContainer(buf)
+  const paths: string[] = []
+  for (const rec of decoded.records) {
+    const p = rec.manifest_path
+    if (typeof p === 'string' && p.trim()) paths.push(p.trim())
+  }
+  return paths
+}
+
+/**
+ * Decode an Apache Iceberg Avro `manifest` (`*-m*.avro`) binary buffer
+ * and return all non-deleted data/delete file paths (`status !== 2`).
+ * Per Iceberg spec: status 0 = EXISTING, 1 = ADDED, 2 = DELETED.
+ */
+export function parseIcebergManifestAvro(buf: Uint8Array): string[] {
+  const decoded = decodeAvroContainer(buf)
+  const paths: string[] = []
+  for (const rec of decoded.records) {
+    const status = typeof rec.status === 'number' ? rec.status : 1
+    if (status === 2) continue // DELETED entry
+    const dataFile = rec.data_file as Record<string, unknown> | undefined
+    const filePath = dataFile?.file_path ?? rec.file_path
+    if (typeof filePath === 'string' && filePath.trim()) {
+      paths.push(filePath.trim())
+    }
+  }
+  return paths
+}
+
+/**
+ * Replay Delta Lake `_delta_log/*.json` commit files (in version order) on top of
+ * an optional checkpoint active-file set to compute the exact set of active data paths.
+ */
+export function parseDeltaLogCommits(
+  commitContents: string[],
+  initialActivePaths: string[] = [],
+): {
   commitCount: number
   activePaths: string[]
 } {
-  const active = new Set<string>()
+  const active = new Set<string>(initialActivePaths)
   for (const content of commitContents) {
     for (const line of content.split(/\r?\n/)) {
       const trimmed = line.trim()
@@ -236,4 +359,48 @@ export function parseDeltaLogCommits(commitContents: string[]): {
     }
   }
   return { commitCount: commitContents.length, activePaths: [...active] }
+}
+
+/**
+ * Extract active `add.path` records from one or more Delta Lake `.checkpoint.parquet`
+ * buffers using the embedded DuckDB engine (handles both single and multi-part checkpoints).
+ */
+export async function parseDeltaCheckpointParquet(
+  duckdb: DuckDbEngine,
+  checkpointBuffers: Uint8Array[],
+  scratchRootDir: string,
+  sessionId: string,
+): Promise<string[]> {
+  if (checkpointBuffers.length === 0) return []
+  const tmpDir = mkdtempSync(join(scratchRootDir, 'delta-ckpt-'))
+  try {
+    const files: string[] = []
+    for (let i = 0; i < checkpointBuffers.length; i++) {
+      const file = join(tmpDir, `part-${i}.checkpoint.parquet`)
+      writeFileSync(file, checkpointBuffers[i]!)
+      files.push(file)
+    }
+    const paths = new Set<string>()
+    for (const f of files) {
+      const escaped = f.replaceAll("'", "''")
+      const res = await duckdb.query({
+        sql: `SELECT add.path AS path FROM read_parquet('${escaped}') WHERE add IS NOT NULL AND add.path IS NOT NULL`,
+        sessionId,
+        maxRows: 50_000,
+      })
+      for (const row of res.rows) {
+        if (typeof row.path === 'string' && row.path.trim()) {
+          paths.add(row.path.trim())
+        }
+      }
+    }
+    return [...paths]
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+}
+
+export function extractDeltaLogVersion(key: string): number | null {
+  const m = /(?:^|\/)_delta_log\/(\d+)\.(?:json|checkpoint(?:\.\d+\.\d+)?\.parquet)$/i.exec(key)
+  return m?.[1] ? Number.parseInt(m[1], 10) : null
 }

@@ -37,20 +37,41 @@ import {
   type DesktopAccount,
   type DesktopAlert,
   type DesktopAuditState,
+  type DesktopBrowseObject,
   type DesktopChannel,
   type DesktopConnection,
   type DesktopFleetAudit,
   type DesktopJob,
+  type DesktopLlmSettings,
+  type DesktopMemoryItem,
   type DesktopMessage,
+  type DesktopObjectDetail,
   type DesktopPlan,
   DesktopRpcClient,
   type DesktopSession,
   type DesktopWatch,
 } from './rpc.js'
 
-type DesktopTab = 'agent' | 'accounts' | 'sql' | 'fleet' | 'governance' | 'watches'
+type DesktopTab =
+  'agent' | 'browser' | 'accounts' | 'sql' | 'fleet' | 'governance' | 'watches' | 'settings'
 
 const mac = platform.os === 'macos'
+
+interface SpawnedChildHandle {
+  kill(): void
+}
+
+function generateEphemeralToken(): string {
+  const parts: string[] = []
+  for (let i = 0; i < 4; i++) {
+    parts.push(
+      Math.floor(Math.random() * 0xffffffff)
+        .toString(16)
+        .padStart(8, '0'),
+    )
+  }
+  return `sa_${Date.now().toString(16)}_${parts.join('')}`
+}
 
 async function discoverSidecarConnection(): Promise<DesktopConnection | null> {
   const envUrl = process.env.SAGENT_RPC_URL?.trim()
@@ -65,7 +86,10 @@ async function discoverSidecarConnection(): Promise<DesktopConnection | null> {
     const raw = await fs.readFile(`${dataDir}/desktop-session.json`, 'utf8')
     const parsed = JSON.parse(raw) as Partial<DesktopConnection>
     if (parsed.baseUrl && parsed.token) {
-      return { baseUrl: parsed.baseUrl, token: parsed.token }
+      const res = await fetch(`${parsed.baseUrl}/v1/health`).catch(() => null)
+      if (res?.ok) {
+        return { baseUrl: parsed.baseUrl, token: parsed.token }
+      }
     }
   } catch {
     // No active sidecar session file yet
@@ -73,9 +97,54 @@ async function discoverSidecarConnection(): Promise<DesktopConnection | null> {
   return null
 }
 
+/**
+ * Auto-launch local `sagent serve` sidecar daemon inside standalone NSH desktop bundles
+ * so double-clicking Storage Agent.app/.exe connects automatically with zero manual token copy-paste.
+ */
+async function autoLaunchLocalDaemon(): Promise<{
+  conn: DesktopConnection
+  child: SpawnedChildHandle
+} | null> {
+  const proc = process as unknown as {
+    spawn?: (cmd: string, args: string[]) => SpawnedChildHandle
+  }
+  if (typeof proc.spawn !== 'function') return null
+
+  const token = generateEphemeralToken()
+  const port = 7420
+  const baseUrl = `http://127.0.0.1:${port}`
+  const candidates: Array<[string, string[]]> = [
+    ['sagent', ['serve', '--port', String(port), '--token', token]],
+    ['npx', ['--no-install', 'sagent', 'serve', '--port', String(port), '--token', token]],
+  ]
+
+  for (const [cmd, args] of candidates) {
+    let child: SpawnedChildHandle | null = null
+    try {
+      child = proc.spawn(cmd, args)
+      const deadline = Date.now() + 6000
+      while (Date.now() < deadline) {
+        const res = await fetch(`${baseUrl}/v1/health`).catch(() => null)
+        if (res?.ok) {
+          return { conn: { baseUrl, token }, child }
+        }
+        await new Promise((r) => setTimeout(r, 200))
+      }
+      child.kill()
+    } catch {
+      try {
+        child?.kill()
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+  return null
+}
+
 export function StorageAgentDesktopApp() {
   const win = currentWindow()
-  win.set({ title: 'Storage Agent v2' })
+  win.set({ title: 'Storage Agent' })
   // Closing the window hides it to the native system tray so WatchDaemon stays guarded.
   win.on('closePress', () => win.hide())
 
@@ -154,6 +223,32 @@ export function StorageAgentDesktopApp() {
   const reviewerDraft = signal('operator-1')
   const exportedIac = signal('')
   let lastCriticalAlerts = 0
+  let ownedSidecar: SpawnedChildHandle | null = null
+
+  // Visual Bucket / Object / Parquet Browser state
+  const browseAccountId = signal('')
+  const browseBuckets = signal<Array<{ Name?: string }>>([])
+  const browseBucket = signal('')
+  const browsePrefix = signal('')
+  const browseFolders = signal<string[]>([])
+  const browseObjects = signal<DesktopBrowseObject[]>([])
+  const browseDetail = signal<DesktopObjectDetail | null>(null)
+  const browseLoading = signal(false)
+
+  // LLM Config Center state
+  const llmSummary = signal<DesktopLlmSettings | null>(null)
+  const llmProvider = signal<'anthropic' | 'openai' | 'gemini' | 'compatible'>('anthropic')
+  const llmModelId = signal('claude-sonnet-4-5')
+  const llmFastModelId = signal('')
+  const llmBaseUrl = signal('')
+  const llmApiKey = signal('')
+  const llmTestResult = signal('')
+
+  // Topology & Exemption Memory state
+  const memoryItems = signal<DesktopMemoryItem[]>([])
+  const memBucket = signal('')
+  const memKey = signal('public_exposure')
+  const memReason = signal('')
 
   const rpc = computed(() => {
     const c = conn()
@@ -173,7 +268,7 @@ export function StorageAgentDesktopApp() {
     if (!client) return
     error.set(null)
     try {
-      const [h, a, s, p, j, w, al, ch, au] = await Promise.all([
+      const [h, a, s, p, j, w, al, ch, au, llm, mem] = await Promise.all([
         client.health(),
         client.listAccounts(),
         client.listSessions(),
@@ -183,6 +278,8 @@ export function StorageAgentDesktopApp() {
         client.listAlerts(),
         client.listChannels(),
         client.verifyAudit(),
+        client.getLlmSettings().catch(() => ({ settings: null })),
+        client.listMemory().catch(() => ({ items: [] })),
       ])
       const criticalNow = al.alerts.filter(
         (x) => !x.acknowledged && x.severity === 'critical',
@@ -200,9 +297,134 @@ export function StorageAgentDesktopApp() {
       alerts.set(al.alerts)
       channels.set(ch.channels)
       auditState.set(au)
+      if (llm.settings) {
+        llmSummary.set(llm.settings)
+        if (llm.settings.provider) llmProvider.set(llm.settings.provider)
+        if (llm.settings.modelId) llmModelId.set(llm.settings.modelId)
+        if (llm.settings.fastModelId) llmFastModelId.set(llm.settings.fastModelId)
+        if (llm.settings.baseUrl) llmBaseUrl.set(llm.settings.baseUrl)
+      }
+      memoryItems.set(mem.items)
       statusBanner.set(
-        `Daemon v${h.version} · ${h.hasModel ? 'LLM ready' : 'No LLM env'} · Audit ${au.valid ? 'INTACT' : 'TAMPER'} (${au.count})`,
+        `Daemon v${h.version} · ${h.hasModel ? 'LLM ready' : 'Configure LLM in Settings'} · Audit ${au.valid ? 'INTACT' : 'TAMPER'} (${au.count})`,
       )
+    } catch (err) {
+      error.set(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const loadBrowseBuckets = async (acctId?: string) => {
+    const client = rpc()
+    if (!client) return
+    browseLoading.set(true)
+    error.set(null)
+    try {
+      if (acctId !== undefined) browseAccountId.set(acctId)
+      const res = await client.browseBuckets(browseAccountId() || undefined)
+      browseBuckets.set(res.buckets)
+      browseBucket.set('')
+      browsePrefix.set('')
+      browseFolders.set([])
+      browseObjects.set([])
+      browseDetail.set(null)
+    } catch (err) {
+      error.set(err instanceof Error ? err.message : String(err))
+    } finally {
+      browseLoading.set(false)
+    }
+  }
+
+  const openBrowseFolder = async (bucket: string, prefix = '') => {
+    const client = rpc()
+    if (!client) return
+    browseLoading.set(true)
+    error.set(null)
+    try {
+      browseBucket.set(bucket)
+      browsePrefix.set(prefix)
+      browseDetail.set(null)
+      const res = await client.browseObjects(bucket, prefix, browseAccountId() || undefined)
+      browseFolders.set(res.folders)
+      browseObjects.set(res.objects)
+    } catch (err) {
+      error.set(err instanceof Error ? err.message : String(err))
+    } finally {
+      browseLoading.set(false)
+    }
+  }
+
+  const inspectBrowseObject = async (key: string) => {
+    const client = rpc()
+    if (!client || !browseBucket()) return
+    browseLoading.set(true)
+    error.set(null)
+    try {
+      const detail = await client.inspectObject(browseBucket(), key, browseAccountId() || undefined)
+      browseDetail.set(detail)
+    } catch (err) {
+      error.set(err instanceof Error ? err.message : String(err))
+    } finally {
+      browseLoading.set(false)
+    }
+  }
+
+  const saveLlm = async () => {
+    const client = rpc()
+    if (!client || !llmModelId().trim()) return
+    error.set(null)
+    llmTestResult.set('')
+    try {
+      const res = await client.saveLlmSettings({
+        provider: llmProvider(),
+        modelId: llmModelId().trim(),
+        ...(llmApiKey().trim() ? { apiKey: llmApiKey().trim() } : {}),
+        ...(llmBaseUrl().trim() ? { baseUrl: llmBaseUrl().trim() } : {}),
+        ...(llmFastModelId().trim() ? { fastModelId: llmFastModelId().trim() } : {}),
+      })
+      llmSummary.set(res.settings)
+      llmApiKey.set('')
+      llmTestResult.set('Saved to AES-256-GCM Vault.')
+      await refreshAll()
+    } catch (err) {
+      error.set(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const testLlm = async () => {
+    const client = rpc()
+    if (!client) return
+    llmTestResult.set('Testing connectivity…')
+    try {
+      const res = await client.testLlmConnection({
+        provider: llmProvider(),
+        modelId: llmModelId().trim(),
+        ...(llmApiKey().trim() ? { apiKey: llmApiKey().trim() } : {}),
+        ...(llmBaseUrl().trim() ? { baseUrl: llmBaseUrl().trim() } : {}),
+      })
+      llmTestResult.set(
+        res.ok
+          ? `OK (${res.latencyMs}ms) · ${res.provider}/${res.modelId}: ${res.reply ?? 'connected'}`
+          : `Failed (${res.latencyMs}ms): ${res.error ?? 'unknown error'}`,
+      )
+    } catch (err) {
+      llmTestResult.set(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const addExemption = async () => {
+    const client = rpc()
+    if (!client || !memBucket().trim() || !memKey().trim()) return
+    try {
+      await client.upsertMemory({
+        bucket: memBucket().trim(),
+        category: 'exemption',
+        key: memKey().trim(),
+        value: 'exempt',
+        reason: memReason().trim() || 'Operator approved exemption',
+      })
+      memBucket.set('')
+      memReason.set('')
+      await refreshAll()
     } catch (err) {
       error.set(err instanceof Error ? err.message : String(err))
     }
@@ -311,15 +533,26 @@ export function StorageAgentDesktopApp() {
     }
   }
 
-  // Bootstrap sidecar connection + poll alerts every 30s
-  void discoverSidecarConnection().then((found) => {
+  // Bootstrap sidecar connection (discover existing -> else auto-launch local sagent daemon)
+  const bootstrapConnection = async () => {
+    statusBanner.set('Discovering local sagent daemon…')
+    const found = await discoverSidecarConnection()
     if (found) {
       conn.set(found)
       void refreshAll()
-    } else {
-      statusBanner.set('Standalone mode — enter local sagent serve URL & Bearer token.')
+      return
     }
-  })
+    statusBanner.set('Auto-launching local sagent daemon…')
+    const spawned = await autoLaunchLocalDaemon()
+    if (spawned) {
+      ownedSidecar = spawned.child
+      conn.set(spawned.conn)
+      void refreshAll()
+    } else {
+      statusBanner.set('Standalone mode — click Launch Local Daemon or enter sagent serve URL.')
+    }
+  }
+  void bootstrapConnection()
 
   void Application.launchAtLogin()
     .then((yes) => launchAtLogin.set(yes))
@@ -328,7 +561,14 @@ export function StorageAgentDesktopApp() {
   const pollTimer = setInterval(() => {
     if (rpc()) void refreshAll()
   }, 30_000)
-  cleanup(() => clearInterval(pollTimer))
+  cleanup(() => {
+    clearInterval(pollTimer)
+    try {
+      ownedSidecar?.kill()
+    } catch {
+      // ignore cleanup error
+    }
+  })
 
   // Custom native title bar (40pt height)
   effect(() => {
@@ -365,11 +605,13 @@ export function StorageAgentDesktopApp() {
       label: 'Navigate',
       submenu: [
         { label: 'Agent Console', shortcut: 'mod+1', onSelect: () => tab.set('agent') },
-        { label: 'Accounts', shortcut: 'mod+2', onSelect: () => tab.set('accounts') },
-        { label: 'DuckDB SQL Lab', shortcut: 'mod+3', onSelect: () => tab.set('sql') },
-        { label: 'Fleet Posture', shortcut: 'mod+4', onSelect: () => tab.set('fleet') },
-        { label: 'Plans & Jobs', shortcut: 'mod+5', onSelect: () => tab.set('governance') },
-        { label: 'Watch & Alerts', shortcut: 'mod+6', onSelect: () => tab.set('watches') },
+        { label: 'Object Browser', shortcut: 'mod+2', onSelect: () => tab.set('browser') },
+        { label: 'Accounts', shortcut: 'mod+3', onSelect: () => tab.set('accounts') },
+        { label: 'DuckDB SQL Lab', shortcut: 'mod+4', onSelect: () => tab.set('sql') },
+        { label: 'Fleet Posture', shortcut: 'mod+5', onSelect: () => tab.set('fleet') },
+        { label: 'Plans & Jobs', shortcut: 'mod+6', onSelect: () => tab.set('governance') },
+        { label: 'Watch & Alerts', shortcut: 'mod+7', onSelect: () => tab.set('watches') },
+        { label: 'LLM & Memory', shortcut: 'mod+8', onSelect: () => tab.set('settings') },
       ],
     },
     {
@@ -411,7 +653,7 @@ export function StorageAgentDesktopApp() {
   // Native System Tray icon with live unread alerts & pending approval badge
   const shown = computed(() => win.state()?.visible ?? true)
   const trayTooltip = computed(() => {
-    const parts = ['Storage Agent v2']
+    const parts = ['Storage Agent']
     if (unreadAlerts() > 0) parts.push(`${unreadAlerts()} alert(s)`)
     if (pendingApprovals() > 0) parts.push(`${pendingApprovals()} pending approval(s)`)
     return parts.join(' · ')
@@ -463,11 +705,13 @@ export function StorageAgentDesktopApp() {
 
   const navItems: Array<{ id: DesktopTab; label: string }> = [
     { id: 'agent', label: 'Agent Console' },
+    { id: 'browser', label: 'Object Browser' },
     { id: 'accounts', label: 'Accounts' },
     { id: 'sql', label: 'DuckDB SQL' },
     { id: 'fleet', label: 'Fleet Posture' },
     { id: 'governance', label: 'Plans & Jobs' },
     { id: 'watches', label: 'Watch & Alerts' },
+    { id: 'settings', label: 'LLM & Memory' },
   ]
 
   return (
@@ -560,21 +804,37 @@ export function StorageAgentDesktopApp() {
                 backgroundColor: palette().bg,
               }}
             />
-            <Button
-              onPress={() => {
-                if (!tokenDraft().trim()) return
-                conn.set({ baseUrl: urlDraft().trim(), token: tokenDraft().trim() })
-                void refreshAll()
-              }}
-              style={{
-                padding: 10,
-                borderRadius: 6,
-                backgroundColor: palette().accent,
-                alignItems: 'center',
-              }}
-            >
-              <Text style={{ color: '#ffffff', fontWeight: '600' }}>Connect</Text>
-            </Button>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <Button
+                onPress={() => void bootstrapConnection()}
+                style={{
+                  flex: 1,
+                  padding: 10,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: palette().border,
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ color: palette().fg, fontWeight: '600' }}>Launch Local Daemon</Text>
+              </Button>
+              <Button
+                onPress={() => {
+                  if (!tokenDraft().trim()) return
+                  conn.set({ baseUrl: urlDraft().trim(), token: tokenDraft().trim() })
+                  void refreshAll()
+                }}
+                style={{
+                  flex: 1,
+                  padding: 10,
+                  borderRadius: 6,
+                  backgroundColor: palette().accent,
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ color: '#ffffff', fontWeight: '600' }}>Connect</Text>
+              </Button>
+            </View>
           </View>
         </View>
       </If>
@@ -1560,6 +1820,457 @@ export function StorageAgentDesktopApp() {
                       )}
                     </Each>
                   </If>
+                </View>
+              </If>
+
+              {/* Tab: Visual Bucket / Object / Parquet Browser */}
+              <If when={tab() === 'browser'}>
+                <View style={{ gap: 12 }}>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <Text style={{ fontSize: 18, fontWeight: '700', color: palette().fg }}>
+                      Object & Parquet Browser
+                    </Text>
+                    <Button
+                      onPress={() => void loadBrowseBuckets()}
+                      style={{
+                        paddingHorizontal: 12,
+                        paddingVertical: 7,
+                        borderRadius: 6,
+                        backgroundColor: palette().accent,
+                      }}
+                    >
+                      <Text style={{ color: '#ffffff', fontWeight: '600', fontSize: 12 }}>
+                        {browseLoading() ? 'Loading…' : 'Load Buckets'}
+                      </Text>
+                    </Button>
+                  </View>
+
+                  <If when={accounts().length > 0}>
+                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                      <Each of={accounts()}>
+                        {(acct) => (
+                          <Button
+                            onPress={() => void loadBrowseBuckets(acct().id)}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: palette().border,
+                              backgroundColor:
+                                browseAccountId() === acct().id
+                                  ? palette().accent
+                                  : palette().surface,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                color: browseAccountId() === acct().id ? '#ffffff' : palette().fg,
+                              }}
+                            >
+                              {acct().name}
+                            </Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+
+                  <If when={!browseBucket() && browseBuckets().length > 0}>
+                    <View style={{ gap: 6 }}>
+                      <Each of={browseBuckets()}>
+                        {(b) => (
+                          <Button
+                            onPress={() => void openBrowseFolder(b().Name ?? '', '')}
+                            style={{
+                              padding: 10,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: palette().border,
+                              backgroundColor: palette().surface,
+                              flexDirection: 'row',
+                              justifyContent: 'space-between',
+                            }}
+                          >
+                            <Text style={{ fontSize: 13, fontWeight: '600', color: palette().fg }}>
+                              s3://{b().Name}
+                            </Text>
+                            <Text style={{ fontSize: 11, color: palette().muted }}>Open →</Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+
+                  <If when={Boolean(browseBucket())}>
+                    <View style={{ gap: 8 }}>
+                      <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                        <Button
+                          onPress={() => {
+                            const p = browsePrefix().replace(/\/+$/, '')
+                            const idx = p.lastIndexOf('/')
+                            if (p) {
+                              void openBrowseFolder(
+                                browseBucket(),
+                                idx >= 0 ? `${p.slice(0, idx)}/` : '',
+                              )
+                            } else {
+                              browseBucket.set('')
+                            }
+                          }}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 5,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: palette().border,
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, color: palette().fg }}>← Up</Text>
+                        </Button>
+                        <Text style={{ fontSize: 13, fontWeight: '600', color: palette().fg }}>
+                          s3://{browseBucket()}/{browsePrefix()}
+                        </Text>
+                      </View>
+
+                      <Each of={browseFolders()}>
+                        {(f) => (
+                          <Button
+                            onPress={() => void openBrowseFolder(browseBucket(), f())}
+                            style={{
+                              padding: 8,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: palette().border,
+                              backgroundColor: palette().surface,
+                            }}
+                          >
+                            <Text style={{ fontSize: 12, color: palette().accent }}>📁 {f()}</Text>
+                          </Button>
+                        )}
+                      </Each>
+
+                      <Each of={browseObjects()}>
+                        {(obj) => (
+                          <Button
+                            onPress={() => void inspectBrowseObject(obj().key)}
+                            style={{
+                              padding: 8,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: palette().border,
+                              backgroundColor: palette().surface,
+                              flexDirection: 'row',
+                              justifyContent: 'space-between',
+                            }}
+                          >
+                            <Text style={{ fontSize: 12, color: palette().fg }}>{obj().key}</Text>
+                            <Text style={{ fontSize: 11, color: palette().muted }}>
+                              {obj().size} B · {obj().storageClass}
+                            </Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+
+                  <If when={Boolean(browseDetail())}>
+                    <View
+                      style={{
+                        padding: 12,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: palette().accent,
+                        backgroundColor: palette().surface,
+                        gap: 8,
+                      }}
+                    >
+                      <Text style={{ fontSize: 13, fontWeight: '700', color: palette().fg }}>
+                        Inspector: s3://{browseDetail()?.bucket}/{browseDetail()?.key}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: palette().muted }}>
+                        Metadata:{' '}
+                        {JSON.stringify(browseDetail()?.head ?? {}, null, 2).slice(0, 800)}
+                      </Text>
+                      <If when={Boolean(browseDetail()?.parquetPreview)}>
+                        <View style={{ gap: 4 }}>
+                          <Text style={{ fontSize: 12, fontWeight: '700', color: palette().ok }}>
+                            DuckDB Parquet Preview ({browseDetail()?.parquetPreview?.rowCount} rows)
+                          </Text>
+                          <Text style={{ fontSize: 11, color: palette().fg }}>
+                            {JSON.stringify(
+                              browseDetail()?.parquetPreview?.rows.slice(0, 10) ?? [],
+                              null,
+                              2,
+                            )}
+                          </Text>
+                        </View>
+                      </If>
+                      <If when={Boolean(browseDetail()?.textPreview)}>
+                        <View style={{ gap: 4 }}>
+                          <Text
+                            style={{ fontSize: 12, fontWeight: '700', color: palette().accent }}
+                          >
+                            Text / JSON Preview
+                          </Text>
+                          <Text style={{ fontSize: 11, color: palette().fg }}>
+                            {browseDetail()?.textPreview}
+                          </Text>
+                        </View>
+                      </If>
+                    </View>
+                  </If>
+                </View>
+              </If>
+
+              {/* Tab: LLM Config Center & Persistent Topology Memory */}
+              <If when={tab() === 'settings'}>
+                <View style={{ gap: 14 }}>
+                  <Text style={{ fontSize: 18, fontWeight: '700', color: palette().fg }}>
+                    LLM Config Center (AES-256-GCM Vault)
+                  </Text>
+                  <View
+                    style={{
+                      padding: 14,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: palette().border,
+                      backgroundColor: palette().surface,
+                      gap: 10,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, color: palette().muted }}>
+                      Active source: {llmSummary()?.source ?? 'none'} ·{' '}
+                      {llmSummary()?.hasApiKey
+                        ? `Key ${llmSummary()?.apiKeyMasked ?? 'sealed'}`
+                        : 'No key saved'}
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                      <Each of={['anthropic', 'openai', 'gemini', 'compatible'] as const}>
+                        {(prov) => (
+                          <Button
+                            onPress={() => llmProvider.set(prov())}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: palette().border,
+                              backgroundColor:
+                                llmProvider() === prov() ? palette().accent : palette().bg,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                color: llmProvider() === prov() ? '#ffffff' : palette().fg,
+                              }}
+                            >
+                              {prov()}
+                            </Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                    <Input
+                      value={llmModelId()}
+                      onChange={({ value }) => llmModelId.set(value)}
+                      placeholder="Primary Model (e.g. claude-sonnet-4-5, gpt-4.1, gemini-2.5-pro)"
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: palette().border,
+                        color: palette().fg,
+                        backgroundColor: palette().bg,
+                      }}
+                    />
+                    <Input
+                      value={llmFastModelId()}
+                      onChange={({ value }) => llmFastModelId.set(value)}
+                      placeholder="Optional Fast Model for dual-model routing (e.g. claude-haiku-4-5)"
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: palette().border,
+                        color: palette().fg,
+                        backgroundColor: palette().bg,
+                      }}
+                    />
+                    <Input
+                      value={llmBaseUrl()}
+                      onChange={({ value }) => llmBaseUrl.set(value)}
+                      placeholder="Optional Base URL (e.g. http://127.0.0.1:11434/v1 for Ollama)"
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: palette().border,
+                        color: palette().fg,
+                        backgroundColor: palette().bg,
+                      }}
+                    />
+                    <Input
+                      value={llmApiKey()}
+                      secure
+                      onChange={({ value }) => llmApiKey.set(value)}
+                      placeholder="API Key (sealed in Vault; leave blank to keep existing)"
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: palette().border,
+                        color: palette().fg,
+                        backgroundColor: palette().bg,
+                      }}
+                    />
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      <Button
+                        onPress={() => void saveLlm()}
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 8,
+                          borderRadius: 6,
+                          backgroundColor: palette().accent,
+                        }}
+                      >
+                        <Text style={{ color: '#ffffff', fontWeight: '600', fontSize: 12 }}>
+                          Save to Vault
+                        </Text>
+                      </Button>
+                      <Button
+                        onPress={() => void testLlm()}
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: palette().border,
+                        }}
+                      >
+                        <Text style={{ color: palette().fg, fontWeight: '600', fontSize: 12 }}>
+                          Test Connectivity
+                        </Text>
+                      </Button>
+                    </View>
+                    <If when={Boolean(llmTestResult())}>
+                      <Text style={{ fontSize: 12, color: palette().ok }}>{llmTestResult()}</Text>
+                    </If>
+                  </View>
+
+                  <Text style={{ fontSize: 16, fontWeight: '700', color: palette().fg }}>
+                    Persistent Topology & Compliance Exemptions ({memoryItems().length})
+                  </Text>
+                  <View
+                    style={{
+                      padding: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: palette().border,
+                      backgroundColor: palette().surface,
+                      gap: 8,
+                    }}
+                  >
+                    <Input
+                      value={memBucket()}
+                      onChange={({ value }) => memBucket.set(value)}
+                      placeholder="Bucket name to exempt (e.g. public-cdn-assets)"
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: palette().border,
+                        color: palette().fg,
+                        backgroundColor: palette().bg,
+                      }}
+                    />
+                    <Input
+                      value={memKey()}
+                      onChange={({ value }) => memKey.set(value)}
+                      placeholder="Rule key (public_exposure or compliance_drift)"
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: palette().border,
+                        color: palette().fg,
+                        backgroundColor: palette().bg,
+                      }}
+                    />
+                    <Input
+                      value={memReason()}
+                      onChange={({ value }) => memReason.set(value)}
+                      placeholder="Justification (e.g. Intentional public static site)"
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: palette().border,
+                        color: palette().fg,
+                        backgroundColor: palette().bg,
+                      }}
+                    />
+                    <Button
+                      onPress={() => void addExemption()}
+                      style={{
+                        paddingHorizontal: 12,
+                        paddingVertical: 7,
+                        borderRadius: 6,
+                        backgroundColor: palette().accent,
+                        alignItems: 'center',
+                      }}
+                    >
+                      <Text style={{ color: '#ffffff', fontWeight: '600', fontSize: 12 }}>
+                        Add Compliance Exemption
+                      </Text>
+                    </Button>
+                  </View>
+                  <Each of={memoryItems()}>
+                    {(m) => (
+                      <View
+                        style={{
+                          padding: 10,
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: palette().border,
+                          backgroundColor: palette().surface,
+                          flexDirection: 'row',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, color: palette().fg }}>
+                          [{m().category}] {m().bucket ? `s3://${m().bucket} · ` : ''}
+                          {m().key}={m().value}
+                          {m().reason ? ` (${m().reason})` : ''}
+                        </Text>
+                        <Button
+                          onPress={() =>
+                            void rpc()
+                              ?.deleteMemory(m().id)
+                              .then(() => refreshAll())
+                          }
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: palette().danger,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, color: palette().danger }}>Remove</Text>
+                        </Button>
+                      </View>
+                    )}
+                  </Each>
                 </View>
               </If>
             </View>

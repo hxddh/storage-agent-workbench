@@ -37,6 +37,15 @@ export interface CapabilityMatrix {
   probedAt?: string
 }
 
+export type AuthKind =
+  | 'keys'
+  | 'profile'
+  | 'default_chain'
+  | 'assume_role'
+  | 'gcp_adc'
+  | 'gcp_service_account'
+  | 'azure_sas'
+
 export type CredentialsRef =
   | {
       kind: 'keys'
@@ -47,6 +56,28 @@ export type CredentialsRef =
   | {
       kind: 'profile'
       profile: string
+    }
+  | {
+      kind: 'default_chain'
+    }
+  | {
+      kind: 'assume_role'
+      roleArn: string
+      externalId?: string | null
+      sourceProfile?: string | null
+    }
+  | {
+      kind: 'gcp_adc'
+      projectId?: string | null
+    }
+  | {
+      kind: 'gcp_service_account'
+      projectId?: string | null
+      saJsonRef: string
+    }
+  | {
+      kind: 'azure_sas'
+      sasRef: string
     }
 
 export type ResolvedCredentials =
@@ -60,6 +91,28 @@ export type ResolvedCredentials =
       kind: 'profile'
       profile: string
     }
+  | {
+      kind: 'default_chain'
+    }
+  | {
+      kind: 'assume_role'
+      roleArn: string
+      externalId?: string
+      sourceProfile?: string
+    }
+  | {
+      kind: 'gcp_adc'
+      projectId?: string
+    }
+  | {
+      kind: 'gcp_service_account'
+      projectId?: string
+      saJson: string
+    }
+  | {
+      kind: 'azure_sas'
+      sasToken: string
+    }
 
 /** Safe public view of an account profile (never contains raw secrets). */
 export interface AccountSummary {
@@ -70,8 +123,10 @@ export interface AccountSummary {
   region: string
   forcePathStyle: boolean
   env: EnvironmentTier
-  auth: 'keys' | 'profile'
+  auth: AuthKind
   profile?: string | null
+  roleArn?: string | null
+  externalId?: string | null
   accessKeyMasked?: string
   hasSessionToken: boolean
   scope: AccountScope
@@ -96,11 +151,17 @@ export interface AccountInput {
   region?: string
   forcePathStyle?: boolean
   env?: EnvironmentTier
-  auth: 'keys' | 'profile'
+  auth: AuthKind
   profile?: string
+  roleArn?: string
+  externalId?: string
   accessKeyId?: string
   secretAccessKey?: string
   sessionToken?: string
+  /** Raw GCP Service Account JSON (sealed in Vault on save). */
+  gcpServiceAccountJson?: string
+  /** Raw Azure SAS token query string (sealed in Vault on save). */
+  sasToken?: string
   scope?: AccountScope
   allowControlPlaneChanges?: boolean
   allowDataPlaneJobs?: boolean

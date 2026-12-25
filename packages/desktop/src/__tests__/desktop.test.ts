@@ -21,6 +21,32 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       const client = new DesktopRpcClient({ baseUrl: rpc.url, token: rpc.token })
       const health = await client.health()
       expect(health.ok).toBe(true)
+      expect(health.version).toBe('47.0.0')
+
+      // v47 LLM Config Center round-trip
+      const savedLlm = await client.saveLlmSettings({
+        provider: 'openai',
+        modelId: 'gpt-4.1',
+        apiKey: 'sk-desk-test-secret',
+        fastModelId: 'gpt-4.1-mini',
+      })
+      expect(savedLlm.settings.configured).toBe(true)
+      expect(savedLlm.settings.hasApiKey).toBe(true)
+      expect(savedLlm.settings.fastModelId).toBe('gpt-4.1-mini')
+      const clearedLlm = await client.del<{ settings: { configured: boolean } }>('/v1/settings/llm')
+      expect(clearedLlm.settings.configured).toBe(false)
+
+      // v47 Topology Memory & Compliance Exemption round-trip
+      const mem = await client.upsertMemory({
+        bucket: 'cdn-public',
+        category: 'exemption',
+        key: 'public_exposure',
+        value: 'Intentional CDN origin',
+      })
+      expect(mem.item.bucket).toBe('cdn-public')
+      expect((await client.listMemory()).items.length).toBe(1)
+      await client.deleteMemory(mem.item.id)
+      expect((await client.listMemory()).items.length).toBe(0)
 
       const { session } = await client.createSession('Desktop Session')
       expect((await client.listSessions()).sessions.some((s) => s.id === session.id)).toBe(true)

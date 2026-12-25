@@ -20,11 +20,17 @@ import {
   assertMutationPolicy,
   SecurityPolicyError,
 } from '../security/scope.js'
+import type {
+  NativeAdminAction,
+  NativeAdminWriteAction,
+  NativeCloudAdmin,
+} from '../storage/admin-apis.js'
 import {
   type CapabilityBroker,
   describeAwsError,
   issueWriteGrant,
   SERVICE_MODULES,
+  type WriteGrant,
 } from '../storage/broker.js'
 import type { ChangePlan, ChangeStep } from '../types.js'
 
@@ -32,6 +38,11 @@ interface ReversibleSpec {
   readOperation: string
   absentRe: RegExp
   readInput: (input: Record<string, unknown>) => Record<string, unknown>
+  /** When set, routes snapshot read & approved write through NativeCloudAdmin instead of AWS SDK. */
+  native?: {
+    readAction: NativeAdminAction
+    writeAction: NativeAdminWriteAction
+  }
   inverse: (
     snapshot: Record<string, unknown> | null,
     input: Record<string, unknown>,
@@ -39,6 +50,7 @@ interface ReversibleSpec {
 }
 
 const bucketOnly = (input: Record<string, unknown>) => ({ Bucket: input.Bucket })
+const bucketAndId = (input: Record<string, unknown>) => ({ Bucket: input.Bucket, Id: input.Id })
 
 const putOrDelete = (
   service: string,
@@ -46,11 +58,12 @@ const putOrDelete = (
   delOp: string,
   field: string,
   extract: (s: Record<string, unknown>) => unknown,
+  keyFn: (input: Record<string, unknown>) => Record<string, unknown> = bucketOnly,
 ): ReversibleSpec['inverse'] => {
   return (snapshot, input) =>
     snapshot
-      ? { service, operation: putOp, input: { ...bucketOnly(input), [field]: extract(snapshot) } }
-      : { service, operation: delOp, input: bucketOnly(input) }
+      ? { service, operation: putOp, input: { ...keyFn(input), [field]: extract(snapshot) } }
+      : { service, operation: delOp, input: keyFn(input) }
 }
 
 export const REVERSIBLE_CONTROL_PLANE_OPS: Record<string, ReversibleSpec> = {
@@ -203,6 +216,97 @@ export const REVERSIBLE_CONTROL_PLANE_OPS: Record<string, ReversibleSpec> = {
       },
     }),
   },
+  's3:PutObjectLockConfiguration': {
+    readOperation: 'GetObjectLockConfiguration',
+    absentRe: /ObjectLockConfigurationNotFoundError/i,
+    readInput: bucketOnly,
+    inverse: (snapshot, input) => ({
+      service: 's3',
+      operation: 'PutObjectLockConfiguration',
+      input: {
+        ...bucketOnly(input),
+        ObjectLockConfiguration: snapshot?.ObjectLockConfiguration ?? {
+          ObjectLockEnabled: 'Enabled',
+        },
+      },
+    }),
+  },
+  's3:PutBucketReplication': {
+    readOperation: 'GetBucketReplication',
+    absentRe: /ReplicationConfigurationNotFoundError/i,
+    readInput: bucketOnly,
+    inverse: putOrDelete(
+      's3',
+      'PutBucketReplication',
+      'DeleteBucketReplication',
+      'ReplicationConfiguration',
+      (s) => s.ReplicationConfiguration,
+    ),
+  },
+  's3:DeleteBucketReplication': {
+    readOperation: 'GetBucketReplication',
+    absentRe: /ReplicationConfigurationNotFoundError/i,
+    readInput: bucketOnly,
+    inverse: putOrDelete(
+      's3',
+      'PutBucketReplication',
+      'DeleteBucketReplication',
+      'ReplicationConfiguration',
+      (s) => s.ReplicationConfiguration,
+    ),
+  },
+  's3:PutBucketIntelligentTieringConfiguration': {
+    readOperation: 'GetBucketIntelligentTieringConfiguration',
+    absentRe: /NoSuchConfiguration/i,
+    readInput: bucketAndId,
+    inverse: putOrDelete(
+      's3',
+      'PutBucketIntelligentTieringConfiguration',
+      'DeleteBucketIntelligentTieringConfiguration',
+      'IntelligentTieringConfiguration',
+      (s) => s.IntelligentTieringConfiguration,
+      bucketAndId,
+    ),
+  },
+  's3:DeleteBucketIntelligentTieringConfiguration': {
+    readOperation: 'GetBucketIntelligentTieringConfiguration',
+    absentRe: /NoSuchConfiguration/i,
+    readInput: bucketAndId,
+    inverse: putOrDelete(
+      's3',
+      'PutBucketIntelligentTieringConfiguration',
+      'DeleteBucketIntelligentTieringConfiguration',
+      'IntelligentTieringConfiguration',
+      (s) => s.IntelligentTieringConfiguration,
+      bucketAndId,
+    ),
+  },
+  's3:PutBucketInventoryConfiguration': {
+    readOperation: 'GetBucketInventoryConfiguration',
+    absentRe: /NoSuchConfiguration/i,
+    readInput: bucketAndId,
+    inverse: putOrDelete(
+      's3',
+      'PutBucketInventoryConfiguration',
+      'DeleteBucketInventoryConfiguration',
+      'InventoryConfiguration',
+      (s) => s.InventoryConfiguration,
+      bucketAndId,
+    ),
+  },
+  's3:DeleteBucketInventoryConfiguration': {
+    readOperation: 'GetBucketInventoryConfiguration',
+    absentRe: /NoSuchConfiguration/i,
+    readInput: bucketAndId,
+    inverse: putOrDelete(
+      's3',
+      'PutBucketInventoryConfiguration',
+      'DeleteBucketInventoryConfiguration',
+      'InventoryConfiguration',
+      (s) => s.InventoryConfiguration,
+      bucketAndId,
+    ),
+  },
   's3control:PutPublicAccessBlock': {
     readOperation: 'GetPublicAccessBlock',
     absentRe: /NoSuchPublicAccessBlockConfiguration/i,
@@ -215,6 +319,62 @@ export const REVERSIBLE_CONTROL_PLANE_OPS: Record<string, ReversibleSpec> = {
             input: { PublicAccessBlockConfiguration: snapshot.PublicAccessBlockConfiguration },
           }
         : { service: 's3control', operation: 'DeletePublicAccessBlock', input: {} },
+  },
+  // Multi-cloud Native L2 Control-Plane Operations (GCS, Cloudflare R2, Azure Blob)
+  'gcs:PatchBucketSecurity': {
+    readOperation: 'gcs_get_bucket',
+    absentRe: /^$/,
+    readInput: bucketOnly,
+    native: { readAction: 'gcs_get_bucket', writeAction: 'gcs_patch_bucket_security' },
+    inverse: (snapshot, input) => {
+      const iam = (snapshot?.iamConfiguration ?? {}) as {
+        publicAccessPrevention?: string
+        uniformBucketLevelAccess?: { enabled?: boolean }
+      }
+      return {
+        service: 'gcs',
+        operation: 'PatchBucketSecurity',
+        input: {
+          Bucket: input.Bucket,
+          publicAccessPrevention: iam.publicAccessPrevention ?? 'inherited',
+          uniformBucketLevelAccess: Boolean(iam.uniformBucketLevelAccess?.enabled),
+        },
+      }
+    },
+  },
+  'r2:SetR2DevPublicAccess': {
+    readOperation: 'r2_get_public_domains',
+    absentRe: /^$/,
+    readInput: (i) => ({ Bucket: i.Bucket, tenantId: i.tenantId }),
+    native: { readAction: 'r2_get_public_domains', writeAction: 'r2_set_r2_dev_access' },
+    inverse: (snapshot, input) => {
+      const prevEnabled = Boolean(
+        (snapshot?.managedR2Dev as { result?: { enabled?: boolean } } | undefined)?.result?.enabled,
+      )
+      return {
+        service: 'r2',
+        operation: 'SetR2DevPublicAccess',
+        input: {
+          Bucket: input.Bucket,
+          ...(input.tenantId ? { tenantId: input.tenantId } : {}),
+          enabled: prevEnabled,
+        },
+      }
+    },
+  },
+  'azure:SetContainerPublicAccess': {
+    readOperation: 'azure_list_containers',
+    absentRe: /^$/,
+    readInput: bucketOnly,
+    native: { readAction: 'azure_list_containers', writeAction: 'azure_set_container_acl' },
+    inverse: (_snapshot, input) => ({
+      service: 'azure',
+      operation: 'SetContainerPublicAccess',
+      input: {
+        Bucket: input.Bucket,
+        publicAccess: String(input.previousPublicAccess ?? 'none'),
+      },
+    }),
   },
 }
 
@@ -235,6 +395,7 @@ export class ChangePlanEngine {
   constructor(
     private readonly db: DatabaseSync,
     private readonly broker: CapabilityBroker,
+    private readonly nativeAdmin?: NativeCloudAdmin,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS change_plans (
@@ -280,27 +441,47 @@ export class ChangePlanEngine {
           `${opKey} is not on the reversible L2 control-plane allowlist. Allowed: ${Object.keys(REVERSIBLE_CONTROL_PLANE_OPS).join(', ')}.`,
         )
       }
-      const mod = SERVICE_MODULES[service]!
-      assertModelledInput(service, s.operation, mod, s.input)
-      if (service === 's3control' && account.scope.buckets.length > 0) {
-        throw new SecurityPolicyError(
-          'SCOPED_ACCOUNT_WIDE_WRITE_BLOCKED',
-          `Account-wide ${opKey} is blocked on bucket-scoped account "${account.name}".`,
-        )
+      if (spec.native) {
+        if (!this.nativeAdmin) {
+          throw new Error(`Native multi-cloud adapter not configured for ${opKey}.`)
+        }
+        const bucket = String(s.input.Bucket ?? '')
+        if (!bucket) throw new Error(`${opKey} requires input.Bucket.`)
+        assertCallInScope(account.scope, 's3', 'PutBucketPolicy', { Bucket: bucket })
+      } else {
+        const mod = SERVICE_MODULES[service]!
+        assertModelledInput(service, s.operation, mod, s.input)
+        if (service === 's3control' && account.scope.buckets.length > 0) {
+          throw new SecurityPolicyError(
+            'SCOPED_ACCOUNT_WIDE_WRITE_BLOCKED',
+            `Account-wide ${opKey} is blocked on bucket-scoped account "${account.name}".`,
+          )
+        }
+        assertCallInScope(account.scope, service, s.operation, s.input)
       }
-      assertCallInScope(account.scope, service, s.operation, s.input)
 
-      // Capture live pre-change snapshot via read-only broker path
+      // Capture live pre-change snapshot via read-only broker or native admin path
       let snapshot: Record<string, unknown> | null = null
       try {
-        snapshot = (await this.broker.read({
-          accountId: account.id,
-          service,
-          operation: spec.readOperation,
-          input: spec.readInput(s.input),
-          sessionId: req.sessionId,
-          actor: 'agent',
-        })) as Record<string, unknown>
+        if (spec.native && this.nativeAdmin) {
+          snapshot = (await this.nativeAdmin.read({
+            accountId: account.id,
+            action: spec.native.readAction,
+            bucket: String(s.input.Bucket ?? ''),
+            tenantId: typeof s.input.tenantId === 'string' ? s.input.tenantId : undefined,
+            sessionId: req.sessionId,
+            actor: 'agent',
+          })) as Record<string, unknown>
+        } else {
+          snapshot = (await this.broker.read({
+            accountId: account.id,
+            service,
+            operation: spec.readOperation,
+            input: spec.readInput(s.input),
+            sessionId: req.sessionId,
+            actor: 'agent',
+          })) as Record<string, unknown>
+        }
       } catch (err) {
         const msg = describeAwsError(err)
         if (spec.absentRe.source !== '^$' && spec.absentRe.test(msg)) {
@@ -387,6 +568,33 @@ export class ChangePlanEngine {
     return exportChangePlanAsIac(plan, format)
   }
 
+  private async executeStepWrite(
+    grant: WriteGrant,
+    accountId: string,
+    step: { service: string; operation: string; input: Record<string, unknown> },
+  ): Promise<unknown> {
+    const opKey = `${step.service}:${step.operation}`
+    const spec = REVERSIBLE_CONTROL_PLANE_OPS[opKey]
+    if (spec?.native) {
+      if (!this.nativeAdmin) {
+        throw new Error(`Native multi-cloud adapter not configured for ${opKey}.`)
+      }
+      return this.nativeAdmin.write(grant, {
+        accountId,
+        action: spec.native.writeAction,
+        bucket: String(step.input.Bucket ?? ''),
+        tenantId: typeof step.input.tenantId === 'string' ? step.input.tenantId : undefined,
+        payload: step.input,
+      })
+    }
+    return this.broker.write(grant, {
+      accountId,
+      service: step.service,
+      operation: step.operation,
+      input: step.input,
+    })
+  }
+
   /**
    * Out-of-band user approval: executes all steps with an unforgeable L2 WriteGrant and verifies.
    * When the account enforces `requireDualApproval`, the first approval moves the plan to
@@ -436,19 +644,13 @@ export class ChangePlanEngine {
     let failures = 0
     for (const step of plan.steps) {
       try {
-        const res = await this.broker.write(grant, {
-          accountId: plan.accountId,
-          service: step.service,
-          operation: step.operation,
-          input: step.input,
-        })
+        const res = await this.executeStepWrite(grant, plan.accountId, step)
         step.status = 'applied'
         step.result = res
       } catch (err) {
         failures += 1
         step.status = 'failed'
         step.error = describeAwsError(err)
-        // Stop on first failure so user can inspect or roll back applied steps cleanly
         break
       }
     }
@@ -490,12 +692,7 @@ export class ChangePlanEngine {
 
     for (const step of applied) {
       if (!step.inverse) continue
-      await this.broker.write(grant, {
-        accountId: plan.accountId,
-        service: step.inverse.service,
-        operation: step.inverse.operation,
-        input: step.inverse.input,
-      })
+      await this.executeStepWrite(grant, plan.accountId, step.inverse)
       step.status = 'rolled_back'
     }
 

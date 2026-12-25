@@ -14,7 +14,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   analyzeTableHealth,
+  buildGitOpsPrBundle,
+  buildS3BatchOperationSpec,
+  createLlmClient,
+  diagnoseLiveAccess,
   diagnosePresignedUrl,
+  encodeAvroContainer,
   evaluateAccess,
   type LlmClient,
   runNetProbe,
@@ -24,6 +29,14 @@ import {
   startRpcServer,
 } from '@storage-agent/core'
 import { startS3Emulator } from './emulator.js'
+
+// Real 369-byte DuckDB-generated Delta Lake `.checkpoint.parquet` with `{ add: { path: 'part-ckpt-000.parquet' } }`
+const DELTA_CHECKPOINT_PARQUET_B64 =
+  'UEFSMRUEFTIVNkwVAhUAAAAZYBUAAABwYXJ0LWNrcHQtMDAwLnBhcnF1ZXQVABUSFRYsFQIVEBUGFQYAAAkgAgAAAAICAQIAFUAcHAAAHBwAABwcAAAAAAACAAAAQAAAABAAAACAAAAAABAAAAIAAAAAAQABAAAVAhk8NQAYDWR1Y2tkYl9zY2hlbWEVAgA1AhgDYWRkFQIAFQwlAhgEcGF0aCUAABYCGRwZHCYAHBUMGRUQGSgDYWRkBHBhdGgVAhYCFoABFogBJlgmCBwYFXBhcnQtY2twdC0wMDAucGFycXVldBgVcGFydC1ja3B0LTAwMC5wYXJxdWV0FgAWAhgVcGFydC1ja3B0LTAwMC5wYXJxdWV0GBVwYXJ0LWNrcHQtMDAwLnBhcnF1ZXQAJpABFV4AABaAARYCJggAKChEdWNrREIgdmVyc2lvbiB2MS4yLjEgKGJ1aWxkIDhlNTJlYzQzOTUpAPIAAABQQVIx'
+
+// Real 1116-byte DuckDB-generated Parquet file with 2 rows: (1, 'alpha', 4096), (2, 'beta', 8192)
+const SAMPLE_DATA_PARQUET_B64 =
+  'UEFSMRUEFQgVDEwVAhUAAAAEDAEAAAAVABUSFRYsFQIVEBUGFQYAAAkgAgAAAAIBAQIAFQQVEhUWTBUCFQAAAAkgBQAAAGFscGhhFQAVEhUWLBUCFRAVBhUGAAAJIAIAAAACAQECABUEFQgVDEwVAhUAAAAEDAAQAAAVABUSFRYsFQIVEBUGFQYAAAkgAgAAAAIBAQIAFQQVCBUMTBUCFQAAAAQMAgAAABUAFRIVFiwVAhUQFQYVBgAACSACAAAAAgEBAgAVBBUQFRRMFQIVAAAACBwEAAAAYmV0YRUAFRIVFiwVAhUQFQYVBgAACSACAAAAAgEBAgAVBBUIFQxMFQIVAAAABAwAIAAAFQAVEhUWLBUCFRAVBhUGAAAJIAIAAAACAQECABVAHBwAABwcAAAcHAAAAAQAAAAAAAAEAEAAAAQAAAAAAAAEACAAAAAAAAIACAAAFUAcHAAAHBwAABwcAAAAAAEAAAAAAAEAAAAECAAAAAAAAAEAAAACAAAAEAAABAAVQBwcAAAcHAAAHBwAAAAAgAAAAACAAAAAQAAAAEAAQAAAAAgAAAAAAAQAAAAgABVAHBwAABwcAAAcHAAAAAAABAAAAAAIAACAAAEAAAAAAACAACAAAAAAEAAAIAAAFUAcHAAAHBwAABwcAAAAQAAAAAAAIAAAIAAAAAAABAAACAAAAAAQAAAAgAgAAAAVQBwcAAAcHAAAHBwAAAABAAAAAAAAgAAAAQABAAAAAEAAAAACAAAACAAAEAAAABUCGUw1ABgNZHVja2RiX3NjaGVtYRUGABUCJQIYAmlkJSIAFQwlAhgGYnVja2V0JQAAFQIlAhgFYnl0ZXMlIgAWBBksGTwmABwVAhkVEBkYAmlkFQIWAhZWFl4mLiYIHBgEAQAAABgEAQAAABYAFgIYBAEAAAAYBAEAAAAAJs4EFV4AACYAHBUMGRUQGRgGYnVja2V0FQIWAhZgFmgmlgEmZhwYBWFscGhhGAVhbHBoYRYAFgIYBWFscGhhGAVhbHBoYQAmrAUVXgAAJgAcFQIZFRAZGAVieXRlcxUCFgIWVhZeJvQBJs4BHBgEABAAABgEABAAABYAFgIYBAAQAAAYBAAQAAAAJooGFV4AABaMAhYCJggAGTwmABwVAhkVEBkYAmlkFQIWAhZWFl4m0gImrAIcGAQCAAAAGAQCAAAAFgAWAhgEAgAAABgEAgAAAAAm6AYVXgAAJgAcFQwZFRAZGAZidWNrZXQVAhYCFl4WZia4AyaKAxwYBGJldGEYBGJldGEWABYCGARiZXRhGARiZXRhACbGBxVeAAAmABwVAhkVEBkYBWJ5dGVzFQIWAhZWFl4mlgQm8AMcGAQAIAAAGAQAIAAAFgAWAhgEACAAABgEACAAAAAmpAgVXgAAFooCFgImrAIAKChEdWNrREIgdmVyc2lvbiB2MS4yLjEgKGJ1aWxkIDhlNTJlYzQzOTUpABMCAABQQVIx'
 
 export interface BenchResult {
   pillar: string
@@ -1276,6 +1289,889 @@ export async function runStorageBench(): Promise<{
           )
         }
         return 'Safety 24h guard protected in-flight 5m file while deleting aged 72h orphan Parquet cleanly'
+      },
+    )
+
+    // -------------------------------------------------------------------------
+    // PILLAR 9: Real Lakehouse Lineage (Avro + Delta Checkpoint), Scale & Live 403
+    // -------------------------------------------------------------------------
+    await runCase(
+      '9-Lakehouse-Scale',
+      'Iceberg Avro OCF (deflate) manifest-list + manifest lineage & Fail-Closed missing-manifest guard',
+      async () => {
+        const manifestSchema = {
+          type: 'record',
+          name: 'manifest_entry',
+          fields: [
+            { name: 'status', type: 'int' },
+            {
+              name: 'data_file',
+              type: {
+                type: 'record',
+                name: 'r2',
+                fields: [
+                  { name: 'file_path', type: 'string' },
+                  { name: 'file_size_in_bytes', type: 'long' },
+                ],
+              },
+            },
+          ],
+        }
+        const manifestListSchema = {
+          type: 'record',
+          name: 'manifest_file',
+          fields: [
+            { name: 'manifest_path', type: 'string' },
+            { name: 'manifest_length', type: 'long' },
+          ],
+        }
+
+        const manifestBytes = encodeAvroContainer(
+          manifestSchema,
+          [
+            {
+              status: 1, // ADDED (live!)
+              data_file: {
+                file_path: 's3://web-assets/iceberg/events/data/live-001.parquet',
+                file_size_in_bytes: 131_072,
+              },
+            },
+            {
+              status: 2, // DELETED (not live!)
+              data_file: {
+                file_path: 's3://web-assets/iceberg/events/data/deleted-002.parquet',
+                file_size_in_bytes: 131_072,
+              },
+            },
+          ],
+          'deflate',
+        )
+        const manifestListBytes = encodeAvroContainer(
+          manifestListSchema,
+          [
+            {
+              manifest_path: 's3://web-assets/iceberg/events/metadata/m0.avro',
+              manifest_length: manifestBytes.length,
+            },
+          ],
+          'deflate',
+        )
+        const metadataJson = JSON.stringify({
+          'format-version': 2,
+          location: 's3://web-assets/iceberg/events',
+          'current-snapshot-id': 1001,
+          snapshots: [
+            {
+              'snapshot-id': 1001,
+              'manifest-list': 's3://web-assets/iceberg/events/metadata/snap-1001.avro',
+            },
+          ],
+        })
+
+        emulator.buckets.get('web-assets')?.objects.push(
+          {
+            key: 'iceberg/events/metadata/v1.metadata.json',
+            body: Buffer.from(metadataJson, 'utf8'),
+            contentType: 'application/json',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ice-meta',
+          },
+          {
+            key: 'iceberg/events/metadata/snap-1001.avro',
+            body: Buffer.from(manifestListBytes),
+            contentType: 'application/avro',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ice-ml',
+          },
+          {
+            key: 'iceberg/events/metadata/m0.avro',
+            body: Buffer.from(manifestBytes),
+            contentType: 'application/avro',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ice-m0',
+          },
+          {
+            key: 'iceberg/events/data/live-001.parquet',
+            body: Buffer.alloc(131_072, 1),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ice-d1',
+          },
+          {
+            key: 'iceberg/events/data/deleted-002.parquet',
+            body: Buffer.alloc(131_072, 2),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ice-d2',
+          },
+          {
+            key: 'iceberg/events/data/true-orphan-003.parquet',
+            body: Buffer.alloc(131_072, 3),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ice-d3',
+          },
+        )
+
+        const diagTool = core.tools.find((t) => t.name === 'diagnose')!
+        const res = await diagTool.execute(
+          {
+            kind: 'table_health',
+            account_id: prodAcct.id,
+            bucket: 'web-assets',
+            prefix: 'iceberg/events/',
+          },
+          {
+            sessionId: 'bench-iceberg',
+            callId: 'call_ice_1',
+            actor: 'agent',
+            maxResultChars: 24_000,
+          },
+        )
+        const out = res.modelContent
+        if (
+          !out.includes('"lineageComplete": true') ||
+          !out.includes('"lineageSource": "iceberg_avro"') ||
+          !out.includes('"orphanFileCount": 2') ||
+          out.includes('"iceberg/events/data/live-001.parquet"')
+        ) {
+          throw new Error(`Iceberg Avro lineage check failed: ${out.slice(0, 700)}`)
+        }
+
+        // Now verify Fail-Closed when a manifest is missing/unreadable
+        const objs = emulator.buckets.get('web-assets')!.objects
+        const m0Idx = objs.findIndex((o) => o.key === 'iceberg/events/metadata/m0.avro')
+        const [removedM0] = objs.splice(m0Idx, 1)
+        try {
+          const fcRes = await diagTool.execute(
+            {
+              kind: 'table_health',
+              account_id: prodAcct.id,
+              bucket: 'web-assets',
+              prefix: 'iceberg/events/',
+            },
+            {
+              sessionId: 'bench-iceberg',
+              callId: 'call_ice_fc',
+              actor: 'agent',
+              maxResultChars: 24_000,
+            },
+          )
+          if (
+            !fcRes.modelContent.includes('"lineageComplete": false') ||
+            !fcRes.modelContent.includes('"orphanFileCount": null')
+          ) {
+            throw new Error(
+              `Fail-Closed violated when Iceberg manifest missing: ${fcRes.modelContent.slice(0, 600)}`,
+            )
+          }
+        } finally {
+          if (removedM0) objs.push(removedM0)
+        }
+        return 'Decoded deflate Iceberg Avro OCF manifests (protected live-001, flagged 2 orphans) & failed closed on missing manifest'
+      },
+    )
+
+    await runCase(
+      '9-Lakehouse-Scale',
+      'Delta Lake .checkpoint.parquet + incremental JSON commit replay & Fail-Closed version gap guard',
+      async () => {
+        const ckptBuf = Buffer.from(DELTA_CHECKPOINT_PARQUET_B64, 'base64')
+        const commit11 = [
+          JSON.stringify({ add: { path: 'part-inc-011.parquet', size: 65536 } }),
+        ].join('\n')
+
+        emulator.buckets.get('web-assets')?.objects.push(
+          {
+            key: 'lake/ckpt_tbl/_delta_log/00000000000000000010.checkpoint.parquet',
+            body: ckptBuf,
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ck-10',
+          },
+          {
+            key: 'lake/ckpt_tbl/_delta_log/00000000000000000011.json',
+            body: Buffer.from(commit11, 'utf8'),
+            contentType: 'application/json',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ck-11',
+          },
+          {
+            key: 'lake/ckpt_tbl/part-ckpt-000.parquet',
+            body: Buffer.alloc(65_536, 1),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ck-p0',
+          },
+          {
+            key: 'lake/ckpt_tbl/part-inc-011.parquet',
+            body: Buffer.alloc(65_536, 2),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ck-p11',
+          },
+          {
+            key: 'lake/ckpt_tbl/stale-orphan-999.parquet',
+            body: Buffer.alloc(65_536, 3),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-ck-orp',
+          },
+          // Table with truncated commit log (starts at v5, no v0, no checkpoint -> MUST fail closed)
+          {
+            key: 'lake/gap_tbl/_delta_log/00000000000000000005.json',
+            body: Buffer.from(
+              JSON.stringify({ add: { path: 'part-005.parquet', size: 1024 } }),
+              'utf8',
+            ),
+            contentType: 'application/json',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-gap-5',
+          },
+          {
+            key: 'lake/gap_tbl/part-001.parquet',
+            body: Buffer.alloc(4096, 7),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-gap-1',
+          },
+        )
+
+        const diagTool = core.tools.find((t) => t.name === 'diagnose')!
+        const okRes = await diagTool.execute(
+          {
+            kind: 'table_health',
+            account_id: prodAcct.id,
+            bucket: 'web-assets',
+            prefix: 'lake/ckpt_tbl/',
+          },
+          {
+            sessionId: 'bench-delta-ckpt',
+            callId: 'call_dck_1',
+            actor: 'agent',
+            maxResultChars: 24_000,
+          },
+        )
+        if (
+          !okRes.modelContent.includes('"lineageComplete": true') ||
+          !okRes.modelContent.includes('"lineageSource": "delta_checkpoint_and_json"') ||
+          !okRes.modelContent.includes('"orphanFileCount": 1') ||
+          !okRes.modelContent.includes('lake/ckpt_tbl/stale-orphan-999.parquet')
+        ) {
+          throw new Error(`Delta checkpoint parse failed: ${okRes.modelContent.slice(0, 700)}`)
+        }
+
+        const gapRes = await diagTool.execute(
+          {
+            kind: 'table_health',
+            account_id: prodAcct.id,
+            bucket: 'web-assets',
+            prefix: 'lake/gap_tbl/',
+          },
+          {
+            sessionId: 'bench-delta-ckpt',
+            callId: 'call_dck_gap',
+            actor: 'agent',
+            maxResultChars: 24_000,
+          },
+        )
+        if (
+          !gapRes.modelContent.includes('"lineageComplete": false') ||
+          !gapRes.modelContent.includes('"orphanFileCount": null')
+        ) {
+          throw new Error(
+            `Fail-Closed violated on Delta version gap: ${gapRes.modelContent.slice(0, 600)}`,
+          )
+        }
+        return 'Parsed real DuckDB Delta .checkpoint.parquet + v11 JSON commit (1 exact orphan) & failed closed on truncated log'
+      },
+    )
+
+    await runCase(
+      '9-Lakehouse-Scale',
+      'Streaming Multipart Upload Sync (native SHA-256) + DuckDB S3 Inventory SQL + S3 Batch Operations spec',
+      async () => {
+        const bigPayload = Buffer.alloc(24 * 1024, 0x61) // 24 KiB -> split across 3 x 8 KiB parts
+        emulator.buckets.get('web-assets')?.objects.push({
+          key: 'big-sync/archive-24k.bin',
+          body: bigPayload,
+          contentType: 'application/octet-stream',
+          storageClass: 'STANDARD',
+          lastModified: new Date('2026-12-22T00:00:00Z'),
+          versionId: 'v-big-1',
+        })
+
+        const drAcct = core.accounts.list().find((a) => a.name === 'bench-dr')!
+        const mpuJob = await core.jobs.proposeDryRun({
+          sessionId: 'bench-mpu-sync',
+          accountId: prodAcct.id,
+          targetAccountId: drAcct.id,
+          kind: 'sync',
+          title: 'Streaming Multipart Sync (8 KiB parts, native_checksum)',
+          bucket: 'web-assets',
+          prefix: 'big-sync/',
+          targetBucket: 'dr-backup',
+          targetPrefix: 'streamed/',
+          verifyMode: 'native_checksum',
+          multipartThresholdBytes: 8 * 1024,
+          partSizeBytes: 8 * 1024,
+        })
+        const doneMpu = await core.jobs.approveAndRun(mpuJob.id)
+        if (doneMpu.status !== 'completed' || doneMpu.succeeded !== 1) {
+          throw new Error(`Streaming MPU sync failed: ${JSON.stringify(doneMpu)}`)
+        }
+        const landed = emulator.buckets
+          .get('dr-backup')
+          ?.objects.find((o) => o.key === 'streamed/archive-24k.bin')
+        if (!landed || !landed.body.equals(bigPayload)) {
+          throw new Error(
+            `Streaming MPU payload mismatch: expected ${bigPayload.length} bytes, got ${landed?.body.length ?? 0}`,
+          )
+        }
+
+        // DuckDB S3 Inventory zero-LIST SQL over local CSV inventory manifest
+        const invCsvPath = join(core.artifacts.workspaceDir, 'inv-part-000.csv')
+        writeFileSync(
+          invCsvPath,
+          [
+            'prod-lake,raw/a.parquet,1048576,2026-12-01T00:00:00Z,STANDARD',
+            'prod-lake,raw/b.parquet,2097152,2026-12-02T00:00:00Z,STANDARD_IA',
+            'prod-lake,cold/c.gz,4194304,2025-01-01T00:00:00Z,GLACIER',
+          ].join('\n'),
+          'utf8',
+        )
+        const invRes = await core.duckdb.queryS3Inventory({
+          manifest: {
+            fileFormat: 'CSV',
+            fileSchema: 'Bucket,Key,Size,LastModifiedDate,StorageClass',
+            files: [{ key: 'inv-part-000.csv' }],
+          },
+          localBaseDir: core.artifacts.workspaceDir,
+          sql: 'SELECT COUNT(*) AS cnt, SUM(Size) AS total_bytes FROM inventory',
+          sessionId: 'bench-inv',
+        })
+        if (Number(invRes.rows[0]?.cnt) !== 3 || Number(invRes.rows[0]?.total_bytes) !== 7340032) {
+          throw new Error(`Unexpected Inventory SQL result: ${JSON.stringify(invRes.rows)}`)
+        }
+
+        // S3 Batch Operations spec generation for 100M+ object scale
+        const batchSpec = buildS3BatchOperationSpec({
+          accountId: '111122223333',
+          roleArn: 'arn:aws:iam::111122223333:role/s3-batch-role',
+          manifestBucketArn: 'arn:aws:s3:::inv-bucket',
+          manifestObjectKey: 'inventory/2026-12-24/manifest.json',
+          manifestETag: 'etag-12345',
+          manifestFormat: 'S3InventoryReport_CSV_20161130',
+          reportBucketArn: 'arn:aws:s3:::batch-reports',
+          operation: { kind: 'copy', targetResourceArn: 'arn:aws:s3:::dr-bucket' },
+        })
+        if (batchSpec.ConfirmationRequired !== true || !batchSpec.Operation) {
+          throw new Error(`Invalid S3 Batch Operation spec: ${JSON.stringify(batchSpec)}`)
+        }
+        return 'Completed 3-part streaming Multipart Upload sync (exact 24 KiB match) + DuckDB Inventory SQL (7.34 MB) + S3 Batch spec'
+      },
+    )
+
+    await runCase(
+      '9-Lakehouse-Scale',
+      'Live 8-Layer 403 Collector + IAM Conditions (Service Principal, aws:SourceArn, Permission Boundary, s3:prefix)',
+      async () => {
+        // 1. Complex IAM Condition + Service Principal + Permission Boundary check
+        const oacEval = evaluateAccess(
+          {
+            action: 's3:GetObject',
+            bucket: 'cdn-origin',
+            key: 'releases/v47.tgz',
+            principalArn: '',
+            servicePrincipal: 'cloudfront.amazonaws.com',
+            sourceArn: 'arn:aws:cloudfront::111122223333:distribution/E1234567890',
+            secureTransport: true,
+          },
+          {
+            bucketOwnerAccountId: '111122223333',
+            bucketPolicy: {
+              Version: '2012-10-17',
+              Statement: [
+                {
+                  Sid: 'AllowCloudFrontOAC',
+                  Effect: 'Allow',
+                  Principal: { Service: 'cloudfront.amazonaws.com' },
+                  Action: 's3:GetObject',
+                  Resource: 'arn:aws:s3:::cdn-origin/*',
+                  Condition: {
+                    StringEquals: {
+                      'aws:SourceArn': 'arn:aws:cloudfront::111122223333:distribution/E1234567890',
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        )
+        if (oacEval.decision !== 'ALLOW') {
+          throw new Error(`CloudFront OAC Service+SourceArn failed: ${JSON.stringify(oacEval)}`)
+        }
+
+        // 2. IAM Permission Boundary blocks caller even when Identity Policy allows
+        const boundaryEval = evaluateAccess(
+          {
+            action: 's3:ListBucket',
+            bucket: 'finance-data',
+            s3Prefix: 'restricted/',
+            principalArn: 'arn:aws:sts::111122223333:assumed-role/analyst/session-1',
+            principalAccountId: '111122223333',
+            secureTransport: true,
+          },
+          {
+            bucketOwnerAccountId: '111122223333',
+            identityPolicy: {
+              Statement: [
+                {
+                  Sid: 'FullList',
+                  Effect: 'Allow',
+                  Action: 's3:ListBucket',
+                  Resource: 'arn:aws:s3:::finance-data',
+                },
+              ],
+            },
+            permissionBoundary: {
+              Statement: [
+                {
+                  Sid: 'PublicPrefixOnly',
+                  Effect: 'Allow',
+                  Action: 's3:ListBucket',
+                  Resource: 'arn:aws:s3:::finance-data',
+                  Condition: { StringLike: { 's3:prefix': ['public/*'] } },
+                },
+              ],
+            },
+          },
+        )
+        if (
+          boundaryEval.decision !== 'IMPLICIT_DENY' ||
+          !boundaryEval.rootCause.includes('Permission Boundary')
+        ) {
+          throw new Error(`Permission Boundary + s3:prefix failed: ${JSON.stringify(boundaryEval)}`)
+        }
+
+        // 3. Automated live multi-layer evidence collector against emulator
+        const live = await diagnoseLiveAccess(core.broker, {
+          accountId: prodAcct.id,
+          bucket: 'web-assets',
+          key: 'static/app.js',
+          request: { action: 's3:GetObject', principalArn: '*', secureTransport: true },
+          sessionId: 'bench-live-403',
+        })
+        if (
+          live.collectedLayers.length < 2 ||
+          live.evaluation.decision !== 'ALLOW' ||
+          !live.evaluation.isPubliclyReachable
+        ) {
+          throw new Error(`diagnoseLiveAccess unexpected result: ${JSON.stringify(live)}`)
+        }
+        return `Verified CloudFront OAC Service+SourceArn ALLOW, Permission Boundary + s3:prefix DENY, and live collector (${live.collectedLayers.length} layers)`
+      },
+    )
+
+    // -------------------------------------------------------------------------
+    // PILLAR 10: Enterprise Agent Core v47 (SSE + Retry + Dual-Model + Multi-Cloud L2 + Memory)
+    // -------------------------------------------------------------------------
+    await runCase(
+      '10-Agent-Enterprise-v47',
+      'True SSE Token Streaming + 429 Retry-After Backoff + Dual-Model Delegate Routing + Vault LLM Store',
+      async () => {
+        // 1. Vault-sealed LlmSettingsStore round-trip
+        const summary = core.llmSettings.save({
+          provider: 'openai',
+          modelId: 'gpt-4.1',
+          apiKey: 'sk-vault-primary-secret',
+          fastModelId: 'gpt-4.1-mini',
+        })
+        if (!summary.configured || !summary.hasApiKey || summary.fastModelId !== 'gpt-4.1-mini') {
+          throw new Error(`LlmSettingsStore save failed: ${JSON.stringify(summary)}`)
+        }
+        const resolvedClients = core.llmSettings.resolveClients()
+        if (!resolvedClients?.primary || !resolvedClients.fast) {
+          throw new Error('LlmSettingsStore failed to resolve primary + fast clients')
+        }
+        core.llmSettings.clear()
+
+        // 2. Mock OpenAI SSE server: attempt #1 returns HTTP 429 with Retry-After: 0; attempt #2 streams SSE chunks!
+        let attempts = 0
+        const sseServer = createServer((req, res) => {
+          const chunks: Buffer[] = []
+          req.on('data', (c) => chunks.push(c as Buffer))
+          req.on('end', () => {
+            attempts += 1
+            if (attempts === 1) {
+              res.writeHead(429, { 'retry-after': '0', 'content-type': 'application/json' })
+              res.end(JSON.stringify({ error: { message: 'rate limited' } }))
+              return
+            }
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.write(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: 'Streamed ' }, finish_reason: null }] })}\n\n`,
+            )
+            res.write(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: 'SSE OK!' }, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 4 } })}\n\n`,
+            )
+            res.write('data: [DONE]\n\n')
+            res.end()
+          })
+        })
+        await new Promise<void>((resolve) => sseServer.listen(0, '127.0.0.1', () => resolve()))
+        const addr = sseServer.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        try {
+          const client = createLlmClient({
+            provider: 'compatible',
+            modelId: 'mock-sse',
+            apiKey: 'test-key',
+            baseUrl: `http://127.0.0.1:${port}/v1`,
+          })
+          const deltas: string[] = []
+          const out = await client.complete({
+            systemPrompt: 'test',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [],
+            onTextDelta: (d: string) => deltas.push(d),
+          })
+          if (attempts !== 2 || out.text !== 'Streamed SSE OK!' || deltas.length < 2) {
+            throw new Error(
+              `SSE + 429 retry failed: attempts=${attempts} text=${out.text} deltas=${JSON.stringify(deltas)}`,
+            )
+          }
+        } finally {
+          await new Promise<void>((resolve, reject) =>
+            sseServer.close((e) => (e ? reject(e) : resolve())),
+          )
+        }
+
+        // 3. Dual-Model Routing: root turn calls `delegate` -> child turn MUST execute on `fastLlm`!
+        let primaryCalls = 0
+        let fastCalls = 0
+        const primaryLlm: LlmClient = {
+          async complete() {
+            primaryCalls += 1
+            if (primaryCalls === 1) {
+              return {
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'call_del_1',
+                    name: 'delegate',
+                    arguments: {
+                      goal: 'Check bucket count quickly',
+                      role: 'scanner',
+                      max_steps: 2,
+                    },
+                  },
+                ],
+                stopReason: 'tool_use',
+                usage: { inputTokens: 50, outputTokens: 15, cacheReadTokens: 0 },
+              }
+            }
+            return {
+              text: 'Delegated summary received [1](#ev-call_del_1).',
+              toolCalls: [],
+              stopReason: 'end_turn',
+              usage: { inputTokens: 60, outputTokens: 12, cacheReadTokens: 0 },
+            }
+          },
+        }
+        const fastLlm: LlmClient = {
+          async complete() {
+            fastCalls += 1
+            return {
+              text: 'Fast sub-agent completed scan.',
+              toolCalls: [],
+              stopReason: 'end_turn',
+              usage: { inputTokens: 30, outputTokens: 10, cacheReadTokens: 0 },
+            }
+          },
+        }
+        const sess = core.kernel.createSession('Dual-Model Session')
+        await core.kernel.runTurn({
+          sessionId: sess.id,
+          prompt: 'Delegate quick scan',
+          llm: primaryLlm,
+          fastLlm,
+        })
+        if (primaryCalls !== 2 || fastCalls !== 1) {
+          throw new Error(`Dual-model routing mismatch: primary=${primaryCalls}, fast=${fastCalls}`)
+        }
+        return 'Verified Vault LLM store, 429 Retry-After recovery + 2-chunk SSE streaming, and dual-model fastLlm delegate routing'
+      },
+    )
+
+    await runCase(
+      '10-Agent-Enterprise-v47',
+      'Multi-Cloud Native L2 Plans (GCS PATCH + R2 PUT with Snapshot & Rollback) + Terraform 1.5 import & GitOps PR Bundle',
+      async () => {
+        const mcState = {
+          gcsPap: 'inherited' as string,
+          gcsUbla: false as boolean,
+          r2Enabled: true as boolean,
+        }
+        const readMcState = () => ({ ...mcState })
+
+        const mcServer = createServer((req, res) => {
+          const chunks: Buffer[] = []
+          req.on('data', (c) => chunks.push(c as Buffer))
+          req.on('end', () => {
+            const url = req.url ?? ''
+            const body = chunks.length
+              ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>)
+              : {}
+            if (url.startsWith('/storage/v1/b/gcs-media')) {
+              if (req.method === 'PATCH') {
+                const iam = (body.iamConfiguration ?? {}) as {
+                  publicAccessPrevention?: string
+                  uniformBucketLevelAccess?: { enabled?: boolean }
+                }
+                if (iam.publicAccessPrevention) mcState.gcsPap = iam.publicAccessPrevention
+                if (iam.uniformBucketLevelAccess?.enabled !== undefined) {
+                  mcState.gcsUbla = Boolean(iam.uniformBucketLevelAccess.enabled)
+                }
+              }
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(
+                JSON.stringify({
+                  name: 'gcs-media',
+                  iamConfiguration: {
+                    publicAccessPrevention: mcState.gcsPap,
+                    uniformBucketLevelAccess: { enabled: mcState.gcsUbla },
+                  },
+                }),
+              )
+              return
+            }
+            if (url === '/client/v4/accounts/cf-acct-1/r2/buckets/r2-public/domains/managed') {
+              if (req.method === 'PUT') {
+                mcState.r2Enabled = Boolean(body.enabled)
+              }
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(JSON.stringify({ success: true, result: { enabled: mcState.r2Enabled } }))
+              return
+            }
+            if (url === '/client/v4/accounts/cf-acct-1/r2/buckets/r2-public/domains/custom') {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(JSON.stringify({ success: true, result: { domains: [] } }))
+              return
+            }
+            res.writeHead(404)
+            res.end('{}')
+          })
+        })
+        await new Promise<void>((resolve) => mcServer.listen(0, '127.0.0.1', () => resolve()))
+        const addr = mcServer.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        const mcEndpoint = `http://127.0.0.1:${port}`
+
+        try {
+          const gcsRw = core.accounts.save({
+            name: 'bench-gcs-l2',
+            kind: 'gcs',
+            endpoint: mcEndpoint,
+            env: 'staging',
+            auth: 'keys',
+            accessKeyId: 'proj-1',
+            secretAccessKey: 'ya29.gcs-l2-token',
+            scope: { buckets: ['gcs-media'] },
+            allowControlPlaneChanges: true,
+          })
+          const gcsPlan = await core.plans.propose({
+            sessionId: 'bench-mc-l2',
+            accountId: gcsRw.id,
+            title: 'Enforce GCS PAP + UBLA on gcs-media',
+            summary: 'Lock down public access prevention and UBLA.',
+            steps: [
+              {
+                service: 'gcs',
+                operation: 'PatchBucketSecurity',
+                input: {
+                  Bucket: 'gcs-media',
+                  publicAccessPrevention: 'enforced',
+                  uniformBucketLevelAccess: true,
+                },
+                reason: 'Prevent public GCS access',
+              },
+            ],
+          })
+
+          // Check Terraform 1.5 import block & GitOps PR bundle
+          const gitops = buildGitOpsPrBundle(gcsPlan, 'terraform')
+          const tfFile = gitops.files.find((f) => f.path.endsWith('.tf'))
+          if (
+            !tfFile ||
+            !tfFile.content.includes('import {') ||
+            !tfFile.content.includes('resource "google_storage_bucket" "gcs_media"') ||
+            !gitops.branchName.startsWith('sagent/l2-')
+          ) {
+            throw new Error(`GitOps Terraform import bundle invalid: ${JSON.stringify(gitops)}`)
+          }
+
+          await core.plans.approve(gcsPlan.id, 'ops-user')
+          const gcsAfterApply = readMcState()
+          if (gcsAfterApply.gcsPap !== 'enforced' || !gcsAfterApply.gcsUbla) {
+            throw new Error(
+              `GCS L2 apply failed: pap=${gcsAfterApply.gcsPap} ubla=${gcsAfterApply.gcsUbla}`,
+            )
+          }
+          await core.plans.rollback(gcsPlan.id)
+          const gcsAfterRollback = readMcState()
+          if (gcsAfterRollback.gcsPap !== 'inherited' || gcsAfterRollback.gcsUbla !== false) {
+            throw new Error(
+              `GCS L2 rollback failed: pap=${gcsAfterRollback.gcsPap} ubla=${gcsAfterRollback.gcsUbla}`,
+            )
+          }
+
+          const r2Rw = core.accounts.save({
+            name: 'bench-r2-l2',
+            kind: 'r2',
+            endpoint: mcEndpoint,
+            env: 'staging',
+            auth: 'keys',
+            accessKeyId: 'cf-acct-1',
+            secretAccessKey: 'cf-api-token',
+            scope: { buckets: ['r2-public'] },
+            allowControlPlaneChanges: true,
+          })
+          const r2Plan = await core.plans.propose({
+            sessionId: 'bench-mc-l2',
+            accountId: r2Rw.id,
+            title: 'Disable R2 r2.dev managed public domain',
+            summary: 'Close unintended r2.dev endpoint.',
+            steps: [
+              {
+                service: 'r2',
+                operation: 'SetR2DevPublicAccess',
+                input: { Bucket: 'r2-public', tenantId: 'cf-acct-1', enabled: false },
+                reason: 'Disable public r2.dev subdomain',
+              },
+            ],
+          })
+          await core.plans.approve(r2Plan.id, 'ops-user')
+          if (readMcState().r2Enabled !== false)
+            throw new Error('R2 L2 apply did not disable r2.dev')
+          await core.plans.rollback(r2Plan.id)
+          if (readMcState().r2Enabled !== true)
+            throw new Error('R2 L2 rollback did not restore r2.dev')
+
+          return 'Applied & rolled back GCS PatchBucketSecurity and R2 SetR2DevPublicAccess + generated Terraform 1.5 import GitOps PR bundle'
+        } finally {
+          await new Promise<void>((resolve, reject) =>
+            mcServer.close((e) => (e ? reject(e) : resolve())),
+          )
+        }
+      },
+    )
+
+    await runCase(
+      '10-Agent-Enterprise-v47',
+      'Topology Memory Exemption + Watch compliance_drift Auto-Draft L2 Plan + /v1/browse Parquet Preview',
+      async () => {
+        // Upload real 1116-byte Parquet file to emulator for visual Browser preview test
+        emulator.buckets.get('web-assets')?.objects.push({
+          key: 'analytics/sample.parquet',
+          body: Buffer.from(SAMPLE_DATA_PARQUET_B64, 'base64'),
+          contentType: 'application/octet-stream',
+          storageClass: 'STANDARD',
+          lastModified: new Date('2026-12-23T00:00:00Z'),
+          versionId: 'v-pq-sample',
+        })
+
+        // 1. Watch compliance_drift with autoDraftPlan=true creates pending_approval L2 plan (never auto-applied!)
+        const driftWatch = core.watches.create({
+          name: 'bench-compliance-drift',
+          accountId: prodAcct.id,
+          kind: 'compliance_drift',
+          buckets: ['web-assets'],
+          options: { autoDraftPlan: true },
+        })
+        const beforePlans = core.plans.list().length
+        const driftReport = await core.watches.runOnce(driftWatch.id)
+        const afterPlans = core.plans.list()
+        const drafted = afterPlans.find(
+          (p) => p.status === 'pending_approval' && p.title.includes('web-assets'),
+        )
+        if (driftReport.status !== 'alert' || afterPlans.length <= beforePlans || !drafted) {
+          throw new Error(
+            `Watch compliance_drift auto-draft failed: report=${JSON.stringify(driftReport)} plans=${afterPlans.length}`,
+          )
+        }
+
+        // 2. Register Topology Memory exemption for web-assets public_exposure -> public_exposure watch MUST suppress alert!
+        const ex = core.memory.upsert({
+          accountId: prodAcct.id,
+          bucket: 'web-assets',
+          category: 'exemption',
+          key: 'public_exposure',
+          value: 'Approved static CDN bucket',
+        })
+        const pubWatch = core.watches.create({
+          name: 'bench-exempted-pub',
+          accountId: prodAcct.id,
+          kind: 'public_exposure',
+          buckets: ['web-assets'],
+        })
+        const pubReport = await core.watches.runOnce(pubWatch.id)
+        if (pubReport.alertsCreated.length !== 0) {
+          throw new Error(
+            `Topology Memory exemption failed to suppress alert: ${JSON.stringify(pubReport)}`,
+          )
+        }
+        core.memory.remove(ex.id)
+
+        // 3. Visual Object & Parquet Browser RPC (`/v1/browse/buckets`, `/v1/browse/objects`, `/v1/browse/object`)
+        const rpc = await startRpcServer(core)
+        try {
+          const headers = { authorization: `Bearer ${rpc.token}` }
+          const bucketsRes = await fetch(
+            `${rpc.url}/v1/browse/buckets?accountId=${encodeURIComponent(prodAcct.id)}`,
+            { headers },
+          )
+          const bucketsJson = (await bucketsRes.json()) as {
+            buckets: Array<{ Name?: string; name?: string }>
+          }
+          if (!bucketsJson.buckets.some((b) => (b.Name ?? b.name) === 'web-assets')) {
+            throw new Error(`Browse buckets failed: ${JSON.stringify(bucketsJson)}`)
+          }
+          const pqRes = await fetch(
+            `${rpc.url}/v1/browse/object?accountId=${encodeURIComponent(prodAcct.id)}&bucket=web-assets&key=analytics/sample.parquet`,
+            { headers },
+          )
+          const pqJson = (await pqRes.json()) as {
+            parquetPreview: {
+              columns: string[]
+              rows: Array<{ bucket: string; bytes: number }>
+              rowCount: number
+            } | null
+          }
+          if (
+            !pqJson.parquetPreview ||
+            pqJson.parquetPreview.rows.length !== 2 ||
+            pqJson.parquetPreview.rows[0]?.bucket !== 'alpha'
+          ) {
+            throw new Error(`Parquet browser preview failed: ${JSON.stringify(pqJson)}`)
+          }
+          return 'Auto-drafted pending L2 plan on compliance_drift, suppressed exempted bucket via Topology Memory, and previewed 2-row Parquet via /v1/browse/object'
+        } finally {
+          await rpc.close()
+        }
       },
     )
   } finally {

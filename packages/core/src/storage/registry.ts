@@ -1,11 +1,22 @@
 /**
  * SQLite-backed storage account registry with vault-sealed credentials and
- * cached per-service AWS/S3 clients.
+ * cached per-service AWS/S3/GCS/Azure clients.
+ *
+ * Supports 7 authentication modes (prioritizing keyless enterprise auth):
+ * - `default_chain`: AWS SDK v3 default chain (env, AWS SSO, EKS IRSA, ECS, EC2 IMDS)
+ * - `profile`: AWS shared config / SSO profile (`fromIni`)
+ * - `assume_role`: AWS STS `AssumeRole` (+ optional `ExternalId`) with auto-refresh cache
+ * - `gcp_adc`: Google Cloud Application Default Credentials / `gcloud auth print-access-token`
+ * - `gcp_service_account`: Vault-sealed GCP Service Account JSON -> RS256 JWT OAuth2 token exchange
+ * - `azure_sas`: Vault-sealed Azure Blob SAS token
+ * - `keys`: Vault-sealed static/temporary AK/SK (+ optional session token)
  *
  * Credentials are decrypted in memory ONLY inside the broker/client factory
  * and never returned in AccountSummary or serialized to logs/RPC.
  */
-import { randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { createSign, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 import { AccessAnalyzerClient } from '@aws-sdk/client-accessanalyzer'
 import { CloudFrontClient } from '@aws-sdk/client-cloudfront'
@@ -16,7 +27,7 @@ import { KMSClient } from '@aws-sdk/client-kms'
 import { OrganizationsClient } from '@aws-sdk/client-organizations'
 import { S3Client } from '@aws-sdk/client-s3'
 import { S3ControlClient } from '@aws-sdk/client-s3-control'
-import { STSClient } from '@aws-sdk/client-sts'
+import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts'
 import { fromIni } from '@aws-sdk/credential-provider-ini'
 import { maskAccessKey } from '../security/redact.js'
 import type { Vault } from '../security/vault.js'
@@ -25,7 +36,9 @@ import type {
   AccountRecord,
   AccountScope,
   AccountSummary,
+  AuthKind,
   CapabilityMatrix,
+  CredentialsRef,
   EnvironmentTier,
   ProviderKind,
   ResolvedCredentials,
@@ -51,9 +64,23 @@ const SERVICE_FACTORIES: Record<string, (opts: Record<string, unknown>) => Gener
   cloudfront: (o) => new CloudFrontClient(o) as unknown as GenericSdkClient,
 }
 
+interface CachedAwsTempCreds {
+  accessKeyId: string
+  secretAccessKey: string
+  sessionToken?: string
+  expiresAtMs: number
+}
+
+interface CachedBearerToken {
+  token: string
+  expiresAtMs: number
+}
+
 export class AccountRegistry {
   private readonly s3Clients = new Map<string, S3Client>()
   private readonly serviceClients = new Map<string, GenericSdkClient>()
+  private readonly assumeRoleCache = new Map<string, CachedAwsTempCreds>()
+  private readonly gcpTokenCache = new Map<string, CachedBearerToken>()
 
   constructor(
     private readonly db: DatabaseSync,
@@ -70,6 +97,8 @@ export class AccountRegistry {
         env TEXT NOT NULL DEFAULT 'readonly',
         auth TEXT NOT NULL,
         profile TEXT,
+        role_arn TEXT,
+        external_id TEXT,
         access_key_id TEXT,
         secret_ref TEXT,
         session_ref TEXT,
@@ -82,12 +111,16 @@ export class AccountRegistry {
         created_at TEXT NOT NULL
       );
     `)
-    try {
-      this.db.exec(
-        'ALTER TABLE accounts ADD COLUMN require_dual_approval INTEGER NOT NULL DEFAULT 0',
-      )
-    } catch {
-      // Column already exists
+    for (const ddl of [
+      'ALTER TABLE accounts ADD COLUMN require_dual_approval INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE accounts ADD COLUMN role_arn TEXT',
+      'ALTER TABLE accounts ADD COLUMN external_id TEXT',
+    ]) {
+      try {
+        this.db.exec(ddl)
+      } catch {
+        // Column already exists
+      }
     }
   }
 
@@ -109,21 +142,77 @@ export class AccountRegistry {
       input.env ?? (existing?.env as EnvironmentTier | undefined) ?? 'readonly'
 
     let profile: string | null = null
+    let roleArn: string | null = null
+    let externalId: string | null = null
     let accessKeyId: string | null = null
     let secretRef: string | null = null
     let sessionRef: string | null = null
 
-    if (input.auth === 'profile') {
-      profile = (input.profile ?? existing?.profile ?? '').trim()
-      if (!profile) throw new Error('Profile name is required when auth="profile".')
-    } else {
-      accessKeyId = (input.accessKeyId ?? existing?.access_key_id ?? '').trim()
-      if (!accessKeyId) throw new Error('accessKeyId is required when auth="keys".')
-      const secret = input.secretAccessKey?.trim()
-      secretRef = secret ? this.vault.seal(secret) : (existing?.secret_ref ?? null)
-      if (!secretRef) throw new Error('secretAccessKey is required when auth="keys".')
-      const token = input.sessionToken?.trim()
-      sessionRef = token ? this.vault.seal(token) : (existing?.session_ref ?? null)
+    switch (input.auth) {
+      case 'profile': {
+        profile = (input.profile ?? existing?.profile ?? '').trim()
+        if (!profile) throw new Error('Profile name is required when auth="profile".')
+        break
+      }
+      case 'default_chain': {
+        // Uses AWS SDK v3 default credential chain (env/SSO/IRSA/IMDS)
+        break
+      }
+      case 'assume_role': {
+        roleArn = (input.roleArn ?? existing?.role_arn ?? '').trim()
+        if (!roleArn) throw new Error('roleArn is required when auth="assume_role".')
+        externalId = (input.externalId ?? existing?.external_id ?? '').trim() || null
+        profile = (input.profile ?? existing?.profile ?? '').trim() || null
+        break
+      }
+      case 'gcp_adc': {
+        // Store optional GCP project ID in access_key_id metadata slot (non-secret)
+        accessKeyId = (input.accessKeyId ?? existing?.access_key_id ?? '').trim() || null
+        break
+      }
+      case 'gcp_service_account': {
+        const rawSa = input.gcpServiceAccountJson?.trim()
+        if (rawSa) {
+          const parsed = JSON.parse(rawSa) as {
+            client_email?: string
+            private_key?: string
+            project_id?: string
+          }
+          if (!parsed.client_email || !parsed.private_key) {
+            throw new Error(
+              'gcpServiceAccountJson must contain client_email and private_key fields.',
+            )
+          }
+          accessKeyId = (input.accessKeyId ?? parsed.project_id ?? '').trim() || null
+          secretRef = this.vault.seal(rawSa)
+        } else {
+          accessKeyId = (input.accessKeyId ?? existing?.access_key_id ?? '').trim() || null
+          secretRef = existing?.secret_ref ?? null
+          if (!secretRef) {
+            throw new Error('gcpServiceAccountJson is required when auth="gcp_service_account".')
+          }
+        }
+        break
+      }
+      case 'azure_sas': {
+        const rawSas = input.sasToken?.trim()
+        secretRef = rawSas
+          ? this.vault.seal(rawSas.replace(/^\?/, ''))
+          : (existing?.secret_ref ?? null)
+        if (!secretRef) throw new Error('sasToken is required when auth="azure_sas".')
+        break
+      }
+      case 'keys':
+      default: {
+        accessKeyId = (input.accessKeyId ?? existing?.access_key_id ?? '').trim()
+        if (!accessKeyId) throw new Error('accessKeyId is required when auth="keys".')
+        const secret = input.secretAccessKey?.trim()
+        secretRef = secret ? this.vault.seal(secret) : (existing?.secret_ref ?? null)
+        if (!secretRef) throw new Error('secretAccessKey is required when auth="keys".')
+        const token = input.sessionToken?.trim()
+        sessionRef = token ? this.vault.seal(token) : (existing?.session_ref ?? null)
+        break
+      }
     }
 
     const scope: AccountScope =
@@ -159,13 +248,14 @@ export class AccountRegistry {
       .prepare(
         `INSERT INTO accounts (
           id, name, kind, endpoint, region, force_path_style, env, auth, profile,
-          access_key_id, secret_ref, session_ref, scope_json,
+          role_arn, external_id, access_key_id, secret_ref, session_ref, scope_json,
           allow_cp_changes, allow_dp_jobs, require_dual_approval, write_profile, capabilities_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name=excluded.name, kind=excluded.kind, endpoint=excluded.endpoint,
           region=excluded.region, force_path_style=excluded.force_path_style,
           env=excluded.env, auth=excluded.auth, profile=excluded.profile,
+          role_arn=excluded.role_arn, external_id=excluded.external_id,
           access_key_id=excluded.access_key_id, secret_ref=excluded.secret_ref,
           session_ref=excluded.session_ref, scope_json=excluded.scope_json,
           allow_cp_changes=excluded.allow_cp_changes, allow_dp_jobs=excluded.allow_dp_jobs,
@@ -182,6 +272,8 @@ export class AccountRegistry {
         env,
         input.auth,
         profile,
+        roleArn,
+        externalId,
         accessKeyId,
         secretRef,
         sessionRef,
@@ -242,22 +334,114 @@ export class AccountRegistry {
     return row ? this.fromRow(row) : null
   }
 
-  /** Internal only: resolve credentials in memory for signing SDK or DuckDB httpfs requests. */
+  /** Internal only: resolve credentials in memory for signing SDK or native admin requests. */
   resolveCredentials(account: AccountRecord, forWrite = false): ResolvedCredentials {
     if (forWrite && account.writeProfile) {
       return { kind: 'profile', profile: account.writeProfile }
     }
-    if (account.credentials.kind === 'profile') {
-      return { kind: 'profile', profile: account.credentials.profile }
+    switch (account.credentials.kind) {
+      case 'profile':
+        return { kind: 'profile', profile: account.credentials.profile }
+      case 'default_chain':
+        return { kind: 'default_chain' }
+      case 'assume_role':
+        return {
+          kind: 'assume_role',
+          roleArn: account.credentials.roleArn,
+          ...(account.credentials.externalId ? { externalId: account.credentials.externalId } : {}),
+          ...(account.credentials.sourceProfile
+            ? { sourceProfile: account.credentials.sourceProfile }
+            : {}),
+        }
+      case 'gcp_adc':
+        return {
+          kind: 'gcp_adc',
+          ...(account.credentials.projectId ? { projectId: account.credentials.projectId } : {}),
+        }
+      case 'gcp_service_account':
+        return {
+          kind: 'gcp_service_account',
+          ...(account.credentials.projectId ? { projectId: account.credentials.projectId } : {}),
+          saJson: this.vault.open(account.credentials.saJsonRef),
+        }
+      case 'azure_sas':
+        return {
+          kind: 'azure_sas',
+          sasToken: this.vault.open(account.credentials.sasRef),
+        }
+      case 'keys':
+        return {
+          kind: 'keys',
+          accessKeyId: account.credentials.accessKeyId,
+          secretAccessKey: this.vault.open(account.credentials.secretRef),
+          ...(account.credentials.sessionRef
+            ? { sessionToken: this.vault.open(account.credentials.sessionRef) }
+            : {}),
+        }
     }
-    return {
-      kind: 'keys',
-      accessKeyId: account.credentials.accessKeyId,
-      secretAccessKey: this.vault.open(account.credentials.secretRef),
-      ...(account.credentials.sessionRef
-        ? { sessionToken: this.vault.open(account.credentials.sessionRef) }
-        : {}),
+  }
+
+  /**
+   * Resolve concrete temporary or static S3 credentials (including AWS INI / SSO / Default Chain
+   * / STS AssumeRole) for consumers like DuckDB httpfs `CREATE TEMP SECRET`. Never log or expose.
+   */
+  async resolveEffectiveKeys(
+    account: AccountRecord,
+    forWrite = false,
+  ): Promise<{ accessKeyId: string; secretAccessKey: string; sessionToken?: string } | null> {
+    const creds = this.resolveCredentials(account, forWrite)
+    if (creds.kind === 'keys') {
+      return {
+        accessKeyId: creds.accessKeyId,
+        secretAccessKey: creds.secretAccessKey,
+        ...(creds.sessionToken ? { sessionToken: creds.sessionToken } : {}),
+      }
     }
+    if (creds.kind === 'profile') {
+      const resolved = await fromIni({ profile: creds.profile })()
+      return {
+        accessKeyId: resolved.accessKeyId,
+        secretAccessKey: resolved.secretAccessKey,
+        ...(resolved.sessionToken ? { sessionToken: resolved.sessionToken } : {}),
+      }
+    }
+    if (creds.kind === 'assume_role') {
+      return this.resolveAssumedRole(account.id, account.region, creds)
+    }
+    if (creds.kind === 'default_chain') {
+      const client = this.s3Client(account, undefined, forWrite)
+      const resolved = await client.config.credentials()
+      return {
+        accessKeyId: resolved.accessKeyId,
+        secretAccessKey: resolved.secretAccessKey,
+        ...(resolved.sessionToken ? { sessionToken: resolved.sessionToken } : {}),
+      }
+    }
+    return null
+  }
+
+  /** Resolve a live Bearer token for GCS (`gcp_adc` / `gcp_service_account` / `keys`) or R2/Azure. */
+  async resolveBearerToken(
+    account: AccountRecord,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const creds = this.resolveCredentials(account, false)
+    if (creds.kind === 'keys') {
+      return creds.sessionToken || creds.secretAccessKey
+    }
+    if (creds.kind === 'gcp_service_account') {
+      return this.exchangeGcpServiceAccountToken(account.id, creds.saJson, signal)
+    }
+    if (creds.kind === 'gcp_adc') {
+      return this.resolveGcpAdcToken(account.id, signal)
+    }
+    return undefined
+  }
+
+  /** Resolve an Azure Blob SAS query string when `auth === 'azure_sas'`. */
+  resolveAzureSas(account: AccountRecord): string | undefined {
+    const creds = this.resolveCredentials(account, false)
+    return creds.kind === 'azure_sas' ? creds.sasToken : undefined
   }
 
   s3Client(account: AccountRecord, region?: string, forWrite = false): S3Client {
@@ -267,12 +451,13 @@ export class AccountRegistry {
     const cached = this.s3Clients.get(cacheKey)
     if (cached) return cached
     const creds = this.resolveCredentials(account, forWrite)
+    const sdkCreds = this.toSdkCredentials(account.id, targetRegion, creds)
     const client = new S3Client({
       region: targetRegion,
       endpoint: account.endpoint || undefined,
       forcePathStyle: account.forcePathStyle,
       followRegionRedirects: !account.endpoint,
-      credentials: this.toSdkCredentials(creds),
+      ...(sdkCreds ? { credentials: sdkCreds } : {}),
       maxAttempts: 3,
     })
     this.s3Clients.set(cacheKey, client)
@@ -299,9 +484,10 @@ export class AccountRegistry {
     const cached = this.serviceClients.get(cacheKey)
     if (cached) return cached
     const creds = this.resolveCredentials(account, forWrite)
+    const sdkCreds = this.toSdkCredentials(account.id, targetRegion, creds)
     const opts: Record<string, unknown> = {
       region: targetRegion,
-      credentials: this.toSdkCredentials(creds),
+      ...(sdkCreds ? { credentials: sdkCreds } : {}),
       maxAttempts: 3,
       ...(account.endpoint ? { endpoint: account.endpoint } : {}),
     }
@@ -321,16 +507,152 @@ export class AccountRegistry {
     for (const client of this.serviceClients.values()) client.destroy()
     this.s3Clients.clear()
     this.serviceClients.clear()
+    this.assumeRoleCache.clear()
+    this.gcpTokenCache.clear()
   }
 
-  private toSdkCredentials(creds: ResolvedCredentials) {
-    return creds.kind === 'profile'
-      ? fromIni({ profile: creds.profile })
-      : {
-          accessKeyId: creds.accessKeyId,
-          secretAccessKey: creds.secretAccessKey,
-          ...(creds.sessionToken ? { sessionToken: creds.sessionToken } : {}),
+  private async resolveAssumedRole(
+    accountId: string,
+    region: string,
+    creds: Extract<ResolvedCredentials, { kind: 'assume_role' }>,
+  ): Promise<CachedAwsTempCreds> {
+    const cacheKey = `${accountId}:${creds.roleArn}`
+    const cached = this.assumeRoleCache.get(cacheKey)
+    if (cached && cached.expiresAtMs > Date.now() + 5 * 60_000) {
+      return cached
+    }
+    const sts = new STSClient({
+      region: region || 'us-east-1',
+      ...(creds.sourceProfile ? { credentials: fromIni({ profile: creds.sourceProfile }) } : {}),
+    })
+    try {
+      const res = await sts.send(
+        new AssumeRoleCommand({
+          RoleArn: creds.roleArn,
+          RoleSessionName: `storage-agent-${Date.now()}`,
+          ...(creds.externalId ? { ExternalId: creds.externalId } : {}),
+          DurationSeconds: 3600,
+        }),
+      )
+      const c = res.Credentials
+      if (!c?.AccessKeyId || !c.SecretAccessKey) {
+        throw new Error(`STS AssumeRole(${creds.roleArn}) returned empty credentials.`)
+      }
+      const entry: CachedAwsTempCreds = {
+        accessKeyId: c.AccessKeyId,
+        secretAccessKey: c.SecretAccessKey,
+        sessionToken: c.SessionToken,
+        expiresAtMs: c.Expiration ? c.Expiration.getTime() : Date.now() + 55 * 60_000,
+      }
+      this.assumeRoleCache.set(cacheKey, entry)
+      return entry
+    } finally {
+      sts.destroy()
+    }
+  }
+
+  private async exchangeGcpServiceAccountToken(
+    accountId: string,
+    saJson: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const cached = this.gcpTokenCache.get(accountId)
+    if (cached && cached.expiresAtMs > Date.now() + 3 * 60_000) {
+      return cached.token
+    }
+    const sa = JSON.parse(saJson) as {
+      client_email: string
+      private_key: string
+      token_uri?: string
+    }
+    const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token'
+    const nowSec = Math.floor(Date.now() / 1000)
+    const b64url = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url')
+    const header = b64url({ alg: 'RS256', typ: 'JWT' })
+    const claim = b64url({
+      iss: sa.client_email,
+      scope: 'https://www.googleapis.com/auth/devstorage.read_write',
+      aud: tokenUri,
+      iat: nowSec,
+      exp: nowSec + 3600,
+    })
+    const signer = createSign('RSA-SHA256')
+    signer.update(`${header}.${claim}`)
+    const sig = signer.sign(sa.private_key, 'base64url')
+    const jwt = `${header}.${claim}.${sig}`
+
+    const res = await fetch(tokenUri, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: jwt,
+      }),
+      signal,
+    })
+    if (!res.ok) {
+      throw new Error(
+        `GCP OAuth2 token exchange failed (${res.status}): ${(await res.text()).slice(0, 200)}`,
+      )
+    }
+    const data = (await res.json()) as { access_token?: string; expires_in?: number }
+    if (!data.access_token) throw new Error('GCP OAuth2 response missing access_token.')
+    this.gcpTokenCache.set(accountId, {
+      token: data.access_token,
+      expiresAtMs: Date.now() + (data.expires_in ?? 3600) * 1000,
+    })
+    return data.access_token
+  }
+
+  private async resolveGcpAdcToken(accountId: string, signal?: AbortSignal): Promise<string> {
+    const cached = this.gcpTokenCache.get(accountId)
+    if (cached && cached.expiresAtMs > Date.now() + 3 * 60_000) {
+      return cached.token
+    }
+    const adcPath = process.env.GOOGLE_APPLICATION_CREDENTIALS
+    if (adcPath) {
+      const raw = readFileSync(adcPath, 'utf8')
+      const parsed = JSON.parse(raw) as { type?: string; private_key?: string }
+      if (parsed.type === 'service_account' && parsed.private_key) {
+        return this.exchangeGcpServiceAccountToken(accountId, raw, signal)
+      }
+    }
+    // Fallback to gcloud CLI access token if installed and authenticated
+    const tok = execFileSync('gcloud', ['auth', 'print-access-token'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    }).trim()
+    if (!tok)
+      throw new Error(
+        'Unable to resolve GCP ADC token via GOOGLE_APPLICATION_CREDENTIALS or gcloud.',
+      )
+    this.gcpTokenCache.set(accountId, { token: tok, expiresAtMs: Date.now() + 30 * 60_000 })
+    return tok
+  }
+
+  private toSdkCredentials(accountId: string, region: string, creds: ResolvedCredentials) {
+    if (creds.kind === 'default_chain') return undefined
+    if (creds.kind === 'profile') return fromIni({ profile: creds.profile })
+    if (creds.kind === 'assume_role') {
+      return async () => {
+        const tmp = await this.resolveAssumedRole(accountId, region, creds)
+        return {
+          accessKeyId: tmp.accessKeyId,
+          secretAccessKey: tmp.secretAccessKey,
+          ...(tmp.sessionToken ? { sessionToken: tmp.sessionToken } : {}),
+          expiration: new Date(tmp.expiresAtMs),
         }
+      }
+    }
+    if (creds.kind === 'keys') {
+      return {
+        accessKeyId: creds.accessKeyId,
+        secretAccessKey: creds.secretAccessKey,
+        ...(creds.sessionToken ? { sessionToken: creds.sessionToken } : {}),
+      }
+    }
+    return undefined
   }
 
   private evictClients(id: string): void {
@@ -346,6 +668,10 @@ export class AccountRegistry {
         this.serviceClients.delete(key)
       }
     }
+    for (const key of this.assumeRoleCache.keys()) {
+      if (key.startsWith(`${id}:`)) this.assumeRoleCache.delete(key)
+    }
+    this.gcpTokenCache.delete(id)
   }
 
   private getRawRow(id: string): RawAccountRow | undefined {
@@ -357,15 +683,37 @@ export class AccountRegistry {
   private fromRow(row: RawAccountRow): AccountRecord {
     const scope = JSON.parse(row.scope_json) as AccountScope
     const capabilities = JSON.parse(row.capabilities_json) as CapabilityMatrix
-    const credentials =
-      row.auth === 'profile'
-        ? ({ kind: 'profile', profile: row.profile ?? 'default' } as const)
-        : ({
-            kind: 'keys',
-            accessKeyId: row.access_key_id ?? '',
-            secretRef: row.secret_ref ?? '',
-            sessionRef: row.session_ref ?? null,
-          } as const)
+    const auth = row.auth as AuthKind
+    let credentials: CredentialsRef
+    if (auth === 'profile') {
+      credentials = { kind: 'profile', profile: row.profile ?? 'default' }
+    } else if (auth === 'default_chain') {
+      credentials = { kind: 'default_chain' }
+    } else if (auth === 'assume_role') {
+      credentials = {
+        kind: 'assume_role',
+        roleArn: row.role_arn ?? '',
+        externalId: row.external_id,
+        sourceProfile: row.profile,
+      }
+    } else if (auth === 'gcp_adc') {
+      credentials = { kind: 'gcp_adc', projectId: row.access_key_id }
+    } else if (auth === 'gcp_service_account') {
+      credentials = {
+        kind: 'gcp_service_account',
+        projectId: row.access_key_id,
+        saJsonRef: row.secret_ref ?? '',
+      }
+    } else if (auth === 'azure_sas') {
+      credentials = { kind: 'azure_sas', sasRef: row.secret_ref ?? '' }
+    } else {
+      credentials = {
+        kind: 'keys',
+        accessKeyId: row.access_key_id ?? '',
+        secretRef: row.secret_ref ?? '',
+        sessionRef: row.session_ref ?? null,
+      }
+    }
     return {
       id: row.id,
       name: row.name,
@@ -374,9 +722,12 @@ export class AccountRegistry {
       region: row.region,
       forcePathStyle: row.force_path_style === 1,
       env: row.env as EnvironmentTier,
-      auth: row.auth === 'profile' ? 'profile' : 'keys',
+      auth,
       profile: row.profile,
-      accessKeyMasked: row.auth === 'profile' ? '' : maskAccessKey(row.access_key_id),
+      roleArn: row.role_arn,
+      externalId: row.external_id,
+      accessKeyMasked:
+        auth === 'keys' ? maskAccessKey(row.access_key_id) : (row.access_key_id ?? ''),
       hasSessionToken: Boolean(row.session_ref),
       scope,
       allowControlPlaneChanges: row.allow_cp_changes === 1,
@@ -405,6 +756,8 @@ interface RawAccountRow {
   env: string
   auth: string
   profile: string | null
+  role_arn: string | null
+  external_id: string | null
   access_key_id: string | null
   secret_ref: string | null
   session_ref: string | null

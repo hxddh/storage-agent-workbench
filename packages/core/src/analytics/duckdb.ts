@@ -69,11 +69,8 @@ export function assertSqlS3Scope(sql: string, account: AccountRecord): string[] 
 
 /** Validate any local file path literals inside SQL stay within allowed root directories. */
 export function assertSqlLocalPaths(sql: string, allowedRoots: string[]): void {
-  const fileCallRe =
-    /\b(?:read_parquet|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_text|parquet_metadata|parquet_schema|parquet_file_metadata)\s*\(\s*'([^']+)'/gi
-  for (const match of sql.matchAll(fileCallRe)) {
-    const raw = match[1] ?? ''
-    if (/^s3a?:\/\//i.test(raw)) continue
+  const checkPath = (raw: string) => {
+    if (/^s3a?:\/\//i.test(raw)) return
     if (/^https?:\/\//i.test(raw)) {
       throw new SecurityPolicyError(
         'DIRECT_HTTP_IN_SQL_BLOCKED',
@@ -90,6 +87,21 @@ export function assertSqlLocalPaths(sql: string, allowedRoots: string[]): void {
         'SQL_PATH_OUTSIDE_WORKSPACE',
         `Local path "${raw}" in SQL is outside the allowed workspace/data directories.`,
       )
+    }
+  }
+
+  const singleRe =
+    /\b(?:read_parquet|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_text|parquet_metadata|parquet_schema|parquet_file_metadata)\s*\(\s*'([^']+)'/gi
+  for (const match of sql.matchAll(singleRe)) {
+    checkPath(match[1] ?? '')
+  }
+
+  const arrayRe =
+    /\b(?:read_parquet|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_text|parquet_metadata|parquet_schema|parquet_file_metadata)\s*\(\s*\[([^\]]+)\]/gi
+  for (const match of sql.matchAll(arrayRe)) {
+    const inner = match[1] ?? ''
+    for (const lit of inner.matchAll(/'([^']+)'/g)) {
+      checkPath(lit[1] ?? '')
     }
   }
 }
@@ -147,9 +159,9 @@ export class DuckDbEngine {
 
       // Configure transient S3 httpfs credentials in memory for this connection ONLY
       if (touchesS3 && account) {
-        const creds = this.broker.registry.resolveCredentials(account, false)
+        const creds = await this.broker.registry.resolveEffectiveKeys(account, false)
         await conn.run('INSTALL httpfs; LOAD httpfs;')
-        if (creds.kind === 'keys') {
+        if (creds) {
           const endpointHost = account.endpoint
             ? account.endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '')
             : undefined
@@ -317,6 +329,73 @@ export class DuckDbEngine {
                 : '(root)',
         })),
       },
+    })
+  }
+
+  /**
+   * Query an AWS S3 Inventory `manifest.json` (Parquet or CSV data files) directly in DuckDB
+   * for zero-LIST analytics across 100M+ object buckets.
+   */
+  async queryS3Inventory(params: {
+    manifest: {
+      destinationBucket?: string
+      fileFormat?: 'Parquet' | 'CSV' | 'ORC' | string
+      fileSchema?: string
+      files: Array<{ key: string }>
+    }
+    /** Optional local directory containing the inventory files (for downloaded/offline manifests). */
+    localBaseDir?: string
+    accountId?: string
+    sql: string
+    sessionId: string
+    maxRows?: number
+  }): Promise<SqlQueryResult> {
+    assertReadOnlySql(params.sql)
+    const files = params.manifest.files ?? []
+    if (files.length === 0) {
+      throw new Error('S3 Inventory manifest contains no data files.')
+    }
+    const format = (params.manifest.fileFormat ?? 'Parquet').toLowerCase()
+    const destBucket = (params.manifest.destinationBucket ?? '')
+      .replace(/^arn:aws[^:]*:s3:::/i, '')
+      .replace(/\/+$/, '')
+
+    const uris = files.slice(0, 500).map((f) => {
+      if (params.localBaseDir) {
+        return resolve(params.localBaseDir, f.key)
+      }
+      if (/^s3a?:\/\//i.test(f.key)) return f.key
+      if (!destBucket) {
+        throw new Error('S3 Inventory manifest missing destinationBucket for remote s3:// files.')
+      }
+      return `s3://${destBucket}/${f.key.replace(/^\/+/, '')}`
+    })
+
+    const fileListSql = `[${uris.map((u) => `'${sqlEscape(u)}'`).join(', ')}]`
+    let sourceExpr: string
+    if (format === 'parquet') {
+      sourceExpr = `read_parquet(${fileListSql}, union_by_name=true)`
+    } else if (format === 'csv') {
+      const schemaCols = (
+        params.manifest.fileSchema ?? 'Bucket,Key,Size,LastModifiedDate,StorageClass'
+      )
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean)
+      const colNamesSql = `[${schemaCols.map((c) => `'${sqlEscape(c)}'`).join(', ')}]`
+      sourceExpr = `read_csv(${fileListSql}, header=false, names=${colNamesSql}, auto_detect=true)`
+    } else {
+      throw new Error(
+        `Unsupported S3 Inventory format "${params.manifest.fileFormat}". Use Parquet or CSV.`,
+      )
+    }
+
+    const wrappedSql = `WITH inventory AS (SELECT * FROM ${sourceExpr}) ${params.sql.trim().replace(/;+\s*$/, '')}`
+    return this.query({
+      sql: wrappedSql,
+      accountId: params.accountId,
+      sessionId: params.sessionId,
+      maxRows: params.maxRows,
     })
   }
 

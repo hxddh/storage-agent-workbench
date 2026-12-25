@@ -21,13 +21,16 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
   CopyObjectCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   ListMultipartUploadsCommand,
   ListObjectVersionsCommand,
   PutObjectCommand,
   RestoreObjectCommand,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3'
 import { redactText } from '../security/redact.js'
 import {
@@ -37,6 +40,8 @@ import {
 } from '../security/scope.js'
 import { type CapabilityBroker, describeAwsError, issueWriteGrant } from '../storage/broker.js'
 import type { BatchJob, BatchJobKind, DryRunManifest } from '../types.js'
+
+export type ChecksumVerifyMode = 'native_checksum' | 'readback' | 'none'
 
 export interface CreateJobInput {
   sessionId: string
@@ -49,8 +54,16 @@ export interface CreateJobInput {
   targetAccountId?: string
   targetBucket?: string
   targetPrefix?: string
-  /** Verify SHA-256 read-back on cross-account streaming transfers (default true). */
+  /** Verify SHA-256 integrity on cross-account transfers (default true -> native_checksum). */
   verifyChecksum?: boolean
+  /** Integrity verification mode: native_checksum (0 extra egress), readback (re-download), or none. */
+  verifyMode?: ChecksumVerifyMode
+  /** Multipart upload threshold in bytes (default 16 MiB; avoids OOM and >5 GiB S3 PutObject limit). */
+  multipartThresholdBytes?: number
+  /** Multipart upload part size in bytes (default 16 MiB). */
+  partSizeBytes?: number
+  /** Optional outbound bandwidth throttle in Mbps to avoid saturating production links. */
+  bandwidthLimitMbps?: number
   /** For patch_metadata */
   metadataPatch?: {
     contentType?: string
@@ -266,8 +279,15 @@ export class BatchJobEngine {
       : Math.round((items.length / 1000) * 0.005 * 10000) / 10000
 
     if (isCrossAccount) {
+      const mode: ChecksumVerifyMode =
+        input.verifyMode ?? (input.verifyChecksum === false ? 'none' : 'native_checksum')
       warnings.push(
-        `Cross-account streaming transfer: ${account.name} -> ${targetAccount.name} (SHA-256 verification ${input.verifyChecksum !== false ? 'enabled' : 'disabled'}).`,
+        `Cross-account streaming transfer: ${account.name} -> ${targetAccount.name} (verify=${mode}, multipart>=${Math.round((input.multipartThresholdBytes ?? 16 * 1024 * 1024) / (1024 * 1024))} MiB${input.bandwidthLimitMbps ? `, limit=${input.bandwidthLimitMbps} Mbps` : ''}).`,
+      )
+    }
+    if (items.length >= maxItems) {
+      warnings.push(
+        `Scale advisory: hit ${maxItems} item cap. For 100M+ object buckets, use S3 Inventory + buildS3BatchOperationSpec() to delegate server-side via AWS S3 Batch Operations.`,
       )
     }
 
@@ -282,6 +302,8 @@ export class BatchJobEngine {
     }
 
     const now = new Date().toISOString()
+    const verifyMode: ChecksumVerifyMode =
+      input.verifyMode ?? (input.verifyChecksum === false ? 'none' : 'native_checksum')
     const job: BatchJob = {
       id: randomUUID(),
       sessionId: input.sessionId,
@@ -296,7 +318,11 @@ export class BatchJobEngine {
         targetAccountId: targetAccount.id,
         targetBucket: input.targetBucket ?? input.bucket,
         targetPrefix: input.targetPrefix ?? input.prefix ?? '',
-        verifyChecksum: input.verifyChecksum !== false,
+        verifyChecksum: verifyMode !== 'none',
+        verifyMode,
+        multipartThresholdBytes: input.multipartThresholdBytes ?? 16 * 1024 * 1024,
+        partSizeBytes: input.partSizeBytes ?? 16 * 1024 * 1024,
+        ...(input.bandwidthLimitMbps ? { bandwidthLimitMbps: input.bandwidthLimitMbps } : {}),
         metadataPatch: input.metadataPatch,
         storageClass: input.storageClass,
         restoreDays: input.restoreDays ?? 7,
@@ -649,36 +675,88 @@ async function executeDataPlaneOp(
         return
       }
 
-      // Cross-account / cross-cloud streaming transfer with SHA-256 verification
+      // Cross-account / cross-cloud streaming transfer (zero OOM, supports >5 GiB via Multipart Upload)
+      const verifyMode: ChecksumVerifyMode =
+        (job.spec.verifyMode as ChecksumVerifyMode | undefined) ??
+        (job.spec.verifyChecksum === false ? 'none' : 'native_checksum')
+      const multipartThreshold = Number(job.spec.multipartThresholdBytes ?? 16 * 1024 * 1024)
+      const partSize = Math.max(4 * 1024, Number(job.spec.partSizeBytes ?? 16 * 1024 * 1024))
+      const bandwidthLimitMbps =
+        typeof job.spec.bandwidthLimitMbps === 'number' && job.spec.bandwidthLimitMbps > 0
+          ? job.spec.bandwidthLimitMbps
+          : null
+
       const getRes = await readClient.send(
         new GetObjectCommand({ Bucket: srcBucket, Key: item.key }),
         { abortSignal: signal },
       )
-      const buf = await streamToBuffer(getRes.Body as AsyncIterable<Uint8Array>)
-      const srcHash = createHash('sha256').update(buf).digest('hex')
+      const contentLen = getRes.ContentLength ?? item.bytes ?? 0
+      const useMultipart = contentLen > multipartThreshold
+      const bodyStream = getRes.Body as AsyncIterable<Uint8Array> | undefined
 
-      await writeClient.send(
+      if (useMultipart && bodyStream) {
+        await streamMultipartCrossAccount({
+          bodyStream,
+          writeClient,
+          targetBucket,
+          destKey,
+          contentType: getRes.ContentType,
+          cacheControl: getRes.CacheControl,
+          metadata: getRes.Metadata,
+          partSize,
+          verifyMode,
+          bandwidthLimitMbps,
+          signal,
+        })
+        return
+      }
+
+      const buf = await streamToBuffer(bodyStream, bandwidthLimitMbps)
+      const sha256 = createHash('sha256').update(buf)
+      const srcHashHex = sha256.digest('hex')
+      const srcHashB64 = Buffer.from(srcHashHex, 'hex').toString('base64')
+      const srcMd5Hex = createHash('md5').update(buf).digest('hex')
+
+      const putRes = await writeClient.send(
         new PutObjectCommand({
           Bucket: targetBucket,
           Key: destKey,
           Body: buf,
           ContentType: getRes.ContentType,
           CacheControl: getRes.CacheControl,
-          Metadata: { ...(getRes.Metadata ?? {}), 'sa-sha256': srcHash },
+          ...(verifyMode === 'native_checksum'
+            ? { ChecksumAlgorithm: 'SHA256', ChecksumSHA256: srcHashB64 }
+            : {}),
+          Metadata: { ...(getRes.Metadata ?? {}), 'sa-sha256': srcHashHex },
         }),
         { abortSignal: signal },
       )
 
-      if (job.spec.verifyChecksum !== false) {
+      if (verifyMode === 'native_checksum') {
+        const returnedSha = putRes.ChecksumSHA256
+        const returnedEtag = putRes.ETag?.replaceAll('"', '')
+        if (returnedSha && returnedSha !== srcHashB64) {
+          throw new Error(
+            `S3 native SHA-256 mismatch on ${destKey}: expected=${srcHashB64.slice(0, 12)} got=${returnedSha.slice(0, 12)}`,
+          )
+        }
+        if (!returnedSha && returnedEtag && /^[a-f0-9]{32}$/i.test(returnedEtag)) {
+          if (returnedEtag.toLowerCase() !== srcMd5Hex.toLowerCase()) {
+            throw new Error(
+              `ETag MD5 mismatch on ${destKey}: expected=${srcMd5Hex.slice(0, 12)} got=${returnedEtag.slice(0, 12)}`,
+            )
+          }
+        }
+      } else if (verifyMode === 'readback') {
         const verifyRes = await writeClient.send(
           new GetObjectCommand({ Bucket: targetBucket, Key: destKey }),
           { abortSignal: signal },
         )
-        const dstBuf = await streamToBuffer(verifyRes.Body as AsyncIterable<Uint8Array>)
+        const dstBuf = await streamToBuffer(verifyRes.Body as AsyncIterable<Uint8Array>, null)
         const dstHash = createHash('sha256').update(dstBuf).digest('hex')
-        if (dstHash !== srcHash) {
+        if (dstHash !== srcHashHex) {
           throw new Error(
-            `SHA-256 integrity mismatch on ${destKey}: src=${srcHash.slice(0, 12)} dst=${dstHash.slice(0, 12)}`,
+            `SHA-256 integrity mismatch on ${destKey}: src=${srcHashHex.slice(0, 12)} dst=${dstHash.slice(0, 12)}`,
           )
         }
       }
@@ -703,10 +781,215 @@ async function executeDataPlaneOp(
   }
 }
 
-async function streamToBuffer(body: AsyncIterable<Uint8Array> | undefined): Promise<Buffer> {
+async function streamMultipartCrossAccount(params: {
+  bodyStream: AsyncIterable<Uint8Array>
+  writeClient: ReturnType<CapabilityBroker['registry']['s3Client']>
+  targetBucket: string
+  destKey: string
+  contentType?: string
+  cacheControl?: string
+  metadata?: Record<string, string>
+  partSize: number
+  verifyMode: ChecksumVerifyMode
+  bandwidthLimitMbps: number | null
+  signal?: AbortSignal
+}): Promise<void> {
+  const createRes = await params.writeClient.send(
+    new CreateMultipartUploadCommand({
+      Bucket: params.targetBucket,
+      Key: params.destKey,
+      ContentType: params.contentType,
+      CacheControl: params.cacheControl,
+      ...(params.verifyMode === 'native_checksum' ? { ChecksumAlgorithm: 'SHA256' } : {}),
+      Metadata: params.metadata,
+    }),
+    { abortSignal: params.signal },
+  )
+  const uploadId = createRes.UploadId
+  if (!uploadId) {
+    throw new Error(`CreateMultipartUpload returned no UploadId for ${params.destKey}`)
+  }
+
+  const completedParts: Array<{ PartNumber: number; ETag?: string; ChecksumSHA256?: string }> = []
+  let partNumber = 1
+  let bufferedChunks: Buffer[] = []
+  let bufferedBytes = 0
+  let totalStreamed = 0
+  const startedAt = Date.now()
+
+  const flushPart = async (partBuf: Buffer) => {
+    const partShaB64 =
+      params.verifyMode === 'native_checksum'
+        ? createHash('sha256').update(partBuf).digest('base64')
+        : undefined
+    const upRes = await params.writeClient.send(
+      new UploadPartCommand({
+        Bucket: params.targetBucket,
+        Key: params.destKey,
+        UploadId: uploadId,
+        PartNumber: partNumber,
+        Body: partBuf,
+        ...(partShaB64 ? { ChecksumAlgorithm: 'SHA256', ChecksumSHA256: partShaB64 } : {}),
+      }),
+      { abortSignal: params.signal },
+    )
+    if (partShaB64 && upRes.ChecksumSHA256 && upRes.ChecksumSHA256 !== partShaB64) {
+      throw new Error(`Multipart part #${partNumber} SHA-256 mismatch on ${params.destKey}`)
+    }
+    completedParts.push({
+      PartNumber: partNumber,
+      ETag: upRes.ETag,
+      ...(upRes.ChecksumSHA256 ? { ChecksumSHA256: upRes.ChecksumSHA256 } : {}),
+    })
+    partNumber += 1
+  }
+
+  try {
+    for await (const rawChunk of params.bodyStream) {
+      const chunk = Buffer.from(rawChunk)
+      bufferedChunks.push(chunk)
+      bufferedBytes += chunk.length
+      totalStreamed += chunk.length
+
+      if (params.bandwidthLimitMbps) {
+        const expectedMs = ((totalStreamed * 8) / (params.bandwidthLimitMbps * 1_000_000)) * 1000
+        const elapsed = Date.now() - startedAt
+        if (expectedMs > elapsed + 5) {
+          await sleep(Math.min(500, Math.ceil(expectedMs - elapsed)))
+        }
+      }
+
+      while (bufferedBytes >= params.partSize) {
+        const combined = Buffer.concat(bufferedChunks)
+        const slice = combined.subarray(0, params.partSize)
+        const remainder = combined.subarray(params.partSize)
+        await flushPart(slice)
+        bufferedChunks = remainder.length > 0 ? [remainder] : []
+        bufferedBytes = remainder.length
+      }
+    }
+
+    if (bufferedBytes > 0 || completedParts.length === 0) {
+      await flushPart(Buffer.concat(bufferedChunks))
+    }
+
+    await params.writeClient.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: params.targetBucket,
+        Key: params.destKey,
+        UploadId: uploadId,
+        MultipartUpload: { Parts: completedParts },
+      }),
+      { abortSignal: params.signal },
+    )
+  } catch (err) {
+    // Always abort incomplete multipart upload on failure so we never leak phantom storage!
+    try {
+      await params.writeClient.send(
+        new AbortMultipartUploadCommand({
+          Bucket: params.targetBucket,
+          Key: params.destKey,
+          UploadId: uploadId,
+        }),
+      )
+    } catch {
+      // Best-effort abort cleanup
+    }
+    throw err
+  }
+}
+
+/**
+ * Generate an AWS S3 Batch Operations (`s3control:CreateJob`) specification for
+ * 100M+ object scale operations driven by an S3 Inventory Manifest, avoiding local client bottlenecks.
+ */
+export function buildS3BatchOperationSpec(params: {
+  accountId: string
+  roleArn: string
+  manifestBucketArn: string
+  manifestObjectKey: string
+  manifestETag: string
+  manifestFormat: 'S3InventoryReport_CSV_20161130' | 'S3BatchOperations_CSV_20180820'
+  reportBucketArn: string
+  operation:
+    | { kind: 'copy'; targetResourceArn: string; storageClass?: string }
+    | { kind: 'restore'; expirationInDays: number; glacierJobTier: 'STANDARD' | 'BULK' }
+    | { kind: 'tag'; tags: Array<{ Key: string; Value: string }> }
+  priority?: number
+  description?: string
+}): Record<string, unknown> {
+  const opPayload =
+    params.operation.kind === 'copy'
+      ? {
+          S3PutObjectCopy: {
+            TargetResource: params.operation.targetResourceArn,
+            ...(params.operation.storageClass
+              ? { StorageClass: params.operation.storageClass }
+              : {}),
+          },
+        }
+      : params.operation.kind === 'restore'
+        ? {
+            S3InitiateRestoreObject: {
+              ExpirationInDays: params.operation.expirationInDays,
+              GlacierJobTier: params.operation.glacierJobTier,
+            },
+          }
+        : {
+            S3PutObjectTagging: {
+              TagSet: params.operation.tags,
+            },
+          }
+
+  return {
+    AccountId: params.accountId,
+    ConfirmationRequired: true,
+    RoleArn: params.roleArn,
+    Priority: params.priority ?? 10,
+    Description: params.description ?? 'Storage Agent v47 S3 Batch Operations job',
+    Manifest: {
+      Spec: {
+        Format: params.manifestFormat,
+        ...(params.manifestFormat === 'S3BatchOperations_CSV_20180820'
+          ? { Fields: ['Bucket', 'Key'] }
+          : {}),
+      },
+      Location: {
+        ObjectArn: `${params.manifestBucketArn}/${params.manifestObjectKey.replace(/^\/+/, '')}`,
+        ETag: params.manifestETag,
+      },
+    },
+    Operation: opPayload,
+    Report: {
+      Bucket: params.reportBucketArn,
+      Format: 'Report_CSV_20180820',
+      Enabled: true,
+      Prefix: 'sagent-batch-reports',
+      ReportScope: 'FailedTasksOnly',
+    },
+  }
+}
+
+async function streamToBuffer(
+  body: AsyncIterable<Uint8Array> | undefined,
+  bandwidthLimitMbps: number | null,
+): Promise<Buffer> {
   if (!body) return Buffer.alloc(0)
   const chunks: Buffer[] = []
-  for await (const c of body) chunks.push(Buffer.from(c))
+  let total = 0
+  const startedAt = Date.now()
+  for await (const c of body) {
+    const b = Buffer.from(c)
+    chunks.push(b)
+    total += b.length
+    if (bandwidthLimitMbps) {
+      const expectedMs = ((total * 8) / (bandwidthLimitMbps * 1_000_000)) * 1000
+      const elapsed = Date.now() - startedAt
+      if (expectedMs > elapsed + 5) {
+        await sleep(Math.min(500, Math.ceil(expectedMs - elapsed)))
+      }
+    }
+  }
   return Buffer.concat(chunks)
 }
 

@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { RpcClient } from './api'
 
-type Tab = 'agent' | 'accounts' | 'sql' | 'diagnose' | 'governance' | 'watches' | 'audit'
+type Tab =
+  | 'agent'
+  | 'browser'
+  | 'accounts'
+  | 'sql'
+  | 'diagnose'
+  | 'governance'
+  | 'watches'
+  | 'settings'
+  | 'audit'
 
 interface AccountSummary {
   id: string
@@ -439,6 +448,13 @@ export function App() {
         </button>
         <button
           type="button"
+          className={`nav-btn ${tab === 'browser' ? 'active' : ''}`}
+          onClick={() => setTab('browser')}
+        >
+          Object Browser
+        </button>
+        <button
+          type="button"
           className={`nav-btn ${tab === 'accounts' ? 'active' : ''}`}
           onClick={() => setTab('accounts')}
         >
@@ -473,6 +489,13 @@ export function App() {
         >
           Watch & Alerts
           {unreadAlerts > 0 && <span className="pill danger">{unreadAlerts}</span>}
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${tab === 'settings' ? 'active' : ''}`}
+          onClick={() => setTab('settings')}
+        >
+          LLM & Memory
         </button>
         <button
           type="button"
@@ -1576,7 +1599,392 @@ export function App() {
             </div>
           </>
         )}
+        {tab === 'browser' && client && (
+          <WebObjectBrowserPanel client={client} accounts={accounts} />
+        )}
+
+        {tab === 'settings' && client && <WebLlmSettingsPanel client={client} />}
       </main>
     </div>
+  )
+}
+
+function WebObjectBrowserPanel({
+  client,
+  accounts,
+}: {
+  client: RpcClient
+  accounts: AccountSummary[]
+}) {
+  const [accountId, setAccountId] = useState('')
+  const [buckets, setBuckets] = useState<Array<{ Name?: string }>>([])
+  const [bucket, setBucket] = useState('')
+  const [prefix, setPrefix] = useState('')
+  const [folders, setFolders] = useState<string[]>([])
+  const [objects, setObjects] = useState<
+    Array<{ key: string; size: number; storageClass: string }>
+  >([])
+  const [detail, setDetail] = useState<Record<string, unknown> | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+
+  const loadBuckets = async (acct = accountId) => {
+    setErr(null)
+    try {
+      const q = acct ? `?accountId=${encodeURIComponent(acct)}` : ''
+      const res = await client.get<{ buckets: Array<{ Name?: string }> }>(`/v1/browse/buckets${q}`)
+      setBuckets(res.buckets)
+      setBucket('')
+      setPrefix('')
+      setDetail(null)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const openFolder = async (bkt: string, pfx = '') => {
+    setErr(null)
+    try {
+      const q = new URLSearchParams({ bucket: bkt, prefix: pfx })
+      if (accountId) q.set('accountId', accountId)
+      const res = await client.get<{
+        folders: string[]
+        objects: Array<{ key: string; size: number; storageClass: string }>
+      }>(`/v1/browse/objects?${q.toString()}`)
+      setBucket(bkt)
+      setPrefix(pfx)
+      setFolders(res.folders)
+      setObjects(res.objects)
+      setDetail(null)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const inspect = async (key: string) => {
+    setErr(null)
+    try {
+      const q = new URLSearchParams({ bucket, key })
+      if (accountId) q.set('accountId', accountId)
+      const res = await client.get<Record<string, unknown>>(`/v1/browse/object?${q.toString()}`)
+      setDetail(res)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  return (
+    <>
+      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+        <h1 style={{ margin: 0 }}>Object & Parquet Browser</h1>
+        <div className="row" style={{ gap: 8 }}>
+          <select
+            value={accountId}
+            onChange={(e) => {
+              setAccountId(e.target.value)
+              void loadBuckets(e.target.value)
+            }}
+          >
+            <option value="">Default Account</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name} ({a.kind})
+              </option>
+            ))}
+          </select>
+          <button type="button" className="btn primary" onClick={() => void loadBuckets()}>
+            Load Buckets
+          </button>
+        </div>
+      </div>
+      {err && <div className="error-banner">{err}</div>}
+      {!bucket && (
+        <div className="card">
+          {buckets.length === 0 ? (
+            <p className="muted">Click Load Buckets to browse your storage accounts.</p>
+          ) : (
+            buckets.map((b) => (
+              <div
+                key={b.Name}
+                className="row"
+                style={{ justifyContent: 'space-between', padding: '6px 0' }}
+              >
+                <code>s3://{b.Name}</code>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void openFolder(b.Name ?? '', '')}
+                >
+                  Open
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+      {bucket && (
+        <div className="card">
+          <div className="row" style={{ gap: 8, marginBottom: 10 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                const p = prefix.replace(/\/+$/, '')
+                const idx = p.lastIndexOf('/')
+                if (p) void openFolder(bucket, idx >= 0 ? `${p.slice(0, idx)}/` : '')
+                else setBucket('')
+              }}
+            >
+              ← Up
+            </button>
+            <strong>
+              s3://{bucket}/{prefix}
+            </strong>
+          </div>
+          {folders.map((f) => (
+            <div key={f} style={{ padding: '4px 0' }}>
+              <button type="button" className="btn" onClick={() => void openFolder(bucket, f)}>
+                📁 {f}
+              </button>
+            </div>
+          ))}
+          {objects.map((o) => (
+            <div
+              key={o.key}
+              className="row"
+              style={{ justifyContent: 'space-between', padding: '4px 0' }}
+            >
+              <button type="button" className="btn" onClick={() => void inspect(o.key)}>
+                {o.key}
+              </button>
+              <span className="muted">
+                {o.size} B · {o.storageClass}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {detail && (
+        <div className="card">
+          <h3>Object Inspector & DuckDB Preview</h3>
+          <pre style={{ maxHeight: 420, overflow: 'auto' }}>{JSON.stringify(detail, null, 2)}</pre>
+        </div>
+      )}
+    </>
+  )
+}
+
+function WebLlmSettingsPanel({ client }: { client: RpcClient }) {
+  const [provider, setProvider] = useState<'anthropic' | 'openai' | 'gemini' | 'compatible'>(
+    'anthropic',
+  )
+  const [modelId, setModelId] = useState('claude-sonnet-4-5')
+  const [fastModelId, setFastModelId] = useState('')
+  const [baseUrl, setBaseUrl] = useState('')
+  const [apiKey, setApiKey] = useState('')
+  const [status, setStatus] = useState('')
+  const [memory, setMemory] = useState<
+    Array<{
+      id: string
+      bucket: string | null
+      category: string
+      key: string
+      value: string
+      reason?: string | null
+    }>
+  >([])
+  const [memBucket, setMemBucket] = useState('')
+  const [memKey, setMemKey] = useState('public_exposure')
+  const [memReason, setMemReason] = useState('')
+
+  const load = useCallback(async () => {
+    try {
+      const [s, m] = await Promise.all([
+        client.get<{
+          settings: {
+            provider?: 'anthropic' | 'openai' | 'gemini' | 'compatible'
+            modelId?: string
+            fastModelId?: string | null
+            baseUrl?: string | null
+            source?: string
+            apiKeyMasked?: string
+          }
+        }>('/v1/settings/llm'),
+        client.get<{
+          items: Array<{
+            id: string
+            bucket: string | null
+            category: string
+            key: string
+            value: string
+            reason?: string | null
+          }>
+        }>('/v1/memory'),
+      ])
+      if (s.settings.provider) setProvider(s.settings.provider)
+      if (s.settings.modelId) setModelId(s.settings.modelId)
+      if (s.settings.fastModelId) setFastModelId(s.settings.fastModelId)
+      if (s.settings.baseUrl) setBaseUrl(s.settings.baseUrl)
+      setMemory(m.items)
+    } catch {
+      // ignore initial load error
+    }
+  }, [client])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  return (
+    <>
+      <h1>LLM Config Center & Topology Memory</h1>
+      <div className="card">
+        <h3>Vault-Sealed LLM Provider</h3>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+          <select
+            value={provider}
+            onChange={(e) =>
+              setProvider(e.target.value as 'anthropic' | 'openai' | 'gemini' | 'compatible')
+            }
+          >
+            <option value="anthropic">Anthropic</option>
+            <option value="openai">OpenAI</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="compatible">OpenAI-Compatible / Ollama</option>
+          </select>
+          <input
+            value={modelId}
+            onChange={(e) => setModelId(e.target.value)}
+            placeholder="Primary model ID"
+          />
+          <input
+            value={fastModelId}
+            onChange={(e) => setFastModelId(e.target.value)}
+            placeholder="Optional fast model ID"
+          />
+          <input
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            placeholder="Optional base URL"
+          />
+          <input
+            type="password"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder="API Key (sealed in Vault)"
+          />
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() =>
+              void client
+                .post('/v1/settings/llm', {
+                  provider,
+                  modelId,
+                  ...(fastModelId ? { fastModelId } : {}),
+                  ...(baseUrl ? { baseUrl } : {}),
+                  ...(apiKey ? { apiKey } : {}),
+                })
+                .then(() => {
+                  setApiKey('')
+                  setStatus('Saved to AES-256-GCM Vault.')
+                })
+                .catch((e) => setStatus(String(e)))
+            }
+          >
+            Save to Vault
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() =>
+              void client
+                .post<{ ok: boolean; latencyMs: number; reply?: string; error?: string }>(
+                  '/v1/settings/llm/test',
+                  {
+                    provider,
+                    modelId,
+                    ...(baseUrl ? { baseUrl } : {}),
+                    ...(apiKey ? { apiKey } : {}),
+                  },
+                )
+                .then((r) =>
+                  setStatus(
+                    r.ok
+                      ? `OK (${r.latencyMs}ms): ${r.reply ?? 'connected'}`
+                      : `Failed: ${r.error}`,
+                  ),
+                )
+                .catch((e) => setStatus(String(e)))
+            }
+          >
+            Test Connectivity
+          </button>
+        </div>
+        {status && <p style={{ marginTop: 8 }}>{status}</p>}
+      </div>
+
+      <div className="card">
+        <h3>Persistent Topology & Compliance Exemptions ({memory.length})</h3>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+          <input
+            value={memBucket}
+            onChange={(e) => setMemBucket(e.target.value)}
+            placeholder="Bucket name"
+          />
+          <input
+            value={memKey}
+            onChange={(e) => setMemKey(e.target.value)}
+            placeholder="Rule key (public_exposure / compliance_drift)"
+          />
+          <input
+            value={memReason}
+            onChange={(e) => setMemReason(e.target.value)}
+            placeholder="Reason"
+          />
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() =>
+              void client
+                .post('/v1/memory', {
+                  bucket: memBucket,
+                  category: 'exemption',
+                  key: memKey,
+                  value: 'exempt',
+                  reason: memReason,
+                })
+                .then(() => {
+                  setMemBucket('')
+                  setMemReason('')
+                  return load()
+                })
+            }
+          >
+            Add Exemption
+          </button>
+        </div>
+        {memory.map((m) => (
+          <div
+            key={m.id}
+            className="row"
+            style={{ justifyContent: 'space-between', padding: '6px 0' }}
+          >
+            <span>
+              <code>[{m.category}]</code> {m.bucket ? `s3://${m.bucket}` : ''}{' '}
+              <strong>{m.key}</strong>={m.value} {m.reason ? `(${m.reason})` : ''}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void client.del(`/v1/memory/${encodeURIComponent(m.id)}`).then(load)}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+      </div>
+    </>
   )
 }
