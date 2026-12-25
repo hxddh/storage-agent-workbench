@@ -39,7 +39,8 @@ import {
   assertPrefixInScope,
 } from '../security/scope.js'
 import { type CapabilityBroker, describeAwsError, issueWriteGrant } from '../storage/broker.js'
-import type { BatchJob, BatchJobKind, DryRunManifest } from '../types.js'
+import type { AccountRegistry } from '../storage/registry.js'
+import type { AccountRecord, BatchJob, BatchJobKind, DryRunManifest } from '../types.js'
 
 export type ChecksumVerifyMode = 'native_checksum' | 'readback' | 'none'
 
@@ -240,6 +241,17 @@ export class BatchJobEngine {
           `Safety retention guard (${minAgeHours}h) skipped ${skippedRecent} recent file(s) to protect in-flight writers.`,
         )
       }
+    } else if (account.kind === 'gcs' || account.kind === 'azure-blob') {
+      const nativeObjects = await listNativeCloudObjects(
+        this.broker.registry,
+        account,
+        input.bucket,
+        input.prefix ?? '',
+        maxItems,
+      )
+      for (const obj of nativeObjects) {
+        items.push({ key: obj.key, bytes: obj.size })
+      }
     } else {
       const listed = await this.broker.listObjectsParallel({
         accountId: account.id,
@@ -424,8 +436,14 @@ export class BatchJobEngine {
     )
 
     const grant = issueWriteGrant('L3', job.id, job.sessionId)
-    const readClient = this.broker.registry.s3Client(account, undefined, false)
-    const writeClient = this.broker.registry.s3Client(targetAccount, undefined, true)
+    const readClient =
+      account.kind === 'gcs' || account.kind === 'azure-blob'
+        ? null
+        : this.broker.registry.s3Client(account, undefined, false)
+    const writeClient =
+      targetAccount.kind === 'gcs' || targetAccount.kind === 'azure-blob'
+        ? null
+        : this.broker.registry.s3Client(targetAccount, undefined, true)
     job.status = 'running'
     job.updatedAt = new Date().toISOString()
     this.saveJob(job)
@@ -447,7 +465,17 @@ export class BatchJobEngine {
       const maxAttempts = 4
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          await executeDataPlaneOp(readClient, writeClient, isCrossAccount, job, row, signal)
+          await executeDataPlaneOp(
+            this.broker.registry,
+            account,
+            targetAccount,
+            readClient,
+            writeClient,
+            isCrossAccount,
+            job,
+            row,
+            signal,
+          )
           updateItem.run('done', null, job.id, row.seq)
           job.processed += 1
           job.succeeded += 1
@@ -572,8 +600,11 @@ export class BatchJobEngine {
 }
 
 async function executeDataPlaneOp(
-  readClient: ReturnType<CapabilityBroker['registry']['s3Client']>,
-  writeClient: ReturnType<CapabilityBroker['registry']['s3Client']>,
+  registry: AccountRegistry,
+  sourceAccount: AccountRecord,
+  targetAccount: AccountRecord,
+  readClient: ReturnType<CapabilityBroker['registry']['s3Client']> | null,
+  writeClient: ReturnType<CapabilityBroker['registry']['s3Client']> | null,
   isCrossAccount: boolean,
   job: BatchJob,
   item: JobItemRow,
@@ -586,9 +617,16 @@ async function executeDataPlaneOp(
   const dstPrefix = String(job.spec.targetPrefix ?? srcPrefix)
   const encodedCopySource = `${srcBucket}/${encodeURIComponent(item.key).replaceAll('%2F', '/')}`
 
+  const requireS3Write = () => {
+    if (!writeClient) {
+      throw new Error(`Operation "${job.kind}" requires an S3-compatible target account.`)
+    }
+    return writeClient
+  }
+
   switch (job.kind) {
     case 'cleanup_multipart':
-      await writeClient.send(
+      await requireS3Write().send(
         new AbortMultipartUploadCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -600,7 +638,7 @@ async function executeDataPlaneOp(
 
     case 'cleanup_delete_markers':
     case 'cleanup_noncurrent':
-      await writeClient.send(
+      await requireS3Write().send(
         new DeleteObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -611,7 +649,7 @@ async function executeDataPlaneOp(
       return
 
     case 'cleanup_lakehouse_orphans':
-      await writeClient.send(
+      await requireS3Write().send(
         new DeleteObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -627,7 +665,7 @@ async function executeDataPlaneOp(
         contentEncoding?: string
         metadata?: Record<string, string>
       }
-      await writeClient.send(
+      await requireS3Write().send(
         new CopyObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -644,7 +682,7 @@ async function executeDataPlaneOp(
     }
 
     case 're_tier':
-      await writeClient.send(
+      await requireS3Write().send(
         new CopyObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -663,8 +701,11 @@ async function executeDataPlaneOp(
           ? `${dstPrefix}${item.key.slice(srcPrefix.length)}`
           : `${dstPrefix}${item.key}`
 
-      if (!isCrossAccount) {
-        await writeClient.send(
+      const srcIsNative = sourceAccount.kind === 'gcs' || sourceAccount.kind === 'azure-blob'
+      const dstIsNative = targetAccount.kind === 'gcs' || targetAccount.kind === 'azure-blob'
+
+      if (!isCrossAccount && !srcIsNative && !dstIsNative) {
+        await requireS3Write().send(
           new CopyObjectCommand({
             Bucket: targetBucket,
             Key: destKey,
@@ -675,7 +716,7 @@ async function executeDataPlaneOp(
         return
       }
 
-      // Cross-account / cross-cloud streaming transfer (zero OOM, supports >5 GiB via Multipart Upload)
+      // Cross-account / true cross-cloud (GCS / Azure Blob <-> S3 / R2 / MinIO) streaming transfer
       const verifyMode: ChecksumVerifyMode =
         (job.spec.verifyMode as ChecksumVerifyMode | undefined) ??
         (job.spec.verifyChecksum === false ? 'none' : 'native_checksum')
@@ -686,23 +727,45 @@ async function executeDataPlaneOp(
           ? job.spec.bandwidthLimitMbps
           : null
 
-      const getRes = await readClient.send(
-        new GetObjectCommand({ Bucket: srcBucket, Key: item.key }),
-        { abortSignal: signal },
-      )
-      const contentLen = getRes.ContentLength ?? item.bytes ?? 0
-      const useMultipart = contentLen > multipartThreshold
-      const bodyStream = getRes.Body as AsyncIterable<Uint8Array> | undefined
+      let bodyStream: AsyncIterable<Uint8Array> | undefined
+      let contentLen = item.bytes ?? 0
+      let contentType: string | undefined
+      let cacheControl: string | undefined
+      let metadata: Record<string, string> | undefined
 
-      if (useMultipart && bodyStream) {
+      if (srcIsNative) {
+        const nativeRead = await readNativeCloudObject(
+          registry,
+          sourceAccount,
+          srcBucket,
+          item.key,
+          signal,
+        )
+        bodyStream = nativeRead.stream
+        contentLen = nativeRead.contentLength ?? contentLen
+        contentType = nativeRead.contentType
+      } else {
+        if (!readClient) throw new Error('Source S3 client unavailable.')
+        const getRes = await readClient.send(
+          new GetObjectCommand({ Bucket: srcBucket, Key: item.key }),
+          { abortSignal: signal },
+        )
+        contentLen = getRes.ContentLength ?? contentLen
+        contentType = getRes.ContentType
+        cacheControl = getRes.CacheControl
+        metadata = getRes.Metadata
+        bodyStream = getRes.Body as AsyncIterable<Uint8Array> | undefined
+      }
+
+      if (!dstIsNative && writeClient && contentLen > multipartThreshold && bodyStream) {
         await streamMultipartCrossAccount({
           bodyStream,
           writeClient,
           targetBucket,
           destKey,
-          contentType: getRes.ContentType,
-          cacheControl: getRes.CacheControl,
-          metadata: getRes.Metadata,
+          contentType,
+          cacheControl,
+          metadata,
           partSize,
           verifyMode,
           bandwidthLimitMbps,
@@ -717,17 +780,31 @@ async function executeDataPlaneOp(
       const srcHashB64 = Buffer.from(srcHashHex, 'hex').toString('base64')
       const srcMd5Hex = createHash('md5').update(buf).digest('hex')
 
-      const putRes = await writeClient.send(
+      if (dstIsNative) {
+        await writeNativeCloudObject(
+          registry,
+          targetAccount,
+          targetBucket,
+          destKey,
+          buf,
+          contentType ?? 'application/octet-stream',
+          signal,
+        )
+        return
+      }
+
+      const s3Dst = requireS3Write()
+      const putRes = await s3Dst.send(
         new PutObjectCommand({
           Bucket: targetBucket,
           Key: destKey,
           Body: buf,
-          ContentType: getRes.ContentType,
-          CacheControl: getRes.CacheControl,
+          ContentType: contentType,
+          CacheControl: cacheControl,
           ...(verifyMode === 'native_checksum'
             ? { ChecksumAlgorithm: 'SHA256', ChecksumSHA256: srcHashB64 }
             : {}),
-          Metadata: { ...(getRes.Metadata ?? {}), 'sa-sha256': srcHashHex },
+          Metadata: { ...(metadata ?? {}), 'sa-sha256': srcHashHex },
         }),
         { abortSignal: signal },
       )
@@ -748,7 +825,7 @@ async function executeDataPlaneOp(
           }
         }
       } else if (verifyMode === 'readback') {
-        const verifyRes = await writeClient.send(
+        const verifyRes = await s3Dst.send(
           new GetObjectCommand({ Bucket: targetBucket, Key: destKey }),
           { abortSignal: signal },
         )
@@ -764,7 +841,7 @@ async function executeDataPlaneOp(
     }
 
     case 'glacier_restore':
-      await writeClient.send(
+      await requireS3Write().send(
         new RestoreObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -995,4 +1072,162 @@ async function streamToBuffer(
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function listNativeCloudObjects(
+  registry: AccountRegistry,
+  account: AccountRecord,
+  bucket: string,
+  prefix: string,
+  maxItems: number,
+): Promise<Array<{ key: string; size: number }>> {
+  const bearer = await registry.resolveBearerToken(account)
+  if (account.kind === 'gcs') {
+    const base = (account.endpoint || 'https://storage.googleapis.com').replace(/\/+$/, '')
+    const q = new URLSearchParams()
+    if (prefix) q.set('prefix', prefix)
+    q.set('maxResults', String(Math.min(maxItems, 1000)))
+    const res = await fetch(
+      `${base}/storage/v1/b/${encodeURIComponent(bucket)}/o?${q.toString()}`,
+      {
+        headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
+      },
+    )
+    if (!res.ok)
+      throw new Error(`GCS list objects HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+    const json = (await res.json()) as { items?: Array<{ name?: string; size?: string | number }> }
+    return (json.items ?? [])
+      .filter((i) => typeof i.name === 'string')
+      .slice(0, maxItems)
+      .map((i) => ({ key: i.name!, size: Number(i.size ?? 0) }))
+  }
+
+  // Azure Blob REST list (`/{container}?restype=container&comp=list`)
+  const base = (account.endpoint || '').replace(/\/+$/, '')
+  if (!base) throw new Error('Azure account requires endpoint URL.')
+  const sas = registry.resolveAzureSas(account)
+  const qp = [
+    `restype=container`,
+    `comp=list`,
+    ...(prefix ? [`prefix=${encodeURIComponent(prefix)}`] : []),
+  ]
+  if (sas) qp.push(sas)
+  const res = await fetch(`${base}/${encodeURIComponent(bucket)}?${qp.join('&')}`, {
+    headers: {
+      'x-ms-version': '2023-11-03',
+      ...(!sas && bearer ? { authorization: `Bearer ${bearer}` } : {}),
+    },
+  })
+  if (!res.ok)
+    throw new Error(`Azure list blobs HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+  const xmlText = await res.text()
+  const out: Array<{ key: string; size: number }> = []
+  const blobRe =
+    /<Blob>[\s\S]*?<Name>([^<]+)<\/Name>[\s\S]*?(?:<Content-Length>(\d+)<\/Content-Length>)?[\s\S]*?<\/Blob>/gi
+  for (const m of xmlText.matchAll(blobRe)) {
+    if (out.length >= maxItems) break
+    out.push({ key: m[1]!, size: Number(m[2] ?? 0) })
+  }
+  return out
+}
+
+async function readNativeCloudObject(
+  registry: AccountRegistry,
+  account: AccountRecord,
+  bucket: string,
+  key: string,
+  signal?: AbortSignal,
+): Promise<{ stream: AsyncIterable<Uint8Array>; contentLength?: number; contentType?: string }> {
+  const bearer = await registry.resolveBearerToken(account, signal)
+  if (account.kind === 'gcs') {
+    const base = (account.endpoint || 'https://storage.googleapis.com').replace(/\/+$/, '')
+    const res = await fetch(
+      `${base}/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(key)}?alt=media`,
+      { headers: bearer ? { authorization: `Bearer ${bearer}` } : {}, signal },
+    )
+    if (!res.ok || !res.body) {
+      throw new Error(`GCS read object HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+    }
+    return {
+      stream: res.body as unknown as AsyncIterable<Uint8Array>,
+      contentLength: Number(res.headers.get('content-length') ?? 0) || undefined,
+      contentType: res.headers.get('content-type') ?? undefined,
+    }
+  }
+
+  const base = (account.endpoint || '').replace(/\/+$/, '')
+  if (!base) throw new Error('Azure account requires endpoint URL.')
+  const sas = registry.resolveAzureSas(account)
+  const encodedKey = key.split('/').map(encodeURIComponent).join('/')
+  const url = sas
+    ? `${base}/${encodeURIComponent(bucket)}/${encodedKey}?${sas}`
+    : `${base}/${encodeURIComponent(bucket)}/${encodedKey}`
+  const res = await fetch(url, {
+    headers: {
+      'x-ms-version': '2023-11-03',
+      ...(!sas && bearer ? { authorization: `Bearer ${bearer}` } : {}),
+    },
+    signal,
+  })
+  if (!res.ok || !res.body) {
+    throw new Error(`Azure read blob HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+  }
+  return {
+    stream: res.body as unknown as AsyncIterable<Uint8Array>,
+    contentLength: Number(res.headers.get('content-length') ?? 0) || undefined,
+    contentType: res.headers.get('content-type') ?? undefined,
+  }
+}
+
+async function writeNativeCloudObject(
+  registry: AccountRegistry,
+  account: AccountRecord,
+  bucket: string,
+  key: string,
+  body: Buffer,
+  contentType: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const bearer = await registry.resolveBearerToken(account, signal)
+  if (account.kind === 'gcs') {
+    const base = (account.endpoint || 'https://storage.googleapis.com').replace(/\/+$/, '')
+    const res = await fetch(
+      `${base}/upload/storage/v1/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(key)}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': contentType,
+          ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+        },
+        body: new Uint8Array(body),
+        signal,
+      },
+    )
+    if (!res.ok) {
+      throw new Error(`GCS upload HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+    }
+    return
+  }
+
+  const base = (account.endpoint || '').replace(/\/+$/, '')
+  if (!base) throw new Error('Azure account requires endpoint URL.')
+  const sas = registry.resolveAzureSas(account)
+  const encodedKey = key.split('/').map(encodeURIComponent).join('/')
+  const url = sas
+    ? `${base}/${encodeURIComponent(bucket)}/${encodedKey}?${sas}`
+    : `${base}/${encodeURIComponent(bucket)}/${encodedKey}`
+  const res = await fetch(url, {
+    method: 'PUT',
+    headers: {
+      'x-ms-version': '2023-11-03',
+      'x-ms-blob-type': 'BlockBlob',
+      'content-type': contentType,
+      ...(!sas && bearer ? { authorization: `Bearer ${bearer}` } : {}),
+    },
+    body: new Uint8Array(body),
+    signal,
+  })
+  if (!res.ok) {
+    throw new Error(`Azure PUT blob HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+  }
 }

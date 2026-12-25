@@ -97,9 +97,32 @@ async function discoverSidecarConnection(): Promise<DesktopConnection | null> {
   return null
 }
 
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await fs.stat(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function pickFreePort(): Promise<number> {
+  for (let p = 7420; p <= 7435; p++) {
+    const probe = await fetch(`http://127.0.0.1:${p}/v1/health`).catch(() => null)
+    if (!probe) return p
+  }
+  return 7420
+}
+
 /**
- * Auto-launch local `sagent serve` sidecar daemon inside standalone NSH desktop bundles
- * so double-clicking Storage Agent.app/.exe connects automatically with zero manual token copy-paste.
+ * Zero-Dependency Self-Contained Local Daemon Launcher (Option 2.B).
+ *
+ * Resolution order:
+ * 1. Bundled portable Node 22 + sagent + DuckDB inside the Desktop package (`runtime/`)
+ *    — requires ZERO pre-installed Node.js or global `sagent` on the user's machine!
+ * 2. `~/.sagent/bin/sagent` (installed via one-line installer)
+ * 3. `sagent` on PATH
+ * 4. `npx --no-install sagent`
  */
 async function autoLaunchLocalDaemon(): Promise<{
   conn: DesktopConnection
@@ -107,22 +130,69 @@ async function autoLaunchLocalDaemon(): Promise<{
 } | null> {
   const proc = process as unknown as {
     spawn?: (cmd: string, args: string[]) => SpawnedChildHandle
+    cwd?: () => string
+    execPath?: string
   }
   if (typeof proc.spawn !== 'function') return null
 
   const token = generateEphemeralToken()
-  const port = 7420
+  const port = await pickFreePort()
   const baseUrl = `http://127.0.0.1:${port}`
-  const candidates: Array<[string, string[]]> = [
+  const isWin = platform.os === 'windows'
+  const home = process.env.HOME || process.env.USERPROFILE || ''
+
+  const runtimeRoots: string[] = []
+  if (process.env.SAGENT_BUNDLED_RUNTIME_DIR) {
+    runtimeRoots.push(process.env.SAGENT_BUNDLED_RUNTIME_DIR)
+  }
+  const sep = isWin ? '\\' : '/'
+  const cwd = typeof proc.cwd === 'function' ? proc.cwd() : ''
+  if (cwd) {
+    runtimeRoots.push(
+      `${cwd}${sep}runtime`,
+      `${cwd}${sep}..${sep}Resources${sep}runtime`,
+      `${cwd}${sep}Contents${sep}Resources${sep}runtime`,
+    )
+  }
+  if (typeof proc.execPath === 'string' && proc.execPath) {
+    const sepIdx = Math.max(proc.execPath.lastIndexOf('/'), proc.execPath.lastIndexOf('\\'))
+    const exeDir = sepIdx > 0 ? proc.execPath.slice(0, sepIdx) : ''
+    if (exeDir) {
+      runtimeRoots.push(`${exeDir}${sep}runtime`, `${exeDir}${sep}..${sep}Resources${sep}runtime`)
+    }
+  }
+
+  const candidates: Array<[string, string[]]> = []
+  for (const root of runtimeRoots) {
+    const nodeBin = isWin ? `${root}\\node.exe` : `${root}/bin/node`
+    const entryJs = isWin ? `${root}\\sagent\\dist\\index.js` : `${root}/sagent/dist/index.js`
+    const webDir = isWin ? `${root}\\web` : `${root}/web`
+    if ((await pathExists(nodeBin)) && (await pathExists(entryJs))) {
+      const args = [entryJs, 'serve', '--port', String(port), '--token', token]
+      if (await pathExists(webDir)) args.push('--web-dir', webDir)
+      candidates.push([nodeBin, args])
+    }
+  }
+
+  if (home) {
+    const localSagent = isWin
+      ? `${home}\\.sagent\\cli\\node_modules\\.bin\\sagent.cmd`
+      : `${home}/.sagent/bin/sagent`
+    if (await pathExists(localSagent)) {
+      candidates.push([localSagent, ['serve', '--port', String(port), '--token', token]])
+    }
+  }
+
+  candidates.push(
     ['sagent', ['serve', '--port', String(port), '--token', token]],
     ['npx', ['--no-install', 'sagent', 'serve', '--port', String(port), '--token', token]],
-  ]
+  )
 
   for (const [cmd, args] of candidates) {
     let child: SpawnedChildHandle | null = null
     try {
       child = proc.spawn(cmd, args)
-      const deadline = Date.now() + 6000
+      const deadline = Date.now() + 8000
       while (Date.now() < deadline) {
         const res = await fetch(`${baseUrl}/v1/health`).catch(() => null)
         if (res?.ok) {
@@ -464,7 +534,27 @@ export function StorageAgentDesktopApp() {
         activeSessionId.set(sid)
       }
       await client.runTurnSse(sid, text, (ev) => {
-        if (ev.type === 'tool_start') {
+        if (ev.type === 'plan_progress' && Array.isArray(ev.steps)) {
+          const steps = ev.steps as Array<{ title?: string; status?: string }>
+          liveTrace.update((list) => [
+            ...list,
+            `[PLAN] ${steps.map((s) => `${s.status}:${s.title}`).join(' | ')}`,
+          ])
+        } else if (ev.type === 'subagent_start') {
+          liveTrace.update((list) => [
+            ...list,
+            `⇢ [swarm:${String(ev.role)}] ${String(ev.title ?? '')}`,
+          ])
+        } else if (ev.type === 'subagent_end') {
+          liveTrace.update((list) => [
+            ...list,
+            `⇠ [swarm:${String(ev.role)}] ${String(ev.status)} (${String(ev.toolCalls ?? 0)} calls)`,
+          ])
+        } else if (ev.type === 'cost_update') {
+          const usd = Number(ev.estimatedCostUsd ?? 0).toFixed(4)
+          const cache = String(ev.cacheHitRatioPct ?? 0)
+          statusBanner.set(`Model ${String(ev.modelId ?? '')} · ~$${usd} · cache ${cache}%`)
+        } else if (ev.type === 'tool_start') {
           liveTrace.update((list) => [...list, `▸ ${String(ev.tool)} ${String(ev.target ?? '')}`])
         } else if (ev.type === 'tool_end') {
           liveTrace.update((list) => [
@@ -481,8 +571,14 @@ export function StorageAgentDesktopApp() {
             ...list,
             `[L3 DRY-RUN PROPOSED] ${String(ev.title)} — review in Governance tab`,
           ])
+        } else if (ev.type === 'ask') {
+          liveTrace.update((list) => [
+            ...list,
+            `[?] ${String(ev.question ?? '')} ${Array.isArray(ev.options) ? ev.options.join(' / ') : ''}`,
+          ])
         } else if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
-          latestAnswer.set(ev.delta)
+          const delta = ev.delta
+          latestAnswer.update((prev) => prev + delta)
         } else if (typeof ev.answer === 'string' && ev.answer) {
           latestAnswer.set(ev.answer)
         } else if (typeof ev.error === 'string') {
@@ -985,21 +1081,68 @@ export function StorageAgentDesktopApp() {
                         backgroundColor: palette().bg,
                       }}
                     />
-                    <Button
-                      disabled={runningTurn()}
-                      onPress={() => void sendPrompt()}
-                      style={{
-                        paddingHorizontal: 14,
-                        paddingVertical: 8,
-                        borderRadius: 6,
-                        backgroundColor: palette().accent,
-                        alignItems: 'center',
-                      }}
-                    >
-                      <Text style={{ color: '#ffffff', fontWeight: '600' }}>
-                        {runningTurn() ? 'Investigating…' : 'Run Agent Turn'}
-                      </Text>
-                    </Button>
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      <Button
+                        disabled={runningTurn()}
+                        onPress={() => void sendPrompt()}
+                        style={{
+                          flex: 1,
+                          paddingHorizontal: 14,
+                          paddingVertical: 8,
+                          borderRadius: 6,
+                          backgroundColor: palette().accent,
+                          alignItems: 'center',
+                        }}
+                      >
+                        <Text style={{ color: '#ffffff', fontWeight: '600' }}>
+                          {runningTurn() ? 'Investigating…' : 'Run Agent Turn'}
+                        </Text>
+                      </Button>
+                      <If when={runningTurn() && Boolean(activeSessionId())}>
+                        <Button
+                          onPress={() => {
+                            const sid = activeSessionId()
+                            if (sid) void rpc()?.cancelTurn(sid)
+                          }}
+                          style={{
+                            paddingHorizontal: 12,
+                            paddingVertical: 8,
+                            borderRadius: 6,
+                            backgroundColor: palette().danger,
+                            alignItems: 'center',
+                          }}
+                        >
+                          <Text style={{ color: '#ffffff', fontWeight: '600' }}>Stop</Text>
+                        </Button>
+                      </If>
+                      <If when={!runningTurn() && Boolean(activeSessionId())}>
+                        <Button
+                          onPress={() => {
+                            const sid = activeSessionId()
+                            const client = rpc()
+                            if (sid && client) {
+                              void client
+                                .forkSession(sid)
+                                .then(async (res) => {
+                                  await refreshAll()
+                                  await selectSession(res.session.id)
+                                })
+                                .catch((e) => error.set(String(e)))
+                            }
+                          }}
+                          style={{
+                            paddingHorizontal: 12,
+                            paddingVertical: 8,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: palette().border,
+                            alignItems: 'center',
+                          }}
+                        >
+                          <Text style={{ color: palette().fg }}>Fork</Text>
+                        </Button>
+                      </If>
+                    </View>
                   </View>
 
                   <If when={sessions().length > 0}>

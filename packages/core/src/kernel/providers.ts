@@ -61,6 +61,7 @@ export interface LlmCompleteParams {
 }
 
 export interface LlmClient {
+  readonly modelId?: string
   complete(params: LlmCompleteParams): Promise<LlmCompletion>
 }
 
@@ -138,11 +139,26 @@ async function* iterateSseData(body: ReadableStream<Uint8Array>): AsyncGenerator
 }
 
 class AnthropicClient implements LlmClient {
-  constructor(private readonly cfg: LlmModelConfig) {}
+  readonly modelId: string
+
+  constructor(private readonly cfg: LlmModelConfig) {
+    this.modelId = cfg.modelId
+  }
 
   async complete(params: LlmCompleteParams): Promise<LlmCompletion> {
     const base = (this.cfg.baseUrl || 'https://api.anthropic.com').replace(/\/+$/, '')
     const messages = toAnthropicMessages(params.messages)
+    // Add prompt cache breakpoint on the second-to-last user turn when history grows
+    if (messages.length >= 3) {
+      for (let i = messages.length - 2; i >= 0; i--) {
+        const m = messages[i] as { role?: string; content?: Array<Record<string, unknown>> }
+        if (m.role === 'user' && Array.isArray(m.content) && m.content.length > 0) {
+          const lastBlock = m.content[m.content.length - 1]!
+          lastBlock.cache_control = { type: 'ephemeral' }
+          break
+        }
+      }
+    }
     const wantStream = Boolean(params.onTextDelta || params.onThoughtDelta)
     const body: Record<string, unknown> = {
       model: this.cfg.modelId,
@@ -151,10 +167,11 @@ class AnthropicClient implements LlmClient {
       messages,
       ...(params.tools.length
         ? {
-            tools: params.tools.map((t) => ({
+            tools: params.tools.map((t, idx) => ({
               name: t.name,
               description: t.description,
               input_schema: t.parameters,
+              ...(idx === params.tools.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
             })),
           }
         : {}),
@@ -321,7 +338,11 @@ class AnthropicClient implements LlmClient {
 }
 
 class OpenAiCompatibleClient implements LlmClient {
-  constructor(private readonly cfg: LlmModelConfig) {}
+  readonly modelId: string
+
+  constructor(private readonly cfg: LlmModelConfig) {
+    this.modelId = cfg.modelId
+  }
 
   async complete(params: LlmCompleteParams): Promise<LlmCompletion> {
     const base = (this.cfg.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
@@ -546,7 +567,11 @@ class OpenAiCompatibleClient implements LlmClient {
 }
 
 class GeminiClient implements LlmClient {
-  constructor(private readonly cfg: LlmModelConfig) {}
+  readonly modelId: string
+
+  constructor(private readonly cfg: LlmModelConfig) {
+    this.modelId = cfg.modelId
+  }
 
   async complete(params: LlmCompleteParams): Promise<LlmCompletion> {
     const base = (this.cfg.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(

@@ -1,7 +1,7 @@
 {
   "name": "Storage Agent",
   "id": "dev.storageagent.desktop",
-  "version": "47.0.0",
+  "version": "48.0.0",
   "window": {
     "title": "Storage Agent v2",
     "defaultSize": { "width": 1280, "height": 820 },

@@ -6,7 +6,7 @@
  * can drive StorageAgentCore cleanly over a stable JSON/SSE contract.
  * Optionally serves static Web Workbench assets from `staticDir`.
  */
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
@@ -17,14 +17,22 @@ import {
   diagnoseLiveAccess,
   evaluateAccess,
 } from '../diagnose/access-graph.js'
+import {
+  analyzeCloudTrailEvents,
+  type RawCloudTrailEvent,
+  runLiveChangeForensics,
+} from '../diagnose/change-forensics.js'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
 import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
 import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
 import type { LlmSettingsInput } from '../kernel/llm-settings.js'
 import type { MemoryCategory, UpsertMemoryInput } from '../kernel/memory.js'
+import { discoverLocalEnvironment } from '../kernel/onboarding.js'
 import { createLlmClient, type LlmModelConfig } from '../kernel/providers.js'
+import type { AddMcpServerInput } from '../mcp/client.js'
 import { buildGitOpsPrBundle } from '../plans/iac-export.js'
+import { assertBucketInScope, assertPrefixInScope } from '../security/scope.js'
 import type { AccountInput } from '../types.js'
 import type { CreateChannelInput, CreateWatchInput } from '../watch/daemon.js'
 
@@ -96,9 +104,11 @@ export async function startRpcServer(
         const llmSummary = core.llmSettings.getSummary()
         return sendJson(res, 200, {
           ok: true,
-          version: '47.0.0',
+          version: '48.0.0',
           hasModel: Boolean(llmSummary.configured || options.defaultModel?.()),
           vaultBackend: core.vault.keyBackend,
+          mcpServersCount: core.mcpClient.listServers().length,
+          customSkillsCount: core.playbooks.list().filter((p) => p.source === 'user').length,
         })
       }
 
@@ -112,6 +122,14 @@ export async function startRpcServer(
 
       if (!checkAuth(req)) {
         return sendJson(res, 401, { error: 'Unauthorized: missing or invalid Bearer token.' })
+      }
+
+      // Day-0 Zero-Config Environment Discovery
+      if (path === '/v1/onboarding/discover' && method === 'GET') {
+        const probe = url.searchParams.get('probe') !== '0'
+        return sendJson(res, 200, {
+          discovered: await discoverLocalEnvironment({ probeNetwork: probe }),
+        })
       }
 
       // Accounts & Capability Probing
@@ -243,6 +261,27 @@ export async function startRpcServer(
               actor: 'user',
             }),
           )
+        }
+        if (body.kind === 'change_forensics') {
+          const cfBody = body as unknown as {
+            accountId?: string
+            bucket?: string
+            lookbackHours?: number
+            events?: RawCloudTrailEvent[]
+          }
+          const report = Array.isArray(cfBody.events)
+            ? analyzeCloudTrailEvents(cfBody.events, {
+                bucket: cfBody.bucket,
+                lookbackHours: cfBody.lookbackHours,
+              })
+            : await runLiveChangeForensics(core.broker, {
+                accountId: cfBody.accountId,
+                bucket: cfBody.bucket,
+                lookbackHours: cfBody.lookbackHours,
+                sessionId: 'rpc-change-forensics',
+                actor: 'user',
+              })
+          return sendJson(res, 200, report)
         }
         return sendJson(res, 400, { error: `Unknown diagnose kind "${String(body.kind)}".` })
       }
@@ -443,19 +482,133 @@ export async function startRpcServer(
         })
       }
 
-      // Playbooks & Workspace inspection
+      // Controlled short-lived read-only S3 GetObject SigV4 Presigned URL generator (max 3600s)
+      if (path === '/v1/browse/presign' && method === 'POST') {
+        const body = (await readJson(req)) as {
+          accountId?: string
+          bucket?: string
+          key?: string
+          expiresInSeconds?: number
+        }
+        if (!body.bucket || !body.key) {
+          return sendJson(res, 400, { error: 'bucket and key are required.' })
+        }
+        const acct = core.accounts.resolve(body.accountId)
+        assertBucketInScope(acct.scope, body.bucket)
+        assertPrefixInScope(acct.scope, body.key)
+        const keys = await core.accounts.resolveEffectiveKeys(acct, false)
+        if (!keys) {
+          return sendJson(res, 400, {
+            error: `Account "${acct.name}" does not have S3 signing keys available for SigV4 presigning.`,
+          })
+        }
+        const expiresIn = Math.max(30, Math.min(Number(body.expiresInSeconds ?? 300), 3600))
+        const signedUrl = buildSigV4PresignedGetUrl({
+          endpoint: acct.endpoint || undefined,
+          region: acct.region || 'us-east-1',
+          forcePathStyle: acct.forcePathStyle,
+          bucket: body.bucket,
+          key: body.key,
+          accessKeyId: keys.accessKeyId,
+          secretAccessKey: keys.secretAccessKey,
+          sessionToken: keys.sessionToken,
+          expiresIn,
+        })
+        core.audit.record({
+          sessionId: 'rpc-browse',
+          accountId: acct.id,
+          risk: 'L1',
+          actor: 'user',
+          action: 's3:PresignGetObject',
+          target: `s3://${body.bucket}/${body.key}`,
+          outcome: 'ok',
+          detail: `expiresIn=${expiresIn}s`,
+        })
+        return sendJson(res, 200, {
+          url: signedUrl,
+          expiresInSeconds: expiresIn,
+          diagnosis: diagnosePresignedUrl(signedUrl),
+        })
+      }
+
+      // Clickable Evidence Drawer (`[1](#ev-<callId>)`)
+      const evMatch = /^\/v1\/evidence\/([^/]+)\/([^/]+)$/.exec(path)
+      if (evMatch && method === 'GET') {
+        const sessionId = decodeURIComponent(evMatch[1]!)
+        const callId = decodeURIComponent(evMatch[2]!)
+        const offset = Number(url.searchParams.get('offset') ?? 0) || 0
+        const length = Math.min(Number(url.searchParams.get('length') ?? 32_000) || 32_000, 128_000)
+        const slice = core.artifacts.readEvidence(sessionId, callId, offset, length)
+        return sendJson(res, 200, { sessionId, callId, ...slice })
+      }
+
+      // Playbooks, Dynamic Custom Skills & Workspace inspection
       if (path === '/v1/playbooks' && method === 'GET') {
         return sendJson(res, 200, {
           playbooks: core.playbooks
             .list()
-            .map((p) => ({ name: p.name, description: p.description })),
+            .map((p) => ({ name: p.name, description: p.description, source: p.source })),
         })
+      }
+      if (path === '/v1/skills' && method === 'GET') {
+        return sendJson(res, 200, { skills: core.playbooks.list() })
+      }
+      if (path === '/v1/skills' && method === 'POST') {
+        const body = (await readJson(req)) as { name: string; description?: string; body: string }
+        const saved = core.playbooks.saveUserSkill(
+          body.name,
+          body.description ?? body.name,
+          body.body ?? '',
+        )
+        return sendJson(res, 201, { skill: saved })
+      }
+      const skillDelMatch = /^\/v1\/skills\/([^/]+)$/.exec(path)
+      if (skillDelMatch && method === 'DELETE') {
+        const deleted = core.playbooks.deleteUserSkill(decodeURIComponent(skillDelMatch[1]!))
+        return sendJson(res, 200, { deleted })
       }
       if (path === '/v1/workspace' && method === 'GET') {
         return sendJson(res, 200, { entries: core.artifacts.list('', 4) })
       }
 
-      // Sessions & SSE Agent Turns
+      // Policy-Scoped External MCP Client Management
+      if (path === '/v1/mcp/servers' && method === 'GET') {
+        return sendJson(res, 200, {
+          servers: core.mcpClient.listServers(),
+          activeTools: core.mcpClient.getAgentTools().map((t) => ({
+            name: t.name,
+            description: t.schema.description,
+            readOnly: t.readOnly,
+          })),
+        })
+      }
+      if (path === '/v1/mcp/servers' && method === 'POST') {
+        const body = (await readJson(req)) as AddMcpServerInput & { autoSync?: boolean }
+        const serverCfg = core.mcpClient.addServer(body)
+        if (body.autoSync) {
+          const synced = await core.mcpClient.syncServer(serverCfg.id)
+          core.kernel.setExternalTools(core.mcpClient.getAgentTools())
+          return sendJson(res, 201, { server: synced.server, tools: synced.tools })
+        }
+        return sendJson(res, 201, { server: serverCfg })
+      }
+      if (path === '/v1/mcp/sync' && method === 'POST') {
+        return sendJson(res, 200, await core.syncExternalMcpTools())
+      }
+      const mcpSyncMatch = /^\/v1\/mcp\/servers\/([^/]+)\/sync$/.exec(path)
+      if (mcpSyncMatch && method === 'POST') {
+        const resSync = await core.mcpClient.syncServer(decodeURIComponent(mcpSyncMatch[1]!))
+        core.kernel.setExternalTools(core.mcpClient.getAgentTools())
+        return sendJson(res, 200, resSync)
+      }
+      const mcpDelMatch = /^\/v1\/mcp\/servers\/([^/]+)$/.exec(path)
+      if (mcpDelMatch && method === 'DELETE') {
+        const deleted = core.mcpClient.removeServer(decodeURIComponent(mcpDelMatch[1]!))
+        core.kernel.setExternalTools(core.mcpClient.getAgentTools())
+        return sendJson(res, 200, { deleted })
+      }
+
+      // Sessions, Mid-Turn Cancel/Steer, Fork, Traces & SSE Agent Turns
       if (path === '/v1/sessions' && method === 'GET') {
         return sendJson(res, 200, { sessions: core.kernel.listSessions() })
       }
@@ -472,6 +625,36 @@ export async function startRpcServer(
       if (msgMatch && method === 'GET') {
         const sessionId = decodeURIComponent(msgMatch[1]!)
         return sendJson(res, 200, { messages: core.kernel.getMessages(sessionId) })
+      }
+      const cancelMatch = /^\/v1\/sessions\/([^/]+)\/cancel$/.exec(path)
+      if (cancelMatch && method === 'POST') {
+        const sessionId = decodeURIComponent(cancelMatch[1]!)
+        const body = (await readJson(req)) as { reason?: string }
+        const cancelled = core.kernel.cancelTurn(sessionId, body.reason)
+        return sendJson(res, 200, { cancelled })
+      }
+      const steerMatch = /^\/v1\/sessions\/([^/]+)\/steer$/.exec(path)
+      if (steerMatch && method === 'POST') {
+        const sessionId = decodeURIComponent(steerMatch[1]!)
+        const body = (await readJson(req)) as { note?: string }
+        if (!body.note?.trim()) return sendJson(res, 400, { error: 'note is required.' })
+        const queued = core.kernel.steerTurn(sessionId, body.note)
+        return sendJson(res, 200, { queued })
+      }
+      const forkMatch = /^\/v1\/sessions\/([^/]+)\/fork$/.exec(path)
+      if (forkMatch && method === 'POST') {
+        const sessionId = decodeURIComponent(forkMatch[1]!)
+        const body = (await readJson(req)) as { upToMessageIndex?: number; title?: string }
+        const session = core.kernel.forkSession(sessionId, body)
+        return sendJson(res, 201, { session })
+      }
+      const tracesMatch = /^\/v1\/sessions\/([^/]+)\/traces$/.exec(path)
+      if (tracesMatch && method === 'GET') {
+        const sessionId = decodeURIComponent(tracesMatch[1]!)
+        if (url.searchParams.get('format') === 'otel') {
+          return sendJson(res, 200, core.telemetry.exportOtelJson(sessionId))
+        }
+        return sendJson(res, 200, { spans: core.telemetry.listBySession(sessionId) })
       }
       const turnMatch = /^\/v1\/sessions\/([^/]+)\/turns$/.exec(path)
       if (turnMatch && method === 'POST') {
@@ -520,13 +703,12 @@ export async function startRpcServer(
         return
       }
 
-      // L2 Change Plans (Out-of-Band Approval Surface + IaC Patch & GitOps PR Export)
+      // L2 Change Plans (Out-of-Band Approval Surface + IaC Patch + GitOps PR + Read-After-Write Verify)
       if (path === '/v1/plans' && method === 'GET') {
         return sendJson(res, 200, { plans: core.plans.list() })
       }
-      const planMatch = /^\/v1\/plans\/([^/]+)(?:\/(approve|reject|rollback|iac|gitops))?$/.exec(
-        path,
-      )
+      const planMatch =
+        /^\/v1\/plans\/([^/]+)(?:\/(approve|reject|rollback|iac|gitops|verify))?$/.exec(path)
       if (planMatch) {
         const id = decodeURIComponent(planMatch[1]!)
         const action = planMatch[2]
@@ -545,6 +727,91 @@ export async function startRpcServer(
           const format =
             url.searchParams.get('format') === 'cloudformation' ? 'cloudformation' : 'terraform'
           return sendJson(res, 200, buildGitOpsPrBundle(plan, format))
+        }
+        if (action === 'verify' && method === 'POST') {
+          const plan = core.plans.get(id)
+          if (!plan) return sendJson(res, 404, { error: 'Not found' })
+          const checks: Array<{
+            stepIndex: number
+            operation: string
+            bucket: string
+            verified: boolean
+            observed: unknown
+            note: string
+          }> = []
+          for (const step of plan.steps) {
+            const bucket = String(step.input.Bucket ?? '')
+            const opKey = `${step.service}:${step.operation}`
+            try {
+              if (opKey === 's3:PutPublicAccessBlock' && bucket) {
+                const live = (await core.broker.read({
+                  accountId: plan.accountId,
+                  service: 's3',
+                  operation: 'GetPublicAccessBlock',
+                  input: { Bucket: bucket },
+                  sessionId: plan.sessionId,
+                  actor: 'user',
+                })) as { PublicAccessBlockConfiguration?: Record<string, unknown> }
+                const desired = (step.input.PublicAccessBlockConfiguration ?? {}) as Record<
+                  string,
+                  unknown
+                >
+                const actual = live.PublicAccessBlockConfiguration ?? {}
+                const verified = Object.entries(desired).every(([k, v]) => actual[k] === v)
+                checks.push({
+                  stepIndex: step.index,
+                  operation: opKey,
+                  bucket,
+                  verified,
+                  observed: actual,
+                  note: verified
+                    ? 'Live PublicAccessBlock matches applied plan.'
+                    : 'Live PublicAccessBlock differs from applied plan.',
+                })
+              } else if (opKey === 's3:PutBucketVersioning' && bucket) {
+                const live = (await core.broker.read({
+                  accountId: plan.accountId,
+                  service: 's3',
+                  operation: 'GetBucketVersioning',
+                  input: { Bucket: bucket },
+                  sessionId: plan.sessionId,
+                  actor: 'user',
+                })) as { Status?: string }
+                const want = (step.input.VersioningConfiguration as { Status?: string })?.Status
+                const verified = !want || live.Status === want
+                checks.push({
+                  stepIndex: step.index,
+                  operation: opKey,
+                  bucket,
+                  verified,
+                  observed: live,
+                  note: verified
+                    ? `Versioning status is ${live.Status}.`
+                    : `Expected ${want}, got ${live.Status}.`,
+                })
+              } else {
+                checks.push({
+                  stepIndex: step.index,
+                  operation: opKey,
+                  bucket,
+                  verified: step.status === 'applied',
+                  observed: step.result ?? null,
+                  note: `Step status is ${step.status}.`,
+                })
+              }
+            } catch (err) {
+              checks.push({
+                stepIndex: step.index,
+                operation: opKey,
+                bucket,
+                verified: false,
+                observed: null,
+                note: err instanceof Error ? err.message : String(err),
+              })
+            }
+          }
+          const allVerified = checks.every((c) => c.verified)
+          return sendJson(res, 200, { planId: plan.id, verified: allVerified, checks })
         }
         if (action === 'approve' && method === 'POST') {
           const body = (await readJson(req)) as { approver?: string }
@@ -741,4 +1008,89 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   }
   const text = Buffer.concat(chunks).toString('utf8').trim()
   return text ? JSON.parse(text) : {}
+}
+
+function encodeRfc3986(str: string): string {
+  return encodeURIComponent(str).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  )
+}
+
+function buildSigV4PresignedGetUrl(params: {
+  endpoint?: string
+  region: string
+  forcePathStyle: boolean
+  bucket: string
+  key: string
+  accessKeyId: string
+  secretAccessKey: string
+  sessionToken?: string
+  expiresIn: number
+}): string {
+  const now = new Date()
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '')
+  const dateStamp = amzDate.slice(0, 8)
+  const credentialScope = `${dateStamp}/${params.region}/s3/aws4_request`
+
+  const encodedKey = params.key.replace(/^\/+/, '').split('/').map(encodeRfc3986).join('/')
+
+  let origin: string
+  let host: string
+  let canonicalUri: string
+
+  if (params.endpoint) {
+    const parsed = new URL(params.endpoint)
+    origin = `${parsed.protocol}//${parsed.host}`
+    host = parsed.host
+    const basePath = parsed.pathname.replace(/\/+$/, '')
+    canonicalUri = `${basePath}/${encodeRfc3986(params.bucket)}/${encodedKey}`
+  } else if (params.forcePathStyle) {
+    host = `s3.${params.region}.amazonaws.com`
+    origin = `https://${host}`
+    canonicalUri = `/${encodeRfc3986(params.bucket)}/${encodedKey}`
+  } else {
+    host = `${params.bucket}.s3.${params.region}.amazonaws.com`
+    origin = `https://${host}`
+    canonicalUri = `/${encodedKey}`
+  }
+
+  const queryPairs: Array<[string, string]> = [
+    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+    ['X-Amz-Credential', `${params.accessKeyId}/${credentialScope}`],
+    ['X-Amz-Date', amzDate],
+    ['X-Amz-Expires', String(params.expiresIn)],
+    ['X-Amz-SignedHeaders', 'host'],
+  ]
+  if (params.sessionToken) {
+    queryPairs.push(['X-Amz-Security-Token', params.sessionToken])
+  }
+  queryPairs.sort((a, b) => a[0].localeCompare(b[0]))
+  const canonicalQuery = queryPairs
+    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
+    .join('&')
+
+  const canonicalRequest = [
+    'GET',
+    canonicalUri,
+    canonicalQuery,
+    `host:${host}\n`,
+    'host',
+    'UNSIGNED-PAYLOAD',
+  ].join('\n')
+
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    createHash('sha256').update(canonicalRequest).digest('hex'),
+  ].join('\n')
+
+  const kDate = createHmac('sha256', `AWS4${params.secretAccessKey}`).update(dateStamp).digest()
+  const kRegion = createHmac('sha256', kDate).update(params.region).digest()
+  const kService = createHmac('sha256', kRegion).update('s3').digest()
+  const kSigning = createHmac('sha256', kService).update('aws4_request').digest()
+  const signature = createHmac('sha256', kSigning).update(stringToSign).digest('hex')
+
+  return `${origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`
 }

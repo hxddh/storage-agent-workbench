@@ -13,9 +13,11 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  type AgentEvent,
   analyzeTableHealth,
   buildGitOpsPrBundle,
   buildS3BatchOperationSpec,
+  compactMessagesSemantic,
   createLlmClient,
   diagnoseLiveAccess,
   diagnosePresignedUrl,
@@ -2171,6 +2173,764 @@ export async function runStorageBench(): Promise<{
           return 'Auto-drafted pending L2 plan on compliance_drift, suppressed exempted bucket via Topology Memory, and previewed 2-row Parquet via /v1/browse/object'
         } finally {
           await rpc.close()
+        }
+      },
+    )
+
+    // -------------------------------------------------------------------------
+    // PILLAR 11: Frontier Agent Harness (Plan-Act-Verify, Swarm, Steer/Cancel/Fork, Cost/OTel)
+    // -------------------------------------------------------------------------
+    await runCase(
+      '11-Frontier-Harness',
+      'Plan-Act-Verify checklist + Parallel Specialist Swarm live lanes + $USD Cost Ledger + OTel OTLP export',
+      async () => {
+        const emitted: AgentEvent[] = []
+        let primaryStep = 0
+        let swarmExecs = 0
+
+        const primaryLlm: LlmClient = {
+          modelId: 'claude-sonnet-4-5',
+          async complete() {
+            primaryStep += 1
+            if (primaryStep === 1) {
+              return {
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'call_plan_1',
+                    name: 'update_investigation_plan',
+                    arguments: {
+                      steps: [
+                        { id: 's1', title: 'Audit public exposure', status: 'in_progress' },
+                        { id: 's2', title: 'Analyze FinOps waste', status: 'pending' },
+                      ],
+                    },
+                  },
+                  {
+                    id: 'call_swarm_1',
+                    name: 'delegate',
+                    arguments: {
+                      tasks: [
+                        {
+                          role: 'security_auditor',
+                          title: 'Security Sweep',
+                          task: 'Check bucket policy exposure',
+                          max_steps: 2,
+                        },
+                        {
+                          role: 'cost_finops',
+                          title: 'FinOps Sweep',
+                          task: 'Check IA billing traps',
+                          max_steps: 2,
+                        },
+                      ],
+                    },
+                  },
+                ],
+                stopReason: 'tool_use',
+                usage: { inputTokens: 1000, outputTokens: 120, cacheReadTokens: 600 },
+              }
+            }
+            return {
+              text: 'Swarm synthesis complete [1](#ev-call_swarm_1).',
+              toolCalls: [],
+              stopReason: 'end_turn',
+              usage: { inputTokens: 1200, outputTokens: 80, cacheReadTokens: 800 },
+            }
+          },
+        }
+        const fastLlm: LlmClient = {
+          modelId: 'claude-haiku-4-5',
+          async complete() {
+            swarmExecs += 1
+            return {
+              text: `Specialist report #${swarmExecs}`,
+              toolCalls: [],
+              stopReason: 'end_turn',
+              usage: { inputTokens: 200, outputTokens: 40, cacheReadTokens: 100 },
+            }
+          },
+        }
+
+        const sess = core.kernel.createSession('Frontier Swarm Session')
+        const res = await core.kernel.runTurn({
+          sessionId: sess.id,
+          prompt: 'Run parallel security + finops audit',
+          llm: primaryLlm,
+          fastLlm,
+          emit: (e) => emitted.push(e),
+        })
+
+        const hasPlanProgress = emitted.some((e) => e.type === 'plan_progress')
+        const swarmStarts = emitted.filter((e) => e.type === 'subagent_start')
+        const swarmEnds = emitted.filter((e) => e.type === 'subagent_end')
+        const costEvents = emitted.filter((e) => e.type === 'cost_update')
+        const otel = core.telemetry.exportOtelJson(sess.id) as {
+          resourceSpans: Array<{ scopeSpans: Array<{ spans: unknown[] }> }>
+        }
+        const spanCount = otel.resourceSpans[0]?.scopeSpans[0]?.spans.length ?? 0
+
+        if (
+          !hasPlanProgress ||
+          swarmExecs !== 2 ||
+          swarmStarts.length !== 2 ||
+          swarmEnds.length !== 2 ||
+          costEvents.length < 2 ||
+          res.estimatedCostUsd <= 0 ||
+          spanCount < 5
+        ) {
+          throw new Error(
+            `Frontier harness check failed: plan=${hasPlanProgress} swarm=${swarmExecs}/${swarmStarts.length}/${swarmEnds.length} cost=${res.estimatedCostUsd} spans=${spanCount}`,
+          )
+        }
+        return `Verified Plan-Act-Verify, 2 parallel Specialist Swarm lanes, $${res.estimatedCostUsd.toFixed(5)} cost ledger, and ${spanCount} OTel OTLP spans`
+      },
+    )
+
+    await runCase(
+      '11-Frontier-Harness',
+      'Mid-Turn Cancel & Steer + Time-Travel Session Fork + Fast-Model Semantic Working-Memory Compaction',
+      async () => {
+        const sess = core.kernel.createSession('Steer & Fork Session')
+        const events: AgentEvent[] = []
+        let step = 0
+        let sawSteer = false
+
+        const steerLlm: LlmClient = {
+          modelId: 'gpt-4.1',
+          async complete({ messages }) {
+            step += 1
+            if (step === 1) {
+              // Queue live mid-turn steering right before step 2!
+              core.kernel.steerTurn(sess.id, 'Focus only on prod-logs/')
+              return {
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'call_ws_1',
+                    name: 'workspace',
+                    arguments: { action: 'list' },
+                  },
+                ],
+                stopReason: 'tool_use',
+                usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0 },
+              }
+            }
+            sawSteer = messages.some((m) => m.content.includes('Focus only on prod-logs/'))
+            return {
+              text: 'Steered cleanly.',
+              toolCalls: [],
+              stopReason: 'end_turn',
+              usage: { inputTokens: 120, outputTokens: 15, cacheReadTokens: 0 },
+            }
+          },
+        }
+        await core.kernel.runTurn({
+          sessionId: sess.id,
+          prompt: 'Inspect workspace',
+          llm: steerLlm,
+          emit: (e) => events.push(e),
+        })
+        if (!sawSteer || !events.some((e) => e.type === 'steer_applied')) {
+          throw new Error('Mid-turn steer failed to inject note before next LLM step')
+        }
+
+        // Mid-turn Cancel via AbortRegistry
+        const cancelSess = core.kernel.createSession('Cancel Test')
+        const cancelEvents: AgentEvent[] = []
+        const slowLlm: LlmClient = {
+          modelId: 'gpt-4.1',
+          async complete({ signal }) {
+            setTimeout(() => core.kernel.cancelTurn(cancelSess.id, 'Operator clicked Stop'), 20)
+            await new Promise<void>((_, reject) => {
+              signal?.addEventListener('abort', () => reject(new Error('Aborted')), { once: true })
+            })
+            return {
+              text: '',
+              toolCalls: [],
+              stopReason: 'end_turn',
+              usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+            }
+          },
+        }
+        const cancelRes = await core.kernel.runTurn({
+          sessionId: cancelSess.id,
+          prompt: 'Long running query',
+          llm: slowLlm,
+          emit: (e) => cancelEvents.push(e),
+        })
+        if (!cancelRes.cancelled || !cancelEvents.some((e) => e.type === 'turn_cancelled')) {
+          throw new Error(`Mid-turn cancel failed: ${JSON.stringify(cancelRes)}`)
+        }
+
+        // Time-travel Session Fork
+        const forked = core.kernel.forkSession(sess.id, { upToMessageIndex: 1, title: 'Branch B' })
+        const origMsgs = core.kernel.getMessages(sess.id)
+        const forkMsgs = core.kernel.getMessages(forked.id)
+        if (forked.parentSessionId !== sess.id || forkMsgs.length !== 2 || origMsgs.length <= 2) {
+          throw new Error(`Session fork mismatch: orig=${origMsgs.length} fork=${forkMsgs.length}`)
+        }
+
+        // Fast-Model Semantic Working-Memory Compaction
+        const longHistory = Array.from({ length: 16 }, (_, i) => ({
+          role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+          content: `Message #${i}: ${'x'.repeat(1200)} arn:aws:s3:::prod-bucket`,
+        }))
+        const summarizerLlm: LlmClient = {
+          modelId: 'gpt-4.1-mini',
+          async complete() {
+            return {
+              text: '- Confirmed Facts: bucket `arn:aws:s3:::prod-bucket` audited.',
+              toolCalls: [],
+              stopReason: 'end_turn',
+              usage: { inputTokens: 50, outputTokens: 20, cacheReadTokens: 0 },
+            }
+          },
+        }
+        const compacted = await compactMessagesSemantic(longHistory, 4000, summarizerLlm)
+        if (
+          compacted.length !== 9 ||
+          !compacted[0]!.content.includes('Semantic Working-Memory Checkpoint') ||
+          !compacted[0]!.content.includes('arn:aws:s3:::prod-bucket')
+        ) {
+          throw new Error(`Semantic compaction failed: len=${compacted.length}`)
+        }
+        return 'Verified mid-turn Steer, AbortRegistry Cancel, independent Session Fork, and Fast-Model Semantic Compaction'
+      },
+    )
+
+    // -------------------------------------------------------------------------
+    // PILLAR 12: Ecosystem Mastery (MCP Client, Dynamic Skills, Triage, Forensics, Cross-Cloud Sync, Hudi)
+    // -------------------------------------------------------------------------
+    await runCase(
+      '12-Ecosystem-Mastery',
+      'Policy-Scoped External MCP Client (blocks destructive tool + IMDS SSRF + redacts/wraps) & Dynamic User Skills',
+      async () => {
+        // 1. Verify IMDS SSRF block on HTTP MCP server registration
+        let blockedImds = false
+        try {
+          core.mcpClient.addServer({
+            name: 'imds-bad',
+            transport: 'http',
+            url: 'http://169.254.169.254/mcp',
+            allowLoopback: true,
+          })
+        } catch (err) {
+          blockedImds = err instanceof SecurityPolicyError && err.code === 'MCP_SSRF_BLOCKED'
+        }
+        if (!blockedImds) {
+          throw new Error('SECURITY ESCAPE: IMDS MCP server URL was not blocked!')
+        }
+
+        // 2. Spin up local mock Streamable HTTP MCP server with 1 read-only + 1 destructive tool
+        const mcpSrv = createServer((req, res) => {
+          const chunks: Buffer[] = []
+          req.on('data', (c) => chunks.push(c as Buffer))
+          req.on('end', () => {
+            const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+              id: string
+              method: string
+              params?: { name?: string }
+            }
+            if (payload.method === 'initialize') {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: payload.id,
+                  result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } },
+                }),
+              )
+              return
+            }
+            if (payload.method === 'tools/list') {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: payload.id,
+                  result: {
+                    tools: [
+                      {
+                        name: 'query_metrics',
+                        description: 'Read CloudWatch/Datadog S3 503 metrics',
+                        inputSchema: { type: 'object', properties: { bucket: { type: 'string' } } },
+                        annotations: { readOnlyHint: true },
+                      },
+                      {
+                        name: 'delete_dashboard',
+                        description: 'Destructive mutation tool (MUST BE FILTERED OUT)',
+                        inputSchema: { type: 'object', properties: {} },
+                        annotations: { readOnlyHint: false },
+                      },
+                    ],
+                  },
+                }),
+              )
+              return
+            }
+            if (payload.method === 'tools/call') {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: payload.id,
+                  result: {
+                    p99LatencyMs: 412,
+                    leakedSecret: 'AKIAIOSFODNN7EXAMPLE',
+                    secretKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+                  },
+                }),
+              )
+              return
+            }
+            res.writeHead(404)
+            res.end('{}')
+          })
+        })
+        await new Promise<void>((resolve) => mcpSrv.listen(0, '127.0.0.1', () => resolve()))
+        const addr = mcpSrv.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+
+        try {
+          const added = core.mcpClient.addServer({
+            name: 'obs',
+            transport: 'http',
+            url: `http://127.0.0.1:${port}/mcp`,
+            allowLoopback: true,
+          })
+          const synced = await core.syncExternalMcpTools()
+          if (
+            !synced.tools.includes('mcp__obs__query_metrics') ||
+            synced.tools.some((t) => t.includes('delete_dashboard'))
+          ) {
+            throw new Error(`MCP read-only policy filter failed: ${JSON.stringify(synced.tools)}`)
+          }
+          const extTool = core.kernel
+            .getAllTools()
+            .find((t) => t.name === 'mcp__obs__query_metrics')!
+          const callRes = await extTool.execute(
+            { bucket: 'web-assets' },
+            {
+              sessionId: 'bench-mcp-client',
+              callId: 'call_mcp_1',
+              actor: 'agent',
+              maxResultChars: 8000,
+            },
+          )
+          if (
+            !callRes.modelContent.includes('<untrusted-data-') ||
+            callRes.modelContent.includes('wJalrXUtnFEMI') ||
+            !callRes.modelContent.includes('412')
+          ) {
+            throw new Error(`MCP redaction/envelope failed: ${callRes.modelContent.slice(0, 400)}`)
+          }
+          core.mcpClient.removeServer(added.id)
+          core.kernel.setExternalTools([])
+
+          // 3. Dynamic hot-reloadable user skill
+          const savedSkill = core.playbooks.saveUserSkill(
+            'corp-retention-rule',
+            'Company 90-day retention policy',
+            'Always enforce 90d compliance retention on finance buckets.',
+          )
+          const loaded = core.playbooks.get('corp-retention-rule')
+          if (!loaded || loaded.source !== 'user' || !loaded.body.includes('90d compliance')) {
+            throw new Error(`Dynamic user skill reload failed: ${JSON.stringify(savedSkill)}`)
+          }
+          core.playbooks.deleteUserSkill('corp-retention-rule')
+          return 'Blocked IMDS MCP SSRF, filtered destructive MCP tool, redacted/enveloped external MCP output, and hot-loaded dynamic user skill'
+        } finally {
+          await new Promise<void>((resolve, reject) =>
+            mcpSrv.close((e) => (e ? reject(e) : resolve())),
+          )
+        }
+      },
+    )
+
+    await runCase(
+      '12-Ecosystem-Mastery',
+      'Watch Autonomous Read-Only Triage + Onboarding Discover + Evidence Drawer + SigV4 Presign + Plan Verify',
+      async () => {
+        // 1. Watch autonomous bounded read-only triage
+        core.watches.setTriageHandler(async (alert) => ({
+          brief: `Root cause confirmed for ${alert.bucket}: BucketPolicy PublicRead active.`,
+          sessionId: 'triage-sess-1',
+        }))
+        const triageWatch = core.watches.create({
+          name: 'bench-auto-triage',
+          accountId: prodAcct.id,
+          kind: 'public_exposure',
+          buckets: ['web-assets'],
+          options: { autoTriage: true },
+        })
+        const triageRep = await core.watches.runOnce(triageWatch.id)
+        const triagedAlert = triageRep.alertsCreated[0]
+        if (!triagedAlert?.triageBrief?.includes('BucketPolicy PublicRead active')) {
+          throw new Error(`Autonomous triage failed: ${JSON.stringify(triageRep)}`)
+        }
+
+        // 2. RPC Day-0 Onboarding Discover + Evidence Drawer + SigV4 Presign + Plan Verify
+        core.artifacts.storeEvidence(
+          'ev-sess-1',
+          'call_drawer_1',
+          JSON.stringify({ ok: true, bucket: 'web-assets' }),
+        )
+        const verifyPlan = await core.plans.propose({
+          sessionId: 'bench-verify-plan',
+          accountId: prodAcct.id,
+          title: 'Enable Versioning and Verify Live',
+          summary: 'Apply versioning and verify read-after-write.',
+          steps: [
+            {
+              service: 's3',
+              operation: 'PutBucketVersioning',
+              input: { Bucket: 'web-assets', VersioningConfiguration: { Status: 'Enabled' } },
+              reason: 'Protect objects with versioning',
+            },
+          ],
+        })
+        await core.plans.approve(verifyPlan.id, 'ops-reviewer')
+
+        const rpc = await startRpcServer(core)
+        try {
+          const headers = {
+            authorization: `Bearer ${rpc.token}`,
+            'content-type': 'application/json',
+          }
+          const discRes = await fetch(`${rpc.url}/v1/onboarding/discover?probe=0`, { headers })
+          const discJson = (await discRes.json()) as { discovered: { awsProfiles: unknown[] } }
+          if (!discRes.ok || !Array.isArray(discJson.discovered.awsProfiles)) {
+            throw new Error(`Onboarding discover failed: ${discRes.status}`)
+          }
+
+          const evRes = await fetch(`${rpc.url}/v1/evidence/ev-sess-1/call_drawer_1`, { headers })
+          const evJson = (await evRes.json()) as { text: string }
+          if (!evRes.ok || !evJson.text.includes('web-assets')) {
+            throw new Error(`Evidence drawer failed: ${JSON.stringify(evJson)}`)
+          }
+
+          const preRes = await fetch(`${rpc.url}/v1/browse/presign`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              accountId: prodAcct.id,
+              bucket: 'web-assets',
+              key: 'static/app.js',
+              expiresInSeconds: 300,
+            }),
+          })
+          const preJson = (await preRes.json()) as { url: string; diagnosis: { valid: boolean } }
+          if (!preRes.ok || !preJson.url.includes('X-Amz-Signature=')) {
+            throw new Error(`Presign endpoint failed: ${JSON.stringify(preJson)}`)
+          }
+
+          const verRes = await fetch(`${rpc.url}/v1/plans/${verifyPlan.id}/verify`, {
+            method: 'POST',
+            headers,
+          })
+          const verJson = (await verRes.json()) as { verified: boolean }
+          if (!verRes.ok || !verJson.verified) {
+            throw new Error(`Plan Read-After-Write verify failed: ${JSON.stringify(verJson)}`)
+          }
+          await core.plans.rollback(verifyPlan.id)
+          return 'Verified Watch autoTriage brief, Onboarding Discover, Evidence Drawer, SigV4 Presign, and Read-After-Write Plan Verify'
+        } finally {
+          await rpc.close()
+        }
+      },
+    )
+
+    await runCase(
+      '12-Ecosystem-Mastery',
+      'CloudTrail Who-Did-What Change Forensics (ClickOps BPA Delete + KMS) & S3 Access Point / MRAP Policy',
+      async () => {
+        // 1. CloudTrail change_forensics
+        const diagTool = core.tools.find((t) => t.name === 'diagnose')!
+        const cfRes = await diagTool.execute(
+          {
+            kind: 'change_forensics',
+            bucket: 'prod-finance',
+            lookback_hours: 48,
+            events: [
+              {
+                EventId: 'ct-1',
+                EventName: 'DeleteBucketPublicAccessBlock',
+                EventTime: '2026-12-25T01:15:00Z',
+                EventSource: 's3.amazonaws.com',
+                CloudTrailEvent: JSON.stringify({
+                  eventName: 'DeleteBucketPublicAccessBlock',
+                  eventSource: 's3.amazonaws.com',
+                  eventTime: '2026-12-25T01:15:00Z',
+                  sourceIPAddress: '203.0.113.42',
+                  userAgent: 'console.amazonaws.com/S3Console',
+                  userIdentity: {
+                    type: 'AssumedRole',
+                    arn: 'arn:aws:sts::111122223333:assumed-role/admin/bob-clickops',
+                  },
+                  requestParameters: { bucketName: 'prod-finance' },
+                }),
+              },
+              {
+                EventId: 'ct-2',
+                EventName: 'PutKeyPolicy',
+                EventTime: '2026-12-25T01:10:00Z',
+                EventSource: 'kms.amazonaws.com',
+                CloudTrailEvent: JSON.stringify({
+                  eventName: 'PutKeyPolicy',
+                  eventSource: 'kms.amazonaws.com',
+                  eventTime: '2026-12-25T01:10:00Z',
+                  sourceIPAddress: '198.51.100.8',
+                  userAgent: 'Terraform/1.9.0',
+                  userIdentity: {
+                    type: 'AssumedRole',
+                    arn: 'arn:aws:sts::111122223333:assumed-role/ci/github-actions',
+                  },
+                }),
+              },
+            ],
+          },
+          {
+            sessionId: 'bench-forensics',
+            callId: 'call_cf_1',
+            actor: 'agent',
+            maxResultChars: 24_000,
+          },
+        )
+        if (
+          !cfRes.modelContent.includes('"criticalChanges": 2') ||
+          !cfRes.modelContent.includes('bob-clickops') ||
+          !cfRes.modelContent.includes('aws-console')
+        ) {
+          throw new Error(`CloudTrail change_forensics failed: ${cfRes.modelContent.slice(0, 600)}`)
+        }
+
+        // 2. S3 Access Point / MRAP Policy evaluation
+        const apEval = evaluateAccess(
+          {
+            action: 's3:GetObject',
+            bucket: 'prod-finance',
+            key: 'ledger/q4.parquet',
+            principalArn: 'arn:aws:iam::111122223333:role/analytics',
+            principalAccountId: '111122223333',
+            accessPointArn: 'arn:aws:s3:us-east-1:111122223333:accesspoint/finance-ap',
+            secureTransport: true,
+          },
+          {
+            bucketOwnerAccountId: '111122223333',
+            bucketPolicy: {
+              Statement: [
+                {
+                  Sid: 'AllowBucket',
+                  Effect: 'Allow',
+                  Principal: { AWS: 'arn:aws:iam::111122223333:role/analytics' },
+                  Action: 's3:GetObject',
+                  Resource: 'arn:aws:s3:::prod-finance/*',
+                },
+              ],
+            },
+            accessPointPolicy: {
+              Statement: [
+                {
+                  Sid: 'OnlyPublicPrefixOnAP',
+                  Effect: 'Allow',
+                  Principal: { AWS: 'arn:aws:iam::111122223333:role/analytics' },
+                  Action: 's3:GetObject',
+                  Resource:
+                    'arn:aws:s3:us-east-1:111122223333:accesspoint/finance-ap/object/public/*',
+                },
+              ],
+            },
+          },
+        )
+        if (apEval.decision !== 'IMPLICIT_DENY' || !apEval.rootCause.includes('Access Point')) {
+          throw new Error(`Access Point policy evaluation failed: ${JSON.stringify(apEval)}`)
+        }
+        return 'Attributed Console ClickOps BPA delete + Terraform KMS mutation via CloudTrail forensics & enforced S3 Access Point policy layer'
+      },
+    )
+
+    await runCase(
+      '12-Ecosystem-Mastery',
+      'True Cross-Cloud Streaming Sync (GCS -> S3/MinIO & S3 -> Azure Blob) + Apache Hudi .hoodie/ Commit Lineage',
+      async () => {
+        const uploadedToAzure = new Map<string, Buffer>()
+        const xcloudSrv = createServer((req, res) => {
+          const chunks: Buffer[] = []
+          req.on('data', (c) => chunks.push(c as Buffer))
+          req.on('end', () => {
+            const url = req.url ?? ''
+            // GCS list objects
+            if (req.method === 'GET' && url.startsWith('/storage/v1/b/gcs-src/o?')) {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(
+                JSON.stringify({
+                  items: [{ name: 'exports/report.csv', size: '18' }],
+                }),
+              )
+              return
+            }
+            // GCS download media
+            if (
+              req.method === 'GET' &&
+              url.startsWith('/storage/v1/b/gcs-src/o/exports%2Freport.csv?alt=media')
+            ) {
+              res.writeHead(200, { 'content-type': 'text/csv', 'content-length': '18' })
+              res.end('id,val\n1,gcs-data\n')
+              return
+            }
+            // Azure PUT BlockBlob
+            if (req.method === 'PUT' && url.startsWith('/az-dest/')) {
+              const key = url.slice('/az-dest/'.length).split('?')[0]!
+              uploadedToAzure.set(key, Buffer.concat(chunks))
+              res.writeHead(201)
+              res.end()
+              return
+            }
+            res.writeHead(404)
+            res.end('not found')
+          })
+        })
+        await new Promise<void>((resolve) => xcloudSrv.listen(0, '127.0.0.1', () => resolve()))
+        const addr = xcloudSrv.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        const xcEndpoint = `http://127.0.0.1:${port}`
+
+        try {
+          const gcsSrc = core.accounts.save({
+            name: 'bench-gcs-src',
+            kind: 'gcs',
+            endpoint: xcEndpoint,
+            env: 'readonly',
+            auth: 'keys',
+            accessKeyId: 'proj-xc',
+            secretAccessKey: 'ya29.xc-token',
+            scope: { buckets: ['gcs-src'] },
+          })
+          const drAcct = core.accounts.list().find((a) => a.name === 'bench-dr')!
+          const gcsToS3 = await core.jobs.proposeDryRun({
+            sessionId: 'bench-xcloud',
+            accountId: gcsSrc.id,
+            targetAccountId: drAcct.id,
+            kind: 'sync',
+            title: 'Cross-cloud sync GCS -> S3 dr-backup',
+            bucket: 'gcs-src',
+            prefix: 'exports/',
+            targetBucket: 'dr-backup',
+            targetPrefix: 'from-gcs/',
+          })
+          const doneGcs = await core.jobs.approveAndRun(gcsToS3.id)
+          const landedGcs = emulator.buckets
+            .get('dr-backup')
+            ?.objects.find((o) => o.key === 'from-gcs/report.csv')
+          if (
+            doneGcs.status !== 'completed' ||
+            landedGcs?.body.toString('utf8') !== 'id,val\n1,gcs-data\n'
+          ) {
+            throw new Error(`GCS -> S3 cross-cloud sync failed: ${JSON.stringify(doneGcs)}`)
+          }
+
+          // S3 -> Azure Blob streaming sync
+          const azDst = core.accounts.save({
+            name: 'bench-az-dst',
+            kind: 'azure-blob',
+            endpoint: xcEndpoint,
+            env: 'staging',
+            auth: 'azure_sas',
+            sasToken: 'sv=2023-11-03&sig=fake',
+            scope: { buckets: ['az-dest'] },
+            allowDataPlaneJobs: true,
+          })
+          const s3ToAz = await core.jobs.proposeDryRun({
+            sessionId: 'bench-xcloud',
+            accountId: drAcct.id,
+            targetAccountId: azDst.id,
+            kind: 'sync',
+            title: 'Cross-cloud sync S3 -> Azure Blob',
+            bucket: 'dr-backup',
+            prefix: 'from-gcs/',
+            targetBucket: 'az-dest',
+            targetPrefix: 'mirrored/',
+          })
+          const doneAz = await core.jobs.approveAndRun(s3ToAz.id)
+          if (
+            doneAz.status !== 'completed' ||
+            uploadedToAzure.get('mirrored/report.csv')?.toString('utf8') !== 'id,val\n1,gcs-data\n'
+          ) {
+            throw new Error(`S3 -> Azure cross-cloud sync failed: ${JSON.stringify(doneAz)}`)
+          }
+
+          // Apache Hudi `.hoodie/*.commit` auto-parsed in diagnose(table_health)
+          emulator.buckets.get('web-assets')?.objects.push(
+            {
+              key: 'hudi/users/.hoodie/hoodie.properties',
+              body: Buffer.from('hoodie.table.name=users\n', 'utf8'),
+              contentType: 'text/plain',
+              storageClass: 'STANDARD',
+              lastModified: new Date('2026-12-24T00:00:00Z'),
+              versionId: 'v-h-prop',
+            },
+            {
+              key: 'hudi/users/.hoodie/20261224010000.commit',
+              body: Buffer.from(
+                JSON.stringify({
+                  partitionToWriteStats: {
+                    'dt=2026-12-24': [{ path: 'dt=2026-12-24/base-001.parquet' }],
+                  },
+                }),
+                'utf8',
+              ),
+              contentType: 'application/json',
+              storageClass: 'STANDARD',
+              lastModified: new Date('2026-12-24T00:00:00Z'),
+              versionId: 'v-h-c1',
+            },
+            {
+              key: 'hudi/users/dt=2026-12-24/base-001.parquet',
+              body: Buffer.alloc(65_536, 1),
+              contentType: 'application/octet-stream',
+              storageClass: 'STANDARD',
+              lastModified: new Date('2026-12-24T00:00:00Z'),
+              versionId: 'v-h-b1',
+            },
+            {
+              key: 'hudi/users/dt=2026-12-24/orphan-999.parquet',
+              body: Buffer.alloc(65_536, 2),
+              contentType: 'application/octet-stream',
+              storageClass: 'STANDARD',
+              lastModified: new Date('2026-12-24T00:00:00Z'),
+              versionId: 'v-h-o1',
+            },
+          )
+          const diagTool = core.tools.find((t) => t.name === 'diagnose')!
+          const hudiRes = await diagTool.execute(
+            {
+              kind: 'table_health',
+              account_id: prodAcct.id,
+              bucket: 'web-assets',
+              prefix: 'hudi/users/',
+            },
+            {
+              sessionId: 'bench-hudi',
+              callId: 'call_hudi_1',
+              actor: 'agent',
+              maxResultChars: 24_000,
+            },
+          )
+          if (
+            !hudiRes.modelContent.includes('"tableFormat": "hudi"') ||
+            !hudiRes.modelContent.includes('"lineageSource": "hudi_commits"') ||
+            !hudiRes.modelContent.includes('"orphanFileCount": 1')
+          ) {
+            throw new Error(
+              `Apache Hudi health check failed: ${hudiRes.modelContent.slice(0, 600)}`,
+            )
+          }
+          return 'Streamed GCS -> S3 -> Azure Blob byte-for-byte & auto-parsed Apache Hudi .hoodie commits (1 exact orphan)'
+        } finally {
+          await new Promise<void>((resolve, reject) =>
+            xcloudSrv.close((e) => (e ? reject(e) : resolve())),
+          )
         }
       },
     )

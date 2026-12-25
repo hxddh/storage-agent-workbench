@@ -157,13 +157,28 @@ export function App() {
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [auditChain, setAuditChain] = useState<{ valid: boolean; count: number } | null>(null)
 
-  // Agent Console state
+  // Agent Console state (v48 Frontier Harness)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [sessionMessages, setSessionMessages] = useState<SessionMessage[]>([])
   const [prompt, setPrompt] = useState('')
+  const [steerNote, setSteerNote] = useState('')
   const [running, setRunning] = useState(false)
   const [events, setEvents] = useState<Record<string, unknown>[]>([])
   const [answer, setAnswer] = useState('')
+  const [liveCost, setLiveCost] = useState<{
+    modelId: string
+    estimatedCostUsd: number
+    cacheHitRatioPct: number
+  } | null>(null)
+  const [livePlanSteps, setLivePlanSteps] = useState<
+    Array<{ id: string; title: string; status: string; note?: string }>
+  >([])
+  const [liveAsk, setLiveAsk] = useState<{ question: string; options: string[] } | null>(null)
+  const [evidenceDrawer, setEvidenceDrawer] = useState<{
+    callId: string
+    text: string
+    total: number
+  } | null>(null)
 
   // Account form
   const [accName, setAccName] = useState('')
@@ -345,25 +360,57 @@ export function App() {
     }
   }
 
-  const sendPrompt = async () => {
-    if (!client || !prompt.trim() || running) return
+  const openEvidence = async (callId: string) => {
+    if (!client || !sessionId) return
+    try {
+      const res = await client.get<{ text: string; total: number }>(
+        `/v1/evidence/${encodeURIComponent(sessionId)}/${encodeURIComponent(callId)}`,
+      )
+      setEvidenceDrawer({ callId, text: res.text, total: res.total })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const sendPrompt = async (overridePrompt?: string) => {
+    const text = (overridePrompt ?? prompt).trim()
+    if (!client || !text || running) return
     setRunning(true)
     setError(null)
     setEvents([])
     setAnswer('')
+    setLiveAsk(null)
     try {
       let sid = sessionId
       if (!sid) {
         const created = await client.post<{ session: { id: string } }>('/v1/sessions', {
-          title: prompt.slice(0, 60),
+          title: text.slice(0, 60),
         })
         sid = created.session.id
         setSessionId(sid)
       }
-      await client.streamTurn(sid, prompt, (ev) => {
+      await client.streamTurn(sid, text, (ev) => {
         setEvents((prev) => [...prev, ev])
         if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
-          setAnswer(ev.delta)
+          setAnswer((prev) => prev + ev.delta)
+        }
+        if (ev.type === 'plan_progress' && Array.isArray(ev.steps)) {
+          setLivePlanSteps(
+            ev.steps as Array<{ id: string; title: string; status: string; note?: string }>,
+          )
+        }
+        if (ev.type === 'cost_update') {
+          setLiveCost({
+            modelId: String(ev.modelId ?? ''),
+            estimatedCostUsd: Number(ev.estimatedCostUsd ?? 0),
+            cacheHitRatioPct: Number(ev.cacheHitRatioPct ?? 0),
+          })
+        }
+        if (ev.type === 'ask' && typeof ev.question === 'string') {
+          setLiveAsk({
+            question: ev.question,
+            options: Array.isArray(ev.options) ? (ev.options as string[]) : [],
+          })
         }
         if (typeof ev.answer === 'string' && ev.answer) {
           setAnswer(ev.answer)
@@ -372,7 +419,7 @@ export function App() {
           setError(ev.error)
         }
       })
-      setPrompt('')
+      if (!overridePrompt) setPrompt('')
       await Promise.all([refreshAll(), loadSession(sid)])
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -551,21 +598,38 @@ export function App() {
                   ))}
                 </select>
                 {sessionId && (
-                  <button
-                    type="button"
-                    className="btn danger"
-                    onClick={async () => {
-                      if (!client) return
-                      await client.del(`/v1/sessions/${encodeURIComponent(sessionId)}`)
-                      setSessionId(null)
-                      setSessionMessages([])
-                      setEvents([])
-                      setAnswer('')
-                      await refreshAll()
-                    }}
-                  >
-                    Delete
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        if (!client) return
+                        const forked = await client.post<{ session: { id: string } }>(
+                          `/v1/sessions/${encodeURIComponent(sessionId)}/fork`,
+                          {},
+                        )
+                        await refreshAll()
+                        await loadSession(forked.session.id)
+                      }}
+                    >
+                      Fork Branch
+                    </button>
+                    <button
+                      type="button"
+                      className="btn danger"
+                      onClick={async () => {
+                        if (!client) return
+                        await client.del(`/v1/sessions/${encodeURIComponent(sessionId)}`)
+                        setSessionId(null)
+                        setSessionMessages([])
+                        setEvents([])
+                        setAnswer('')
+                        await refreshAll()
+                      }}
+                    >
+                      Delete
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -579,7 +643,7 @@ export function App() {
                   onChange={(e) => setPrompt(e.target.value)}
                 />
               </div>
-              <div className="row">
+              <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
                 <button
                   type="button"
                   className="btn primary"
@@ -588,9 +652,84 @@ export function App() {
                 >
                   {running ? 'Investigating…' : 'Run Agent Turn'}
                 </button>
+                {running && sessionId && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn danger"
+                      onClick={() =>
+                        void client?.post(`/v1/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+                          reason: 'Stopped from Web Workbench',
+                        })
+                      }
+                    >
+                      Stop Turn
+                    </button>
+                    <input
+                      style={{ flex: 1, minWidth: 200 }}
+                      placeholder="Mid-turn steer note (injected at next step)…"
+                      value={steerNote}
+                      onChange={(e) => setSteerNote(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        if (!client || !steerNote.trim()) return
+                        await client.post(`/v1/sessions/${encodeURIComponent(sessionId)}/steer`, {
+                          note: steerNote.trim(),
+                        })
+                        setSteerNote('')
+                      }}
+                    >
+                      Steer
+                    </button>
+                  </>
+                )}
                 {sessionId && <span className="pill">session: {sessionId.slice(0, 8)}</span>}
+                {liveCost && (
+                  <span className="pill ok">
+                    {liveCost.modelId} · ~${liveCost.estimatedCostUsd.toFixed(4)} · cache{' '}
+                    {liveCost.cacheHitRatioPct}%
+                  </span>
+                )}
               </div>
             </div>
+
+            {livePlanSteps.length > 0 && (
+              <div className="card">
+                <h2>Plan-Act-Verify Checklist</h2>
+                {livePlanSteps.map((s) => (
+                  <div key={s.id} className="trace-item">
+                    <span
+                      className={`pill ${s.status === 'confirmed' || s.status === 'done' ? 'ok' : s.status === 'in_progress' ? 'warn' : ''}`}
+                    >
+                      {s.status}
+                    </span>{' '}
+                    <strong>{s.title}</strong> {s.note ? `— ${s.note}` : ''}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {liveAsk && (
+              <div className="card">
+                <h2>Agent Needs Clarification</h2>
+                <p>{liveAsk.question}</p>
+                <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  {liveAsk.options.map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      className="btn primary"
+                      onClick={() => void sendPrompt(opt)}
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {sessionMessages.length > 0 && (
               <div className="card">
@@ -610,28 +749,107 @@ export function App() {
 
             {events.length > 0 && (
               <div className="card">
-                <h2>Live Tool Trace</h2>
+                <h2>Live Tool & Swarm Trace</h2>
                 {events
                   .filter(
                     (e) =>
                       e.type === 'tool_start' ||
                       e.type === 'tool_end' ||
+                      e.type === 'subagent_start' ||
+                      e.type === 'subagent_end' ||
+                      e.type === 'steer_applied' ||
                       e.type === 'plan_proposed' ||
                       e.type === 'job_proposed',
                   )
                   .map((e, i) => (
                     <div key={`${String(e.type)}-${i}`} className="trace-item">
-                      <strong>{String(e.type)}</strong> {e.tool ? `· ${String(e.tool)}` : ''}{' '}
+                      <strong>{String(e.type)}</strong>{' '}
+                      {e.role ? <span className="pill">swarm:{String(e.role)}</span> : null}{' '}
+                      {e.tool ? `· ${String(e.tool)}` : ''}{' '}
                       {e.summary
                         ? `— ${String(e.summary)}`
                         : e.target
                           ? `— ${String(e.target)}`
-                          : ''}{' '}
+                          : e.note
+                            ? `— ${String(e.note)}`
+                            : ''}{' '}
                       {e.evidenceId ? (
-                        <span className="pill">#ev-{String(e.evidenceId)}</span>
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: '2px 8px', fontSize: 12 }}
+                          onClick={() => void openEvidence(String(e.evidenceId))}
+                        >
+                          #ev-{String(e.evidenceId)}
+                        </button>
+                      ) : null}
+                      {e.type === 'plan_proposed' && e.planId ? (
+                        <span
+                          className="row"
+                          style={{ display: 'inline-flex', gap: 6, marginLeft: 8 }}
+                        >
+                          <button
+                            type="button"
+                            className="btn primary"
+                            onClick={async () => {
+                              await client?.post(
+                                `/v1/plans/${encodeURIComponent(String(e.planId))}/approve`,
+                                { approver: 'web-operator' },
+                              )
+                              await refreshAll()
+                            }}
+                          >
+                            Approve Plan
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={async () => {
+                              const res = await client?.post(
+                                `/v1/plans/${encodeURIComponent(String(e.planId))}/verify`,
+                              )
+                              setEvidenceDrawer({
+                                callId: `verify-${String(e.planId).slice(0, 8)}`,
+                                text: JSON.stringify(res, null, 2),
+                                total: 0,
+                              })
+                            }}
+                          >
+                            Verify Fix
+                          </button>
+                        </span>
+                      ) : null}
+                      {e.type === 'job_proposed' && e.jobId ? (
+                        <button
+                          type="button"
+                          className="btn primary"
+                          style={{ marginLeft: 8 }}
+                          onClick={async () => {
+                            await client?.post(
+                              `/v1/jobs/${encodeURIComponent(String(e.jobId))}/approve`,
+                            )
+                            await refreshAll()
+                          }}
+                        >
+                          Approve & Run Job
+                        </button>
                       ) : null}
                     </div>
                   ))}
+              </div>
+            )}
+
+            {evidenceDrawer && (
+              <div className="card">
+                <div className="row" style={{ justifyContent: 'space-between' }}>
+                  <h2 style={{ margin: 0 }}>Evidence Inspector: {evidenceDrawer.callId}</h2>
+                  <button type="button" className="btn" onClick={() => setEvidenceDrawer(null)}>
+                    Close
+                  </button>
+                </div>
+                <pre style={{ maxHeight: 360, overflow: 'auto', marginTop: 8 }}>
+                  {evidenceDrawer.text}
+                </pre>
               </div>
             )}
 
@@ -1751,14 +1969,41 @@ function WebObjectBrowserPanel({
             <div
               key={o.key}
               className="row"
-              style={{ justifyContent: 'space-between', padding: '4px 0' }}
+              style={{ justifyContent: 'space-between', padding: '4px 0', gap: 8 }}
             >
               <button type="button" className="btn" onClick={() => void inspect(o.key)}>
                 {o.key}
               </button>
-              <span className="muted">
-                {o.size} B · {o.storageClass}
-              </span>
+              <div className="row" style={{ gap: 6 }}>
+                <span className="muted">
+                  {o.size} B · {o.storageClass}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    try {
+                      const signed = await client.post<{ url: string; expiresInSeconds: number }>(
+                        '/v1/browse/presign',
+                        {
+                          accountId: accountId || undefined,
+                          bucket,
+                          key: o.key,
+                          expiresInSeconds: 300,
+                        },
+                      )
+                      setDetail({
+                        presignedUrl: signed.url,
+                        expiresInSeconds: signed.expiresInSeconds,
+                      })
+                    } catch (e) {
+                      setErr(e instanceof Error ? e.message : String(e))
+                    }
+                  }}
+                >
+                  Presign 5m
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -1984,6 +2229,210 @@ function WebLlmSettingsPanel({ client }: { client: RpcClient }) {
             </button>
           </div>
         ))}
+      </div>
+
+      <WebFrontierIntegrationsCard client={client} />
+    </>
+  )
+}
+
+function WebFrontierIntegrationsCard({ client }: { client: RpcClient }) {
+  const [discovered, setDiscovered] = useState<Record<string, unknown> | null>(null)
+  const [mcpServers, setMcpServers] = useState<
+    Array<{
+      id: string
+      name: string
+      transport: string
+      discoveredToolCount: number
+      lastError?: string | null
+    }>
+  >([])
+  const [mcpName, setMcpName] = useState('')
+  const [mcpUrl, setMcpUrl] = useState('')
+  const [skills, setSkills] = useState<
+    Array<{ name: string; description: string; source: string }>
+  >([])
+  const [skillName, setSkillName] = useState('')
+  const [skillBody, setSkillBody] = useState('')
+  const [msg, setMsg] = useState('')
+
+  const reload = useCallback(async () => {
+    try {
+      const [m, s] = await Promise.all([
+        client.get<{
+          servers: Array<{
+            id: string
+            name: string
+            transport: string
+            discoveredToolCount: number
+            lastError?: string | null
+          }>
+        }>('/v1/mcp/servers'),
+        client.get<{ skills: Array<{ name: string; description: string; source: string }> }>(
+          '/v1/skills',
+        ),
+      ])
+      setMcpServers(m.servers)
+      setSkills(s.skills)
+    } catch {
+      // ignore initial error
+    }
+  }, [client])
+
+  useEffect(() => {
+    void reload()
+  }, [reload])
+
+  return (
+    <>
+      <div className="card">
+        <h3>Day-0 Zero-Config Environment Discovery</h3>
+        <button
+          type="button"
+          className="btn primary"
+          onClick={() =>
+            void client
+              .get<{ discovered: Record<string, unknown> }>('/v1/onboarding/discover')
+              .then((r) => setDiscovered(r.discovered))
+          }
+        >
+          Discover AWS Profiles / GCP ADC / Ollama / MinIO
+        </button>
+        {discovered && (
+          <pre style={{ marginTop: 8, maxHeight: 220, overflow: 'auto' }}>
+            {JSON.stringify(discovered, null, 2)}
+          </pre>
+        )}
+      </div>
+
+      <div className="card">
+        <h3>Policy-Scoped External MCP Servers ({mcpServers.length})</h3>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+          <input
+            value={mcpName}
+            onChange={(e) => setMcpName(e.target.value)}
+            placeholder="Server name (e.g. datadog)"
+          />
+          <input
+            value={mcpUrl}
+            onChange={(e) => setMcpUrl(e.target.value)}
+            placeholder="Streamable HTTP MCP URL"
+          />
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() =>
+              void client
+                .post('/v1/mcp/servers', {
+                  name: mcpName,
+                  transport: 'http',
+                  url: mcpUrl,
+                  allowLoopback: mcpUrl.includes('127.0.0.1') || mcpUrl.includes('localhost'),
+                  autoSync: true,
+                })
+                .then(() => {
+                  setMcpName('')
+                  setMcpUrl('')
+                  setMsg('MCP server added & synced (read-only policy enforced).')
+                  return reload()
+                })
+                .catch((e) => setMsg(String(e)))
+            }
+          >
+            Add & Sync MCP
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() =>
+              void client
+                .post('/v1/mcp/sync')
+                .then(() => {
+                  setMsg('Synced all external MCP servers.')
+                  return reload()
+                })
+                .catch((e) => setMsg(String(e)))
+            }
+          >
+            Sync All
+          </button>
+        </div>
+        {mcpServers.map((s) => (
+          <div
+            key={s.id}
+            className="row"
+            style={{ justifyContent: 'space-between', padding: '4px 0' }}
+          >
+            <span>
+              <strong>{s.name}</strong> ({s.transport}) · {s.discoveredToolCount} read-only tools{' '}
+              {s.lastError ? `· err: ${s.lastError}` : ''}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                void client.del(`/v1/mcp/servers/${encodeURIComponent(s.id)}`).then(reload)
+              }
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+        {msg && <p style={{ marginTop: 6 }}>{msg}</p>}
+      </div>
+
+      <div className="card">
+        <h3>Dynamic Playbooks & Custom Skills ({skills.length})</h3>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+          <input
+            value={skillName}
+            onChange={(e) => setSkillName(e.target.value)}
+            placeholder="Custom skill slug (e.g. corp-s3-policy)"
+          />
+          <input
+            style={{ flex: 1 }}
+            value={skillBody}
+            onChange={(e) => setSkillBody(e.target.value)}
+            placeholder="Runbook markdown instructions..."
+          />
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() =>
+              void client
+                .post('/v1/skills', { name: skillName, description: skillName, body: skillBody })
+                .then(() => {
+                  setSkillName('')
+                  setSkillBody('')
+                  return reload()
+                })
+            }
+          >
+            Save Skill
+          </button>
+        </div>
+        {skills
+          .filter((s) => s.source === 'user')
+          .map((s) => (
+            <div
+              key={s.name}
+              className="row"
+              style={{ justifyContent: 'space-between', padding: '4px 0' }}
+            >
+              <span>
+                <code>[user]</code> <strong>{s.name}</strong> — {s.description}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void client.del(`/v1/skills/${encodeURIComponent(s.name)}`).then(reload)
+                }
+              >
+                Delete
+              </button>
+            </div>
+          ))}
       </div>
     </>
   )

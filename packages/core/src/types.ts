@@ -282,10 +282,19 @@ export interface EvidenceRecord {
   path: string
 }
 
+export interface InvestigationStep {
+  id: string
+  title: string
+  status: 'pending' | 'in_progress' | 'confirmed' | 'ruled_out' | 'done'
+  evidenceId?: string
+  note?: string
+}
+
 export type AgentEvent =
   | { type: 'turn_start'; sessionId: string; prompt: string }
   | { type: 'thought'; sessionId: string; text: string }
   | { type: 'text_delta'; sessionId: string; delta: string }
+  | { type: 'plan_progress'; sessionId: string; steps: InvestigationStep[] }
   | { type: 'tool_start'; sessionId: string; callId: string; tool: string; target: string }
   | {
       type: 'tool_end'
@@ -297,6 +306,40 @@ export type AgentEvent =
       ms: number
       summary: string
     }
+  | {
+      type: 'subagent_start'
+      sessionId: string
+      parentCallId: string
+      role: string
+      title: string
+      task: string
+    }
+  | {
+      type: 'subagent_event'
+      sessionId: string
+      parentCallId: string
+      role: string
+      event: AgentEvent
+    }
+  | {
+      type: 'subagent_end'
+      sessionId: string
+      parentCallId: string
+      role: string
+      status: 'ok' | 'error'
+      toolCalls: number
+      ms: number
+      summary: string
+    }
+  | { type: 'steer_applied'; sessionId: string; note: string }
+  | {
+      type: 'cost_update'
+      sessionId: string
+      modelId: string
+      usage: TokenUsage
+      estimatedCostUsd: number
+      cacheHitRatioPct: number
+    }
   | { type: 'plan_proposed'; sessionId: string; planId: string; title: string; stepCount: number }
   | {
       type: 'job_proposed'
@@ -306,7 +349,14 @@ export type AgentEvent =
       manifest: DryRunManifest
     }
   | { type: 'ask'; sessionId: string; question: string; options: string[] }
-  | { type: 'turn_end'; sessionId: string; answer: string; usage: TokenUsage }
+  | { type: 'turn_cancelled'; sessionId: string; reason: string }
+  | {
+      type: 'turn_end'
+      sessionId: string
+      answer: string
+      usage: TokenUsage
+      estimatedCostUsd?: number
+    }
   | { type: 'error'; sessionId: string; message: string }
 
 export interface TokenUsage {

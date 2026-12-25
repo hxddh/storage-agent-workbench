@@ -24,11 +24,12 @@ export type LineageSource =
   | 'iceberg_json'
   | 'delta_checkpoint_and_json'
   | 'delta_json_only'
+  | 'hudi_commits'
   | 'incomplete'
   | 'not_applicable'
 
 export interface TableHealthReport {
-  tableFormat: 'iceberg' | 'delta' | 'parquet_prefix' | 'unknown'
+  tableFormat: 'iceberg' | 'delta' | 'hudi' | 'parquet_prefix' | 'unknown'
   totalDataFiles: number
   totalDataBytes: number
   avgFileSizeMb: number
@@ -95,18 +96,29 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
       o.key,
     ),
   )
+  const hasHudiTimeline = input.objects.some((o) =>
+    /(?:^|\/)\.hoodie\/(?:hoodie\.properties|\d+\.(?:commit|deltacommit|clean|compaction).*)$/i.test(
+      o.key,
+    ),
+  )
   const parquetFiles = input.objects.filter((o) => /\.(parquet|pq)$/i.test(o.key))
 
   const tableFormat: TableHealthReport['tableFormat'] = hasIcebergMeta
     ? 'iceberg'
     : hasDeltaLog
       ? 'delta'
-      : parquetFiles.length > 0
-        ? 'parquet_prefix'
-        : 'unknown'
+      : hasHudiTimeline
+        ? 'hudi'
+        : parquetFiles.length > 0
+          ? 'parquet_prefix'
+          : 'unknown'
 
-  const metadataFiles = input.objects.filter((o) => /(?:^|\/)(metadata|_delta_log)\//i.test(o.key))
-  const dataFiles = parquetFiles.filter((o) => !/(?:^|\/)(metadata|_delta_log)\//i.test(o.key))
+  const metadataFiles = input.objects.filter((o) =>
+    /(?:^|\/)(metadata|_delta_log|\.hoodie)\//i.test(o.key),
+  )
+  const dataFiles = parquetFiles.filter(
+    (o) => !/(?:^|\/)(metadata|_delta_log|\.hoodie)\//i.test(o.key),
+  )
   const sizes = dataFiles.map((f) => f.size).sort((a, b) => a - b)
   const totalDataBytes = sizes.reduce((sum, s) => sum + s, 0)
   const avgFileSizeMb = dataFiles.length > 0 ? totalDataBytes / dataFiles.length / MB : 0
@@ -403,4 +415,32 @@ export async function parseDeltaCheckpointParquet(
 export function extractDeltaLogVersion(key: string): number | null {
   const m = /(?:^|\/)_delta_log\/(\d+)\.(?:json|checkpoint(?:\.\d+\.\d+)?\.parquet)$/i.exec(key)
   return m?.[1] ? Number.parseInt(m[1], 10) : null
+}
+
+/**
+ * Parse Apache Hudi `.hoodie/*.commit` / `.deltacommit` JSON metadata files to extract
+ * active base data file paths (`partitionToWriteStats.*.path`) and detect MOR delta log bloat.
+ */
+export function parseHudiCommitJson(commitJsonList: string[]): {
+  commitCount: number
+  activePaths: string[]
+} {
+  const active = new Set<string>()
+  for (const raw of commitJsonList) {
+    try {
+      const doc = JSON.parse(raw) as {
+        partitionToWriteStats?: Record<string, Array<{ path?: string }>>
+      }
+      for (const stats of Object.values(doc.partitionToWriteStats ?? {})) {
+        for (const st of stats ?? []) {
+          if (typeof st.path === 'string' && st.path.trim()) {
+            active.add(st.path.trim())
+          }
+        }
+      }
+    } catch {
+      // ignore non-JSON / binary instant files
+    }
+  }
+  return { commitCount: commitJsonList.length, activePaths: [...active] }
 }

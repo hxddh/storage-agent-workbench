@@ -18,6 +18,11 @@ import {
   evaluateAccess,
   type PolicyDocument,
 } from '../diagnose/access-graph.js'
+import {
+  analyzeCloudTrailEvents,
+  type RawCloudTrailEvent,
+  runLiveChangeForensics,
+} from '../diagnose/change-forensics.js'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
 import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
 import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
@@ -29,6 +34,7 @@ import {
   normalizeStorageUriToKey,
   parseDeltaCheckpointParquet,
   parseDeltaLogCommits,
+  parseHudiCommitJson,
   parseIcebergManifestAvro,
   parseIcebergManifestListAvro,
   parseIcebergMetadataJson,
@@ -39,7 +45,7 @@ import { redactText, wrapUntrusted } from '../security/redact.js'
 import { SecurityPolicyError } from '../security/scope.js'
 import type { NativeAdminAction, NativeCloudAdmin } from '../storage/admin-apis.js'
 import { type CapabilityBroker, describeAwsError, SUPPORTED_SERVICES } from '../storage/broker.js'
-import type { AgentEvent, BatchJobKind } from '../types.js'
+import type { AgentEvent, BatchJobKind, InvestigationStep } from '../types.js'
 import type { ArtifactWorkspace } from './artifacts.js'
 import type { PlaybookStore } from './playbooks.js'
 import type { LlmToolSchema } from './providers.js'
@@ -52,7 +58,12 @@ export interface ToolExecutionContext {
   maxResultChars: number
   isChild?: boolean
   emit?: (event: AgentEvent) => void
-  delegateRun?: (task: string, title: string) => Promise<{ answer: string; toolCalls: number }>
+  delegateRun?: (
+    task: string,
+    title: string,
+    role?: string,
+    maxSteps?: number,
+  ) => Promise<{ answer: string; toolCalls: number }>
 }
 
 export interface ToolExecutionResult {
@@ -448,9 +459,20 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                 'presigned_url',
                 'fleet_audit',
                 'log_attribution',
+                'change_forensics',
               ],
             },
             account_id: { type: 'string' },
+            // change_forensics
+            lookback_hours: {
+              type: 'integer',
+              description: 'Hours to look back in CloudTrail for change_forensics (default 24).',
+            },
+            events: {
+              type: 'array',
+              items: { type: 'object' },
+              description: 'Optional offline CloudTrail events array for change_forensics.',
+            },
             // log_attribution
             log_path: {
               type: 'string',
@@ -737,6 +759,38 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                   lineageSource = 'incomplete'
                   lineageReason = `Failed to decode complete Iceberg Avro manifest lineage: ${err instanceof Error ? err.message : String(err)}`
                 }
+              } else {
+                const hudiCommits = listed.objects
+                  .filter((o) => /(?:^|\/)\.hoodie\/\d+\.(?:commit|deltacommit)$/i.test(o.key))
+                  .sort((a, b) => a.key.localeCompare(b.key))
+                if (hudiCommits.length > 0) {
+                  try {
+                    const contents: string[] = []
+                    for (const hc of hudiCommits.slice(-30)) {
+                      const rawBytes = await deps.broker.getObjectBytes({
+                        accountId,
+                        bucket,
+                        key: hc.key,
+                        sessionId: ctx.sessionId,
+                        actor: ctx.actor,
+                        signal: ctx.signal,
+                      })
+                      contents.push(Buffer.from(rawBytes).toString('utf8'))
+                    }
+                    const parsedHudi = parseHudiCommitJson(contents)
+                    referencedDataKeys = parsedHudi.activePaths
+                    snapshotCount = hudiCommits.length
+                    lineageComplete = hudiCommits.length <= 30
+                    lineageSource = lineageComplete ? 'hudi_commits' : 'incomplete'
+                    if (!lineageComplete) {
+                      lineageReason = `Hudi table has ${hudiCommits.length} commits (capped at 30); orphan cleanup fail-closed.`
+                    }
+                  } catch (err) {
+                    lineageComplete = false
+                    lineageSource = 'incomplete'
+                    lineageReason = `Failed to read Hudi .hoodie commits: ${err instanceof Error ? err.message : String(err)}`
+                  }
+                }
               }
             }
 
@@ -822,6 +876,29 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               'diagnose',
               rep,
               `Access Logs: ${rep.totals.requests} reqs (${rep.totals.error403Count} 403s, ${rep.totals.error503Count} 503s)`,
+            )
+          }
+          if (kind === 'change_forensics') {
+            const bucket = typeof args.bucket === 'string' ? args.bucket : undefined
+            const lookbackHours = typeof args.lookback_hours === 'number' ? args.lookback_hours : 24
+            const rep = Array.isArray(args.events)
+              ? analyzeCloudTrailEvents(args.events as RawCloudTrailEvent[], {
+                  bucket,
+                  lookbackHours,
+                })
+              : await runLiveChangeForensics(deps.broker, {
+                  accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+                  bucket,
+                  lookbackHours,
+                  sessionId: ctx.sessionId,
+                  actor: ctx.actor,
+                  signal: ctx.signal,
+                })
+            return wrapEvidence(
+              ctx,
+              'diagnose',
+              rep,
+              `Change Forensics (${bucket ?? 'all'}): ${rep.matchingEvents} events, ${rep.criticalChanges} critical`,
             )
           }
           throw new Error(`Unknown diagnose kind "${kind}".`)
@@ -1200,20 +1277,48 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       },
     },
 
-    // 8. delegate (Parallel read-only child sub-agent)
+    // 8. delegate (Parallel Specialist Swarm — read-only child sub-agents with live event lanes)
     {
       name: 'delegate',
       readOnly: true,
       schema: {
         name: 'delegate',
         description:
-          'Delegate an independent read-only investigation (e.g., auditing one bucket/region/account in parallel) to a child agent with the same read tools and scope. Child agents cannot propose changes.',
+          'Delegate one or more independent read-only investigations concurrently to specialist sub-agents (security_auditor, cost_finops, lakehouse_doctor, log_forensics, general). Sub-agents share read tools & scope, stream live progress lanes, and cannot propose mutations. Pass either { task, title, role } for one sub-agent OR { tasks: [{ role, title, task, max_steps }] } for a parallel swarm.',
         parameters: {
           type: 'object',
-          required: ['task'],
           properties: {
             title: { type: 'string' },
-            task: { type: 'string', description: 'Complete, self-contained investigation prompt.' },
+            role: {
+              type: 'string',
+              enum: [
+                'security_auditor',
+                'cost_finops',
+                'lakehouse_doctor',
+                'log_forensics',
+                'general',
+              ],
+            },
+            task: {
+              type: 'string',
+              description: 'Self-contained investigation prompt (single mode).',
+            },
+            goal: { type: 'string', description: 'Alias for task (single mode).' },
+            max_steps: { type: 'integer', description: 'Step budget per sub-agent (default 10).' },
+            tasks: {
+              type: 'array',
+              description: 'Parallel specialist swarm batch (runs all items concurrently).',
+              items: {
+                type: 'object',
+                required: ['task'],
+                properties: {
+                  role: { type: 'string' },
+                  title: { type: 'string' },
+                  task: { type: 'string' },
+                  max_steps: { type: 'integer' },
+                },
+              },
+            },
           },
         },
       },
@@ -1226,9 +1331,59 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           )
         }
         try {
-          const title = String(args.title ?? 'Sub-investigation')
-          const res = await ctx.delegateRun(String(args.task ?? ''), title)
-          return wrapEvidence(ctx, 'delegate', res, `Child finished (${res.toolCalls} call(s))`)
+          const ROLE_HINTS: Record<string, string> = {
+            security_auditor:
+              '[Role: Security Auditor] Focus on 403 multi-layer access evaluation, BPA, KMS key policy, CloudFront OAC, and CloudTrail change forensics. Cite exact policy SIDs and ARNs.',
+            cost_finops:
+              '[Role: Storage FinOps] Focus on 128KiB IA billing traps, noncurrent versions, stale multipart uploads, DuckDB prefix cost rollups, and quantified $/mo savings.',
+            lakehouse_doctor:
+              '[Role: Lakehouse Doctor] Focus on Iceberg Avro manifest lineage, Delta checkpoints, Hudi timelines, small-file fragmentation, and fail-closed orphan detection.',
+            log_forensics:
+              '[Role: Log Forensics] Focus on DuckDB Access Log / CloudTrail SQL attribution for 503 SlowDown hot prefixes, 403 callers, and egress anomalies.',
+          }
+          const batch =
+            Array.isArray(args.tasks) && args.tasks.length > 0
+              ? (
+                  args.tasks as Array<{
+                    role?: string
+                    title?: string
+                    task?: string
+                    goal?: string
+                    max_steps?: number
+                  }>
+                ).slice(0, 6)
+              : [
+                  {
+                    role: typeof args.role === 'string' ? args.role : 'general',
+                    title: typeof args.title === 'string' ? args.title : 'Sub-investigation',
+                    task: String(args.task ?? args.goal ?? ''),
+                    max_steps: typeof args.max_steps === 'number' ? args.max_steps : undefined,
+                  },
+                ]
+
+          const runs = await Promise.all(
+            batch.map(async (item, idx) => {
+              const role = item.role || 'general'
+              const title = item.title || `${role} #${idx + 1}`
+              const rawTask = String(item.task ?? item.goal ?? '').trim()
+              const prompt = ROLE_HINTS[role] ? `${ROLE_HINTS[role]}\n\nTask: ${rawTask}` : rawTask
+              const maxSteps =
+                typeof item.max_steps === 'number' ? Math.max(1, Math.min(item.max_steps, 16)) : 10
+              const res = await ctx.delegateRun!(prompt, title, role, maxSteps)
+              return { role, title, ...res }
+            }),
+          )
+
+          const totalCalls = runs.reduce((s, r) => s + r.toolCalls, 0)
+          const payload = runs.length === 1 ? runs[0] : { swarmSize: runs.length, results: runs }
+          return wrapEvidence(
+            ctx,
+            'delegate',
+            payload,
+            runs.length === 1
+              ? `Child (${runs[0]!.role}) finished (${totalCalls} call(s))`
+              : `Swarm (${runs.length} specialists) finished (${totalCalls} call(s))`,
+          )
         } catch (err) {
           return wrapError(ctx, 'delegate', err)
         }
@@ -1263,6 +1418,67 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           evidenceId: ctx.callId,
           summary: question.slice(0, 120),
           terminateTurn: true,
+        }
+      },
+    },
+
+    // 10. update_investigation_plan (Structured Plan-Act-Verify Hypothesis Checklist)
+    {
+      name: 'update_investigation_plan',
+      readOnly: true,
+      schema: {
+        name: 'update_investigation_plan',
+        description:
+          'Publish or update your structured Plan-Act-Verify investigation checklist/hypotheses so the operator sees live diagnostic progress (pending, in_progress, confirmed, ruled_out, done). Use for multi-step troubleshooting, cost audits, or compliance remediation.',
+        parameters: {
+          type: 'object',
+          required: ['steps'],
+          properties: {
+            steps: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['id', 'title', 'status'],
+                properties: {
+                  id: { type: 'string' },
+                  title: { type: 'string' },
+                  status: {
+                    type: 'string',
+                    enum: ['pending', 'in_progress', 'confirmed', 'ruled_out', 'done'],
+                  },
+                  evidence_id: { type: 'string' },
+                  note: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+      },
+      async execute(args, ctx) {
+        const rawSteps = Array.isArray(args.steps) ? (args.steps as Record<string, unknown>[]) : []
+        const validStatuses = new Set(['pending', 'in_progress', 'confirmed', 'ruled_out', 'done'])
+        const steps: InvestigationStep[] = rawSteps.slice(0, 12).map((s, idx) => ({
+          id: String(s.id ?? `step-${idx + 1}`).slice(0, 40),
+          title: redactText(String(s.title ?? `Step ${idx + 1}`)).slice(0, 140),
+          status: (validStatuses.has(String(s.status))
+            ? String(s.status)
+            : 'pending') as InvestigationStep['status'],
+          ...(typeof s.evidence_id === 'string' && s.evidence_id
+            ? { evidenceId: s.evidence_id.slice(0, 80) }
+            : {}),
+          ...(typeof s.note === 'string' && s.note
+            ? { note: redactText(s.note).slice(0, 200) }
+            : {}),
+        }))
+        ctx.emit?.({ type: 'plan_progress', sessionId: ctx.sessionId, steps })
+        const doneCount = steps.filter(
+          (s) => s.status === 'done' || s.status === 'confirmed' || s.status === 'ruled_out',
+        ).length
+        return {
+          modelContent: JSON.stringify({ ok: true, total: steps.length, resolved: doneCount }),
+          status: 'ok',
+          evidenceId: ctx.callId,
+          summary: `Investigation plan updated (${doneCount}/${steps.length} resolved)`,
         }
       },
     },

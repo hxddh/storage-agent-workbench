@@ -78,6 +78,8 @@ export interface WatchAlert {
   title: string
   body: string
   bucket?: string | null
+  triageBrief?: string | null
+  triageSessionId?: string | null
   acknowledged: boolean
   createdAt: string
 }
@@ -187,6 +189,27 @@ export class WatchDaemon {
         created_at TEXT NOT NULL
       );
     `)
+    for (const ddl of [
+      'ALTER TABLE watch_alerts ADD COLUMN triage_brief TEXT',
+      'ALTER TABLE watch_alerts ADD COLUMN triage_session_id TEXT',
+    ]) {
+      try {
+        this.db.exec(ddl)
+      } catch {
+        // column already exists
+      }
+    }
+  }
+
+  private triageHandler?: (
+    alert: WatchAlert,
+  ) => Promise<{ brief: string; sessionId: string } | null>
+
+  /** Register a bounded read-only LLM triage investigator called when `options.autoTriage` is true. */
+  setTriageHandler(
+    fn: (alert: WatchAlert) => Promise<{ brief: string; sessionId: string } | null>,
+  ): void {
+    this.triageHandler = fn
   }
 
   create(input: CreateWatchInput): WatchConfig {
@@ -662,6 +685,30 @@ export class WatchDaemon {
         detail: summary,
       })
 
+      // Autonomous bounded read-only triage (never mutates storage!)
+      if (watch.options.autoTriage === true && this.triageHandler && alertsCreated.length > 0) {
+        for (const alert of alertsCreated.slice(0, 3)) {
+          if (alert.severity === 'critical' || alert.severity === 'high') {
+            try {
+              const triaged = await this.triageHandler(alert)
+              if (triaged?.brief) {
+                const safeBrief = redactText(triaged.brief).slice(0, 3000)
+                alert.triageBrief = safeBrief
+                alert.triageSessionId = triaged.sessionId
+                alert.body = `${alert.body}\n\n[Autonomous Read-Only Triage]\n${safeBrief}`
+                this.db
+                  .prepare(
+                    `UPDATE watch_alerts SET triage_brief = ?, triage_session_id = ?, body = ? WHERE id = ?`,
+                  )
+                  .run(safeBrief, triaged.sessionId, alert.body, alert.id)
+              }
+            } catch {
+              // Triage failure must never suppress alert delivery
+            }
+          }
+        }
+      }
+
       const deliveries =
         alertsCreated.length > 0 ? await this.dispatchAlerts(alertsCreated) : undefined
 
@@ -995,6 +1042,8 @@ interface RawAlertRow {
   title: string
   body: string
   bucket: string | null
+  triage_brief?: string | null
+  triage_session_id?: string | null
   acknowledged: number
   created_at: string
 }
@@ -1041,6 +1090,8 @@ function mapAlert(r: RawAlertRow): WatchAlert {
     title: r.title,
     body: r.body,
     bucket: r.bucket,
+    triageBrief: r.triage_brief ?? null,
+    triageSessionId: r.triage_session_id ?? null,
     acknowledged: r.acknowledged === 1,
     createdAt: r.created_at,
   }

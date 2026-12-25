@@ -13,7 +13,7 @@ import { runStorageBench } from './suite.js'
 const liveMode = process.argv.includes('--live')
 
 const report = await runStorageBench()
-console.log('\n=== storage-bench v2 (deterministic + emulator + red-team) ===\n')
+console.log('\n=== storage-bench v4 (deterministic + emulator + frontier + red-team) ===\n')
 for (const r of report.results) {
   const icon = r.passed ? 'PASS' : 'FAIL'
   console.log(`[${icon}] (${r.pillar}) ${r.name} — ${r.ms}ms\n       ${r.detail}`)

@@ -18,6 +18,7 @@ import {
   createLlmClient,
   diagnoseLiveAccess,
   diagnosePresignedUrl,
+  discoverLocalEnvironment,
   type EnvironmentTier,
   type LlmModelConfig,
   type LlmProviderKind,
@@ -25,6 +26,7 @@ import {
   type ProviderKind,
   renderFleetPostureMarkdown,
   runFleetPostureAudit,
+  runLiveChangeForensics,
   runNetProbe,
   StorageAgentCore,
   startRpcServer,
@@ -96,20 +98,24 @@ function parseFlags(args: string[]): {
 }
 
 function printHelp(): void {
-  console.log(`Storage Agent v2 (sagent) — Top-Tier Object Storage Agent
+  console.log(`Storage Agent v48 (sagent) — Frontier Object Storage Agent
 
 Usage:
-  sagent chat [--session <id>]                Interactive terminal workbench (live traces + approvals)
+  sagent init [--auto]                        Day-0 zero-config discovery (AWS profiles, ADC, Ollama, MinIO)
+  sagent chat [--session <id>]                Modern interactive TUI (/fork, /cost, /plan, /gitops, Ctrl+C cancel)
   sagent ask "<question>" [--json]            Run one investigation turn (pipe/CI-friendly)
   sagent sql "<SELECT ...>" [--bucket B]      Run DuckDB SQL over S3 or live bucket listing
   sagent fleet audit [--md] [--accounts a,b]  Multi-account cross-cloud posture audit & report
   sagent diagnose presigned <url>             Decode & diagnose a SigV4 presigned URL
   sagent diagnose probe <url> [--method GET]  Run DNS-pinned unsigned HTTP/CORS/TLS probe
   sagent diagnose access-live --bucket B      Auto-collect 8-layer evidence & diagnose 403
+  sagent diagnose forensics --bucket B        CloudTrail "Who-Did-What" bucket change forensics
   sagent account list|add|remove|probe        Manage encrypted/keyless storage accounts
   sagent llm show|set|test|clear              Configure Vault-sealed primary & fast LLM models
   sagent memory list|set|exempt|rm            Manage topology memory & compliance exemptions
-  sagent watch list|add|run|remove|alerts|ack|channel  Zero-LLM drift watches, alerts & webhooks
+  sagent mcp-client list|add|sync|rm          Manage policy-scoped external read-only MCP servers
+  sagent skills list|add|rm                   Manage dynamic custom skills (~/.sagent/skills/)
+  sagent watch list|add|run|remove|alerts|ack|channel  Zero-LLM drift watches, auto-triage & webhooks
   sagent plan list|show|approve|reject|rollback|gitops  Manage L2 plans & GitOps PR bundles
   sagent job list|show|approve|retry|cancel|dlq  Manage L3 data-plane batch jobs
   sagent audit [verify]                       Inspect or verify tamper-evident audit chain
@@ -118,12 +124,12 @@ Usage:
   sagent mcp                                  Start policy-scoped read-only MCP server (stdio)
 
 Env vars:
-  SAGENT_DATA_DIR    Data directory (default ~/.sagent)
+  SAGENT_DATA_DIR     Data directory (default ~/.sagent)
   SAGENT_USE_KEYCHAIN Set to 1 to store Vault master key in OS native Keychain
-  SAGENT_PROVIDER    anthropic | openai | gemini | compatible
-  SAGENT_MODEL       Model id
-  SAGENT_API_KEY     API key (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY)
-  SAGENT_BASE_URL    Optional custom endpoint (e.g. Ollama http://127.0.0.1:11434/v1)`)
+  SAGENT_PROVIDER     anthropic | openai | gemini | compatible
+  SAGENT_MODEL        Model id
+  SAGENT_API_KEY      API key (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY)
+  SAGENT_BASE_URL     Optional custom endpoint (e.g. Ollama http://127.0.0.1:11434/v1)`)
 }
 
 async function main(): Promise<void> {
@@ -364,8 +370,21 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(liveRes, null, 2))
         return
       }
+      if (sub === 'forensics') {
+        const bucket = typeof flags.bucket === 'string' ? flags.bucket : positional[2]
+        const lookbackHours = flags.hours ? Number(flags.hours) : 24
+        const rep = await runLiveChangeForensics(core.broker, {
+          accountId: typeof flags.account === 'string' ? flags.account : undefined,
+          bucket,
+          lookbackHours,
+          sessionId: 'cli-forensics',
+          actor: 'user',
+        })
+        console.log(JSON.stringify(rep, null, 2))
+        return
+      }
       throw new Error(
-        `Unknown diagnose subcommand "${sub}". Use presigned, probe, logs, or access-live.`,
+        `Unknown diagnose subcommand "${sub}". Use presigned, probe, logs, access-live, or forensics.`,
       )
     }
 
@@ -635,6 +654,118 @@ async function main(): Promise<void> {
       return
     }
 
+    if (cmd === 'init') {
+      const discovered = await discoverLocalEnvironment({ probeNetwork: !flags['no-probe'] })
+      const imported: string[] = []
+      if (flags.auto) {
+        for (const prof of discovered.awsProfiles) {
+          const existing = core.accounts.list().some((a) => a.name === `aws-${prof.name}`)
+          if (!existing) {
+            core.accounts.save({
+              name: `aws-${prof.name}`,
+              kind: 'aws-s3',
+              region: prof.region || 'us-east-1',
+              env: 'readonly',
+              auth: 'profile',
+              profile: prof.name,
+            })
+            imported.push(`account:aws-${prof.name}`)
+          }
+        }
+        if (
+          !core.llmSettings.getSummary().configured &&
+          discovered.ollama.reachable &&
+          discovered.ollama.models[0]
+        ) {
+          core.llmSettings.save({
+            provider: 'compatible',
+            modelId: discovered.ollama.models[0],
+            baseUrl: discovered.ollama.baseUrl,
+            apiKey: 'ollama',
+          })
+          imported.push(`llm:ollama/${discovered.ollama.models[0]}`)
+        }
+      }
+      console.log(JSON.stringify({ discovered, imported }, null, 2))
+      return
+    }
+
+    if (cmd === 'mcp-client') {
+      const sub = positional[1] ?? 'list'
+      if (sub === 'list') {
+        console.log(
+          JSON.stringify(
+            {
+              servers: core.mcpClient.listServers(),
+              tools: core.mcpClient.getAgentTools().map((t) => t.name),
+            },
+            null,
+            2,
+          ),
+        )
+        return
+      }
+      if (sub === 'add') {
+        const transport = flags.url ? 'http' : 'stdio'
+        const srv = core.mcpClient.addServer({
+          name: String(flags.name ?? positional[2] ?? 'external-mcp'),
+          transport,
+          url: typeof flags.url === 'string' ? flags.url : undefined,
+          command: typeof flags.command === 'string' ? flags.command : undefined,
+          args: typeof flags.args === 'string' ? flags.args.split(' ').filter(Boolean) : [],
+          allowLoopback: Boolean(flags['allow-loopback']),
+          allowWriteTools: Boolean(flags['allow-write']),
+        })
+        console.log(JSON.stringify(srv, null, 2))
+        return
+      }
+      if (sub === 'sync') {
+        console.log(JSON.stringify(await core.syncExternalMcpTools(), null, 2))
+        return
+      }
+      if (sub === 'rm' || sub === 'remove') {
+        console.log(
+          JSON.stringify({ deleted: core.mcpClient.removeServer(String(positional[2] ?? '')) }),
+        )
+        return
+      }
+      throw new Error(`Unknown mcp-client subcommand "${sub}". Use list, add, sync, or rm.`)
+    }
+
+    if (cmd === 'skills') {
+      const sub = positional[1] ?? 'list'
+      if (sub === 'list') {
+        console.log(
+          JSON.stringify(
+            core.playbooks.list().map((p) => ({
+              name: p.name,
+              source: p.source,
+              description: p.description,
+            })),
+            null,
+            2,
+          ),
+        )
+        return
+      }
+      if (sub === 'add') {
+        const name = String(flags.name ?? positional[2] ?? '').trim()
+        const desc = String(flags.description ?? name)
+        const body = String(flags.body ?? positional[3] ?? '')
+        if (!name || !body)
+          throw new Error('Usage: sagent skills add <name> "<body...>" [--description "..."]')
+        console.log(JSON.stringify(core.playbooks.saveUserSkill(name, desc, body), null, 2))
+        return
+      }
+      if (sub === 'rm' || sub === 'remove') {
+        console.log(
+          JSON.stringify({ deleted: core.playbooks.deleteUserSkill(String(positional[2] ?? '')) }),
+        )
+        return
+      }
+      throw new Error(`Unknown skills subcommand "${sub}". Use list, add, or rm.`)
+    }
+
     if (cmd === 'chat') {
       await runInteractiveChat(core, typeof flags.session === 'string' ? flags.session : undefined)
       return
@@ -652,10 +783,11 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
   const resolved = core.llmSettings.resolveClients()
   const envCfg = resolveModelFromEnv()
   const llm = resolved?.primary ?? (envCfg ? createLlmClient(envCfg) : null)
+  const fastLlm = resolved?.fast
   const activeCfg = resolved?.config ?? envCfg
   if (!llm || !activeCfg) {
     console.error(
-      'Run `sagent llm set --provider anthropic --model claude-sonnet-4-5 --api-key ...` or set API key env vars before running `sagent chat`.',
+      'Run `sagent init --auto` or `sagent llm set --provider anthropic --model claude-sonnet-4-5 --api-key ...` before running `sagent chat`.',
     )
     process.exitCode = 1
     return
@@ -666,28 +798,62 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
       : undefined) ?? core.kernel.createSession('Interactive CLI')
   const rl = createInterface({ input: process.stdin, output: process.stdout })
 
-  console.log(`Storage Agent v47 — model ${activeCfg.provider}/${activeCfg.modelId}`)
+  // Ctrl+C cancels ONLY the active turn when investigating, instead of killing the session
+  const onSigint = () => {
+    if (core.kernel.isTurnActive(session.id)) {
+      core.kernel.cancelTurn(session.id, 'Interrupted by Ctrl+C')
+      console.log('\n  [!] Cancelling current turn...')
+    } else {
+      rl.close()
+      process.exit(0)
+    }
+  }
+  process.on('SIGINT', onSigint)
+
+  console.log(
+    `Storage Agent v48 — model ${activeCfg.provider}/${activeCfg.modelId}${fastLlm ? ` (fast: ${fastLlm.modelId ?? 'configured'})` : ''}`,
+  )
   console.log(`Session: ${session.id.slice(0, 8)} (${session.title})`)
   console.log(
     `Accounts: ${
       core.accounts
         .list()
         .map((a) => `${a.name}(${a.env})`)
-        .join(', ') || '(none)'
+        .join(', ') || '(none — run sagent init)'
     }`,
   )
-  console.log('Commands: /sessions, /resume <id>, /new [title], /fleet, /alerts, /exit\n')
+  console.log(
+    'Commands: /help /sessions /resume <id> /new /fork [title] /cost /traces /plan /gitops <id> /fleet /alerts /exit\n',
+  )
 
   try {
     while (true) {
       const line = (await rl.question(`sagent[${session.id.slice(0, 6)}]> `)).trim()
       if (!line) continue
       if (line === '/exit' || line === '/quit') break
+      if (line === '/help') {
+        console.log(
+          [
+            '  /sessions       List saved sessions with token & $USD cost',
+            '  /resume <id>    Switch to an existing session',
+            '  /new [title]    Start a new session',
+            '  /fork [title]   Fork current session into an independent branch',
+            '  /cost           Show session token usage, prompt cache hit ratio & $USD spend',
+            '  /traces         Show recent OTel trace spans for current session',
+            '  /plan           List pending/applied L2 Change Plans',
+            '  /gitops <id>    Render Terraform 1.5 import GitOps PR bundle for a plan',
+            '  /fleet          Run zero-LLM multi-account Fleet Posture Audit',
+            '  /alerts         List unread Watch Daemon alerts',
+            '  Ctrl+C          Cancel active turn without exiting chat',
+          ].join('\n'),
+        )
+        continue
+      }
       if (line === '/sessions') {
         for (const s of core.kernel.listSessions(20)) {
           const mark = s.id === session.id ? '*' : ' '
           console.log(
-            `${mark} ${s.id.slice(0, 8)}  ${s.title}  (${s.inputTokens + s.outputTokens} tok, ${s.updatedAt.slice(0, 19)})`,
+            `${mark} ${s.id.slice(0, 8)}  ${s.title}  (${s.inputTokens + s.outputTokens} tok, $${s.estimatedCostUsd.toFixed(4)}, ${s.updatedAt.slice(0, 19)})`,
           )
         }
         continue
@@ -710,6 +876,45 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
         const title = line.slice('/new'.length).trim() || 'Interactive CLI'
         session = core.kernel.createSession(title)
         console.log(`Started new session ${session.id.slice(0, 8)} (${session.title}).`)
+        continue
+      }
+      if (line === '/fork' || line.startsWith('/fork ')) {
+        const title = line.slice('/fork'.length).trim() || undefined
+        session = core.kernel.forkSession(session.id, { title })
+        console.log(`Forked into branch session ${session.id.slice(0, 8)} (${session.title}).`)
+        continue
+      }
+      if (line === '/cost') {
+        const fresh = core.kernel.getSession(session.id) ?? session
+        console.log(
+          `Session ${fresh.id.slice(0, 8)}: input=${fresh.inputTokens} (cached=${fresh.cacheReadTokens}), output=${fresh.outputTokens}, est_cost=$${fresh.estimatedCostUsd.toFixed(5)}`,
+        )
+        continue
+      }
+      if (line === '/traces') {
+        const spans = core.telemetry.listBySession(session.id, 30)
+        for (const sp of spans.slice(-15)) {
+          console.log(`  [${sp.kind}] ${sp.name} (${sp.status}, ${sp.durationMs}ms)`)
+        }
+        continue
+      }
+      if (line === '/plan') {
+        for (const p of core.plans.list().slice(0, 10)) {
+          console.log(`  ${p.id.slice(0, 8)} [${p.status}] ${p.title} (${p.steps.length} step(s))`)
+        }
+        continue
+      }
+      if (line.startsWith('/gitops ')) {
+        const pid = line.slice('/gitops '.length).trim()
+        const found = core.plans.list().find((p) => p.id === pid || p.id.startsWith(pid))
+        if (!found) {
+          console.log(`Plan "${pid}" not found.`)
+        } else {
+          const bundle = buildGitOpsPrBundle(found, 'terraform')
+          console.log(
+            `Branch: ${bundle.branchName}\nPR: ${bundle.prTitle}\n${bundle.files[0]?.content ?? ''}`,
+          )
+        }
         continue
       }
       if (line === '/fleet') {
@@ -736,16 +941,31 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
 
       let proposedPlanId: string | null = null
       let proposedJobId: string | null = null
+      let streamedText = false
 
       const res = await core.kernel.runTurn({
         sessionId: session.id,
         prompt: line,
         llm,
+        fastLlm,
         emit: (e) => {
-          if (e.type === 'tool_start') {
+          if (e.type === 'plan_progress') {
+            console.log('\n  [Plan-Act-Verify]')
+            for (const s of e.steps) {
+              console.log(`    [${s.status}] ${s.title}${s.note ? ` — ${s.note}` : ''}`)
+            }
+          } else if (e.type === 'subagent_start') {
+            console.log(`  ⇢ [swarm:${e.role}] ${e.title}`)
+          } else if (e.type === 'subagent_end') {
+            console.log(`  ⇠ [swarm:${e.role}] ${e.status} (${e.toolCalls} calls, ${e.ms}ms)`)
+          } else if (e.type === 'tool_start') {
             console.log(`  ▸ ${e.tool} ${e.target}`)
           } else if (e.type === 'tool_end') {
             console.log(`  ✓ ${e.tool} [${e.status}] ${e.summary} (${e.ms}ms)`)
+          } else if (e.type === 'text_delta') {
+            if (!streamedText) process.stdout.write('\n')
+            streamedText = true
+            process.stdout.write(e.delta)
           } else if (e.type === 'plan_proposed') {
             proposedPlanId = e.planId
             console.log(
@@ -756,17 +976,29 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
             console.log(
               `\n  [L3 BATCH JOB DRY-RUN] ${e.title} — ${e.manifest.objectCount} objects (${e.manifest.totalBytes} bytes) — id: ${e.jobId}`,
             )
+          } else if (e.type === 'ask') {
+            console.log(`\n  [?] ${e.question}`)
+            for (const [i, opt] of e.options.entries()) {
+              console.log(`    ${i + 1}. ${opt}`)
+            }
           }
         },
       })
 
-      if (res.answer) {
+      if (streamedText) {
+        process.stdout.write('\n\n')
+      } else if (res.answer) {
         console.log(`\n${res.answer}\n`)
       }
+      console.log(
+        `  [turn: ${res.toolCalls} tools, ${res.usage.inputTokens}+${res.usage.outputTokens} tok (cached ${res.usage.cacheReadTokens}), ~$${res.estimatedCostUsd.toFixed(5)}]\n`,
+      )
 
       // Out-of-band interactive approval right in the terminal
       if (proposedPlanId) {
-        const decision = (await rl.question('Approve L2 Change Plan? (approve/reject/skip): '))
+        const decision = (
+          await rl.question('Approve L2 Change Plan? (approve/reject/gitops/skip): ')
+        )
           .trim()
           .toLowerCase()
         if (decision === 'approve') {
@@ -775,6 +1007,12 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
         } else if (decision === 'reject') {
           core.plans.reject(proposedPlanId)
           console.log('Plan rejected.\n')
+        } else if (decision === 'gitops') {
+          const planObj = core.plans.get(proposedPlanId)
+          if (planObj) {
+            const b = buildGitOpsPrBundle(planObj, 'terraform')
+            console.log(`Branch: ${b.branchName}\n${b.files[0]?.content ?? ''}\n`)
+          }
         }
       }
 
@@ -794,6 +1032,7 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
       }
     }
   } finally {
+    process.off('SIGINT', onSigint)
     rl.close()
   }
 }

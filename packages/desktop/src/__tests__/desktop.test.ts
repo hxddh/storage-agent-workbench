@@ -21,7 +21,20 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       const client = new DesktopRpcClient({ baseUrl: rpc.url, token: rpc.token })
       const health = await client.health()
       expect(health.ok).toBe(true)
-      expect(health.version).toBe('47.0.0')
+      expect(health.version).toBe('48.0.0')
+
+      // v48 Day-0 Onboarding Discovery & Dynamic Custom Skills
+      const disc = await client.discoverOnboarding()
+      expect(Array.isArray(disc.discovered.awsProfiles)).toBe(true)
+      await client.saveSkill({
+        name: 'desk-test-skill',
+        description: 'Desktop skill test',
+        body: 'Always verify bucket encryption.',
+      })
+      expect((await client.listSkills()).skills.some((s) => s.name === 'desk-test-skill')).toBe(
+        true,
+      )
+      await client.deleteSkill('desk-test-skill')
 
       // v47 LLM Config Center round-trip
       const savedLlm = await client.saveLlmSettings({
@@ -50,6 +63,9 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
 
       const { session } = await client.createSession('Desktop Session')
       expect((await client.listSessions()).sessions.some((s) => s.id === session.id)).toBe(true)
+      const forked = await client.forkSession(session.id, 'Desktop Fork')
+      expect(forked.session.title).toBe('Desktop Fork')
+      await client.deleteSession(forked.session.id)
 
       const fleet = await client.runFleetAudit(true)
       expect(fleet.report.postureScore).toBe(100)

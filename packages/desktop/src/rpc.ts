@@ -475,6 +475,100 @@ export class DesktopRpcClient {
     if (accountId) parts.push(`accountId=${encodeURIComponent(accountId)}`)
     return this.get(`/v1/browse/object?${parts.join('&')}`)
   }
+
+  presignObject(
+    bucket: string,
+    key: string,
+    accountId?: string,
+    expiresInSeconds = 300,
+  ): Promise<{ url: string; expiresInSeconds: number }> {
+    return this.post('/v1/browse/presign', { accountId, bucket, key, expiresInSeconds })
+  }
+
+  discoverOnboarding(): Promise<{ discovered: Record<string, unknown> }> {
+    return this.get('/v1/onboarding/discover')
+  }
+
+  getEvidence(
+    sessionId: string,
+    callId: string,
+  ): Promise<{ text: string; offset: number; end: number; total: number }> {
+    return this.get(`/v1/evidence/${encodeURIComponent(sessionId)}/${encodeURIComponent(callId)}`)
+  }
+
+  cancelTurn(
+    sessionId: string,
+    reason = 'Cancelled from Desktop',
+  ): Promise<{ cancelled: boolean }> {
+    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/cancel`, { reason })
+  }
+
+  steerTurn(sessionId: string, note: string): Promise<{ queued: boolean }> {
+    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/steer`, { note })
+  }
+
+  forkSession(sessionId: string, title?: string): Promise<{ session: DesktopSession }> {
+    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/fork`, { title })
+  }
+
+  getTraces(sessionId: string): Promise<{ spans: Array<Record<string, unknown>> }> {
+    return this.get(`/v1/sessions/${encodeURIComponent(sessionId)}/traces`)
+  }
+
+  verifyPlan(id: string): Promise<{ planId: string; verified: boolean; checks: unknown[] }> {
+    return this.post(`/v1/plans/${encodeURIComponent(id)}/verify`)
+  }
+
+  listMcpServers(): Promise<{
+    servers: Array<{
+      id: string
+      name: string
+      transport: string
+      discoveredToolCount: number
+      lastError?: string | null
+    }>
+    activeTools: Array<{ name: string; description: string; readOnly: boolean }>
+  }> {
+    return this.get('/v1/mcp/servers')
+  }
+
+  addMcpServer(input: {
+    name: string
+    transport: 'http' | 'stdio'
+    url?: string
+    command?: string
+    args?: string[]
+    allowLoopback?: boolean
+    autoSync?: boolean
+  }): Promise<{ server: Record<string, unknown>; tools?: string[] }> {
+    return this.post('/v1/mcp/servers', input)
+  }
+
+  syncMcpAll(): Promise<{ synced: number; tools: string[]; errors: Record<string, string> }> {
+    return this.post('/v1/mcp/sync')
+  }
+
+  removeMcpServer(id: string): Promise<{ deleted: boolean }> {
+    return this.del(`/v1/mcp/servers/${encodeURIComponent(id)}`)
+  }
+
+  listSkills(): Promise<{
+    skills: Array<{ name: string; description: string; source: string }>
+  }> {
+    return this.get('/v1/skills')
+  }
+
+  saveSkill(input: {
+    name: string
+    description?: string
+    body: string
+  }): Promise<{ skill: unknown }> {
+    return this.post('/v1/skills', input)
+  }
+
+  deleteSkill(name: string): Promise<{ deleted: boolean }> {
+    return this.del(`/v1/skills/${encodeURIComponent(name)}`)
+  }
 }
 
 export interface DesktopLlmSettings {

@@ -70,6 +70,8 @@ export interface AccessRequestContext {
   s3Encryption?: string
   /** Whether the object uses SSE-KMS encryption. */
   kmsKeyArn?: string
+  /** Optional S3 Access Point or Multi-Region Access Point (MRAP) ARN traversed by the request. */
+  accessPointArn?: string
 }
 
 export interface AccessStateSnapshot {
@@ -78,6 +80,8 @@ export interface AccessStateSnapshot {
   bucketBpa?: PublicAccessBlock | null
   ownershipControls?: 'BucketOwnerEnforced' | 'BucketOwnerPreferred' | 'ObjectWriter' | null
   bucketPolicy?: PolicyDocument | null
+  /** Optional S3 Access Point or MRAP resource policy (BOTH Access Point policy and Bucket policy must allow). */
+  accessPointPolicy?: PolicyDocument | null
   bucketAcl?: { Owner?: { ID?: string }; Grants?: AclGrant[] } | null
   objectAcl?: { Grants?: AclGrant[] } | null
   /** Optional identity-side IAM policy (for the caller principal). */
@@ -464,6 +468,57 @@ export function evaluateAccess(
     }
   }
 
+  // Layer 9: S3 Access Point / Multi-Region Access Point (MRAP) Policy
+  let accessPointAllows = true
+  if (state.accessPointPolicy || req.accessPointArn) {
+    const apResourceArn = req.accessPointArn
+      ? req.key
+        ? `${req.accessPointArn}/object/${req.key.replace(/^\/+/, '')}`
+        : req.accessPointArn
+      : resourceArn
+    if (!state.accessPointPolicy) {
+      accessPointAllows = false
+      layers.push({
+        layer: 'S3 Access Point / MRAP Policy',
+        effect: 'NEUTRAL',
+        reason: `Request traverses Access Point (${req.accessPointArn}), but no Access Point policy was supplied/found.`,
+      })
+      minimalFixes.push(
+        `Attach an Allow statement for ${req.action} on ${apResourceArn} in the Access Point policy (and delegate in bucket policy via s3:DataAccessPointAccount).`,
+      )
+    } else {
+      const apEval = evalPolicy(state.accessPointPolicy, req, apResourceArn, true)
+      if (apEval.denied) {
+        accessPointAllows = false
+        const v: LayerVerdict = {
+          layer: 'S3 Access Point / MRAP Policy',
+          effect: 'EXPLICIT_DENY',
+          reason: `Explicitly denied by S3 Access Point / MRAP policy.`,
+          matchedStatementSid: apEval.denySid,
+        }
+        layers.push(v)
+        explicitDeny ??= v
+      } else if (!apEval.allowed) {
+        accessPointAllows = false
+        layers.push({
+          layer: 'S3 Access Point / MRAP Policy',
+          effect: 'NEUTRAL',
+          reason: `S3 Access Point / MRAP policy does not grant ${req.action} to ${req.principalArn}.`,
+        })
+        minimalFixes.push(
+          `Add Allow for ${req.action} to ${req.principalArn} on ${apResourceArn} in the S3 Access Point / MRAP policy.`,
+        )
+      } else {
+        layers.push({
+          layer: 'S3 Access Point / MRAP Policy',
+          effect: 'ALLOW',
+          reason: `S3 Access Point / MRAP policy allows ${req.action}.`,
+          matchedStatementSid: apEval.allowSid,
+        })
+      }
+    }
+  }
+
   // Final decision synthesis following exact AWS S3 semantics
   const resourceAllows = bucketPolicyAllows || aclAllows
   let decision: AccessEvaluation['decision'] = 'IMPLICIT_DENY'
@@ -485,6 +540,9 @@ export function evaluateAccess(
   } else if (!sessionAllows) {
     decision = 'IMPLICIT_DENY'
     rootCause = 'Blocked by STS Session Policy (missing Allow).'
+  } else if (!accessPointAllows) {
+    decision = 'IMPLICIT_DENY'
+    rootCause = `Blocked by S3 Access Point / MRAP policy (${req.accessPointArn ?? 'access-point'}) — both Access Point policy and underlying Bucket policy must permit access.`
   } else if (!kmsAllows) {
     decision = 'IMPLICIT_DENY'
     rootCause = `S3 layer check passed, but SSE-KMS key (${req.kmsKeyArn}) denied decryption/encryption.`
