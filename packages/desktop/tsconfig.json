@@ -6,7 +6,10 @@
     "jsxImportSource": "nsh",
     "noEmit": true,
     "declaration": false,
-    "declarationMap": false
+    "declarationMap": false,
+    "paths": {
+      "*": ["./.nsh/types/*.d.ts"]
+    }
   },
   "include": ["App.tsx", "src/App.tsx", "src/rpc.ts", "src/nsh.d.ts"]
 }

@@ -15,7 +15,7 @@ import {
   effect,
   mount,
   platform,
-  ScrollView,
+  Scroll,
   signal,
   Text,
   View,
@@ -655,7 +655,7 @@ export function StorageAgentDesktopApp() {
           </View>
 
           {/* Main Native Content Canvas */}
-          <ScrollView style={{ flex: 1, padding: 18 }}>
+          <Scroll style={{ flex: 1, padding: 18 }}>
             <View style={{ gap: 14 }}>
               <If when={Boolean(error())}>
                 <View
@@ -1563,7 +1563,7 @@ export function StorageAgentDesktopApp() {
                 </View>
               </If>
             </View>
-          </ScrollView>
+          </Scroll>
         </View>
       </If>
     </View>

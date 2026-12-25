@@ -1,6 +1,6 @@
 {
   "name": "@storage-agent/core",
-  "version": "46.0.1",
+  "version": "46.0.2",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

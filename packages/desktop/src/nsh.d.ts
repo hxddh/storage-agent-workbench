@@ -90,16 +90,12 @@ declare module 'nsh' {
     children?: unknown
   }): unknown
 
-  export function ScrollView(props: {
-    style?: StyleProp
-    class?: string
-    children?: unknown
-  }): unknown
+  export function Scroll(props: { style?: StyleProp; class?: string; children?: unknown }): unknown
 
   export function Text(props: { style?: StyleProp; class?: string; children?: unknown }): unknown
 }
 
-declare function If(props: { when: boolean; fallback?: unknown; children?: unknown }): unknown
+declare function If(props: { when: boolean; else?: unknown; children?: unknown }): unknown
 
 declare function Each<T>(props: {
   of: readonly T[]

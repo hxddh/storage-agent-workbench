@@ -29,6 +29,8 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm bench
+      - name: Smoke-test compiled native ESM CLI binary
+        run: node packages/cli/dist/index.js doctor
       - name: Pack npm tarballs
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
@@ -37,7 +39,7 @@ jobs:
           ls -la "$GITHUB_WORKSPACE/release-artifacts"
       - uses: actions/upload-artifact@v4
         with:
-          name: npm-tarballs
+          name: release-npm-tarballs
           path: release-artifacts/*.tgz
 
   docker:
@@ -60,7 +62,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -105,21 +107,49 @@ jobs:
       - name: Install Native Shell (nsh) CLI (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: irm https://nsh.dev/install.ps1 | iex
-      - name: Package NSH Desktop Bundle
+        run: |
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Type-check NSH Desktop App
         working-directory: packages/desktop
-        run: nsh package --target ${{ matrix.target }}
-      - name: Archive NSH Desktop Output (Unix)
-        if: runner.os != 'Windows'
+        run: nsh check
+      - name: Package NSH Desktop Bundle (Linux)
+        if: matrix.target == 'linux'
         shell: bash
         working-directory: packages/desktop
         run: |
+          nsh package --target linux -o "$GITHUB_WORKSPACE/nsh-raw"
           mkdir -p "$GITHUB_WORKSPACE/nsh-out"
-          if [ -d build ]; then tar -czf "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-${{ matrix.target }}.tar.gz" build; fi
-          if [ -d dist ]; then tar -czf "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-${{ matrix.target }}-dist.tar.gz" dist; fi
+          ls -la "$GITHUB_WORKSPACE/nsh-raw"
+          cp "$GITHUB_WORKSPACE/nsh-raw/"*.tar.gz "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-linux-x86_64.tar.gz"
+      - name: Package NSH Desktop Bundle (macOS)
+        if: matrix.target == 'macos'
+        shell: bash
+        working-directory: packages/desktop
+        run: |
+          nsh package --target macos --sign - -o "$GITHUB_WORKSPACE/nsh-raw"
+          mkdir -p "$GITHUB_WORKSPACE/nsh-out"
+          ls -la "$GITHUB_WORKSPACE/nsh-raw"
+          if ls "$GITHUB_WORKSPACE/nsh-raw/"*.tar.gz 1>/dev/null 2>&1; then
+            cp "$GITHUB_WORKSPACE/nsh-raw/"*.tar.gz "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-macos-arm64.tar.gz"
+          elif [ -d "$GITHUB_WORKSPACE/nsh-raw/Storage Agent.app" ]; then
+            tar -czf "$GITHUB_WORKSPACE/nsh-out/storage-agent-desktop-macos-arm64.tar.gz" -C "$GITHUB_WORKSPACE/nsh-raw" "Storage Agent.app"
+          fi
+      - name: Package NSH Desktop Bundle (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        working-directory: packages/desktop
+        run: |
+          nsh package --target windows -o "$env:GITHUB_WORKSPACE\nsh-raw"
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\nsh-out" | Out-Null
+          Get-ChildItem -Path "$env:GITHUB_WORKSPACE\nsh-raw"
+          $zip = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\nsh-raw" -Filter "*.zip" | Select-Object -First 1
+          if ($zip) {
+            Copy-Item $zip.FullName "$env:GITHUB_WORKSPACE\nsh-out\storage-agent-desktop-windows-x86_64.zip"
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: nsh-desktop-${{ matrix.target }}
+          name: release-nsh-desktop-${{ matrix.target }}
           path: nsh-out/*
           if-no-files-found: ignore
 
@@ -131,11 +161,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: 'release-*'
           merge-multiple: true
           path: dist-release
       - name: List Release Artifacts
-        run: ls -la dist-release || true
+        run: ls -la dist-release
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: false
+          make_latest: true
           files: dist-release/*
