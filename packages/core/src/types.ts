@@ -77,6 +77,8 @@ export interface AccountSummary {
   scope: AccountScope
   allowControlPlaneChanges: boolean
   allowDataPlaneJobs: boolean
+  /** When true, L2 plans require two distinct human reviewers before execution. */
+  requireDualApproval?: boolean
   writeProfile?: string | null
   capabilities: CapabilityMatrix
   createdAt: string
@@ -102,6 +104,7 @@ export interface AccountInput {
   scope?: AccountScope
   allowControlPlaneChanges?: boolean
   allowDataPlaneJobs?: boolean
+  requireDualApproval?: boolean
   writeProfile?: string | null
 }
 
@@ -123,6 +126,7 @@ export interface AuditEntry {
 export type ChangePlanStatus =
   | 'draft'
   | 'pending_approval'
+  | 'awaiting_second_approval'
   | 'approved'
   | 'applying'
   | 'applied'
@@ -153,6 +157,9 @@ export interface ChangePlan {
   summary: string
   risk: 'L2'
   status: ChangePlanStatus
+  requireDualApproval?: boolean
+  firstApprovedBy?: string | null
+  secondApprovedBy?: string | null
   preflightNotes: string[]
   steps: ChangeStep[]
   createdAt: string
@@ -169,6 +176,7 @@ export type BatchJobKind =
   | 'cleanup_multipart'
   | 'cleanup_delete_markers'
   | 'cleanup_noncurrent'
+  | 'cleanup_lakehouse_orphans'
 
 export type BatchJobStatus =
   'dry_run' | 'pending_approval' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'

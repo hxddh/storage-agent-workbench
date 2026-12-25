@@ -18,6 +18,7 @@ import {
 } from '../diagnose/access-graph.js'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
 import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
+import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
 import {
   analyzeTableHealth,
@@ -378,9 +379,15 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                 'net_probe',
                 'presigned_url',
                 'fleet_audit',
+                'log_attribution',
               ],
             },
             account_id: { type: 'string' },
+            // log_attribution
+            log_path: {
+              type: 'string',
+              description: 'Local workspace path/glob or s3:// URI of S3 Server Access Logs.',
+            },
             // fleet_audit
             account_ids: {
               type: 'array',
@@ -576,6 +583,20 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               `Fleet Posture ${report.postureScore}/100 (${report.grade}): ${report.findings.length} finding(s) across ${report.summary.accountsAudited} account(s)`,
             )
           }
+          if (kind === 'log_attribution') {
+            const rep = await analyzeAccessLogAttribution({
+              duckdb: deps.duckdb,
+              filePathOrGlob: String(args.log_path ?? ''),
+              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+              sessionId: ctx.sessionId,
+            })
+            return wrapEvidence(
+              ctx,
+              'diagnose',
+              rep,
+              `Access Logs: ${rep.totals.requests} reqs (${rep.totals.error403Count} 403s, ${rep.totals.error503Count} 503s)`,
+            )
+          }
           throw new Error(`Unknown diagnose kind "${kind}".`)
         } catch (err) {
           return wrapError(ctx, 'diagnose', err)
@@ -705,6 +726,7 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                 'cleanup_multipart',
                 'cleanup_delete_markers',
                 'cleanup_noncurrent',
+                'cleanup_lakehouse_orphans',
               ],
             },
             bucket: { type: 'string' },
@@ -726,6 +748,17 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             restore_days: { type: 'integer' },
             restore_tier: { type: 'string', enum: ['Expedited', 'Standard', 'Bulk'] },
             older_than_days: { type: 'number' },
+            orphan_keys: {
+              type: 'array',
+              items: { type: 'string' },
+              description:
+                'Exact unreferenced Iceberg/Delta keys for cleanup_lakehouse_orphans (from table_health).',
+            },
+            min_age_hours: {
+              type: 'number',
+              description:
+                'Safety retention window in hours (default 24) protecting in-flight writers.',
+            },
             canary_size: { type: 'integer' },
             concurrency: { type: 'integer' },
           },
@@ -800,6 +833,10 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               restoreTier: args.restore_tier as CreateJobInput['restoreTier'],
               olderThanDays:
                 typeof args.older_than_days === 'number' ? args.older_than_days : undefined,
+              orphanKeys: Array.isArray(args.orphan_keys)
+                ? (args.orphan_keys as string[])
+                : undefined,
+              minAgeHours: typeof args.min_age_hours === 'number' ? args.min_age_hours : undefined,
               canarySize: typeof args.canary_size === 'number' ? args.canary_size : undefined,
               concurrency: typeof args.concurrency === 'number' ? args.concurrency : undefined,
             }

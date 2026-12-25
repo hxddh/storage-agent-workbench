@@ -65,6 +65,10 @@ export interface CreateJobInput {
   restoreTier?: 'Expedited' | 'Standard' | 'Bulk'
   /** For cleanup_multipart / cleanup_noncurrent: only items older than N days */
   olderThanDays?: number
+  /** For cleanup_lakehouse_orphans: exact unreferenced Parquet/data keys from table_health */
+  orphanKeys?: string[]
+  /** Safety window (hours, default 24) protecting in-flight Iceberg/Delta writers from deletion */
+  minAgeHours?: number
   canarySize?: number
   concurrency?: number
   maxItems?: number
@@ -192,6 +196,37 @@ export class BatchJobEngine {
         keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
         versionMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
       } while (keyMarker && items.length < maxItems)
+    } else if (input.kind === 'cleanup_lakehouse_orphans') {
+      const targetOrphans = new Set((input.orphanKeys ?? []).filter(Boolean))
+      if (targetOrphans.size === 0) {
+        throw new Error(
+          'cleanup_lakehouse_orphans requires explicit `orphanKeys` from diagnose(kind="table_health").',
+        )
+      }
+      const minAgeHours = Math.max(1, input.minAgeHours ?? 24)
+      const safeCutoffMs = Date.now() - minAgeHours * 3_600_000
+      const listed = await this.broker.listObjectsParallel({
+        accountId: account.id,
+        bucket: input.bucket,
+        prefix: input.prefix,
+        maxKeys: maxItems,
+        sessionId: input.sessionId,
+      })
+      let skippedRecent = 0
+      for (const obj of listed.objects) {
+        if (!targetOrphans.has(obj.key)) continue
+        const mtime = obj.lastModified ? new Date(obj.lastModified).getTime() : Date.now()
+        if (mtime > safeCutoffMs) {
+          skippedRecent += 1
+          continue
+        }
+        items.push({ key: obj.key, bytes: obj.size })
+      }
+      if (skippedRecent > 0) {
+        warnings.push(
+          `Safety retention guard (${minAgeHours}h) skipped ${skippedRecent} recent file(s) to protect in-flight writers.`,
+        )
+      }
     } else {
       const listed = await this.broker.listObjectsParallel({
         accountId: account.id,
@@ -211,7 +246,10 @@ export class BatchJobEngine {
     }
 
     const totalBytes = items.reduce((sum, i) => sum + i.bytes, 0)
-    const irreversible = input.kind === 'cleanup_noncurrent' || input.kind === 'cleanup_multipart'
+    const irreversible =
+      input.kind === 'cleanup_noncurrent' ||
+      input.kind === 'cleanup_multipart' ||
+      input.kind === 'cleanup_lakehouse_orphans'
     if (irreversible) {
       warnings.push(`Job kind "${input.kind}" is IRREVERSIBLE once executed.`)
     }
@@ -541,6 +579,16 @@ async function executeDataPlaneOp(
           Bucket: srcBucket,
           Key: item.key,
           VersionId: extra.versionId,
+        }),
+        { abortSignal: signal },
+      )
+      return
+
+    case 'cleanup_lakehouse_orphans':
+      await writeClient.send(
+        new DeleteObjectCommand({
+          Bucket: srcBucket,
+          Key: item.key,
         }),
         { abortSignal: signal },
       )

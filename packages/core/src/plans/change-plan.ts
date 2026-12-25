@@ -340,6 +340,9 @@ export class ChangePlanEngine {
       summary: redactText(req.summary),
       risk: 'L2',
       status: 'pending_approval',
+      requireDualApproval: Boolean(account.requireDualApproval),
+      firstApprovedBy: null,
+      secondApprovedBy: null,
       preflightNotes,
       steps: builtSteps,
       createdAt: new Date().toISOString(),
@@ -373,12 +376,56 @@ export class ChangePlanEngine {
     return rows.map((r) => JSON.parse(r.plan_json) as ChangePlan)
   }
 
-  /** Out-of-band user approval: executes all steps with an unforgeable L2 WriteGrant and verifies. */
-  async approve(planId: string): Promise<ChangePlan> {
+  /** Export a reviewed L2 Change Plan as Terraform HCL or CloudFormation YAML. */
+  async exportIac(
+    planId: string,
+    format: 'terraform' | 'cloudformation' = 'terraform',
+  ): Promise<import('./iac-export.js').IacExportResult> {
     const plan = this.get(planId)
     if (!plan) throw new Error(`Change plan "${planId}" not found.`)
-    if (plan.status !== 'pending_approval') {
+    const { exportChangePlanAsIac } = await import('./iac-export.js')
+    return exportChangePlanAsIac(plan, format)
+  }
+
+  /**
+   * Out-of-band user approval: executes all steps with an unforgeable L2 WriteGrant and verifies.
+   * When the account enforces `requireDualApproval`, the first approval moves the plan to
+   * `awaiting_second_approval`, and a SECOND distinct reviewer must approve before execution.
+   */
+  async approve(planId: string, approver = 'operator'): Promise<ChangePlan> {
+    const plan = this.get(planId)
+    if (!plan) throw new Error(`Change plan "${planId}" not found.`)
+    const actorName = approver.trim() || 'operator'
+
+    if (plan.status === 'pending_approval' && plan.requireDualApproval) {
+      plan.status = 'awaiting_second_approval'
+      plan.firstApprovedBy = actorName
+      this.savePlan(plan)
+      this.broker.audit.record({
+        sessionId: plan.sessionId,
+        accountId: plan.accountId,
+        risk: 'L2',
+        actor: 'user',
+        action: 'plan:first_approval',
+        target: plan.id,
+        outcome: 'ok',
+        detail: `First approval recorded by "${actorName}"; awaiting second distinct reviewer.`,
+      })
+      return plan
+    }
+
+    if (plan.status === 'awaiting_second_approval') {
+      if (plan.firstApprovedBy && plan.firstApprovedBy.toLowerCase() === actorName.toLowerCase()) {
+        throw new SecurityPolicyError(
+          'DUAL_APPROVAL_SAME_ACTOR',
+          `Dual-approval requires a different second reviewer than "${plan.firstApprovedBy}".`,
+        )
+      }
+      plan.secondApprovedBy = actorName
+    } else if (plan.status !== 'pending_approval') {
       throw new Error(`Change plan "${planId}" is already ${plan.status}.`)
+    } else {
+      plan.firstApprovedBy = actorName
     }
 
     const grant = issueWriteGrant('L2', plan.id, plan.sessionId)
@@ -419,7 +466,7 @@ export class ChangePlanEngine {
   reject(planId: string): ChangePlan {
     const plan = this.get(planId)
     if (!plan) throw new Error(`Change plan "${planId}" not found.`)
-    if (plan.status !== 'pending_approval') {
+    if (plan.status !== 'pending_approval' && plan.status !== 'awaiting_second_approval') {
       throw new Error(`Change plan "${planId}" is already ${plan.status}.`)
     }
     plan.status = 'rejected'

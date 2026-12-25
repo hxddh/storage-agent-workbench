@@ -12,6 +12,7 @@ import {
   type AgentEvent,
   type AlertChannelKind,
   type AlertSeverity,
+  analyzeAccessLogAttribution,
   createLlmClient,
   diagnosePresignedUrl,
   type EnvironmentTier,
@@ -153,6 +154,7 @@ async function main(): Promise<void> {
             ? defaultWebDir
             : undefined
       const running = await startRpcServer(core, {
+        host: typeof flags.host === 'string' ? flags.host : '127.0.0.1',
         port,
         token: typeof flags.token === 'string' ? flags.token : undefined,
         defaultModel: resolveModelFromEnv,
@@ -194,6 +196,7 @@ async function main(): Promise<void> {
           },
           allowControlPlaneChanges: Boolean(flags['allow-l2']),
           allowDataPlaneJobs: Boolean(flags['allow-l3']),
+          requireDualApproval: Boolean(flags['dual-approval']),
         })
         console.log(JSON.stringify(acct, null, 2))
         return
@@ -248,7 +251,17 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(res, null, 2))
         return
       }
-      throw new Error(`Unknown diagnose subcommand "${sub}". Use presigned or probe.`)
+      if (sub === 'logs') {
+        const rep = await analyzeAccessLogAttribution({
+          duckdb: core.duckdb,
+          filePathOrGlob: positional[2] ?? '',
+          accountId: typeof flags.account === 'string' ? flags.account : undefined,
+          sessionId: 'cli-logs',
+        })
+        console.log(JSON.stringify(rep, null, 2))
+        return
+      }
+      throw new Error(`Unknown diagnose subcommand "${sub}". Use presigned, probe, or logs.`)
     }
 
     if (cmd === 'plan') {
@@ -256,8 +269,17 @@ async function main(): Promise<void> {
       const id = positional[2] ?? ''
       if (sub === 'list') console.log(JSON.stringify(core.plans.list(), null, 2))
       else if (sub === 'show') console.log(JSON.stringify(core.plans.get(id), null, 2))
-      else if (sub === 'approve') console.log(JSON.stringify(await core.plans.approve(id), null, 2))
-      else if (sub === 'reject') console.log(JSON.stringify(core.plans.reject(id), null, 2))
+      else if (sub === 'iac') {
+        const fmt =
+          flags.format === 'cloudformation' || flags.format === 'cfn'
+            ? 'cloudformation'
+            : 'terraform'
+        const exp = await core.plans.exportIac(id, fmt)
+        console.log(exp.content)
+      } else if (sub === 'approve') {
+        const approver = typeof flags.approver === 'string' ? flags.approver : undefined
+        console.log(JSON.stringify(await core.plans.approve(id, approver), null, 2))
+      } else if (sub === 'reject') console.log(JSON.stringify(core.plans.reject(id), null, 2))
       else if (sub === 'rollback')
         console.log(JSON.stringify(await core.plans.rollback(id), null, 2))
       else throw new Error(`Unknown plan subcommand "${sub}".`)

@@ -76,11 +76,19 @@ export class AccountRegistry {
         scope_json TEXT NOT NULL,
         allow_cp_changes INTEGER NOT NULL DEFAULT 0,
         allow_dp_jobs INTEGER NOT NULL DEFAULT 0,
+        require_dual_approval INTEGER NOT NULL DEFAULT 0,
         write_profile TEXT,
         capabilities_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
     `)
+    try {
+      this.db.exec(
+        'ALTER TABLE accounts ADD COLUMN require_dual_approval INTEGER NOT NULL DEFAULT 0',
+      )
+    } catch {
+      // Column already exists
+    }
   }
 
   save(input: AccountInput): AccountSummary {
@@ -135,6 +143,12 @@ export class AccountRegistry {
           ? 1
           : 0
         : (existing?.allow_dp_jobs ?? 0)
+    const requireDual =
+      input.requireDualApproval !== undefined
+        ? input.requireDualApproval
+          ? 1
+          : 0
+        : (existing?.require_dual_approval ?? 0)
     const writeProfile =
       input.writeProfile !== undefined
         ? input.writeProfile?.trim() || null
@@ -146,8 +160,8 @@ export class AccountRegistry {
         `INSERT INTO accounts (
           id, name, kind, endpoint, region, force_path_style, env, auth, profile,
           access_key_id, secret_ref, session_ref, scope_json,
-          allow_cp_changes, allow_dp_jobs, write_profile, capabilities_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          allow_cp_changes, allow_dp_jobs, require_dual_approval, write_profile, capabilities_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name=excluded.name, kind=excluded.kind, endpoint=excluded.endpoint,
           region=excluded.region, force_path_style=excluded.force_path_style,
@@ -155,6 +169,7 @@ export class AccountRegistry {
           access_key_id=excluded.access_key_id, secret_ref=excluded.secret_ref,
           session_ref=excluded.session_ref, scope_json=excluded.scope_json,
           allow_cp_changes=excluded.allow_cp_changes, allow_dp_jobs=excluded.allow_dp_jobs,
+          require_dual_approval=excluded.require_dual_approval,
           write_profile=excluded.write_profile, capabilities_json=excluded.capabilities_json`,
       )
       .run(
@@ -176,6 +191,7 @@ export class AccountRegistry {
         }),
         allowCp,
         allowDp,
+        requireDual,
         writeProfile,
         JSON.stringify(capabilities),
         createdAt,
@@ -365,6 +381,7 @@ export class AccountRegistry {
       scope,
       allowControlPlaneChanges: row.allow_cp_changes === 1,
       allowDataPlaneJobs: row.allow_dp_jobs === 1,
+      requireDualApproval: row.require_dual_approval === 1,
       writeProfile: row.write_profile,
       capabilities,
       createdAt: row.created_at,
@@ -394,6 +411,7 @@ interface RawAccountRow {
   scope_json: string
   allow_cp_changes: number
   allow_dp_jobs: number
+  require_dual_approval: number
   write_profile: string | null
   capabilities_json: string
   created_at: string

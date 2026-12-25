@@ -18,6 +18,7 @@ import {
 } from '../diagnose/access-graph.js'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
 import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
+import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
 import { createLlmClient, type LlmModelConfig } from '../kernel/providers.js'
 import type { AccountInput } from '../types.js'
@@ -164,7 +165,7 @@ export async function startRpcServer(
       // Direct Truth Engines / Diagnostics endpoint
       if (path === '/v1/diagnose' && method === 'POST') {
         const body = (await readJson(req)) as {
-          kind: 'access_graph' | 'cost_sim' | 'net_probe' | 'presigned_url'
+          kind: 'access_graph' | 'cost_sim' | 'net_probe' | 'presigned_url' | 'log_attribution'
           request?: AccessRequestContext
           state?: AccessStateSnapshot
           simulation?: LifecycleSimulationInput
@@ -172,6 +173,7 @@ export async function startRpcServer(
           method?: 'HEAD' | 'GET' | 'OPTIONS'
           headers?: Record<string, string>
           accountId?: string
+          logPath?: string
         }
         if (body.kind === 'access_graph') {
           return sendJson(res, 200, evaluateAccess(body.request!, body.state!))
@@ -181,6 +183,18 @@ export async function startRpcServer(
         }
         if (body.kind === 'presigned_url') {
           return sendJson(res, 200, diagnosePresignedUrl(body.url ?? ''))
+        }
+        if (body.kind === 'log_attribution') {
+          return sendJson(
+            res,
+            200,
+            await analyzeAccessLogAttribution({
+              duckdb: core.duckdb,
+              filePathOrGlob: body.logPath ?? '',
+              accountId: body.accountId,
+              sessionId: 'rpc-logs',
+            }),
+          )
         }
         if (body.kind === 'net_probe') {
           let allowedPrivateHost: string | undefined
@@ -277,11 +291,11 @@ export async function startRpcServer(
         return
       }
 
-      // L2 Change Plans (Out-of-Band Approval Surface)
+      // L2 Change Plans (Out-of-Band Approval Surface + IaC Patch Export)
       if (path === '/v1/plans' && method === 'GET') {
         return sendJson(res, 200, { plans: core.plans.list() })
       }
-      const planMatch = /^\/v1\/plans\/([^/]+)(?:\/(approve|reject|rollback))?$/.exec(path)
+      const planMatch = /^\/v1\/plans\/([^/]+)(?:\/(approve|reject|rollback|iac))?$/.exec(path)
       if (planMatch) {
         const id = decodeURIComponent(planMatch[1]!)
         const action = planMatch[2]
@@ -289,8 +303,14 @@ export async function startRpcServer(
           const plan = core.plans.get(id)
           return plan ? sendJson(res, 200, { plan }) : sendJson(res, 404, { error: 'Not found' })
         }
+        if (action === 'iac' && method === 'GET') {
+          const format =
+            url.searchParams.get('format') === 'cloudformation' ? 'cloudformation' : 'terraform'
+          return sendJson(res, 200, await core.plans.exportIac(id, format))
+        }
         if (action === 'approve' && method === 'POST') {
-          return sendJson(res, 200, { plan: await core.plans.approve(id) })
+          const body = (await readJson(req)) as { approver?: string }
+          return sendJson(res, 200, { plan: await core.plans.approve(id, body.approver) })
         }
         if (action === 'reject' && method === 'POST') {
           return sendJson(res, 200, { plan: core.plans.reject(id) })

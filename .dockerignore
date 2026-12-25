@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.github
+.sagent
+.nsh
+coverage
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.local

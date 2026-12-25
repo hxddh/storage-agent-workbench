@@ -14,6 +14,7 @@
     "lint": "biome check packages/",
     "format": "biome check --write packages/",
     "bench": "pnpm --filter @storage-agent/bench bench",
+    "bench:s3": "pnpm --filter @storage-agent/bench bench:s3",
     "sagent": "pnpm --filter @storage-agent/cli sagent",
     "desktop": "pnpm --filter @storage-agent/desktop dev",
     "desktop:gpui": "pnpm --filter @storage-agent/desktop dev:gpui",

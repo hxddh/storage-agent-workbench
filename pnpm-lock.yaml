@@ -26,6 +26,9 @@ importers:
 
   packages/bench:
     dependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3.800.0
+        version: 3.1197.0
       '@storage-agent/core':
         specifier: workspace:*
         version: link:../core

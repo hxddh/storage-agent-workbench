@@ -214,6 +214,24 @@ export class DesktopRpcClient {
     return this.get('/v1/accounts')
   }
 
+  saveAccount(input: {
+    name: string
+    kind?: string
+    endpoint?: string
+    region?: string
+    env?: string
+    auth: 'keys' | 'profile'
+    profile?: string
+    accessKeyId?: string
+    secretAccessKey?: string
+    scope?: { buckets: string[] }
+    allowControlPlaneChanges?: boolean
+    allowDataPlaneJobs?: boolean
+    requireDualApproval?: boolean
+  }): Promise<{ account: DesktopAccount }> {
+    return this.post('/v1/accounts', input)
+  }
+
   probeAccount(id: string): Promise<{ capabilities: Record<string, unknown> }> {
     return this.post(`/v1/accounts/${encodeURIComponent(id)}/probe`)
   }
@@ -286,8 +304,15 @@ export class DesktopRpcClient {
     return this.get('/v1/plans')
   }
 
-  approvePlan(id: string): Promise<{ plan: DesktopPlan }> {
-    return this.post(`/v1/plans/${encodeURIComponent(id)}/approve`)
+  approvePlan(id: string, approver?: string): Promise<{ plan: DesktopPlan }> {
+    return this.post(`/v1/plans/${encodeURIComponent(id)}/approve`, approver ? { approver } : {})
+  }
+
+  exportPlanIac(
+    id: string,
+    format: 'terraform' | 'cloudformation' = 'terraform',
+  ): Promise<{ planId: string; format: string; filename: string; content: string }> {
+    return this.get(`/v1/plans/${encodeURIComponent(id)}/iac?format=${format}`)
   }
 
   rejectPlan(id: string): Promise<{ plan: DesktopPlan }> {

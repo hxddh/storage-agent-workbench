@@ -146,6 +146,17 @@ export function StorageAgentDesktopApp() {
   const fleetReport = signal<DesktopFleetAudit | null>(null)
   const fleetRunning = signal(false)
 
+  // Add Account form state
+  const newAccName = signal('')
+  const newAccEndpoint = signal('')
+  const newAccKey = signal('')
+  const newAccSecret = signal('')
+
+  // L2 Governance IaC export & Dual-Approval state
+  const reviewerDraft = signal('operator-1')
+  const exportedIac = signal('')
+  let lastCriticalAlerts = 0
+
   const rpc = computed(() => {
     const c = conn()
     return c ? new DesktopRpcClient(c) : null
@@ -153,8 +164,9 @@ export function StorageAgentDesktopApp() {
 
   const pendingApprovals = computed(
     () =>
-      plans().filter((p) => p.status === 'pending_approval').length +
-      jobs().filter((j) => j.status === 'pending_approval').length,
+      plans().filter(
+        (p) => p.status === 'pending_approval' || p.status === 'awaiting_second_approval',
+      ).length + jobs().filter((j) => j.status === 'pending_approval').length,
   )
   const unreadAlerts = computed(() => alerts().filter((a) => !a.acknowledged).length)
 
@@ -174,6 +186,14 @@ export function StorageAgentDesktopApp() {
         client.listChannels(),
         client.verifyAudit(),
       ])
+      const criticalNow = al.alerts.filter(
+        (x) => !x.acknowledged && x.severity === 'critical',
+      ).length
+      if (criticalNow > lastCriticalAlerts) {
+        // Bring window forward on newly detected Critical drift alert
+        win.focus()
+      }
+      lastCriticalAlerts = criticalNow
       accounts.set(a.accounts)
       sessions.set(s.sessions)
       plans.set(p.plans)
@@ -826,6 +846,113 @@ export function StorageAgentDesktopApp() {
                   <Text style={{ fontSize: 18, fontWeight: '700', color: palette().fg }}>
                     Multi-Cloud Storage Accounts ({accounts().length})
                   </Text>
+                  <View
+                    style={{
+                      padding: 12,
+                      gap: 8,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: palette().border,
+                      backgroundColor: palette().surface,
+                    }}
+                  >
+                    <Text style={{ fontSize: 13, fontWeight: '600', color: palette().fg }}>
+                      Add Account (Sealed in AES-256-GCM Vault)
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      <Input
+                        value={newAccName()}
+                        onChange={({ value }) => newAccName.set(value)}
+                        placeholder="Account name (e.g. prod-minio)"
+                        style={{
+                          flex: 1,
+                          padding: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: palette().border,
+                          color: palette().fg,
+                          backgroundColor: palette().bg,
+                        }}
+                      />
+                      <Input
+                        value={newAccEndpoint()}
+                        onChange={({ value }) => newAccEndpoint.set(value)}
+                        placeholder="Endpoint URL (blank for AWS S3)"
+                        style={{
+                          flex: 1,
+                          padding: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: palette().border,
+                          color: palette().fg,
+                          backgroundColor: palette().bg,
+                        }}
+                      />
+                    </View>
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      <Input
+                        value={newAccKey()}
+                        onChange={({ value }) => newAccKey.set(value)}
+                        placeholder="Access Key ID"
+                        style={{
+                          flex: 1,
+                          padding: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: palette().border,
+                          color: palette().fg,
+                          backgroundColor: palette().bg,
+                        }}
+                      />
+                      <Input
+                        value={newAccSecret()}
+                        secure
+                        onChange={({ value }) => newAccSecret.set(value)}
+                        placeholder="Secret Access Key"
+                        style={{
+                          flex: 1,
+                          padding: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: palette().border,
+                          color: palette().fg,
+                          backgroundColor: palette().bg,
+                        }}
+                      />
+                      <Button
+                        onPress={() => {
+                          if (!newAccName().trim() || !newAccKey().trim()) return
+                          void rpc()
+                            ?.saveAccount({
+                              name: newAccName().trim(),
+                              endpoint: newAccEndpoint().trim(),
+                              env: 'readonly',
+                              auth: 'keys',
+                              accessKeyId: newAccKey().trim(),
+                              secretAccessKey: newAccSecret().trim(),
+                            })
+                            .then(() => {
+                              newAccName.set('')
+                              newAccEndpoint.set('')
+                              newAccKey.set('')
+                              newAccSecret.set('')
+                              return refreshAll()
+                            })
+                            .catch((e) => error.set(String(e)))
+                        }}
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 8,
+                          borderRadius: 6,
+                          backgroundColor: palette().accent,
+                        }}
+                      >
+                        <Text style={{ color: '#ffffff', fontSize: 12, fontWeight: '600' }}>
+                          Save
+                        </Text>
+                      </Button>
+                    </View>
+                  </View>
                   <Each of={accounts()}>
                     {(a) => (
                       <View
@@ -1025,9 +1152,31 @@ export function StorageAgentDesktopApp() {
               {/* 5. Out-of-Band Governance Center (L2 Plans & L3 Batch Jobs) */}
               <If when={tab() === 'governance'}>
                 <View style={{ gap: 12 }}>
-                  <Text style={{ fontSize: 18, fontWeight: '700', color: palette().fg }}>
-                    Out-of-Band Governance (L2 Plans & L3 Batch Jobs)
-                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <Text style={{ fontSize: 18, fontWeight: '700', color: palette().fg }}>
+                      Out-of-Band Governance (L2 Plans & L3 Batch Jobs)
+                    </Text>
+                    <Input
+                      value={reviewerDraft()}
+                      onChange={({ value }) => reviewerDraft.set(value)}
+                      placeholder="Reviewer ID"
+                      style={{
+                        width: 160,
+                        padding: 6,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: palette().border,
+                        color: palette().fg,
+                        backgroundColor: palette().surface,
+                      }}
+                    />
+                  </View>
                   <Each of={plans()}>
                     {(p) => (
                       <View
@@ -1046,19 +1195,36 @@ export function StorageAgentDesktopApp() {
                         <Text style={{ fontSize: 12, color: palette().muted }}>{p().summary}</Text>
                         <Each of={p().steps}>
                           {(s) => (
-                            <Text style={{ fontSize: 12, color: palette().fg }}>
-                              • Step {s().index + 1}: {s().service}:{s().operation} — {s().reason} [
-                              {s().status}]
-                            </Text>
+                            <View style={{ gap: 2 }}>
+                              <Text style={{ fontSize: 12, color: palette().fg }}>
+                                • Step {s().index + 1}: {s().service}:{s().operation} — {s().reason}{' '}
+                                [{s().status}]
+                              </Text>
+                              <Text style={{ fontSize: 11, color: palette().danger }}>
+                                - Before:{' '}
+                                {s().snapshot === null
+                                  ? '(absent)'
+                                  : JSON.stringify(s().snapshot).slice(0, 140)}
+                              </Text>
+                              <Text style={{ fontSize: 11, color: palette().ok }}>
+                                + After: {JSON.stringify(s().input).slice(0, 140)}
+                              </Text>
+                            </View>
                           )}
                         </Each>
                         <View style={{ flexDirection: 'row', gap: 8 }}>
-                          <If when={p().status === 'pending_approval'}>
+                          <If
+                            when={
+                              p().status === 'pending_approval' ||
+                              p().status === 'awaiting_second_approval'
+                            }
+                          >
                             <Button
                               onPress={() =>
                                 void rpc()
-                                  ?.approvePlan(p().id)
+                                  ?.approvePlan(p().id, reviewerDraft())
                                   .then(() => refreshAll())
+                                  .catch((e) => error.set(String(e)))
                               }
                               style={{
                                 paddingHorizontal: 10,
@@ -1068,7 +1234,9 @@ export function StorageAgentDesktopApp() {
                               }}
                             >
                               <Text style={{ color: '#ffffff', fontSize: 12, fontWeight: '600' }}>
-                                Approve & Apply
+                                {p().status === 'awaiting_second_approval'
+                                  ? '2nd Reviewer Approve'
+                                  : 'Approve & Apply'}
                               </Text>
                             </Button>
                             <Button
@@ -1089,6 +1257,40 @@ export function StorageAgentDesktopApp() {
                               </Text>
                             </Button>
                           </If>
+                          <Button
+                            onPress={() =>
+                              void rpc()
+                                ?.exportPlanIac(p().id, 'terraform')
+                                .then((r) => exportedIac.set(r.content))
+                                .catch((e) => error.set(String(e)))
+                            }
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: palette().border,
+                            }}
+                          >
+                            <Text style={{ color: palette().fg, fontSize: 12 }}>Terraform HCL</Text>
+                          </Button>
+                          <Button
+                            onPress={() =>
+                              void rpc()
+                                ?.exportPlanIac(p().id, 'cloudformation')
+                                .then((r) => exportedIac.set(r.content))
+                                .catch((e) => error.set(String(e)))
+                            }
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: palette().border,
+                            }}
+                          >
+                            <Text style={{ color: palette().fg, fontSize: 12 }}>CFN YAML</Text>
+                          </Button>
                           <If when={p().status === 'applied'}>
                             <Button
                               onPress={() =>
@@ -1112,6 +1314,24 @@ export function StorageAgentDesktopApp() {
                       </View>
                     )}
                   </Each>
+
+                  <If when={Boolean(exportedIac())}>
+                    <View
+                      style={{
+                        padding: 12,
+                        gap: 6,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: palette().accent,
+                        backgroundColor: palette().surface,
+                      }}
+                    >
+                      <Text style={{ fontSize: 13, fontWeight: '700', color: palette().fg }}>
+                        Exported IaC Patch
+                      </Text>
+                      <Text style={{ fontSize: 11, color: palette().fg }}>{exportedIac()}</Text>
+                    </View>
+                  </If>
 
                   <Each of={jobs()}>
                     {(j) => (

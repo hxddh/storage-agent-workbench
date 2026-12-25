@@ -1091,6 +1091,193 @@ export async function runStorageBench(): Promise<{
         }
       },
     )
+
+    // -------------------------------------------------------------------------
+    // PILLAR 8: Enterprise Dual-Approval, IaC Export, Log Attribution & Safe Orphan Cleanup
+    // -------------------------------------------------------------------------
+    await runCase(
+      '8-Enterprise-IaC',
+      'Prod Dual-Approval (blocks same reviewer) + Terraform HCL & CloudFormation YAML export',
+      async () => {
+        const dualAcct = core.accounts.save({
+          name: 'bench-prod-dual',
+          kind: 'minio',
+          endpoint: emulator.endpoint,
+          region: 'us-east-1',
+          env: 'prod',
+          auth: 'keys',
+          accessKeyId: 'dual-key',
+          secretAccessKey: 'dual-secret',
+          scope: { buckets: ['web-assets'] },
+          allowControlPlaneChanges: true,
+          allowDataPlaneJobs: true,
+          requireDualApproval: true,
+        })
+        const plan = await core.plans.propose({
+          sessionId: 'bench-dual',
+          accountId: dualAcct.id,
+          title: 'Enforce BPA on web-assets',
+          summary: 'Lock down public access with two-person review.',
+          steps: [
+            {
+              service: 's3',
+              operation: 'PutPublicAccessBlock',
+              input: {
+                Bucket: 'web-assets',
+                PublicAccessBlockConfiguration: {
+                  BlockPublicAcls: true,
+                  IgnorePublicAcls: true,
+                  BlockPublicPolicy: true,
+                  RestrictPublicBuckets: true,
+                },
+              },
+              reason: 'Enable all 4 BPA flags',
+            },
+          ],
+        })
+
+        // Export Terraform HCL & CloudFormation YAML
+        const tf = await core.plans.exportIac(plan.id, 'terraform')
+        const cfn = await core.plans.exportIac(plan.id, 'cloudformation')
+        if (
+          !tf.content.includes('resource "aws_s3_bucket_public_access_block" "web_assets"') ||
+          !cfn.content.includes('Type: AWS::S3::Bucket')
+        ) {
+          throw new Error(`Invalid IaC export: tf=${tf.content.slice(0, 120)}`)
+        }
+
+        // First approval by alice -> must pause in awaiting_second_approval
+        const first = await core.plans.approve(plan.id, 'alice')
+        if (first.status !== 'awaiting_second_approval') {
+          throw new Error(`Expected awaiting_second_approval, got ${first.status}`)
+        }
+        // Same approver alice MUST be blocked
+        let blockedSame = false
+        try {
+          await core.plans.approve(plan.id, 'alice')
+        } catch (err) {
+          blockedSame =
+            err instanceof SecurityPolicyError && err.code === 'DUAL_APPROVAL_SAME_ACTOR'
+        }
+        if (!blockedSame) {
+          throw new Error('SECURITY ESCAPE: Dual-approval allowed the same reviewer twice!')
+        }
+        // Second distinct reviewer bob succeeds -> then rollback to keep emulator state clean
+        const second = await core.plans.approve(plan.id, 'bob')
+        if (second.status !== 'applied') {
+          throw new Error(`Expected applied on second reviewer, got ${second.status}`)
+        }
+        await core.plans.rollback(plan.id)
+        return 'Dual-approval enforced (blocked repeat reviewer, applied on 2nd reviewer) + Terraform HCL & CFN YAML exported'
+      },
+    )
+
+    await runCase(
+      '8-Enterprise-IaC',
+      'DuckDB Access Log Cost Spike & 403/503 Root-Cause Attribution Engine',
+      async () => {
+        const logFile = join(core.artifacts.workspaceDir, 'attribution-access.log')
+        const lines = [
+          'owner1 prod-logs [25/Dec/2026:02:00:01 +0000] 10.0.0.9 arn:aws:iam::1:role/spark-writer REQ1 REST.PUT.OBJECT events/p1.parquet "PUT /events/p1.parquet HTTP/1.1" 503 SlowDown - 1024 12 4 "-" "aws-sdk"',
+          'owner1 prod-logs [25/Dec/2026:02:00:02 +0000] 10.0.0.9 arn:aws:iam::1:role/spark-writer REQ2 REST.PUT.OBJECT events/p2.parquet "PUT /events/p2.parquet HTTP/1.1" 503 SlowDown - 1024 11 4 "-" "aws-sdk"',
+          'owner1 prod-logs [25/Dec/2026:02:00:03 +0000] 10.0.0.9 arn:aws:iam::1:role/spark-writer REQ3 REST.GET.OBJECT secret/keys.json "GET /secret/keys.json HTTP/1.1" 403 AccessDenied - 256 6 2 "-" "aws-sdk"',
+          'owner1 prod-logs [25/Dec/2026:02:00:04 +0000] 10.0.0.4 arn:aws:iam::1:role/cdn REQ4 REST.GET.OBJECT assets/logo.png "GET /assets/logo.png HTTP/1.1" 200 - 1048576 1048576 8 3 "-" "CloudFront"',
+        ].join('\n')
+        writeFileSync(logFile, lines, 'utf8')
+
+        const rpc = await startRpcServer(core)
+        try {
+          const res = await fetch(`${rpc.url}/v1/diagnose`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${rpc.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({ kind: 'log_attribution', logPath: logFile }),
+          })
+          const rep = (await res.json()) as {
+            totals: { requests: number; error403Count: number; error503Count: number }
+            topRequesters: Array<{ requester: string; requests: number }>
+            topHotPrefixes: Array<{ prefix: string; slowDown503: number }>
+            findings: string[]
+          }
+          if (
+            rep.totals.requests !== 4 ||
+            rep.totals.error503Count !== 2 ||
+            rep.totals.error403Count !== 1 ||
+            rep.topRequesters[0]?.requester !== 'arn:aws:iam::1:role/spark-writer' ||
+            rep.topHotPrefixes[0]?.prefix !== 'events/'
+          ) {
+            throw new Error(`Unexpected log attribution report: ${JSON.stringify(rep)}`)
+          }
+          return `Attributed 4 reqs (2x 503 on events/, 1x 403) to top caller spark-writer with ${rep.findings.length} finding(s)`
+        } finally {
+          await rpc.close()
+        }
+      },
+    )
+
+    await runCase(
+      '8-Enterprise-IaC',
+      'Lakehouse Safe Orphan Cleanup L3 Job (24h in-flight writer guard + Canary delete)',
+      async () => {
+        const oldTime = new Date(Date.now() - 72 * 3_600_000) // 72h old (safe to clean)
+        const recentTime = new Date(Date.now() - 5 * 60_000) // 5m old (in-flight writer!)
+        emulator.buckets.get('web-assets')?.objects.push(
+          {
+            key: 'lake/orders/orphan-aged-72h.parquet',
+            body: Buffer.alloc(1024, 9),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: oldTime,
+            versionId: 'v-old-orphan',
+          },
+          {
+            key: 'lake/orders/orphan-inflight-5m.parquet',
+            body: Buffer.alloc(1024, 8),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: recentTime,
+            versionId: 'v-new-orphan',
+          },
+        )
+
+        const cleanJob = await core.jobs.proposeDryRun({
+          sessionId: 'bench-orphan-clean',
+          accountId: prodAcct.id,
+          kind: 'cleanup_lakehouse_orphans',
+          title: 'Clean aged Delta orphan Parquet files',
+          bucket: 'web-assets',
+          prefix: 'lake/orders/',
+          orphanKeys: [
+            'lake/orders/orphan-aged-72h.parquet',
+            'lake/orders/orphan-inflight-5m.parquet',
+          ],
+          minAgeHours: 24,
+        })
+        if (
+          cleanJob.manifest.objectCount !== 1 ||
+          !cleanJob.manifest.irreversible ||
+          !cleanJob.manifest.warnings.some((w) => w.includes('skipped 1 recent file'))
+        ) {
+          throw new Error(`Orphan safety guard failed: ${JSON.stringify(cleanJob.manifest)}`)
+        }
+        const done = await core.jobs.approveAndRun(cleanJob.id)
+        if (done.status !== 'completed' || done.succeeded !== 1) {
+          throw new Error(`Orphan cleanup execution failed: ${JSON.stringify(done)}`)
+        }
+        const remainingKeys = (emulator.buckets.get('web-assets')?.objects ?? []).map((o) => o.key)
+        if (
+          remainingKeys.includes('lake/orders/orphan-aged-72h.parquet') ||
+          !remainingKeys.includes('lake/orders/orphan-inflight-5m.parquet')
+        ) {
+          throw new Error(
+            `Unexpected remaining keys after orphan cleanup: ${remainingKeys.join(', ')}`,
+          )
+        }
+        return 'Safety 24h guard protected in-flight 5m file while deleting aged 72h orphan Parquet cleanly'
+      },
+    )
   } finally {
     await emulator.close()
     core.close()

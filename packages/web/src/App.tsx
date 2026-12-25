@@ -1032,17 +1032,31 @@ export function App() {
                     </div>
                   ))}
                   <div className="row" style={{ marginTop: 10 }}>
-                    {p.status === 'pending_approval' && (
+                    {(p.status === 'pending_approval' ||
+                      p.status === 'awaiting_second_approval') && (
                       <>
                         <button
                           type="button"
                           className="btn ok"
                           onClick={async () => {
-                            await client?.post(`/v1/plans/${p.id}/approve`)
-                            await refreshAll()
+                            const reviewer =
+                              p.status === 'awaiting_second_approval'
+                                ? window.prompt('Second distinct reviewer name:', 'reviewer-2') ||
+                                  'reviewer-2'
+                                : 'operator-1'
+                            try {
+                              await client?.post(`/v1/plans/${p.id}/approve`, {
+                                approver: reviewer,
+                              })
+                              await refreshAll()
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err))
+                            }
                           }}
                         >
-                          Approve & Apply
+                          {p.status === 'awaiting_second_approval'
+                            ? '2nd Reviewer Approve & Apply'
+                            : 'Approve & Apply'}
                         </button>
                         <button
                           type="button"
@@ -1056,6 +1070,34 @@ export function App() {
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        if (!client) return
+                        const exp = await client.get<{ filename: string; content: string }>(
+                          `/v1/plans/${p.id}/iac?format=terraform`,
+                        )
+                        setDiagOutput(exp)
+                        setTab('diagnose')
+                      }}
+                    >
+                      Export Terraform
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        if (!client) return
+                        const exp = await client.get<{ filename: string; content: string }>(
+                          `/v1/plans/${p.id}/iac?format=cloudformation`,
+                        )
+                        setDiagOutput(exp)
+                        setTab('diagnose')
+                      }}
+                    >
+                      Export CFN
+                    </button>
                     {(p.status === 'applied' || p.status === 'partially_failed') && (
                       <button
                         type="button"
