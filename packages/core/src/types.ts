@@ -45,6 +45,7 @@ export type AuthKind =
   | 'gcp_adc'
   | 'gcp_service_account'
   | 'azure_sas'
+  | 'azure_cli'
 
 export type CredentialsRef =
   | {
@@ -79,6 +80,9 @@ export type CredentialsRef =
       kind: 'azure_sas'
       sasRef: string
     }
+  | {
+      kind: 'azure_cli'
+    }
 
 export type ResolvedCredentials =
   | {
@@ -112,6 +116,9 @@ export type ResolvedCredentials =
   | {
       kind: 'azure_sas'
       sasToken: string
+    }
+  | {
+      kind: 'azure_cli'
     }
 
 /** Safe public view of an account profile (never contains raw secrets). */

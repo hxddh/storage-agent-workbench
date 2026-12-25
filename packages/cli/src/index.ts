@@ -20,15 +20,20 @@ import {
   diagnosePresignedUrl,
   discoverLocalEnvironment,
   type EnvironmentTier,
+  formatIacReviewMarkdown,
+  formatIacReviewSarif,
+  type IacSeverity,
   type LlmModelConfig,
   type LlmProviderKind,
   type MemoryCategory,
   type ProviderKind,
   renderFleetPostureMarkdown,
+  reviewIacPath,
   runFleetPostureAudit,
   runLiveChangeForensics,
   runNetProbe,
   StorageAgentCore,
+  shouldFailOnSeverity,
   startRpcServer,
   type WatchKind,
 } from '@storage-agent/core'
@@ -393,6 +398,8 @@ async function main(): Promise<void> {
       const id = positional[2] ?? ''
       if (sub === 'list') console.log(JSON.stringify(core.plans.list(), null, 2))
       else if (sub === 'show') console.log(JSON.stringify(core.plans.get(id), null, 2))
+      else if (sub === 'simulate')
+        console.log(JSON.stringify(core.plans.simulateImpact(id), null, 2))
       else if (sub === 'iac') {
         const fmt =
           flags.format === 'cloudformation' || flags.format === 'cfn'
@@ -764,6 +771,98 @@ async function main(): Promise<void> {
         return
       }
       throw new Error(`Unknown skills subcommand "${sub}". Use list, add, or rm.`)
+    }
+
+    if (cmd === 'ci') {
+      const sub = positional[1] ?? 'review'
+      if (sub !== 'review') {
+        throw new Error(`Unknown ci subcommand "${sub}". Use \`sagent ci review <path>\`.`)
+      }
+      const target = positional[2] || '.'
+      const fmt = String(flags.format ?? 'md').toLowerCase()
+      const failOn = String(flags['fail-on'] ?? 'high').toLowerCase()
+      const report = reviewIacPath(target)
+
+      if (fmt === 'sarif') {
+        console.log(JSON.stringify(formatIacReviewSarif(report), null, 2))
+      } else if (fmt === 'json') {
+        console.log(JSON.stringify(report, null, 2))
+      } else {
+        console.log(formatIacReviewMarkdown(report))
+      }
+
+      if (flags.ai) {
+        const resolved = core.llmSettings.resolveClients()
+        const envCfg = resolveModelFromEnv()
+        const llm = resolved?.primary ?? (envCfg ? createLlmClient(envCfg) : null)
+        if (llm) {
+          const aiRes = await llm.complete({
+            systemPrompt:
+              'You are a Principal Cloud Storage Architect reviewing an automated Shift-Left IaC report. Provide concise executive guidance and prioritized remediation order.',
+            messages: [
+              {
+                role: 'user',
+                content: `Review this deterministic storage IaC report:\n${formatIacReviewMarkdown(report)}`,
+              },
+            ],
+            tools: [],
+          })
+          if (fmt === 'md') {
+            console.log(`\n### AI Architect Summary\n\n${aiRes.text}\n`)
+          }
+        }
+      }
+
+      if (failOn !== 'none' && ['critical', 'high', 'medium', 'low'].includes(failOn)) {
+        if (shouldFailOnSeverity(report, failOn as IacSeverity)) {
+          process.exitCode = 2
+        }
+      }
+      return
+    }
+
+    if (cmd === 'vault') {
+      const sub = positional[1] ?? ''
+      if (sub === 'rotate') {
+        console.log(JSON.stringify(core.rotateVaultKey(), null, 2))
+        return
+      }
+      throw new Error(`Unknown vault subcommand "${sub}". Use \`sagent vault rotate\`.`)
+    }
+
+    if (cmd === 'session') {
+      const sub = positional[1] ?? 'list'
+      if (sub === 'list') {
+        console.log(JSON.stringify(core.kernel.listSessions(), null, 2))
+        return
+      }
+      if (sub === 'search') {
+        const q = positional.slice(2).join(' ').trim()
+        if (!q) throw new Error('Usage: sagent session search "<query>"')
+        console.log(JSON.stringify(core.kernel.searchSessions(q), null, 2))
+        return
+      }
+      if (sub === 'postmortem') {
+        const sid = positional[2] ?? ''
+        if (!sid) throw new Error('Usage: sagent session postmortem <session-id>')
+        const relatedPlans = core.plans
+          .list()
+          .filter((p) => p.sessionId === sid)
+          .map((p) => ({ id: p.id, title: p.title, status: p.status, stepsCount: p.steps.length }))
+        const relatedJobs = core.jobs
+          .list()
+          .filter((j) => j.sessionId === sid)
+          .map((j) => ({
+            id: j.id,
+            kind: j.kind,
+            bucket: String(j.spec.bucket ?? j.spec.sourceBucket ?? ''),
+            status: j.status,
+          }))
+        const pm = core.kernel.generatePostmortem(sid, { plans: relatedPlans, jobs: relatedJobs })
+        console.log(flags.json ? JSON.stringify(pm, null, 2) : pm.markdown)
+        return
+      }
+      throw new Error(`Unknown session subcommand "${sub}". Use list, search, or postmortem.`)
     }
 
     if (cmd === 'chat') {

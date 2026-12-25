@@ -569,6 +569,97 @@ export class DesktopRpcClient {
   deleteSkill(name: string): Promise<{ deleted: boolean }> {
     return this.del(`/v1/skills/${encodeURIComponent(name)}`)
   }
+
+  simulatePlan(planId: string): Promise<{
+    simulation: {
+      planId: string
+      overallRisk: 'safe' | 'caution' | 'danger'
+      warnings: string[]
+      steps: Array<{
+        stepId: string
+        action: string
+        bucket: string
+        publicBefore: boolean
+        publicAfter: boolean
+        summary: string
+      }>
+    }
+  }> {
+    return this.get(`/v1/plans/${encodeURIComponent(planId)}/simulate`)
+  }
+
+  searchSessions(query: string): Promise<{
+    results: Array<{ sessionId: string; title: string; matchCount: number; snippet: string }>
+  }> {
+    return this.get(`/v1/sessions/search?q=${encodeURIComponent(query)}`)
+  }
+
+  getPostmortem(sessionId: string): Promise<{
+    sessionId: string
+    title: string
+    markdown: string
+    evidenceIds: string[]
+  }> {
+    return this.get(`/v1/sessions/${encodeURIComponent(sessionId)}/postmortem`)
+  }
+
+  reviewIac(
+    content: string,
+    filename = 'input.tf',
+  ): Promise<{
+    report: { summary: { critical: number; high: number; score: number; passed: boolean } }
+    markdown: string
+  }> {
+    return this.post('/v1/ci/review', { content, filename })
+  }
+
+  rotateVaultKey(): Promise<{
+    rotation: {
+      rotatedAt: string
+      backend: string
+      reencryptedCount: number
+      keyFingerprint: string
+    }
+  }> {
+    return this.post('/v1/vault/rotate')
+  }
+
+  subscribeEvents(onEvent: (type: string, data: Record<string, unknown>) => void): () => void {
+    const ac = new AbortController()
+    const run = async () => {
+      try {
+        const res = await fetch(`${this.baseUrl}/v1/events`, {
+          headers: { authorization: `Bearer ${this.conn.token}` },
+          signal: ac.signal,
+        })
+        if (!res.ok || !res.body) return
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buf = ''
+        while (!ac.signal.aborted) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buf += decoder.decode(value, { stream: true })
+          const frames = buf.split('\n\n')
+          buf = frames.pop() ?? ''
+          for (const frame of frames) {
+            const parsed = parseSseFrame(frame)
+            if (!parsed) continue
+            const evLine = frame
+              .split('\n')
+              .find((l) => l.startsWith('event:'))
+              ?.slice(6)
+              .trim()
+            onEvent(evLine || String(parsed.type ?? 'message'), parsed)
+          }
+        }
+      } catch {
+        // closed or aborted
+      }
+    }
+    void run()
+    return () => ac.abort()
+  }
 }
 
 export interface DesktopLlmSettings {

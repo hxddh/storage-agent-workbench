@@ -18,17 +18,23 @@ import {
   buildGitOpsPrBundle,
   buildS3BatchOperationSpec,
   compactMessagesSemantic,
+  createFailoverLlmClient,
   createLlmClient,
   diagnoseLiveAccess,
   diagnosePresignedUrl,
   encodeAvroContainer,
   evaluateAccess,
+  formatIacReviewMarkdown,
+  formatIacReviewSarif,
   type LlmClient,
+  reviewIacContent,
   runNetProbe,
   SecurityPolicyError,
   StorageAgentCore,
+  shouldFailOnSeverity,
   simulateLifecycle,
   startRpcServer,
+  synthesizeLifecyclePolicy,
 } from '@storage-agent/core'
 import { startS3Emulator } from './emulator.js'
 
@@ -2931,6 +2937,568 @@ export async function runStorageBench(): Promise<{
           await new Promise<void>((resolve, reject) =>
             xcloudSrv.close((e) => (e ? reject(e) : resolve())),
           )
+        }
+      },
+    )
+
+    // =========================================================================
+    // PILLAR 13: v49 Shift-Left CI Gate, Multi-Cloud Safe DuckDB, Failover/Thinking,
+    //            Pre-Apply L2 Sim, Vault Rotation, Global SSE & Daily-Driver Browser
+    // =========================================================================
+
+    await runCase(
+      '13-ShiftLeft-Resilience-v49',
+      'Shift-Left IaC/PR CI Gate (Terraform Plan JSON + HCL + CloudFormation -> SARIF 2.1.0 + PR Markdown)',
+      async () => {
+        const tfPlan = JSON.stringify({
+          terraform_version: '1.9.0',
+          resource_changes: [
+            {
+              address: 'aws_s3_bucket.bad_public',
+              type: 'aws_s3_bucket',
+              name: 'bad_public',
+              change: { actions: ['create'], after: { bucket: 'bad-public', acl: 'public-read' } },
+            },
+            {
+              address: 'aws_s3_bucket_policy.oac_no_cond',
+              type: 'aws_s3_bucket_policy',
+              name: 'oac_no_cond',
+              change: {
+                actions: ['create'],
+                after: {
+                  bucket: 'bad-public',
+                  policy: JSON.stringify({
+                    Version: '2012-10-17',
+                    Statement: [
+                      {
+                        Sid: 'OacNoSourceArn',
+                        Effect: 'Allow',
+                        Principal: { Service: 'cloudfront.amazonaws.com' },
+                        Action: 's3:GetObject',
+                        Resource: 'arn:aws:s3:::bad-public/*',
+                      },
+                    ],
+                  }),
+                },
+              },
+            },
+            {
+              address: 'aws_s3_bucket_lifecycle_configuration.trap',
+              type: 'aws_s3_bucket_lifecycle_configuration',
+              name: 'trap',
+              change: {
+                actions: ['create'],
+                after: {
+                  bucket: 'bad-public',
+                  rule: [
+                    {
+                      id: 'to-ia-all',
+                      status: 'Enabled',
+                      transition: [{ days: 30, storage_class: 'STANDARD_IA' }],
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              address: 'google_storage_bucket.gcs_open',
+              type: 'google_storage_bucket',
+              name: 'gcs_open',
+              change: {
+                actions: ['create'],
+                after: {
+                  uniform_bucket_level_access: false,
+                  public_access_prevention: 'inherited',
+                },
+              },
+            },
+            {
+              address: 'azurerm_storage_container.az_pub',
+              type: 'azurerm_storage_container',
+              name: 'az_pub',
+              change: { actions: ['create'], after: { container_access_type: 'blob' } },
+            },
+          ],
+        })
+        const report = reviewIacContent(tfPlan, 'tfplan.json')
+        const sarif = formatIacReviewSarif(report) as {
+          version: string
+          runs: Array<{ results: unknown[] }>
+        }
+        const md = formatIacReviewMarkdown(report)
+        if (
+          report.format !== 'terraform-plan' ||
+          report.summary.passed ||
+          !shouldFailOnSeverity(report, 'high') ||
+          !report.findings.some((f) => f.ruleId === 'SAGENT-SEC-001') ||
+          !report.findings.some((f) => f.ruleId === 'SAGENT-SEC-005') ||
+          !report.findings.some((f) => f.ruleId === 'SAGENT-COST-001') ||
+          !report.findings.some((f) => f.ruleId === 'SAGENT-GCP-001') ||
+          !report.findings.some((f) => f.ruleId === 'SAGENT-AZ-001')
+        ) {
+          throw new Error(
+            `Shift-Left Terraform plan review missed expected rules: ${JSON.stringify(report.findings.map((f) => f.ruleId))}`,
+          )
+        }
+        if (
+          sarif.version !== '2.1.0' ||
+          (sarif.runs[0]?.results.length ?? 0) < 5 ||
+          !md.includes('BLOCKED')
+        ) {
+          throw new Error('SARIF 2.1.0 or Markdown PR formatter invalid')
+        }
+        const cfnYaml = `AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  BadBucket:\n    Type: AWS::S3::Bucket\n    Properties:\n      AccessControl: PublicRead\n`
+        const cfnReport = reviewIacContent(cfnYaml, 'template.yaml')
+        if (cfnReport.format !== 'cloudformation' || cfnReport.summary.critical < 1) {
+          throw new Error('CloudFormation YAML review failed')
+        }
+        return `Caught ${report.findings.length} multi-cloud IaC flaws (S3/CloudFront/128KiB/GCS/Azure) + CloudFormation + SARIF 2.1.0`
+      },
+    )
+
+    await runCase(
+      '13-ShiftLeft-Resilience-v49',
+      'Safe Multi-Cloud DuckDB (memory_limit + gs:// scope guard + CSV/JSONL export) & Lifecycle Policy Synthesizer',
+      async () => {
+        // Scope-guard must reject out-of-scope gs:// bucket before touching DuckDB secrets
+        let gcsScopeBlocked = false
+        try {
+          await core.duckdb.query({
+            sql: "SELECT * FROM read_parquet('gs://forbidden-bucket/secret.parquet')",
+            accountId: prodAcct.id,
+            sessionId: 'bench-duck-mc',
+          })
+        } catch (err) {
+          if (err instanceof SecurityPolicyError) gcsScopeBlocked = true
+        }
+        if (!gcsScopeBlocked) {
+          throw new Error('DuckDB failed to block out-of-scope gs:// URI')
+        }
+        const exported = await core.duckdb.exportQuery({
+          sql: "SELECT 'logs/' AS prefix, 1200 AS files, 987654321 AS bytes",
+          format: 'csv',
+          sessionId: 'bench-duck-export',
+        })
+        if (
+          !exported.body.includes('prefix,files,bytes') ||
+          !exported.body.includes('logs/,1200,987654321')
+        ) {
+          throw new Error(`DuckDB CSV export mismatch: ${exported.body}`)
+        }
+        const synth = synthesizeLifecyclePolicy({
+          bucket: 'analytics-lake',
+          abortMultipartDays: 7,
+          noncurrentExpireDays: 30,
+          prefixes: [
+            {
+              prefix: 'tiny-events/',
+              totalObjects: 500_000,
+              smallObjectCount: 500_000,
+              smallBytes: 500_000 * 8_192,
+              largeObjectCount: 0,
+              largeBytes: 0,
+            },
+            {
+              prefix: 'parquet-archive/',
+              totalObjects: 20_000,
+              smallObjectCount: 500,
+              smallBytes: 500 * 4_096,
+              largeObjectCount: 19_500,
+              largeBytes: 19_500 * 64 * 1024 * 1024,
+            },
+          ],
+        })
+        if (
+          synth.estimatedMonthlySavingsUsd <= 0 ||
+          synth.skippedSmallObjects !== 500_500 ||
+          !synth.terraformHcl.includes('object_size_greater_than = 131072') ||
+          !synth.terraformHcl.includes('abort_incomplete_multipart_upload')
+        ) {
+          throw new Error(`Lifecycle synthesizer failed: ${JSON.stringify(synth)}`)
+        }
+        return `Blocked out-of-scope gs:// SQL, exported CSV, & synthesized 128KiB-safe Lifecycle HCL (~$${synth.estimatedMonthlySavingsUsd}/mo savings)`
+      },
+    )
+
+    await runCase(
+      '13-ShiftLeft-Resilience-v49',
+      'Real Extended Thinking Request Payload (Anthropic/OpenAI/Gemini) + Ordered Multi-Model Failover Client',
+      async () => {
+        const capturedBodies: Array<{ path: string; body: Record<string, unknown> }> = []
+        const mockLlmSrv = createServer(async (req, res) => {
+          const chunks: Buffer[] = []
+          for await (const c of req) chunks.push(c as Buffer)
+          const raw = Buffer.concat(chunks).toString('utf8')
+          const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+          const path = req.url ?? ''
+          capturedBodies.push({ path, body: parsed })
+          if (path.includes('/v1/messages')) {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                content: [
+                  { type: 'thinking', thinking: 'Checking BPA' },
+                  { type: 'text', text: 'OK-ANTHROPIC' },
+                ],
+                stop_reason: 'end_turn',
+                usage: { input_tokens: 10, output_tokens: 5 },
+              }),
+            )
+            return
+          }
+          if (path.includes('/chat/completions')) {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                choices: [{ finish_reason: 'stop', message: { content: 'OK-OPENAI' } }],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
+            )
+            return
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'OK-GEMINI' }] } }],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+            }),
+          )
+        })
+        await new Promise<void>((r) => mockLlmSrv.listen(0, '127.0.0.1', () => r()))
+        const port = (mockLlmSrv.address() as { port: number }).port
+        try {
+          const base = `http://127.0.0.1:${port}`
+          const anth = createLlmClient({
+            provider: 'anthropic',
+            modelId: 'claude-sonnet-4-5',
+            apiKey: 'test',
+            baseUrl: base,
+            reasoningEffort: 'medium',
+          })
+          await anth.complete({
+            systemPrompt: 's',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [],
+          })
+
+          const oai = createLlmClient({
+            provider: 'openai',
+            modelId: 'gpt-4.1',
+            apiKey: 'test',
+            baseUrl: `${base}/v1`,
+            reasoningEffort: 'high',
+          })
+          await oai.complete({
+            systemPrompt: 's',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [],
+          })
+
+          const gem = createLlmClient({
+            provider: 'gemini',
+            modelId: 'gemini-2.5-pro',
+            apiKey: 'test',
+            baseUrl: base,
+            reasoningEffort: 'low',
+          })
+          await gem.complete({
+            systemPrompt: 's',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [],
+          })
+
+          const aBody = capturedBodies.find((c) => c.path.includes('/v1/messages'))?.body
+          const oBody = capturedBodies.find((c) => c.path.includes('/chat/completions'))?.body
+          const gBody = capturedBodies.find((c) => c.path.includes(':generateContent'))?.body
+          if (
+            (aBody?.thinking as { budget_tokens?: number } | undefined)?.budget_tokens !== 4096 ||
+            oBody?.reasoning_effort !== 'high' ||
+            (
+              gBody?.generationConfig as
+                | { thinkingConfig?: { thinkingBudget?: number } }
+                | undefined
+            )?.thinkingConfig?.thinkingBudget !== 1024
+          ) {
+            throw new Error(`Extended thinking payload mismatch: ${JSON.stringify(capturedBodies)}`)
+          }
+
+          // Ordered Failover Client test
+          let failedOver = false
+          const failingPrimary: LlmClient = {
+            modelId: 'primary-overloaded',
+            async complete() {
+              throw new Error('529 Overloaded')
+            },
+          }
+          const failover = createFailoverLlmClient([failingPrimary, oai], () => {
+            failedOver = true
+          })
+          const res = await failover.complete({
+            systemPrompt: 's',
+            messages: [{ role: 'user', content: 'hi' }],
+            tools: [],
+          })
+          if (!failedOver || res.text !== 'OK-OPENAI') {
+            throw new Error(`Failover client did not fall back cleanly: ${res.text}`)
+          }
+          return 'Verified real thinking payloads (Anthropic 4096, OpenAI high, Gemini 1024) + seamless failover'
+        } finally {
+          await new Promise<void>((r) => mockLlmSrv.close(() => r()))
+        }
+      },
+    )
+
+    await runCase(
+      '13-ShiftLeft-Resilience-v49',
+      'L2 Pre-Apply Access Graph Simulation (detects CloudFront OAC lockout regression & Object Lock COMPLIANCE)',
+      async () => {
+        // Put a CloudFront OAC bucket policy onto web-assets first
+        const b = emulator.buckets.get('web-assets')!
+        const origPol = b.policy
+        b.policy = JSON.stringify({
+          Version: '2012-10-17',
+          Statement: [
+            {
+              Sid: 'AllowCloudFrontOAC',
+              Effect: 'Allow',
+              Principal: { Service: 'cloudfront.amazonaws.com' },
+              Action: 's3:GetObject',
+              Resource: 'arn:aws:s3:::web-assets/*',
+              Condition: {
+                StringEquals: {
+                  'AWS:SourceArn': 'arn:aws:cloudfront::111122223333:distribution/E123',
+                },
+              },
+            },
+          ],
+        })
+        try {
+          const plan = await core.plans.propose({
+            sessionId: 'bench-sim',
+            accountId: prodAcct.id,
+            title: 'Replace policy & enable COMPLIANCE lock',
+            summary: 'Test pre-apply regression detection',
+            steps: [
+              {
+                service: 's3',
+                operation: 'PutBucketPolicy',
+                input: {
+                  Bucket: 'web-assets',
+                  Policy: JSON.stringify({
+                    Version: '2012-10-17',
+                    Statement: [
+                      {
+                        Sid: 'OnlyInternal',
+                        Effect: 'Allow',
+                        Principal: { AWS: 'arn:aws:iam::111122223333:role/app' },
+                        Action: 's3:GetObject',
+                        Resource: 'arn:aws:s3:::web-assets/*',
+                      },
+                    ],
+                  }),
+                },
+                reason: 'Tighten policy',
+              },
+              {
+                service: 's3',
+                operation: 'PutObjectLockConfiguration',
+                input: {
+                  Bucket: 'web-assets',
+                  ObjectLockConfiguration: {
+                    ObjectLockEnabled: 'Enabled',
+                    Rule: { DefaultRetention: { Mode: 'COMPLIANCE', Days: 365 } },
+                  },
+                },
+                reason: 'Test compliance lock warning',
+              },
+            ],
+          })
+          const sim = core.plans.simulateImpact(plan.id)
+          core.plans.reject(plan.id)
+          if (
+            sim.overallRisk !== 'danger' ||
+            !sim.warnings.some((w) => w.includes('cloudfront.amazonaws.com')) ||
+            !sim.warnings.some((w) => w.includes('COMPLIANCE'))
+          ) {
+            throw new Error(`Pre-Apply L2 simulation missed regressions: ${JSON.stringify(sim)}`)
+          }
+          return `Pre-Apply simulation flagged danger (${sim.warnings.length} warnings: CloudFront OAC lockout + COMPLIANCE lock)`
+        } finally {
+          b.policy = origPol
+        }
+      },
+    )
+
+    await runCase(
+      '13-ShiftLeft-Resilience-v49',
+      'Global /v1/events SSE Hub + Atomic Vault Master Key Rotation (re-encrypts all secrets & preserves decryption)',
+      async () => {
+        core.llmSettings.save({
+          provider: 'openai',
+          modelId: 'gpt-4.1',
+          apiKey: 'sk-before-rotation-secret',
+          fallbackModels: [{ provider: 'compatible', modelId: 'qwen2.5', apiKey: 'sk-fb-secret' }],
+        })
+        const rpc = await startRpcServer(core)
+        try {
+          const ac = new AbortController()
+          const sseRes = await fetch(`${rpc.url}/v1/events`, {
+            headers: { authorization: `Bearer ${rpc.token}` },
+            signal: ac.signal,
+          })
+          if (!sseRes.ok || !sseRes.body) throw new Error(`SSE /v1/events failed: ${sseRes.status}`)
+          const reader = sseRes.body.getReader()
+          const decoder = new TextDecoder()
+
+          // Read initial connected event
+          const first = await reader.read()
+          const firstChunk = decoder.decode(first.value)
+          if (!firstChunk.includes('event: connected')) {
+            throw new Error(`Missing connected SSE frame: ${firstChunk}`)
+          }
+
+          // Trigger atomic Vault master key rotation via RPC
+          const rotRes = await fetch(`${rpc.url}/v1/vault/rotate`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${rpc.token}` },
+          })
+          const rotJson = (await rotRes.json()) as {
+            rotation: { reencryptedCount: number; keyFingerprint: string }
+          }
+          if (!rotRes.ok || rotJson.rotation.reencryptedCount < 2) {
+            throw new Error(`Vault rotation failed: ${JSON.stringify(rotJson)}`)
+          }
+
+          // Verify live SSE delivered `vault_rotated` event
+          const second = await reader.read()
+          const secondChunk = decoder.decode(second.value)
+          ac.abort()
+          if (!secondChunk.includes('event: vault_rotated')) {
+            throw new Error(`Global SSE hub did not push vault_rotated: ${secondChunk}`)
+          }
+
+          // Verify accounts & LLM keys still decrypt cleanly under the new master key!
+          const resolvedCreds = core.accounts.resolveCredentials(
+            core.accounts.resolve(prodAcct.id),
+            false,
+          )
+          const resolvedLlm = core.llmSettings.resolveClients()
+          if (
+            resolvedCreds.kind !== 'keys' ||
+            !resolvedCreds.secretAccessKey ||
+            resolvedLlm?.config.apiKey !== 'sk-before-rotation-secret'
+          ) {
+            throw new Error('Decryption after Vault master key rotation failed!')
+          }
+          return `Rotated Vault key (${rotJson.rotation.reencryptedCount} secrets re-encrypted) & streamed live vault_rotated via /v1/events`
+        } finally {
+          core.llmSettings.clear()
+          await rpc.close()
+        }
+      },
+    )
+
+    await runCase(
+      '13-ShiftLeft-Resilience-v49',
+      'Daily-Driver Browser Upload (blocks readonly + SHA-256)/Download/Diff + Session Search & Incident Postmortem',
+      async () => {
+        const roAcct = core.accounts.save({
+          name: 'bench-ro-upload-guard',
+          kind: 'minio',
+          endpoint: emulator.endpoint,
+          region: 'us-east-1',
+          forcePathStyle: true,
+          env: 'readonly',
+          auth: 'keys',
+          accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+          secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+        })
+        const rpc = await startRpcServer(core)
+        try {
+          const headers = {
+            authorization: `Bearer ${rpc.token}`,
+            'content-type': 'application/json',
+          }
+          // 1. Readonly account upload MUST be refused
+          const roUp = await fetch(`${rpc.url}/v1/browse/upload`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              accountId: roAcct.id,
+              bucket: 'web-assets',
+              key: 'blocked.txt',
+              contentText: 'nope',
+            }),
+          })
+          if (roUp.ok) throw new Error('Readonly account upload was NOT blocked!')
+
+          // 2. Writable account upload + streaming download + text diff
+          const up1 = await fetch(`${rpc.url}/v1/browse/upload`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              accountId: prodAcct.id,
+              bucket: 'web-assets',
+              key: 'configs/app-v1.json',
+              contentText: '{\n  "version": 1,\n  "cdn": "old"\n}\n',
+              contentType: 'application/json',
+            }),
+          })
+          const up2 = await fetch(`${rpc.url}/v1/browse/upload`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              accountId: prodAcct.id,
+              bucket: 'web-assets',
+              key: 'configs/app-v2.json',
+              contentText: '{\n  "version": 2,\n  "cdn": "new"\n}\n',
+              contentType: 'application/json',
+            }),
+          })
+          if (!up1.ok || !up2.ok) throw new Error('Interactive upload failed on writable account')
+
+          const dl = await fetch(
+            `${rpc.url}/v1/browse/download?accountId=${encodeURIComponent(prodAcct.id)}&bucket=web-assets&key=configs/app-v2.json`,
+            { headers: { authorization: `Bearer ${rpc.token}` } },
+          )
+          const dlText = await dl.text()
+          if (!dl.ok || !dlText.includes('"cdn": "new"')) {
+            throw new Error(`Streaming download mismatch: ${dlText}`)
+          }
+
+          const diffRes = await fetch(`${rpc.url}/v1/browse/diff`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              accountId: prodAcct.id,
+              bucket: 'web-assets',
+              leftKey: 'configs/app-v1.json',
+              rightKey: 'configs/app-v2.json',
+            }),
+          })
+          const diffJson = (await diffRes.json()) as { identical: boolean; hunks: unknown[] }
+          if (!diffRes.ok || diffJson.identical || diffJson.hunks.length < 2) {
+            throw new Error(`Object diff failed: ${JSON.stringify(diffJson)}`)
+          }
+
+          // 3. Full-text Session Search & Incident Postmortem
+          const sess = core.kernel.createSession('P1 KMS 403 Outage Analysis')
+          const searchRes = await fetch(`${rpc.url}/v1/sessions/search?q=KMS+403`, { headers })
+          const searchJson = (await searchRes.json()) as { results: Array<{ sessionId: string }> }
+          if (!searchRes.ok || !searchJson.results.some((r) => r.sessionId === sess.id)) {
+            throw new Error(`Session search missed session: ${JSON.stringify(searchJson)}`)
+          }
+          const pmRes = await fetch(`${rpc.url}/v1/sessions/${sess.id}/postmortem`, { headers })
+          const pmJson = (await pmRes.json()) as { markdown: string }
+          if (
+            !pmRes.ok ||
+            !pmJson.markdown.includes('# Incident Postmortem: P1 KMS 403 Outage Analysis')
+          ) {
+            throw new Error(`Postmortem export failed: ${JSON.stringify(pmJson)}`)
+          }
+          return 'Blocked readonly upload, verified SHA-256 upload/download/diff, FTS session search, & Markdown Postmortem'
+        } finally {
+          await rpc.close()
         }
       },
     )

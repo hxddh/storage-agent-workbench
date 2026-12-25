@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { RpcClient } from './api'
+import { type CommandAction, CommandPalette } from './components/CommandPalette'
+import { MarkdownView } from './components/MarkdownView'
+import { OnboardingWizard } from './components/OnboardingWizard'
+import { SqlBarChart } from './components/SqlBarChart'
 
 type Tab =
   | 'agent'
@@ -258,9 +262,53 @@ export function App() {
     }
   }, [client])
 
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [liveSseConnected, setLiveSseConnected] = useState(false)
+  const [sessionSearch, setSessionSearch] = useState('')
+  const [planSimulations, setPlanSimulations] = useState<
+    Record<string, { overallRisk: string; warnings: string[]; steps: Array<{ summary: string }> }>
+  >({})
+
   useEffect(() => {
     void refreshAll()
   }, [refreshAll])
+
+  // Global Cmd+K / Ctrl+K Command Palette shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  // Subscribe to global `/v1/events` SSE hub for live Watch/Plan/Job updates
+  useEffect(() => {
+    if (!client) return
+    const unsub = client.subscribeEvents((type) => {
+      if (type === 'connected') {
+        setLiveSseConnected(true)
+        return
+      }
+      if (
+        type === 'watch_alert' ||
+        type === 'plan_status' ||
+        type === 'job_progress' ||
+        type === 'session_update' ||
+        type === 'mcp_sync'
+      ) {
+        void refreshAll()
+      }
+    })
+    return () => {
+      setLiveSseConnected(false)
+      unsub()
+    }
+  }, [client, refreshAll])
 
   if (!token) {
     return (
@@ -556,7 +604,38 @@ export function App() {
             </span>
           )}
         </button>
-        <div style={{ marginTop: 'auto', paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+        <div
+          style={{
+            marginTop: 'auto',
+            paddingTop: 12,
+            borderTop: '1px solid var(--border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+            Live Hub:{' '}
+            <span className={`pill ${liveSseConnected ? 'ok' : ''}`}>
+              {liveSseConnected ? 'SSE LIVE' : 'IDLE'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn"
+            style={{ width: '100%' }}
+            onClick={() => setPaletteOpen(true)}
+          >
+            Command Palette (⌘K)
+          </button>
+          <button
+            type="button"
+            className="btn"
+            style={{ width: '100%' }}
+            onClick={() => setWizardOpen(true)}
+          >
+            Day-0 Setup Wizard
+          </button>
           <button
             type="button"
             className="btn"
@@ -573,9 +652,23 @@ export function App() {
 
         {tab === 'agent' && (
           <>
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+            <div
+              className="row"
+              style={{
+                justifyContent: 'space-between',
+                marginBottom: 12,
+                flexWrap: 'wrap',
+                gap: 8,
+              }}
+            >
               <h1 style={{ margin: 0 }}>Agent Console</h1>
-              <div className="row" style={{ gap: 8 }}>
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  style={{ width: 170 }}
+                  placeholder="Search sessions…"
+                  value={sessionSearch}
+                  onChange={(e) => setSessionSearch(e.target.value)}
+                />
                 <select
                   value={sessionId ?? ''}
                   onChange={(e) => {
@@ -591,14 +684,37 @@ export function App() {
                   }}
                 >
                   <option value="">New Session ({sessions.length} saved)</option>
-                  {sessions.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.title} ({s.inputTokens + s.outputTokens} tok)
-                    </option>
-                  ))}
+                  {sessions
+                    .filter(
+                      (s) =>
+                        !sessionSearch.trim() ||
+                        s.title.toLowerCase().includes(sessionSearch.trim().toLowerCase()),
+                    )
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.title} ({s.inputTokens + s.outputTokens} tok)
+                      </option>
+                    ))}
                 </select>
                 {sessionId && (
                   <>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        if (!client) return
+                        const pm = await client.get<{ markdown: string }>(
+                          `/v1/sessions/${encodeURIComponent(sessionId)}/postmortem`,
+                        )
+                        setEvidenceDrawer({
+                          callId: `postmortem-${sessionId.slice(0, 8)}.md`,
+                          text: pm.markdown,
+                          total: pm.markdown.length,
+                        })
+                      }}
+                    >
+                      Postmortem
+                    </button>
                     <button
                       type="button"
                       className="btn"
@@ -741,7 +857,17 @@ export function App() {
                       <span className={`pill ${m.role === 'user' ? 'warn' : 'ok'}`}>
                         {m.role.toUpperCase()}
                       </span>
-                      <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap' }}>{m.content}</pre>
+                      <div style={{ marginTop: 6 }}>
+                        <MarkdownView
+                          text={m.content}
+                          onOpenEvidence={(cid) => void openEvidence(cid)}
+                          onRunSql={(sql) => {
+                            setSqlText(sql)
+                            setSqlMode('sql')
+                            setTab('sql')
+                          }}
+                        />
+                      </div>
                     </div>
                   ))}
               </div>
@@ -856,7 +982,15 @@ export function App() {
             {answer && (
               <div className="card">
                 <h2>Agent Answer</h2>
-                <pre>{answer}</pre>
+                <MarkdownView
+                  text={answer}
+                  onOpenEvidence={(cid) => void openEvidence(cid)}
+                  onRunSql={(sql) => {
+                    setSqlText(sql)
+                    setSqlMode('sql')
+                    setTab('sql')
+                  }}
+                />
               </div>
             )}
           </>
@@ -1047,15 +1181,60 @@ export function App() {
                 value={sqlText}
                 onChange={(e) => setSqlText(e.target.value)}
               />
-              <button type="button" className="btn primary" onClick={() => void runSql()}>
-                Execute Read-Only DuckDB SQL
-              </button>
+              <div className="row" style={{ gap: 8 }}>
+                <button type="button" className="btn primary" onClick={() => void runSql()}>
+                  Execute Read-Only DuckDB SQL
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    if (!client) return
+                    const exp = await client.post<{ body: string; filename: string }>(
+                      '/v1/sql/export',
+                      { sql: sqlText, format: 'csv', accountId: sqlAccount || undefined },
+                    )
+                    const blob = new Blob([exp.body], { type: 'text/csv;charset=utf-8' })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = exp.filename
+                    a.click()
+                    URL.revokeObjectURL(url)
+                  }}
+                >
+                  Export CSV
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    if (!client) return
+                    const exp = await client.post<{ body: string; filename: string }>(
+                      '/v1/sql/export',
+                      { sql: sqlText, format: 'jsonl', accountId: sqlAccount || undefined },
+                    )
+                    const blob = new Blob([exp.body], {
+                      type: 'application/x-ndjson;charset=utf-8',
+                    })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = exp.filename
+                    a.click()
+                    URL.revokeObjectURL(url)
+                  }}
+                >
+                  Export JSONL
+                </button>
+              </div>
             </div>
             {sqlResult && (
               <div className="card">
                 <h2>
                   Result ({sqlResult.rows.length} rows · {sqlResult.elapsedMs}ms)
                 </h2>
+                <SqlBarChart columns={sqlResult.columns} rows={sqlResult.rows} />
                 <table>
                   <thead>
                     <tr>
@@ -1272,7 +1451,48 @@ export function App() {
                       </details>
                     </div>
                   ))}
-                  <div className="row" style={{ marginTop: 10 }}>
+                  {planSimulations[p.id] && (
+                    <div
+                      className="trace-item"
+                      style={{
+                        marginTop: 8,
+                        borderLeft: `3px solid ${planSimulations[p.id]!.overallRisk === 'danger' ? 'var(--danger)' : planSimulations[p.id]!.overallRisk === 'caution' ? 'var(--warn)' : 'var(--ok)'}`,
+                      }}
+                    >
+                      <strong>
+                        Pre-Apply Simulation Risk:{' '}
+                        {planSimulations[p.id]!.overallRisk.toUpperCase()}
+                      </strong>
+                      {planSimulations[p.id]!.steps.map((st, idx) => (
+                        <div key={idx} style={{ fontSize: 12, marginTop: 2 }}>
+                          • {st.summary}
+                        </div>
+                      ))}
+                      {planSimulations[p.id]!.warnings.map((w, idx) => (
+                        <div key={idx} style={{ fontSize: 12, color: 'var(--warn)', marginTop: 2 }}>
+                          ⚠ {w}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="row" style={{ marginTop: 10, flexWrap: 'wrap', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        if (!client) return
+                        const res = await client.get<{
+                          simulation: {
+                            overallRisk: string
+                            warnings: string[]
+                            steps: Array<{ summary: string }>
+                          }
+                        }>(`/v1/plans/${encodeURIComponent(p.id)}/simulate`)
+                        setPlanSimulations((prev) => ({ ...prev, [p.id]: res.simulation }))
+                      }}
+                    >
+                      Simulate Impact
+                    </button>
                     {(p.status === 'pending_approval' ||
                       p.status === 'awaiting_second_approval') && (
                       <>
@@ -1823,6 +2043,98 @@ export function App() {
 
         {tab === 'settings' && client && <WebLlmSettingsPanel client={client} />}
       </main>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        actions={
+          [
+            { id: 'tab-agent', group: 'View', label: 'Agent Console', run: () => setTab('agent') },
+            {
+              id: 'tab-browser',
+              group: 'View',
+              label: 'Object & Parquet Browser',
+              run: () => setTab('browser'),
+            },
+            {
+              id: 'tab-sql',
+              group: 'View',
+              label: 'DuckDB Analytical SQL Lab',
+              run: () => setTab('sql'),
+            },
+            {
+              id: 'tab-diag',
+              group: 'View',
+              label: 'Deterministic Truth Engines',
+              run: () => setTab('diagnose'),
+            },
+            {
+              id: 'tab-gov',
+              group: 'View',
+              label: 'Governance (L2 Plans & L3 Jobs)',
+              run: () => setTab('governance'),
+            },
+            {
+              id: 'tab-watch',
+              group: 'View',
+              label: 'Watch Daemon & Alerts',
+              run: () => setTab('watches'),
+            },
+            {
+              id: 'tab-accounts',
+              group: 'View',
+              label: 'Multi-Cloud Storage Accounts',
+              run: () => setTab('accounts'),
+            },
+            {
+              id: 'tab-settings',
+              group: 'View',
+              label: 'LLM, MCP & Skills Settings',
+              run: () => setTab('settings'),
+            },
+            {
+              id: 'tab-audit',
+              group: 'View',
+              label: 'Tamper-Evident Audit Chain',
+              run: () => setTab('audit'),
+            },
+            {
+              id: 'act-wizard',
+              group: 'Action',
+              label: 'Open Day-0 Onboarding Wizard',
+              hint: 'Auto-discover AWS/GCP/Ollama',
+              run: () => setWizardOpen(true),
+            },
+            {
+              id: 'act-rotate-vault',
+              group: 'Security',
+              label: 'Rotate Vault Master Key',
+              hint: 'Re-encrypt all secrets atomically',
+              run: () => {
+                if (client) void client.post('/v1/vault/rotate').then(() => refreshAll())
+              },
+            },
+            ...sessions.slice(0, 8).map((s) => ({
+              id: `sess-${s.id}`,
+              group: 'Session',
+              label: s.title,
+              hint: `${s.inputTokens + s.outputTokens} tok`,
+              run: () => {
+                setTab('agent')
+                void loadSession(s.id)
+              },
+            })),
+          ] as CommandAction[]
+        }
+      />
+
+      {wizardOpen && client && (
+        <OnboardingWizard
+          client={client}
+          onClose={() => setWizardOpen(false)}
+          onCompleted={refreshAll}
+        />
+      )}
     </div>
   )
 }
@@ -1978,6 +2290,24 @@ function WebObjectBrowserPanel({
                 <span className="muted">
                   {o.size} B · {o.storageClass}
                 </span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    try {
+                      const q = new URLSearchParams({ bucket, key: o.key })
+                      if (accountId) q.set('accountId', accountId)
+                      await client.downloadFile(
+                        `/v1/browse/download?${q.toString()}`,
+                        o.key.split('/').pop() || 'object.bin',
+                      )
+                    } catch (e) {
+                      setErr(e instanceof Error ? e.message : String(e))
+                    }
+                  }}
+                >
+                  Download
+                </button>
                 <button
                   type="button"
                   className="btn"

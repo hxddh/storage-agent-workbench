@@ -77,6 +77,46 @@ export function createLlmClient(config: LlmModelConfig): LlmClient {
   }
 }
 
+/**
+ * Ordered Multi-Model Failover Client.
+ * Tries primary client first; on non-abort provider failure (429/5xx/overloaded/network),
+ * seamlessly falls back to the next configured model in order.
+ */
+export function createFailoverLlmClient(
+  clients: LlmClient[],
+  onFailover?: (fromModel: string, toModel: string, error: string) => void,
+): LlmClient {
+  if (clients.length === 0) throw new Error('createFailoverLlmClient requires at least one client.')
+  if (clients.length === 1) return clients[0]!
+
+  return {
+    get modelId() {
+      return clients[0]?.modelId
+    },
+    async complete(params: LlmCompleteParams): Promise<LlmCompletion> {
+      let lastErr: unknown
+      for (let i = 0; i < clients.length; i++) {
+        const client = clients[i]!
+        try {
+          return await client.complete(params)
+        } catch (err) {
+          if (params.signal?.aborted) throw err
+          lastErr = err
+          const next = clients[i + 1]
+          if (next) {
+            onFailover?.(
+              client.modelId ?? `model-${i}`,
+              next.modelId ?? `model-${i + 1}`,
+              err instanceof Error ? err.message : String(err),
+            )
+          }
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+    },
+  }
+}
+
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504, 529])
 
 async function fetchWithRetry(url: string, init: RequestInit, maxRetries = 3): Promise<Response> {
@@ -160,11 +200,24 @@ class AnthropicClient implements LlmClient {
       }
     }
     const wantStream = Boolean(params.onTextDelta || params.onThoughtDelta)
+    const thinkingBudget =
+      this.cfg.reasoningEffort === 'high'
+        ? 8192
+        : this.cfg.reasoningEffort === 'medium'
+          ? 4096
+          : this.cfg.reasoningEffort === 'low'
+            ? 2048
+            : 0
+    const maxTokens = Math.max(
+      this.cfg.maxOutputTokens ?? 8192,
+      thinkingBudget ? thinkingBudget + 4096 : 8192,
+    )
     const body: Record<string, unknown> = {
       model: this.cfg.modelId,
-      max_tokens: this.cfg.maxOutputTokens ?? 8192,
+      max_tokens: maxTokens,
       system: [{ type: 'text', text: params.systemPrompt, cache_control: { type: 'ephemeral' } }],
       messages,
+      ...(thinkingBudget ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
       ...(params.tools.length
         ? {
             tools: params.tools.map((t, idx) => ({
@@ -379,6 +432,7 @@ class OpenAiCompatibleClient implements LlmClient {
       model: this.cfg.modelId,
       max_tokens: this.cfg.maxOutputTokens ?? 8192,
       messages,
+      ...(this.cfg.reasoningEffort ? { reasoning_effort: this.cfg.reasoningEffort } : {}),
       ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
       ...(params.tools.length
         ? {
@@ -630,7 +684,21 @@ class GeminiClient implements LlmClient {
                 ],
               }
             : {}),
-          generationConfig: { maxOutputTokens: this.cfg.maxOutputTokens ?? 8192 },
+          generationConfig: {
+            maxOutputTokens: this.cfg.maxOutputTokens ?? 8192,
+            ...(this.cfg.reasoningEffort
+              ? {
+                  thinkingConfig: {
+                    thinkingBudget:
+                      this.cfg.reasoningEffort === 'high'
+                        ? 8192
+                        : this.cfg.reasoningEffort === 'medium'
+                          ? 4096
+                          : 1024,
+                  },
+                }
+              : {}),
+          },
         }),
         signal: params.signal,
       },

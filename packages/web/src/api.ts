@@ -89,4 +89,65 @@ export class RpcClient {
       }
     }
   }
+
+  /** Subscribe to the global `/v1/events` SSE hub for live Watch/Plan/Job updates. */
+  subscribeEvents(onEvent: (type: string, data: Record<string, unknown>) => void): () => void {
+    const ac = new AbortController()
+    const run = async () => {
+      try {
+        const res = await fetch(`${this.cfg.baseUrl}/v1/events`, {
+          headers: { authorization: `Bearer ${this.cfg.token}` },
+          signal: ac.signal,
+        })
+        if (!res.ok || !res.body) return
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buf = ''
+        while (!ac.signal.aborted) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buf += decoder.decode(value, { stream: true })
+          const frames = buf.split('\n\n')
+          buf = frames.pop() ?? ''
+          for (const frame of frames) {
+            const evLine = frame
+              .split('\n')
+              .find((l) => l.startsWith('event:'))
+              ?.slice(6)
+              .trim()
+            const dataLine = frame
+              .split('\n')
+              .find((l) => l.startsWith('data:'))
+              ?.slice(5)
+              .trim()
+            if (!dataLine) continue
+            try {
+              onEvent(evLine || 'message', JSON.parse(dataLine) as Record<string, unknown>)
+            } catch {
+              // ignore heartbeat/malformed
+            }
+          }
+        }
+      } catch {
+        // aborted or disconnected
+      }
+    }
+    void run()
+    return () => ac.abort()
+  }
+
+  /** Download raw binary object via authenticated fetch and trigger browser save. */
+  async downloadFile(path: string, fallbackFilename: string): Promise<void> {
+    const res = await fetch(`${this.cfg.baseUrl}${path}`, {
+      headers: { authorization: `Bearer ${this.cfg.token}` },
+    })
+    if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`)
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = fallbackFilename
+    a.click()
+    URL.revokeObjectURL(url)
+  }
 }

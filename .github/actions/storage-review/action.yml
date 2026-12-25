@@ -1,0 +1,68 @@
+name: 'Storage Agent Shift-Left IaC Review'
+description: 'Deterministic zero-LLM pre-merge security, 128 KiB lifecycle cost-trap, and compliance gate for Terraform & CloudFormation storage changes (outputs SARIF 2.1.0 + PR Markdown).'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  path:
+    description: 'Path to Terraform plan JSON (`terraform show -json`), `.tf` directory, or CloudFormation template'
+    required: true
+    default: '.'
+  fail-on:
+    description: 'Fail exit code threshold: critical | high | medium | low | none'
+    required: false
+    default: 'high'
+  sarif-output:
+    description: 'Optional file path to write SARIF 2.1.0 report for GitHub Code Scanning'
+    required: false
+    default: 'sagent-iac-review.sarif'
+  markdown-output:
+    description: 'Optional file path to write Markdown summary for PR comment'
+    required: false
+    default: 'sagent-iac-review.md'
+  sagent-version:
+    description: 'Version of @storage-agent/cli to run (defaults to latest release)'
+    required: false
+    default: 'latest'
+
+outputs:
+  score:
+    description: 'Overall security & FinOps posture score (0-100)'
+    value: ${{ steps.review.outputs.score }}
+  sarif-file:
+    description: 'Path to generated SARIF 2.1.0 file'
+    value: ${{ inputs.sarif-output }}
+  markdown-file:
+    description: 'Path to generated Markdown summary file'
+    value: ${{ inputs.markdown-output }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Storage Agent Shift-Left IaC Review
+      id: review
+      shell: bash
+      run: |
+        set -euo pipefail
+        CMD="sagent"
+        if ! command -v sagent >/dev/null 2>&1; then
+          if [ -f "packages/cli/dist/index.js" ]; then
+            CMD="node packages/cli/dist/index.js"
+          else
+            CMD="npx --yes @storage-agent/cli@${{ inputs.sagent-version }}"
+          fi
+        fi
+
+        # Emit SARIF & Markdown artifacts first (non-failing capture)
+        $CMD ci review "${{ inputs.path }}" --format sarif --fail-on none > "${{ inputs.sarif-output }}"
+        $CMD ci review "${{ inputs.path }}" --format md --fail-on none > "${{ inputs.markdown-output }}"
+
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${{ inputs.markdown-output }}" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        # Enforce configured severity gate
+        SCORE=$($CMD ci review "${{ inputs.path }}" --format json --fail-on none | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.summary?.score ?? 0)")
+        echo "score=${SCORE}" >> "$GITHUB_OUTPUT"
+        $CMD ci review "${{ inputs.path }}" --format md --fail-on "${{ inputs.fail-on }}"

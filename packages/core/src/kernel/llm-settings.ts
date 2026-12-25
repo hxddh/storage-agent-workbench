@@ -13,11 +13,26 @@ import type { DatabaseSync } from 'node:sqlite'
 import { maskAccessKey } from '../security/redact.js'
 import type { Vault } from '../security/vault.js'
 import {
+  createFailoverLlmClient,
   createLlmClient,
   type LlmClient,
   type LlmModelConfig,
   type LlmProviderKind,
 } from './providers.js'
+
+export interface FallbackModelInput {
+  provider: LlmProviderKind
+  modelId: string
+  apiKey?: string
+  baseUrl?: string
+}
+
+export interface FallbackModelSummary {
+  provider: LlmProviderKind
+  modelId: string
+  baseUrl?: string | null
+  hasApiKey: boolean
+}
 
 export interface LlmSettingsInput {
   provider: LlmProviderKind
@@ -31,6 +46,8 @@ export interface LlmSettingsInput {
   fastModelId?: string
   /** Optional reasoning effort hint ('low' | 'medium' | 'high'). */
   reasoningEffort?: 'low' | 'medium' | 'high'
+  /** Optional ordered fallback models for automatic provider failover on 429/529/5xx. */
+  fallbackModels?: FallbackModelInput[]
 }
 
 export interface LlmSettingsSummary {
@@ -43,9 +60,17 @@ export interface LlmSettingsSummary {
   contextWindow?: number | null
   maxOutputTokens?: number | null
   reasoningEffort?: 'low' | 'medium' | 'high' | null
+  fallbackModels?: FallbackModelSummary[]
   hasApiKey: boolean
   apiKeyMasked?: string
   updatedAt?: string | null
+}
+
+interface StoredFallbackModel {
+  provider: LlmProviderKind
+  modelId: string
+  apiKeyRef?: string | null
+  baseUrl?: string | null
 }
 
 interface RawLlmSettingsRow {
@@ -59,6 +84,7 @@ interface RawLlmSettingsRow {
   context_window: number | null
   max_output_tokens: number | null
   reasoning_effort: string | null
+  fallback_json?: string | null
   updated_at: string
 }
 
@@ -79,9 +105,15 @@ export class LlmSettingsStore {
         context_window INTEGER,
         max_output_tokens INTEGER,
         reasoning_effort TEXT,
+        fallback_json TEXT,
         updated_at TEXT NOT NULL
       );
     `)
+    try {
+      this.db.exec('ALTER TABLE llm_settings ADD COLUMN fallback_json TEXT')
+    } catch {
+      // column already exists
+    }
   }
 
   save(input: LlmSettingsInput): LlmSettingsSummary {
@@ -91,12 +123,30 @@ export class LlmSettingsStore {
     const apiKeyMasked = rawKey ? maskAccessKey(rawKey) : (existing?.api_key_masked ?? null)
     const now = new Date().toISOString()
 
+    let fallbackJson = existing?.fallback_json ?? null
+    if (input.fallbackModels !== undefined) {
+      const existingFallbacks: StoredFallbackModel[] = existing?.fallback_json
+        ? (JSON.parse(existing.fallback_json) as StoredFallbackModel[])
+        : []
+      const stored: StoredFallbackModel[] = input.fallbackModels
+        .filter((f) => f.modelId?.trim())
+        .map((f, idx) => ({
+          provider: f.provider,
+          modelId: f.modelId.trim(),
+          baseUrl: f.baseUrl?.trim() || null,
+          apiKeyRef: f.apiKey?.trim()
+            ? this.vault.seal(f.apiKey.trim())
+            : (existingFallbacks[idx]?.apiKeyRef ?? null),
+        }))
+      fallbackJson = stored.length ? JSON.stringify(stored) : null
+    }
+
     this.db
       .prepare(
         `INSERT INTO llm_settings (
           id, provider, model_id, fast_model_id, api_key_ref, api_key_masked,
-          base_url, context_window, max_output_tokens, reasoning_effort, updated_at
-        ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          base_url, context_window, max_output_tokens, reasoning_effort, fallback_json, updated_at
+        ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           provider=excluded.provider,
           model_id=excluded.model_id,
@@ -107,6 +157,7 @@ export class LlmSettingsStore {
           context_window=excluded.context_window,
           max_output_tokens=excluded.max_output_tokens,
           reasoning_effort=excluded.reasoning_effort,
+          fallback_json=excluded.fallback_json,
           updated_at=excluded.updated_at`,
       )
       .run(
@@ -119,6 +170,7 @@ export class LlmSettingsStore {
         input.contextWindow ?? null,
         input.maxOutputTokens ?? null,
         input.reasoningEffort ?? null,
+        fallbackJson,
         now,
       )
 
@@ -132,6 +184,9 @@ export class LlmSettingsStore {
   getSummary(): LlmSettingsSummary {
     const row = this.getRaw()
     if (row) {
+      const storedFallbacks: StoredFallbackModel[] = row.fallback_json
+        ? (JSON.parse(row.fallback_json) as StoredFallbackModel[])
+        : []
       return {
         configured: true,
         source: 'vault',
@@ -142,6 +197,12 @@ export class LlmSettingsStore {
         contextWindow: row.context_window,
         maxOutputTokens: row.max_output_tokens,
         reasoningEffort: (row.reasoning_effort as LlmSettingsSummary['reasoningEffort']) ?? null,
+        fallbackModels: storedFallbacks.map((f) => ({
+          provider: f.provider,
+          modelId: f.modelId,
+          baseUrl: f.baseUrl ?? null,
+          hasApiKey: Boolean(f.apiKeyRef),
+        })),
         hasApiKey: Boolean(row.api_key_ref),
         apiKeyMasked: row.api_key_masked ?? undefined,
         updatedAt: row.updated_at,
@@ -159,18 +220,20 @@ export class LlmSettingsStore {
         contextWindow: envCfg.contextWindow ?? null,
         maxOutputTokens: envCfg.maxOutputTokens ?? null,
         reasoningEffort: envCfg.reasoningEffort ?? null,
+        fallbackModels: [],
         hasApiKey: Boolean(envCfg.apiKey),
         apiKeyMasked: envCfg.apiKey ? maskAccessKey(envCfg.apiKey) : undefined,
         updatedAt: null,
       }
     }
-    return { configured: false, source: 'none', hasApiKey: false }
+    return { configured: false, source: 'none', hasApiKey: false, fallbackModels: [] }
   }
 
-  /** Internal only: resolve live primary & optional fast LlmClients from Vault or env. */
+  /** Internal only: resolve live primary (with ordered failover chain) & optional fast LlmClients. */
   resolveClients(): { primary: LlmClient; fast?: LlmClient; config: LlmModelConfig } | null {
     const row = this.getRaw()
     let cfg: (LlmModelConfig & { fastModelId?: string }) | null = null
+    const fallbackClients: LlmClient[] = []
     if (row) {
       const apiKey = row.api_key_ref ? this.vault.open(row.api_key_ref) : ''
       cfg = {
@@ -185,11 +248,29 @@ export class LlmSettingsStore {
           : {}),
         ...(row.fast_model_id ? { fastModelId: row.fast_model_id } : {}),
       }
+      if (row.fallback_json) {
+        const storedFallbacks = JSON.parse(row.fallback_json) as StoredFallbackModel[]
+        for (const fb of storedFallbacks) {
+          const fbKey = fb.apiKeyRef ? this.vault.open(fb.apiKeyRef) : apiKey
+          fallbackClients.push(
+            createLlmClient({
+              provider: fb.provider,
+              modelId: fb.modelId,
+              apiKey: fbKey,
+              ...(fb.baseUrl ? { baseUrl: fb.baseUrl } : {}),
+            }),
+          )
+        }
+      }
     } else {
       cfg = resolveEnvLlmConfig()
     }
     if (!cfg) return null
-    const primary = createLlmClient(cfg)
+    const primaryBase = createLlmClient(cfg)
+    const primary =
+      fallbackClients.length > 0
+        ? createFailoverLlmClient([primaryBase, ...fallbackClients])
+        : primaryBase
     const fast = cfg.fastModelId
       ? createLlmClient({ ...cfg, modelId: cfg.fastModelId, reasoningEffort: 'low' })
       : undefined

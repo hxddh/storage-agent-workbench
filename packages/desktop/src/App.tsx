@@ -1614,6 +1614,29 @@ export function StorageAgentDesktopApp() {
                           )}
                         </Each>
                         <View style={{ flexDirection: 'row', gap: 8 }}>
+                          <Button
+                            onPress={() =>
+                              void rpc()
+                                ?.simulatePlan(p().id)
+                                .then((res) => {
+                                  const s = res.simulation
+                                  const msg = `[SIM ${s.overallRisk.toUpperCase()}] ${s.steps.map((x) => x.summary).join(' | ')}${s.warnings.length ? ` | WARN: ${s.warnings.join('; ')}` : ''}`
+                                  exportedIac.set(msg)
+                                })
+                                .catch((e) => error.set(String(e)))
+                            }
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: palette().border,
+                            }}
+                          >
+                            <Text style={{ color: palette().fg, fontSize: 12, fontWeight: '600' }}>
+                              Simulate Impact
+                            </Text>
+                          </Button>
                           <If
                             when={
                               p().status === 'pending_approval' ||

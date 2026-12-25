@@ -280,3 +280,172 @@ function round(n: number, digits: number): number {
   const factor = 10 ** digits
   return Math.round(n * factor) / factor
 }
+
+export interface LifecyclePrefixStat {
+  prefix: string
+  totalObjects: number
+  smallObjectCount: number
+  smallBytes: number
+  largeObjectCount: number
+  largeBytes: number
+  avgAgeDays?: number
+}
+
+export interface SynthesizedLifecycleOutput {
+  bucket: string
+  estimatedMonthlySavingsUsd: number
+  skippedSmallObjects: number
+  rulesCount: number
+  s3LifecycleJson: { Rules: Array<Record<string, unknown>> }
+  terraformHcl: string
+  rationale: string[]
+}
+
+/**
+ * Synthesize an optimal, 128 KiB-trap-free S3 Lifecycle policy + Terraform HCL
+ * from real prefix size & age statistics (e.g., collected via DuckDB).
+ */
+export function synthesizeLifecyclePolicy(params: {
+  bucket: string
+  prefixes: LifecyclePrefixStat[]
+  abortMultipartDays?: number
+  noncurrentExpireDays?: number
+  transitionDays?: number
+  targetClass?: 'STANDARD_IA' | 'GLACIER_IR' | 'INTELLIGENT_TIERING'
+}): SynthesizedLifecycleOutput {
+  const abortDays = Math.max(1, params.abortMultipartDays ?? 7)
+  const transitionDays = Math.max(30, params.transitionDays ?? 30)
+  const targetClass = params.targetClass ?? 'STANDARD_IA'
+  const rules: Array<Record<string, unknown>> = []
+  const hclBlocks: string[] = []
+  const rationale: string[] = []
+  let totalSavings = 0
+  let skippedSmall = 0
+
+  // Always include AbortIncompleteMultipartUpload hygiene rule
+  rules.push({
+    ID: 'sagent-abort-incomplete-mpu',
+    Status: 'Enabled',
+    Filter: {},
+    AbortIncompleteMultipartUpload: { DaysAfterInitiation: abortDays },
+  })
+  hclBlocks.push(
+    [
+      '  rule {',
+      '    id     = "sagent-abort-incomplete-mpu"',
+      '    status = "Enabled"',
+      '    filter {}',
+      '    abort_incomplete_multipart_upload {',
+      `      days_after_initiation = ${abortDays}`,
+      '    }',
+      '  }',
+    ].join('\n'),
+  )
+  rationale.push(
+    `Added ${abortDays}-day AbortIncompleteMultipartUpload rule to eliminate silent MPU waste.`,
+  )
+
+  if (params.noncurrentExpireDays && params.noncurrentExpireDays > 0) {
+    rules.push({
+      ID: 'sagent-expire-noncurrent-versions',
+      Status: 'Enabled',
+      Filter: {},
+      NoncurrentVersionExpiration: { NoncurrentDays: params.noncurrentExpireDays },
+    })
+    hclBlocks.push(
+      [
+        '  rule {',
+        '    id     = "sagent-expire-noncurrent-versions"',
+        '    status = "Enabled"',
+        '    filter {}',
+        '    noncurrent_version_expiration {',
+        `      noncurrent_days = ${params.noncurrentExpireDays}`,
+        '    }',
+        '  }',
+      ].join('\n'),
+    )
+    rationale.push(`Added ${params.noncurrentExpireDays}-day NoncurrentVersionExpiration rule.`)
+  }
+
+  for (const p of params.prefixes) {
+    skippedSmall += p.smallObjectCount
+    const largeGb = p.largeBytes / GB
+    if (p.largeObjectCount <= 0 || largeGb < 0.01) {
+      rationale.push(
+        `Skipped prefix "${p.prefix || '/'}" from ${targetClass} transition: ${p.smallObjectCount} small objects (<128 KiB) would incur negative ROI.`,
+      )
+      continue
+    }
+    const sim = simulateLifecycle({
+      targetClass,
+      cohorts: [
+        {
+          label: `${p.prefix || '/'} (>=128KiB)`,
+          objectCount: p.largeObjectCount,
+          avgObjectBytes: Math.round(p.largeBytes / Math.max(1, p.largeObjectCount)),
+          currentClass: 'STANDARD',
+          expectedRetentionDays: Math.max(90, p.avgAgeDays ?? 120),
+        },
+      ],
+    })
+    if (sim.monthlySavingsUsd <= 0) {
+      rationale.push(
+        `Skipped prefix "${p.prefix || '/'}" — positive ROI threshold not met (${sim.recommendation}).`,
+      )
+      continue
+    }
+    totalSavings += sim.monthlySavingsUsd
+    const safeId = `sagent-tier-${(p.prefix || 'root').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 32)}`
+    rules.push({
+      ID: safeId,
+      Status: 'Enabled',
+      Filter: {
+        And: {
+          ...(p.prefix ? { Prefix: p.prefix } : {}),
+          ObjectSizeGreaterThan: 131_072,
+        },
+      },
+      Transitions: [{ Days: transitionDays, StorageClass: targetClass }],
+    })
+    hclBlocks.push(
+      [
+        '  rule {',
+        `    id     = "${safeId}"`,
+        '    status = "Enabled"',
+        '    filter {',
+        '      and {',
+        ...(p.prefix ? [`        prefix                   = "${p.prefix}"`] : []),
+        '        object_size_greater_than = 131072',
+        '      }',
+        '    }',
+        '    transition {',
+        `      days          = ${transitionDays}`,
+        `      storage_class = "${targetClass}"`,
+        '    }',
+        '  }',
+      ].join('\n'),
+    )
+    rationale.push(
+      `Prefix "${p.prefix || '/'}": transition ${p.largeObjectCount} objects >= 128 KiB (${largeGb.toFixed(2)} GB) to ${targetClass} after ${transitionDays}d (~$${sim.monthlySavingsUsd.toFixed(2)}/mo savings; protected ${p.smallObjectCount} small files).`,
+    )
+  }
+
+  const tfName = params.bucket.replace(/[^a-zA-Z0-9_]/g, '_')
+  const terraformHcl = [
+    `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}_lifecycle" {`,
+    `  bucket = "${params.bucket}"`,
+    '',
+    hclBlocks.join('\n\n'),
+    '}',
+  ].join('\n')
+
+  return {
+    bucket: params.bucket,
+    estimatedMonthlySavingsUsd: round(totalSavings, 2),
+    skippedSmallObjects: skippedSmall,
+    rulesCount: rules.length,
+    s3LifecycleJson: { Rules: rules },
+    terraformHcl,
+    rationale,
+  }
+}

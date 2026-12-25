@@ -21,7 +21,17 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       const client = new DesktopRpcClient({ baseUrl: rpc.url, token: rpc.token })
       const health = await client.health()
       expect(health.ok).toBe(true)
-      expect(health.version).toBe('48.0.0')
+      expect(health.version).toBe('49.0.0')
+
+      // v49 Shift-Left IaC Review & Atomic Vault Key Rotation
+      const iac = await client.reviewIac(
+        `resource "aws_s3_bucket" "pub" { bucket = "pub" \n acl = "public-read" }`,
+        'main.tf',
+      )
+      expect(iac.report.summary.passed).toBe(false)
+      expect(iac.report.summary.critical).toBeGreaterThanOrEqual(1)
+      const rot = await client.rotateVaultKey()
+      expect(rot.rotation.keyFingerprint.length).toBe(12)
 
       // v48 Day-0 Onboarding Discovery & Dynamic Custom Skills
       const disc = await client.discoverOnboarding()
@@ -61,8 +71,12 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       await client.deleteMemory(mem.item.id)
       expect((await client.listMemory()).items.length).toBe(0)
 
-      const { session } = await client.createSession('Desktop Session')
+      const { session } = await client.createSession('Desktop Session 403 Investigation')
       expect((await client.listSessions()).sessions.some((s) => s.id === session.id)).toBe(true)
+      const searchRes = await client.searchSessions('403 Investigation')
+      expect(searchRes.results.some((r) => r.sessionId === session.id)).toBe(true)
+      const pm = await client.getPostmortem(session.id)
+      expect(pm.markdown).toContain('# Incident Postmortem:')
       const forked = await client.forkSession(session.id, 'Desktop Fork')
       expect(forked.session.title).toBe('Desktop Fork')
       await client.deleteSession(forked.session.id)

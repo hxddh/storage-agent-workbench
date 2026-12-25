@@ -236,6 +236,172 @@ export class AgentKernel {
     return rows.map((r) => JSON.parse(r.payload_json) as LlmMessage)
   }
 
+  /** Full-text search across session titles and persisted conversation messages. */
+  searchSessions(
+    query: string,
+    limit = 20,
+  ): Array<{
+    sessionId: string
+    title: string
+    updatedAt: string
+    matchCount: number
+    snippet: string
+  }> {
+    const q = query.trim()
+    if (!q) return []
+    const like = `%${q}%`
+    const cap = Math.max(1, Math.min(limit, 100))
+    const rows = this.db
+      .prepare(
+        `SELECT s.id AS session_id, s.title, s.updated_at,
+                COUNT(m.id) AS match_count,
+                MAX(m.payload_json) AS sample_payload
+         FROM sessions s
+         LEFT JOIN session_messages m
+           ON m.session_id = s.id AND m.payload_json LIKE ? COLLATE NOCASE
+         WHERE s.title LIKE ? COLLATE NOCASE OR m.id IS NOT NULL
+         GROUP BY s.id
+         ORDER BY match_count DESC, s.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(like, like, cap) as Array<{
+      session_id: string
+      title: string
+      updated_at: string
+      match_count: number
+      sample_payload: string | null
+    }>
+
+    return rows.map((r) => {
+      let snippet = r.title
+      if (r.sample_payload) {
+        try {
+          const parsed = JSON.parse(r.sample_payload) as { content?: string }
+          const text = String(parsed.content ?? '')
+          const idx = text.toLowerCase().indexOf(q.toLowerCase())
+          if (idx >= 0) {
+            const start = Math.max(0, idx - 60)
+            snippet = text
+              .slice(start, start + 180)
+              .replace(/\s+/g, ' ')
+              .trim()
+          } else {
+            snippet = text.slice(0, 160).replace(/\s+/g, ' ').trim()
+          }
+        } catch {
+          // fallback to title
+        }
+      }
+      return {
+        sessionId: r.session_id,
+        title: r.title,
+        updatedAt: r.updated_at,
+        matchCount: r.match_count || 1,
+        snippet,
+      }
+    })
+  }
+
+  /**
+   * Generate a structured Markdown Incident Postmortem report from a completed
+   * investigation session (timeline, cited #ev- evidence, cost/token ledger, and related plans/jobs).
+   */
+  generatePostmortem(
+    sessionId: string,
+    extras?: {
+      plans?: Array<{ id: string; title: string; status: string; stepsCount: number }>
+      jobs?: Array<{ id: string; kind: string; bucket: string; status: string }>
+    },
+  ): { sessionId: string; title: string; markdown: string; evidenceIds: string[] } {
+    const sess = this.getSession(sessionId)
+    if (!sess) throw new Error(`Session "${sessionId}" not found.`)
+    const msgs = this.getMessages(sessionId)
+    const traces = this.telemetry ? this.telemetry.listBySession(sessionId) : []
+
+    const evidenceIds = new Set<string>()
+    const userPrompts: string[] = []
+    const assistantAnswers: string[] = []
+    const timeline: string[] = []
+
+    for (const m of msgs) {
+      if (m.role === 'user') {
+        userPrompts.push(m.content)
+        timeline.push(`- **User**: ${m.content.slice(0, 220).replace(/\n/g, ' ')}`)
+      } else if (m.role === 'assistant') {
+        for (const tc of m.toolCalls ?? []) {
+          timeline.push(`- **Tool Call**: \`${tc.name}\` (\`${tc.id}\`)`)
+        }
+        if (m.content.trim()) {
+          assistantAnswers.push(m.content.trim())
+          for (const evMatch of m.content.matchAll(/#ev-([a-zA-Z0-9_-]+)/g)) {
+            evidenceIds.add(evMatch[1]!)
+          }
+        }
+      } else if (m.role === 'tool') {
+        if (m.toolCallId) evidenceIds.add(m.toolCallId)
+        timeline.push(
+          `- **Evidence \`#ev-${m.toolCallId}\`** (\`${m.name}\`${m.isError ? ' ERROR' : ''})`,
+        )
+      }
+    }
+
+    const totalTokens = sess.inputTokens + sess.outputTokens
+    const cachePct =
+      sess.inputTokens > 0 ? Math.round(((sess.cacheReadTokens ?? 0) / sess.inputTokens) * 100) : 0
+    const finalSummary =
+      assistantAnswers[assistantAnswers.length - 1] ?? 'Investigation in progress.'
+
+    const mdLines = [
+      `# Incident Postmortem: ${sess.title}`,
+      '',
+      `- **Session ID**: \`${sess.id}\``,
+      `- **Created**: ${sess.createdAt} | **Last Updated**: ${sess.updatedAt}`,
+      `- **Telemetry**: ${totalTokens.toLocaleString()} tokens (Cache Hit: ${cachePct}%) | **Est. Cost**: $${(sess.estimatedCostUsd ?? 0).toFixed(5)} USD | **OTel Spans**: ${traces.length}`,
+      '',
+      '## 1. Initial Problem Statement',
+      userPrompts[0] || '(none)',
+      '',
+      '## 2. Executive Root-Cause & Resolution Summary',
+      finalSummary,
+      '',
+      '## 3. Investigation Timeline',
+      ...(timeline.length ? timeline.slice(0, 60) : ['- No recorded events.']),
+      '',
+      '## 4. Cited Evidence Artifacts',
+      ...(evidenceIds.size
+        ? [...evidenceIds].map(
+            (id) => `- \`#ev-${id}\` (verifiable via \`GET /v1/evidence/${sess.id}/${id}\`)`,
+          )
+        : ['- None']),
+    ]
+
+    if (extras?.plans?.length) {
+      mdLines.push('', '## 5. Associated L2 Control-Plane Change Plans')
+      for (const p of extras.plans) {
+        mdLines.push(`- \`${p.id}\` — **${p.title}** (${p.status}, ${p.stepsCount} steps)`)
+      }
+    }
+    if (extras?.jobs?.length) {
+      mdLines.push('', '## 6. Associated L3 Data-Plane Batch Jobs')
+      for (const j of extras.jobs) {
+        mdLines.push(`- \`${j.id}\` — \`${j.kind}\` on \`${j.bucket}\` (${j.status})`)
+      }
+    }
+
+    mdLines.push(
+      '',
+      '---',
+      '_Generated by Storage Agent v49 (Zero-Trust Evidence-Backed Postmortem Engine)._',
+    )
+
+    return {
+      sessionId: sess.id,
+      title: sess.title,
+      markdown: mdLines.join('\n'),
+      evidenceIds: [...evidenceIds],
+    }
+  }
+
   private appendMessage(sessionId: string, msg: LlmMessage): void {
     const now = new Date().toISOString()
     this.db

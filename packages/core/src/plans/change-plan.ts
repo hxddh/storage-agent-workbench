@@ -701,6 +701,196 @@ export class ChangePlanEngine {
     return plan
   }
 
+  /**
+   * Pre-Apply Blast-Radius Simulation (Access Graph Before vs After).
+   * Deterministically evaluates every S3/GCS/Azure/R2 control-plane step against the
+   * 9-layer Access Graph BEFORE human approval to highlight:
+   * - Public exposure before vs after (eliminated / still exposed / newly exposed!)
+   * - Potential regression warnings (e.g. CloudFront OAC / cross-account IAM lockout)
+   * - Irreversible Object Lock COMPLIANCE mode warnings
+   */
+  simulateImpact(planId: string): {
+    planId: string
+    overallRisk: 'safe' | 'caution' | 'danger'
+    steps: Array<{
+      stepId: string
+      action: string
+      bucket: string
+      publicBefore: boolean
+      publicAfter: boolean
+      regressionWarnings: string[]
+      summary: string
+    }>
+    warnings: string[]
+  } {
+    const plan = this.get(planId)
+    if (!plan) throw new Error(`Change plan "${planId}" not found.`)
+
+    const stepSims: Array<{
+      stepId: string
+      action: string
+      bucket: string
+      publicBefore: boolean
+      publicAfter: boolean
+      regressionWarnings: string[]
+      summary: string
+    }> = []
+    const allWarnings: string[] = []
+    let overallRisk: 'safe' | 'caution' | 'danger' = 'safe'
+
+    for (const step of plan.steps) {
+      const action = `${step.service}:${step.operation}`
+      const bucket = String(step.input.Bucket ?? 'account')
+      const before = step.snapshot ?? null
+      const warnings: string[] = []
+      let publicBefore = false
+      let publicAfter = false
+      let summary = `Reversible ${action} on ${bucket}`
+
+      if (action === 's3:PutPublicAccessBlock' || action === 's3:DeletePublicAccessBlock') {
+        const bCfg = (before?.PublicAccessBlockConfiguration ?? {}) as Record<string, boolean>
+        publicBefore = !(bCfg.BlockPublicPolicy && bCfg.RestrictPublicBuckets)
+        const aCfg =
+          action === 's3:PutPublicAccessBlock'
+            ? ((step.input.PublicAccessBlockConfiguration ?? {}) as Record<string, boolean>)
+            : {}
+        publicAfter = !(aCfg.BlockPublicPolicy && aCfg.RestrictPublicBuckets)
+        if (!publicBefore && publicAfter) {
+          warnings.push(
+            `DANGER: Disabling Block Public Access on "${bucket}" opens the bucket to public ACLs/policies.`,
+          )
+          overallRisk = 'danger'
+        } else if (publicBefore && !publicAfter) {
+          summary = `Enforces full Block Public Access on "${bucket}" (eliminates public policy/ACL path).`
+          warnings.push(
+            `Verify no intentional static website / public CDN origin depends on anonymous s3:GetObject on "${bucket}".`,
+          )
+          if (overallRisk === 'safe') overallRisk = 'caution'
+        }
+      } else if (action === 's3:PutBucketPolicy' || action === 's3:DeleteBucketPolicy') {
+        const parsePol = (raw: unknown): Record<string, unknown> | null => {
+          if (!raw) return null
+          if (typeof raw === 'string') {
+            try {
+              return JSON.parse(raw) as Record<string, unknown>
+            } catch {
+              return null
+            }
+          }
+          return typeof raw === 'object' ? (raw as Record<string, unknown>) : null
+        }
+        const beforePol = parsePol(before?.Policy)
+        const afterPol = action === 's3:PutBucketPolicy' ? parsePol(step.input.Policy) : null
+        const hasPublicAllow = (pol: Record<string, unknown> | null): boolean => {
+          if (!pol) return false
+          const stmts = Array.isArray(pol.Statement)
+            ? pol.Statement
+            : pol.Statement
+              ? [pol.Statement]
+              : []
+          return stmts.some((s) => {
+            if (!s || typeof s !== 'object') return false
+            const st = s as Record<string, unknown>
+            if (String(st.Effect ?? '').toLowerCase() !== 'allow') return false
+            const p = st.Principal
+            const cond =
+              st.Condition &&
+              typeof st.Condition === 'object' &&
+              Object.keys(st.Condition).length > 0
+            return (
+              (p === '*' ||
+                (typeof p === 'object' && p !== null && (p as { AWS?: unknown }).AWS === '*')) &&
+              !cond
+            )
+          })
+        }
+        const hasCloudFrontOac = (pol: Record<string, unknown> | null): boolean =>
+          Boolean(pol && JSON.stringify(pol).includes('cloudfront.amazonaws.com'))
+
+        publicBefore = hasPublicAllow(beforePol)
+        publicAfter = hasPublicAllow(afterPol)
+        if (publicAfter) {
+          warnings.push(
+            `DANGER: Proposed Bucket Policy on "${bucket}" allows unconditioned Principal "*" (public exposure).`,
+          )
+          overallRisk = 'danger'
+        }
+        if (hasCloudFrontOac(beforePol) && !hasCloudFrontOac(afterPol)) {
+          warnings.push(
+            `REGRESSION WARNING: Existing policy on "${bucket}" references cloudfront.amazonaws.com OAC, which is absent in proposed policy — CloudFront traffic may receive 403!`,
+          )
+          if (overallRisk === 'safe') overallRisk = 'caution'
+        }
+        summary =
+          publicBefore && !publicAfter
+            ? `Removes unconditioned public policy access on "${bucket}".`
+            : publicAfter
+              ? `WARNING: Proposed policy exposes "${bucket}" publicly.`
+              : `Updates bucket policy on "${bucket}" (no unconditioned public Allow).`
+      } else if (action === 's3:PutObjectLockConfiguration') {
+        const lockCfg = (step.input.ObjectLockConfiguration ?? {}) as {
+          Rule?: { DefaultRetention?: { Mode?: string } }
+        }
+        if (String(lockCfg.Rule?.DefaultRetention?.Mode ?? '').toUpperCase() === 'COMPLIANCE') {
+          warnings.push(
+            `DANGER: Object Lock COMPLIANCE mode on "${bucket}" is IRREVERSIBLE — locked versions cannot be deleted even by root until retention expires.`,
+          )
+          overallRisk = 'danger'
+        }
+      } else if (action === 'gcs:PatchBucketSecurity') {
+        const beforeIam = (before?.iamConfiguration ?? {}) as { publicAccessPrevention?: string }
+        publicBefore = beforeIam.publicAccessPrevention !== 'enforced'
+        publicAfter = String(step.input.publicAccessPrevention ?? '') !== 'enforced'
+        if (publicAfter) {
+          warnings.push(`GCS bucket "${bucket}" does not set publicAccessPrevention="enforced".`)
+          if (overallRisk === 'safe') overallRisk = 'caution'
+        } else {
+          summary = `Enforces GCS Public Access Prevention + UBLA on "${bucket}".`
+        }
+      } else if (action === 'r2:SetR2DevPublicAccess') {
+        publicBefore = Boolean((before as { enabled?: boolean } | null)?.enabled)
+        publicAfter = Boolean(step.input.enabled)
+        if (publicAfter) {
+          warnings.push(
+            `DANGER: Enables public r2.dev subdomain on Cloudflare R2 bucket "${bucket}".`,
+          )
+          overallRisk = 'danger'
+        } else {
+          summary = `Disables public r2.dev exposure on "${bucket}".`
+        }
+      } else if (action === 'azure:SetContainerAcl') {
+        publicBefore = Boolean((before as { publicAccess?: string } | null)?.publicAccess)
+        publicAfter = Boolean(step.input.publicAccess && step.input.publicAccess !== 'private')
+        if (publicAfter) {
+          warnings.push(
+            `DANGER: Exposes Azure Blob container "${bucket}" publicly ("${String(step.input.publicAccess)}").`,
+          )
+          overallRisk = 'danger'
+        } else {
+          summary = `Locks Azure Blob container "${bucket}" to private access.`
+        }
+      }
+
+      allWarnings.push(...warnings)
+      stepSims.push({
+        stepId: String(step.index),
+        action,
+        bucket,
+        publicBefore,
+        publicAfter,
+        regressionWarnings: warnings,
+        summary,
+      })
+    }
+
+    return {
+      planId: plan.id,
+      overallRisk,
+      steps: stepSims,
+      warnings: allWarnings,
+    }
+  }
+
   private savePlan(plan: ChangePlan): void {
     this.db
       .prepare(

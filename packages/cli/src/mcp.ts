@@ -64,7 +64,7 @@ export function createMcpToolHandler(core: StorageAgentCore) {
 export async function startMcpStdio(core: StorageAgentCore): Promise<void> {
   const handler = createMcpToolHandler(core)
   const server = new Server(
-    { name: 'storage-agent-v2', version: '48.0.0' },
+    { name: 'storage-agent-v2', version: '49.0.0' },
     {
       capabilities: { tools: {} },
       instructions:

@@ -10,6 +10,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
+import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import type { StorageAgentCore } from '../core.js'
 import {
   type AccessRequestContext,
@@ -22,8 +23,18 @@ import {
   type RawCloudTrailEvent,
   runLiveChangeForensics,
 } from '../diagnose/change-forensics.js'
-import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
+import {
+  type LifecyclePrefixStat,
+  type LifecycleSimulationInput,
+  simulateLifecycle,
+  synthesizeLifecyclePolicy,
+} from '../diagnose/cost-sim.js'
 import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
+import {
+  formatIacReviewMarkdown,
+  formatIacReviewSarif,
+  reviewIacContent,
+} from '../diagnose/iac-review.js'
 import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
 import type { LlmSettingsInput } from '../kernel/llm-settings.js'
@@ -32,7 +43,11 @@ import { discoverLocalEnvironment } from '../kernel/onboarding.js'
 import { createLlmClient, type LlmModelConfig } from '../kernel/providers.js'
 import type { AddMcpServerInput } from '../mcp/client.js'
 import { buildGitOpsPrBundle } from '../plans/iac-export.js'
-import { assertBucketInScope, assertPrefixInScope } from '../security/scope.js'
+import {
+  assertBucketInScope,
+  assertMutationPolicy,
+  assertPrefixInScope,
+} from '../security/scope.js'
 import type { AccountInput } from '../types.js'
 import type { CreateChannelInput, CreateWatchInput } from '../watch/daemon.js'
 
@@ -104,11 +119,12 @@ export async function startRpcServer(
         const llmSummary = core.llmSettings.getSummary()
         return sendJson(res, 200, {
           ok: true,
-          version: '48.0.0',
+          version: '49.0.0',
           hasModel: Boolean(llmSummary.configured || options.defaultModel?.()),
           vaultBackend: core.vault.keyBackend,
           mcpServersCount: core.mcpClient.listServers().length,
           customSkillsCount: core.playbooks.list().filter((p) => p.source === 'user').length,
+          eventSubscribers: core.events.subscriberCount,
         })
       }
 
@@ -122,6 +138,62 @@ export async function startRpcServer(
 
       if (!checkAuth(req)) {
         return sendJson(res, 401, { error: 'Unauthorized: missing or invalid Bearer token.' })
+      }
+
+      // Global Real-Time SSE Event Hub (Watch alerts, L3 job progress, L2 plan status, MCP sync)
+      if (path === '/v1/events' && method === 'GET') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        })
+        res.write(
+          `event: connected\ndata: ${JSON.stringify({ timestamp: new Date().toISOString(), recent: core.events.getRecent(15) })}\n\n`,
+        )
+        const unsub = core.events.subscribe((evt) => {
+          res.write(`id: ${evt.id}\nevent: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`)
+        })
+        const hb = setInterval(() => {
+          try {
+            res.write(': heartbeat\n\n')
+          } catch {
+            // closed
+          }
+        }, 20_000)
+        req.on('close', () => {
+          clearInterval(hb)
+          unsub()
+        })
+        return
+      }
+
+      // Atomic Vault Master Key Rotation
+      if (path === '/v1/vault/rotate' && method === 'POST') {
+        return sendJson(res, 200, { rotation: core.rotateVaultKey() })
+      }
+
+      // Shift-Left IaC / PR Security & Cost Review (Terraform Plan JSON, HCL, CloudFormation)
+      if (path === '/v1/ci/review' && method === 'POST') {
+        const body = (await readJson(req)) as {
+          content?: string
+          filename?: string
+          format?: 'json' | 'md' | 'sarif'
+        }
+        if (!body.content?.trim()) {
+          return sendJson(res, 400, { error: 'content is required for /v1/ci/review.' })
+        }
+        const report = reviewIacContent(body.content, body.filename || 'input.tf')
+        if (body.format === 'md') {
+          return sendJson(res, 200, { report, markdown: formatIacReviewMarkdown(report) })
+        }
+        if (body.format === 'sarif') {
+          return sendJson(res, 200, { report, sarif: formatIacReviewSarif(report) })
+        }
+        return sendJson(res, 200, {
+          report,
+          markdown: formatIacReviewMarkdown(report),
+          sarif: formatIacReviewSarif(report),
+        })
       }
 
       // Day-0 Zero-Config Environment Discovery
@@ -161,6 +233,8 @@ export async function startRpcServer(
           bucket?: string
           prefix?: string
           maxRows?: number
+          memoryLimitMb?: number
+          timeoutMs?: number
         }
         const resSql =
           body.mode === 'bucket_listing' && body.bucket
@@ -182,8 +256,29 @@ export async function startRpcServer(
                 accountId: body.accountId,
                 sessionId: 'web-sql',
                 maxRows: body.maxRows,
+                memoryLimitMb: body.memoryLimitMb,
+                timeoutMs: body.timeoutMs,
               })
         return sendJson(res, 200, resSql)
+      }
+
+      // DuckDB SQL Export (CSV / JSONL)
+      if (path === '/v1/sql/export' && method === 'POST') {
+        const body = (await readJson(req)) as {
+          sql: string
+          format?: 'csv' | 'jsonl'
+          accountId?: string
+          maxRows?: number
+        }
+        if (!body.sql?.trim()) return sendJson(res, 400, { error: 'sql is required.' })
+        const exported = await core.duckdb.exportQuery({
+          sql: body.sql,
+          format: body.format === 'jsonl' ? 'jsonl' : 'csv',
+          accountId: body.accountId,
+          sessionId: 'web-sql-export',
+          maxRows: body.maxRows,
+        })
+        return sendJson(res, 200, exported)
       }
 
       // Direct Truth Engines / Diagnostics endpoint
@@ -204,6 +299,17 @@ export async function startRpcServer(
         }
         if (body.kind === 'cost_sim') {
           return sendJson(res, 200, simulateLifecycle(body.simulation!))
+        }
+        if ((body as { kind: string }).kind === 'synthesize_lifecycle') {
+          const b = body as unknown as {
+            bucket: string
+            prefixes: LifecyclePrefixStat[]
+            targetClass?: 'STANDARD_IA' | 'GLACIER_IR' | 'INTELLIGENT_TIERING'
+            transitionDays?: number
+            abortMultipartDays?: number
+            noncurrentExpireDays?: number
+          }
+          return sendJson(res, 200, synthesizeLifecyclePolicy(b))
         }
         if (body.kind === 'presigned_url') {
           return sendJson(res, 200, diagnosePresignedUrl(body.url ?? ''))
@@ -531,6 +637,213 @@ export async function startRpcServer(
         })
       }
 
+      // Full Object Streaming Download (scope-enforced + audited)
+      if (path === '/v1/browse/download' && method === 'GET') {
+        const accountId = url.searchParams.get('accountId') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const key = url.searchParams.get('key') || ''
+        const versionId = url.searchParams.get('versionId') || undefined
+        if (!bucket || !key) return sendJson(res, 400, { error: 'bucket and key are required.' })
+        const acct = core.accounts.resolve(accountId)
+        assertBucketInScope(acct.scope, bucket)
+        assertPrefixInScope(acct.scope, key)
+        const s3 = core.accounts.s3Client(acct)
+        const obj = await s3.send(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            ...(versionId ? { VersionId: versionId } : {}),
+          }),
+        )
+        const bytes = obj.Body
+          ? Buffer.from(await obj.Body.transformToByteArray())
+          : Buffer.alloc(0)
+        core.audit.record({
+          sessionId: 'rpc-browse',
+          accountId: acct.id,
+          risk: 'L0',
+          actor: 'user',
+          action: 's3:DownloadObject',
+          target: `s3://${bucket}/${key}`,
+          outcome: 'ok',
+          detail: `${bytes.length} bytes`,
+        })
+        const safeName = (key.split('/').pop() || 'object.bin').replace(/[^a-zA-Z0-9._-]/g, '_')
+        res.writeHead(200, {
+          'content-type': obj.ContentType || 'application/octet-stream',
+          'content-length': String(bytes.length),
+          'content-disposition': `attachment; filename="${safeName}"`,
+          ...(obj.ETag ? { etag: obj.ETag } : {}),
+        })
+        res.end(bytes)
+        return
+      }
+
+      // Scope-Enforced Human-Initiated Object Upload (blocks readonly env, SHA-256 verified, audited)
+      if (path === '/v1/browse/upload' && method === 'POST') {
+        const body = (await readJson(req, 35_000_000)) as {
+          accountId?: string
+          bucket?: string
+          key?: string
+          contentBase64?: string
+          contentText?: string
+          contentType?: string
+        }
+        if (!body.bucket || !body.key) {
+          return sendJson(res, 400, { error: 'bucket and key are required.' })
+        }
+        const acct = core.accounts.resolve(body.accountId)
+        assertBucketInScope(acct.scope, body.bucket)
+        assertPrefixInScope(acct.scope, body.key)
+        assertMutationPolicy(acct.env, acct.allowDataPlaneJobs, 'L3', acct.name)
+        const buf =
+          typeof body.contentBase64 === 'string'
+            ? Buffer.from(body.contentBase64, 'base64')
+            : Buffer.from(body.contentText ?? '', 'utf8')
+        if (buf.length > 25 * 1024 * 1024) {
+          return sendJson(res, 413, { error: 'Upload exceeds 25 MiB RPC interactive limit.' })
+        }
+        const sha256 = createHash('sha256').update(buf).digest('hex')
+        const s3 = core.accounts.s3Client(acct, undefined, true)
+        const putRes = await s3.send(
+          new PutObjectCommand({
+            Bucket: body.bucket,
+            Key: body.key,
+            Body: buf,
+            ContentType: body.contentType || 'application/octet-stream',
+          }),
+        )
+        core.audit.record({
+          sessionId: 'rpc-browse',
+          accountId: acct.id,
+          risk: 'L3',
+          actor: 'user',
+          action: 's3:PutObject',
+          target: `s3://${body.bucket}/${body.key}`,
+          outcome: 'ok',
+          detail: `${buf.length} bytes sha256=${sha256.slice(0, 16)}`,
+        })
+        return sendJson(res, 201, {
+          uploaded: true,
+          bucket: body.bucket,
+          key: body.key,
+          size: buf.length,
+          sha256,
+          etag: putRes.ETag ?? null,
+          versionId: putRes.VersionId ?? null,
+        })
+      }
+
+      // Version-to-Version or Key-to-Key Text/JSON/Parquet Schema Diff
+      if (path === '/v1/browse/diff' && method === 'POST') {
+        const body = (await readJson(req)) as {
+          accountId?: string
+          bucket?: string
+          leftKey?: string
+          leftVersionId?: string
+          rightKey?: string
+          rightVersionId?: string
+        }
+        if (!body.bucket || !body.leftKey || !body.rightKey) {
+          return sendJson(res, 400, { error: 'bucket, leftKey, and rightKey are required.' })
+        }
+        const acct = core.accounts.resolve(body.accountId)
+        assertBucketInScope(acct.scope, body.bucket)
+        assertPrefixInScope(acct.scope, body.leftKey)
+        assertPrefixInScope(acct.scope, body.rightKey)
+        const s3 = core.accounts.s3Client(acct)
+        const fetchBytes = async (key: string, versionId?: string) => {
+          const r = await s3.send(
+            new GetObjectCommand({
+              Bucket: body.bucket!,
+              Key: key,
+              ...(versionId ? { VersionId: versionId } : {}),
+            }),
+          )
+          return r.Body ? Buffer.from(await r.Body.transformToByteArray()) : Buffer.alloc(0)
+        }
+        const [leftBuf, rightBuf] = await Promise.all([
+          fetchBytes(body.leftKey, body.leftVersionId),
+          fetchBytes(body.rightKey, body.rightVersionId),
+        ])
+        const leftSha = createHash('sha256').update(leftBuf).digest('hex')
+        const rightSha = createHash('sha256').update(rightBuf).digest('hex')
+        const isParquet =
+          body.leftKey.toLowerCase().endsWith('.parquet') &&
+          body.rightKey.toLowerCase().endsWith('.parquet')
+
+        if (isParquet) {
+          const tmpDir = mkdtempSync(join(core.artifacts.sessionsDir, 'pq-diff-'))
+          try {
+            const lf = join(tmpDir, 'left.parquet')
+            const rf = join(tmpDir, 'right.parquet')
+            writeFileSync(lf, leftBuf)
+            writeFileSync(rf, rightBuf)
+            const [lSchema, rSchema] = await Promise.all([
+              core.duckdb.query({
+                sql: `SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet('${lf.replace(/'/g, "''")}'))`,
+                sessionId: 'rpc-diff',
+              }),
+              core.duckdb.query({
+                sql: `SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet('${rf.replace(/'/g, "''")}'))`,
+                sessionId: 'rpc-diff',
+              }),
+            ])
+            const lMap = new Map(
+              lSchema.rows.map((r) => [String(r.column_name), String(r.column_type)]),
+            )
+            const rMap = new Map(
+              rSchema.rows.map((r) => [String(r.column_name), String(r.column_type)]),
+            )
+            const added = [...rMap.entries()]
+              .filter(([k]) => !lMap.has(k))
+              .map(([name, type]) => ({ name, type }))
+            const removed = [...lMap.entries()]
+              .filter(([k]) => !rMap.has(k))
+              .map(([name, type]) => ({ name, type }))
+            const changed = [...lMap.entries()]
+              .filter(([k, t]) => rMap.has(k) && rMap.get(k) !== t)
+              .map(([name, beforeType]) => ({ name, beforeType, afterType: rMap.get(name)! }))
+            return sendJson(res, 200, {
+              mode: 'parquet_schema',
+              identical: leftSha === rightSha,
+              leftSha,
+              rightSha,
+              added,
+              removed,
+              changed,
+            })
+          } finally {
+            rmSync(tmpDir, { recursive: true, force: true })
+          }
+        }
+
+        const leftLines = leftBuf.subarray(0, 128_000).toString('utf8').split(/\r?\n/)
+        const rightLines = rightBuf.subarray(0, 128_000).toString('utf8').split(/\r?\n/)
+        const diffLines: Array<{ type: 'same' | 'add' | 'del'; line: number; text: string }> = []
+        const maxLen = Math.min(Math.max(leftLines.length, rightLines.length), 400)
+        for (let i = 0; i < maxLen; i++) {
+          const l = leftLines[i]
+          const r = rightLines[i]
+          if (l === r) {
+            diffLines.push({ type: 'same', line: i + 1, text: l ?? '' })
+          } else {
+            if (l !== undefined) diffLines.push({ type: 'del', line: i + 1, text: l })
+            if (r !== undefined) diffLines.push({ type: 'add', line: i + 1, text: r })
+          }
+        }
+        return sendJson(res, 200, {
+          mode: 'text',
+          identical: leftSha === rightSha,
+          leftSha,
+          rightSha,
+          leftBytes: leftBuf.length,
+          rightBytes: rightBuf.length,
+          hunks: diffLines.filter((d) => d.type !== 'same').slice(0, 200),
+          previewLines: diffLines.slice(0, 200),
+        })
+      }
+
       // Clickable Evidence Drawer (`[1](#ev-<callId>)`)
       const evMatch = /^\/v1\/evidence\/([^/]+)\/([^/]+)$/.exec(path)
       if (evMatch && method === 'GET') {
@@ -608,23 +921,58 @@ export async function startRpcServer(
         return sendJson(res, 200, { deleted })
       }
 
-      // Sessions, Mid-Turn Cancel/Steer, Fork, Traces & SSE Agent Turns
+      // Sessions, Full-Text Search, Postmortem, Mid-Turn Cancel/Steer, Fork, Traces & SSE Agent Turns
       if (path === '/v1/sessions' && method === 'GET') {
         return sendJson(res, 200, { sessions: core.kernel.listSessions() })
       }
+      if (path === '/v1/sessions/search' && method === 'GET') {
+        const q = url.searchParams.get('q') || ''
+        const limit = Number(url.searchParams.get('limit') ?? 20) || 20
+        return sendJson(res, 200, { results: core.kernel.searchSessions(q, limit) })
+      }
       if (path === '/v1/sessions' && method === 'POST') {
         const body = (await readJson(req)) as { title?: string }
-        return sendJson(res, 201, { session: core.kernel.createSession(body.title) })
+        const session = core.kernel.createSession(body.title)
+        core.events.publish('session_update', {
+          action: 'created',
+          sessionId: session.id,
+          title: session.title,
+        })
+        return sendJson(res, 201, { session })
       }
       const sessionDelMatch = /^\/v1\/sessions\/([^/]+)$/.exec(path)
       if (sessionDelMatch && method === 'DELETE') {
-        core.kernel.deleteSession(decodeURIComponent(sessionDelMatch[1]!))
+        const id = decodeURIComponent(sessionDelMatch[1]!)
+        core.kernel.deleteSession(id)
+        core.events.publish('session_update', { action: 'deleted', sessionId: id })
         return sendJson(res, 200, { deleted: true })
       }
       const msgMatch = /^\/v1\/sessions\/([^/]+)\/messages$/.exec(path)
       if (msgMatch && method === 'GET') {
         const sessionId = decodeURIComponent(msgMatch[1]!)
         return sendJson(res, 200, { messages: core.kernel.getMessages(sessionId) })
+      }
+      const postmortemMatch = /^\/v1\/sessions\/([^/]+)\/postmortem$/.exec(path)
+      if (postmortemMatch && method === 'GET') {
+        const sessionId = decodeURIComponent(postmortemMatch[1]!)
+        const relatedPlans = core.plans
+          .list()
+          .filter((p) => p.sessionId === sessionId)
+          .map((p) => ({ id: p.id, title: p.title, status: p.status, stepsCount: p.steps.length }))
+        const relatedJobs = core.jobs
+          .list()
+          .filter((j) => j.sessionId === sessionId)
+          .map((j) => ({
+            id: j.id,
+            kind: j.kind,
+            bucket: String(j.spec.bucket ?? j.spec.sourceBucket ?? ''),
+            status: j.status,
+          }))
+        return sendJson(
+          res,
+          200,
+          core.kernel.generatePostmortem(sessionId, { plans: relatedPlans, jobs: relatedJobs }),
+        )
       }
       const cancelMatch = /^\/v1\/sessions\/([^/]+)\/cancel$/.exec(path)
       if (cancelMatch && method === 'POST') {
@@ -646,6 +994,11 @@ export async function startRpcServer(
         const sessionId = decodeURIComponent(forkMatch[1]!)
         const body = (await readJson(req)) as { upToMessageIndex?: number; title?: string }
         const session = core.kernel.forkSession(sessionId, body)
+        core.events.publish('session_update', {
+          action: 'forked',
+          sessionId: session.id,
+          parentSessionId: sessionId,
+        })
         return sendJson(res, 201, { session })
       }
       const tracesMatch = /^\/v1\/sessions\/([^/]+)\/traces$/.exec(path)
@@ -703,18 +1056,23 @@ export async function startRpcServer(
         return
       }
 
-      // L2 Change Plans (Out-of-Band Approval Surface + IaC Patch + GitOps PR + Read-After-Write Verify)
+      // L2 Change Plans (Out-of-Band Approval Surface + IaC Patch + GitOps PR + Pre-Apply Sim + Read-After-Write Verify)
       if (path === '/v1/plans' && method === 'GET') {
         return sendJson(res, 200, { plans: core.plans.list() })
       }
       const planMatch =
-        /^\/v1\/plans\/([^/]+)(?:\/(approve|reject|rollback|iac|gitops|verify))?$/.exec(path)
+        /^\/v1\/plans\/([^/]+)(?:\/(approve|reject|rollback|iac|gitops|verify|simulate))?$/.exec(
+          path,
+        )
       if (planMatch) {
         const id = decodeURIComponent(planMatch[1]!)
         const action = planMatch[2]
         if (!action && method === 'GET') {
           const plan = core.plans.get(id)
           return plan ? sendJson(res, 200, { plan }) : sendJson(res, 404, { error: 'Not found' })
+        }
+        if (action === 'simulate' && method === 'GET') {
+          return sendJson(res, 200, { simulation: core.plans.simulateImpact(id) })
         }
         if (action === 'iac' && method === 'GET') {
           const format =
@@ -815,13 +1173,31 @@ export async function startRpcServer(
         }
         if (action === 'approve' && method === 'POST') {
           const body = (await readJson(req)) as { approver?: string }
-          return sendJson(res, 200, { plan: await core.plans.approve(id, body.approver) })
+          const plan = await core.plans.approve(id, body.approver)
+          core.events.publish('plan_status', {
+            planId: plan.id,
+            status: plan.status,
+            title: plan.title,
+          })
+          return sendJson(res, 200, { plan })
         }
         if (action === 'reject' && method === 'POST') {
-          return sendJson(res, 200, { plan: core.plans.reject(id) })
+          const plan = core.plans.reject(id)
+          core.events.publish('plan_status', {
+            planId: plan.id,
+            status: plan.status,
+            title: plan.title,
+          })
+          return sendJson(res, 200, { plan })
         }
         if (action === 'rollback' && method === 'POST') {
-          return sendJson(res, 200, { plan: await core.plans.rollback(id) })
+          const plan = await core.plans.rollback(id)
+          core.events.publish('plan_status', {
+            planId: plan.id,
+            status: plan.status,
+            title: plan.title,
+          })
+          return sendJson(res, 200, { plan })
         }
       }
 
@@ -838,14 +1214,34 @@ export async function startRpcServer(
           return job ? sendJson(res, 200, { job }) : sendJson(res, 404, { error: 'Not found' })
         }
         if (action === 'approve' && method === 'POST') {
-          return sendJson(res, 200, { job: await core.jobs.approveAndRun(id) })
+          const job = await core.jobs.approveAndRun(id)
+          core.events.publish('job_progress', {
+            jobId: job.id,
+            status: job.status,
+            kind: job.kind,
+            succeeded: job.succeeded,
+            failed: job.failed,
+            processed: job.processed,
+          })
+          return sendJson(res, 200, { job })
         }
         if (action === 'retry' && method === 'POST') {
           core.jobs.resetFailedForRetry(id)
-          return sendJson(res, 200, { job: await core.jobs.approveAndRun(id) })
+          const job = await core.jobs.approveAndRun(id)
+          core.events.publish('job_progress', {
+            jobId: job.id,
+            status: job.status,
+            kind: job.kind,
+            succeeded: job.succeeded,
+            failed: job.failed,
+            processed: job.processed,
+          })
+          return sendJson(res, 200, { job })
         }
         if (action === 'cancel' && method === 'POST') {
-          return sendJson(res, 200, { job: core.jobs.cancel(id) })
+          const job = core.jobs.cancel(id)
+          core.events.publish('job_progress', { jobId: job.id, status: job.status, kind: job.kind })
+          return sendJson(res, 200, { job })
         }
         if (action === 'dead-letters' && method === 'GET') {
           return sendJson(res, 200, { items: core.jobs.deadLetters(id) })
@@ -998,12 +1394,13 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body)
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+async function readJson(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     size += (chunk as Buffer).length
-    if (size > 2 * 1024 * 1024) throw new Error('Request body exceeds 2 MiB limit.')
+    if (size > maxBytes)
+      throw new Error(`Request body exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`)
     chunks.push(chunk as Buffer)
   }
   const text = Buffer.concat(chunks).toString('utf8').trim()

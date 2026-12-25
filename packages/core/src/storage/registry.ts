@@ -202,6 +202,10 @@ export class AccountRegistry {
         if (!secretRef) throw new Error('sasToken is required when auth="azure_sas".')
         break
       }
+      case 'azure_cli': {
+        // Uses Azure CLI Entra ID (`az account get-access-token --resource https://storage.azure.com/`)
+        break
+      }
       case 'keys':
       default: {
         accessKeyId = (input.accessKeyId ?? existing?.access_key_id ?? '').trim()
@@ -369,6 +373,8 @@ export class AccountRegistry {
           kind: 'azure_sas',
           sasToken: this.vault.open(account.credentials.sasRef),
         }
+      case 'azure_cli':
+        return { kind: 'azure_cli' }
       case 'keys':
         return {
           kind: 'keys',
@@ -420,7 +426,7 @@ export class AccountRegistry {
     return null
   }
 
-  /** Resolve a live Bearer token for GCS (`gcp_adc` / `gcp_service_account` / `keys`) or R2/Azure. */
+  /** Resolve a live Bearer token for GCS (`gcp_adc` / `gcp_service_account` / `keys`) or R2/Azure (`azure_cli`). */
   async resolveBearerToken(
     account: AccountRecord,
     signal?: AbortSignal,
@@ -435,7 +441,33 @@ export class AccountRegistry {
     if (creds.kind === 'gcp_adc') {
       return this.resolveGcpAdcToken(account.id, signal)
     }
+    if (creds.kind === 'azure_cli') {
+      return this.resolveAzureCliToken(account.id)
+    }
     return undefined
+  }
+
+  private resolveAzureCliToken(accountId: string): string {
+    const cacheKey = `az:${accountId}`
+    const cached = this.gcpTokenCache.get(cacheKey)
+    if (cached && cached.expiresAtMs > Date.now() + 60_000) return cached.token
+    const out = execFileSync(
+      'az',
+      [
+        'account',
+        'get-access-token',
+        '--resource',
+        'https://storage.azure.com/',
+        '--query',
+        'accessToken',
+        '-o',
+        'tsv',
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 8000 },
+    ).trim()
+    if (!out) throw new Error('Azure CLI returned an empty Entra ID storage token. Run `az login`.')
+    this.gcpTokenCache.set(cacheKey, { token: out, expiresAtMs: Date.now() + 25 * 60_000 })
+    return out
   }
 
   /** Resolve an Azure Blob SAS query string when `auth === 'azure_sas'`. */
@@ -706,6 +738,8 @@ export class AccountRegistry {
       }
     } else if (auth === 'azure_sas') {
       credentials = { kind: 'azure_sas', sasRef: row.secret_ref ?? '' }
+    } else if (auth === 'azure_cli') {
+      credentials = { kind: 'azure_cli' }
     } else {
       credentials = {
         kind: 'keys',

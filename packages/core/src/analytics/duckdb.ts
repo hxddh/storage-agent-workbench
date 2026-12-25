@@ -23,6 +23,8 @@ const FORBIDDEN_SQL_RE =
 const READ_SQL_START_RE = /^\s*(?:SELECT|WITH|DESCRIBE|SUMMARIZE|SHOW|EXPLAIN)\b/i
 
 const S3_URI_RE = /s3a?:\/\/([^/'",\s]+)\/([^'",\s]*)/gi
+const GCS_URI_RE = /gs:\/\/([^/'",\s]+)\/([^'",\s]*)/gi
+const AZ_URI_RE = /az:\/\/([^/'",\s]+)\/([^'",\s]*)/gi
 
 export interface SqlQueryResult {
   columns: string[]
@@ -54,15 +56,19 @@ export function assertReadOnlySql(sql: string): void {
   }
 }
 
-/** Extract and scope-check all `s3://bucket/prefix` URIs referenced in a SQL string. */
+/** Extract and scope-check all `s3://`, `gs://`, and `az://` URIs referenced in a SQL string. */
 export function assertSqlS3Scope(sql: string, account: AccountRecord): string[] {
   const buckets: string[] = []
-  for (const match of sql.matchAll(S3_URI_RE)) {
-    const bucket = match[1] ?? ''
-    const key = match[2] ?? ''
-    assertBucketInScope(account.scope, bucket)
-    if (key) assertPrefixInScope(account.scope, key)
-    buckets.push(bucket)
+  for (const re of [S3_URI_RE, GCS_URI_RE, AZ_URI_RE]) {
+    re.lastIndex = 0
+    for (const match of sql.matchAll(re)) {
+      const bucket = match[1] ?? ''
+      const key = match[2] ?? ''
+      assertBucketInScope(account.scope, bucket)
+      if (key) assertPrefixInScope(account.scope, key)
+      buckets.push(bucket)
+    }
+    re.lastIndex = 0
   }
   return buckets
 }
@@ -70,11 +76,11 @@ export function assertSqlS3Scope(sql: string, account: AccountRecord): string[] 
 /** Validate any local file path literals inside SQL stay within allowed root directories. */
 export function assertSqlLocalPaths(sql: string, allowedRoots: string[]): void {
   const checkPath = (raw: string) => {
-    if (/^s3a?:\/\//i.test(raw)) return
+    if (/^(?:s3a?|gs|az):\/\//i.test(raw)) return
     if (/^https?:\/\//i.test(raw)) {
       throw new SecurityPolicyError(
         'DIRECT_HTTP_IN_SQL_BLOCKED',
-        'Direct http(s) URLs in SQL are blocked; use s3:// URIs or local workspace files.',
+        'Direct http(s) URLs in SQL are blocked; use s3://, gs://, az:// URIs or local workspace files.',
       )
     }
     const resolved = resolve(raw)
@@ -123,13 +129,16 @@ export class DuckDbEngine {
 
   /**
    * Run a read-only analytical SQL query over local workspace files, registered tables,
-   * or remote S3/S3-compatible URIs (`s3://bucket/path/*.parquet`).
+   * or remote multi-cloud URIs (`s3://`, `gs://`, `az://`) with memory, thread & timeout guards.
    */
   async query(params: {
     sql: string
     accountId?: string
     sessionId: string
     maxRows?: number
+    memoryLimitMb?: number
+    threads?: number
+    timeoutMs?: number
     inMemoryTables?: Record<string, Record<string, unknown>[]>
   }): Promise<SqlQueryResult> {
     const started = Date.now()
@@ -139,9 +148,14 @@ export class DuckDbEngine {
 
     const touchesS3 = S3_URI_RE.test(cleanSql)
     S3_URI_RE.lastIndex = 0
+    const touchesGcs = GCS_URI_RE.test(cleanSql)
+    GCS_URI_RE.lastIndex = 0
+    const touchesAz = AZ_URI_RE.test(cleanSql)
+    AZ_URI_RE.lastIndex = 0
+    const touchesRemote = touchesS3 || touchesGcs || touchesAz
 
     let account: AccountRecord | undefined
-    if (touchesS3) {
+    if (touchesRemote) {
       account = this.broker.registry.resolve(params.accountId)
       assertSqlS3Scope(cleanSql, account)
     }
@@ -149,7 +163,24 @@ export class DuckDbEngine {
     const db = await this.getInstance()
     const conn = await db.connect()
 
+    const memMb = Math.max(64, Math.min(params.memoryLimitMb ?? 512, 4096))
+    const threads = Math.max(1, Math.min(params.threads ?? 4, 16))
+    const timeoutMs = Math.max(500, Math.min(params.timeoutMs ?? 30_000, 180_000))
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        ;(conn as unknown as { interrupt?: () => void }).interrupt?.()
+      } catch {
+        // best-effort interrupt
+      }
+    }, timeoutMs)
+
     try {
+      // Resource guardrails: prevent runaway SQL queries from OOMing the daemon
+      await conn.run(`SET memory_limit = '${memMb}MB';`)
+      await conn.run(`SET threads = ${threads};`)
+
       // Load any transient in-memory tables (e.g. parallel object listing results)
       if (params.inMemoryTables) {
         for (const [tableName, items] of Object.entries(params.inMemoryTables)) {
@@ -157,7 +188,7 @@ export class DuckDbEngine {
         }
       }
 
-      // Configure transient S3 httpfs credentials in memory for this connection ONLY
+      // Configure transient cloud credentials in memory for this connection ONLY
       if (touchesS3 && account) {
         const creds = await this.broker.registry.resolveEffectiveKeys(account, false)
         await conn.run('INSTALL httpfs; LOAD httpfs;')
@@ -179,9 +210,36 @@ export class DuckDbEngine {
           await conn.run(`CREATE TEMP SECRET _sa_s3 (${parts.join(', ')});`)
         }
       }
+      if (touchesGcs && account) {
+        await conn.run('INSTALL httpfs; LOAD httpfs;')
+        const creds = await this.broker.registry.resolveEffectiveKeys(account, false)
+        if (creds) {
+          await conn.run(
+            `CREATE TEMP SECRET _sa_gcs (TYPE GCS, KEY_ID '${sqlEscape(creds.accessKeyId)}', SECRET '${sqlEscape(creds.secretAccessKey)}');`,
+          )
+        }
+      }
+      if (touchesAz && account) {
+        await conn.run('INSTALL azure; LOAD azure;')
+        const sas = this.broker.registry.resolveAzureSas(account)
+        const endpointHost = account.endpoint.replace(/^https?:\/\//, '').replace(/\/+$/, '')
+        const acctName = endpointHost.split('.')[0] || 'storage'
+        if (sas) {
+          await conn.run(
+            `CREATE TEMP SECRET _sa_az (TYPE AZURE, CONNECTION_STRING 'BlobEndpoint=https://${sqlEscape(endpointHost)};SharedAccessSignature=${sqlEscape(sas)}');`,
+          )
+        } else {
+          await conn.run(
+            `CREATE TEMP SECRET _sa_az (TYPE AZURE, PROVIDER CREDENTIAL_CHAIN, ACCOUNT_NAME '${sqlEscape(acctName)}');`,
+          )
+        }
+      }
 
       const maxRows = Math.max(1, Math.min(params.maxRows ?? 5_000, 50_000))
       const reader = await conn.runAndReadAll(cleanSql)
+      if (timedOut) {
+        throw new Error(`DuckDB query timed out after ${timeoutMs}ms.`)
+      }
       const rawRows = reader.getRowObjects() as Record<string, unknown>[]
       const truncated = rawRows.length > maxRows
       const sliced = truncated ? rawRows.slice(0, maxRows) : rawRows
@@ -196,7 +254,7 @@ export class DuckDbEngine {
         action: 'duckdb:query',
         target: cleanSql.slice(0, 200),
         outcome: 'ok',
-        detail: `${rows.length} rows in ${Date.now() - started}ms`,
+        detail: `${rows.length} rows in ${Date.now() - started}ms (mem<=${memMb}MB)`,
       })
 
       return {
@@ -207,6 +265,12 @@ export class DuckDbEngine {
         elapsedMs: Date.now() - started,
       }
     } catch (error) {
+      clearTimeout(timer)
+      const msg = timedOut
+        ? `DuckDB query timed out after ${timeoutMs}ms`
+        : error instanceof Error
+          ? error.message.slice(0, 240)
+          : String(error)
       this.broker.audit.record({
         sessionId: params.sessionId,
         accountId: account?.id ?? null,
@@ -215,11 +279,56 @@ export class DuckDbEngine {
         action: 'duckdb:query',
         target: cleanSql.slice(0, 200),
         outcome: error instanceof SecurityPolicyError ? 'refused' : 'error',
-        detail: error instanceof Error ? error.message.slice(0, 240) : String(error),
+        detail: msg,
       })
+      if (timedOut) throw new Error(msg)
       throw error
     } finally {
+      clearTimeout(timer)
       conn.closeSync()
+    }
+  }
+
+  /** Export a read-only SQL query result as CSV or JSONL text (redacted & bounded). */
+  async exportQuery(params: {
+    sql: string
+    format: 'csv' | 'jsonl'
+    accountId?: string
+    sessionId: string
+    maxRows?: number
+    inMemoryTables?: Record<string, Record<string, unknown>[]>
+  }): Promise<{ contentType: string; filename: string; body: string; rowCount: number }> {
+    const res = await this.query({
+      sql: params.sql,
+      accountId: params.accountId,
+      sessionId: params.sessionId,
+      maxRows: params.maxRows ?? 10_000,
+      inMemoryTables: params.inMemoryTables,
+    })
+    if (params.format === 'jsonl') {
+      const body = res.rows.map((r) => JSON.stringify(r)).join('\n')
+      return {
+        contentType: 'application/x-ndjson; charset=utf-8',
+        filename: `sagent-query-${Date.now()}.jsonl`,
+        body,
+        rowCount: res.rowCount,
+      }
+    }
+    const cols = res.columns
+    const esc = (v: unknown) => {
+      const s =
+        v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v)
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+    }
+    const lines = [cols.map(esc).join(',')]
+    for (const row of res.rows) {
+      lines.push(cols.map((c) => esc(row[c])).join(','))
+    }
+    return {
+      contentType: 'text/csv; charset=utf-8',
+      filename: `sagent-query-${Date.now()}.csv`,
+      body: lines.join('\n'),
+      rowCount: res.rowCount,
     }
   }
 

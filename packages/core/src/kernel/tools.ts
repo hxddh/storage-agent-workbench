@@ -23,8 +23,14 @@ import {
   type RawCloudTrailEvent,
   runLiveChangeForensics,
 } from '../diagnose/change-forensics.js'
-import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim.js'
+import {
+  type LifecyclePrefixStat,
+  type LifecycleSimulationInput,
+  simulateLifecycle,
+  synthesizeLifecyclePolicy,
+} from '../diagnose/cost-sim.js'
 import { renderFleetPostureMarkdown, runFleetPostureAudit } from '../diagnose/fleet-audit.js'
+import { reviewIacContent } from '../diagnose/iac-review.js'
 import { analyzeAccessLogAttribution } from '../diagnose/log-attribution.js'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe.js'
 import {
@@ -454,6 +460,8 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
                 'access_graph',
                 'access_live',
                 'cost_sim',
+                'synthesize_lifecycle',
+                'iac_review',
                 'table_health',
                 'net_probe',
                 'presigned_url',
@@ -463,6 +471,27 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               ],
             },
             account_id: { type: 'string' },
+            // iac_review
+            iac_content: {
+              type: 'string',
+              description:
+                'Raw Terraform Plan JSON, .tf HCL, or CloudFormation YAML/JSON for iac_review.',
+            },
+            filename: { type: 'string', description: 'Optional source filename for iac_review.' },
+            // synthesize_lifecycle
+            prefixes: {
+              type: 'array',
+              items: { type: 'object' },
+              description:
+                'Optional prefix size stats for synthesize_lifecycle (auto-computed from bucket if omitted).',
+            },
+            target_class: {
+              type: 'string',
+              enum: ['STANDARD_IA', 'GLACIER_IR', 'INTELLIGENT_TIERING'],
+            },
+            transition_days: { type: 'integer' },
+            abort_multipart_days: { type: 'integer' },
+            noncurrent_expire_days: { type: 'integer' },
             // change_forensics
             lookback_hours: {
               type: 'integer',
@@ -587,6 +616,87 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               'diagnose',
               sim,
               `Cost sim: $${sim.currentMonthlyUsd} -> $${sim.projectedMonthlyUsd}/mo (savings $${sim.monthlySavingsUsd}/mo)`,
+            )
+          }
+          if (kind === 'iac_review') {
+            const raw = String(args.iac_content ?? '')
+            if (!raw.trim()) throw new Error('diagnose(kind="iac_review") requires iac_content.')
+            const report = reviewIacContent(
+              raw,
+              typeof args.filename === 'string' ? args.filename : 'input.tf',
+            )
+            return wrapEvidence(
+              ctx,
+              'diagnose',
+              report,
+              `IaC review (${report.format}): score ${report.summary.score}/100, ${report.summary.critical} critical, ${report.summary.high} high`,
+            )
+          }
+          if (kind === 'synthesize_lifecycle') {
+            const bucket = String(args.bucket ?? '')
+            if (!bucket) throw new Error('diagnose(kind="synthesize_lifecycle") requires bucket.')
+            let prefixes = Array.isArray(args.prefixes)
+              ? (args.prefixes as LifecyclePrefixStat[])
+              : undefined
+            if (!prefixes) {
+              const listed = await deps.broker.listObjectsParallel({
+                accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+                bucket,
+                prefix: typeof args.prefix === 'string' ? args.prefix : '',
+                sessionId: ctx.sessionId,
+                signal: ctx.signal,
+              })
+              const byPrefix = new Map<string, LifecyclePrefixStat>()
+              for (const obj of listed.objects) {
+                const top = obj.key.includes('/') ? `${obj.key.split('/')[0]}/` : ''
+                let stat = byPrefix.get(top)
+                if (!stat) {
+                  stat = {
+                    prefix: top,
+                    totalObjects: 0,
+                    smallObjectCount: 0,
+                    smallBytes: 0,
+                    largeObjectCount: 0,
+                    largeBytes: 0,
+                  }
+                  byPrefix.set(top, stat)
+                }
+                stat.totalObjects++
+                if (obj.size < 131_072) {
+                  stat.smallObjectCount++
+                  stat.smallBytes += obj.size
+                } else {
+                  stat.largeObjectCount++
+                  stat.largeBytes += obj.size
+                }
+              }
+              prefixes = [...byPrefix.values()]
+            }
+            const synth = synthesizeLifecyclePolicy({
+              bucket,
+              prefixes,
+              targetClass:
+                (args.target_class as
+                  | 'STANDARD_IA'
+                  | 'GLACIER_IR'
+                  | 'INTELLIGENT_TIERING'
+                  | undefined) ?? 'STANDARD_IA',
+              transitionDays:
+                typeof args.transition_days === 'number' ? args.transition_days : undefined,
+              abortMultipartDays:
+                typeof args.abort_multipart_days === 'number'
+                  ? args.abort_multipart_days
+                  : undefined,
+              noncurrentExpireDays:
+                typeof args.noncurrent_expire_days === 'number'
+                  ? args.noncurrent_expire_days
+                  : undefined,
+            })
+            return wrapEvidence(
+              ctx,
+              'diagnose',
+              synth,
+              `Lifecycle synthesis (${bucket}): ${synth.rulesCount} rules, est. savings $${synth.estimatedMonthlySavingsUsd}/mo (protected ${synth.skippedSmallObjects} small objects)`,
             )
           }
           if (kind === 'table_health') {
