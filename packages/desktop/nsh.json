@@ -1,0 +1,11 @@
+{
+  "name": "Storage Agent",
+  "id": "dev.storageagent.desktop",
+  "window": {
+    "title": "Storage Agent v2",
+    "defaultSize": { "width": 1280, "height": 820 },
+    "resizable": true,
+    "maximizable": true,
+    "closeOnPress": false
+  }
+}

@@ -1,0 +1,39 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { StorageAgentCore } from '@storage-agent/core'
+import { describe, expect, it } from 'vitest'
+import { createMcpToolHandler } from '../mcp.js'
+
+describe('Policy-Controlled MCP Server', () => {
+  it('Exposes only read-only tools and blocks shell, plan_change, and workspace writes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sa-mcp-'))
+    const core = new StorageAgentCore({ dataDir: dir })
+    try {
+      const mcp = createMcpToolHandler(core)
+      const names = mcp.listTools().map((t) => t.name)
+      expect(names).toContain('storage_read')
+      expect(names).toContain('sql_query')
+      expect(names).toContain('diagnose')
+      expect(names).not.toContain('shell')
+      expect(names).not.toContain('plan_change')
+
+      const blockedPlan = await mcp.callTool('plan_change', {
+        kind: 'control_plane',
+        title: 'evil',
+      })
+      expect(blockedPlan.isError).toBe(true)
+
+      const blockedWrite = await mcp.callTool('workspace', {
+        action: 'write',
+        path: 'notes/pwned.md',
+        content: 'evil',
+      })
+      expect(blockedWrite.isError).toBe(true)
+      expect(blockedWrite.content[0]?.text).toContain('REFUSED')
+    } finally {
+      core.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

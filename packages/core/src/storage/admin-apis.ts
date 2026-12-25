@@ -1,0 +1,396 @@
+/**
+ * Native Multi-Cloud & Platform Admin Read Adapters.
+ *
+ * Bridges the gap where S3-compatibility alone is blind:
+ * - Google Cloud Storage (GCS) JSON v1 API: bucket metadata (PAP, UBLA, Autoclass, Retention),
+ *   Cloud IAM bucket policies, object listing.
+ * - Azure Blob Storage REST API: container list, container public-access headers, blob listing.
+ * - Cloudflare R2 REST Admin API: bucket list, r2.dev public exposure status, custom domains, usage.
+ * - MinIO / Ceph RGW Admin Health & Info probes (read-only).
+ *
+ * All calls enforce bucket scope, full secret redaction, and tamper-evident audit logging.
+ */
+import type { AuditLog } from '../security/audit.js'
+import { redactValue } from '../security/redact.js'
+import { assertBucketInScope, SecurityPolicyError } from '../security/scope.js'
+import type { AccountRecord } from '../types.js'
+import type { AccountRegistry } from './registry.js'
+
+export type NativeAdminAction =
+  | 'gcs_list_buckets'
+  | 'gcs_get_bucket'
+  | 'gcs_get_iam_policy'
+  | 'gcs_list_objects'
+  | 'azure_list_containers'
+  | 'azure_list_blobs'
+  | 'r2_list_buckets'
+  | 'r2_get_public_domains'
+  | 'minio_health'
+  | 'ceph_rgw_info'
+
+export interface NativeAdminRequest {
+  accountId?: string
+  action: NativeAdminAction
+  /** GCS project ID or Cloudflare account ID when required by the API. */
+  tenantId?: string
+  bucket?: string
+  prefix?: string
+  maxResults?: number
+  sessionId: string
+  actor?: 'agent' | 'user' | 'mcp' | 'daemon'
+  signal?: AbortSignal
+}
+
+export class NativeCloudAdmin {
+  constructor(
+    private readonly registry: AccountRegistry,
+    private readonly audit: AuditLog,
+  ) {}
+
+  async read(req: NativeAdminRequest): Promise<unknown> {
+    const actor = req.actor ?? 'agent'
+    let account: AccountRecord | undefined
+    const target = `${req.action}${req.bucket ? `/${req.bucket}` : ''}`
+
+    try {
+      account = this.registry.resolve(req.accountId)
+      if (req.bucket) {
+        assertBucketInScope(account.scope, req.bucket)
+      }
+      const creds = this.registry.resolveCredentials(account, false)
+      const bearerToken =
+        creds.kind === 'keys' ? creds.sessionToken || creds.secretAccessKey : undefined
+
+      let result: unknown
+      switch (req.action) {
+        case 'gcs_list_buckets':
+          result = await this.gcsListBuckets(account, bearerToken, req.tenantId, req.signal)
+          break
+        case 'gcs_get_bucket':
+          result = await this.gcsGetBucket(account, bearerToken, req.bucket, req.signal)
+          break
+        case 'gcs_get_iam_policy':
+          result = await this.gcsGetIamPolicy(account, bearerToken, req.bucket, req.signal)
+          break
+        case 'gcs_list_objects':
+          result = await this.gcsListObjects(
+            account,
+            bearerToken,
+            req.bucket,
+            req.prefix,
+            req.maxResults,
+            req.signal,
+          )
+          break
+        case 'azure_list_containers':
+          result = await this.azureListContainers(account, bearerToken, req.signal)
+          break
+        case 'azure_list_blobs':
+          result = await this.azureListBlobs(
+            account,
+            bearerToken,
+            req.bucket,
+            req.prefix,
+            req.maxResults,
+            req.signal,
+          )
+          break
+        case 'r2_list_buckets':
+          result = await this.r2ListBuckets(account, bearerToken, req.tenantId, req.signal)
+          break
+        case 'r2_get_public_domains':
+          result = await this.r2GetPublicDomains(
+            account,
+            bearerToken,
+            req.tenantId,
+            req.bucket,
+            req.signal,
+          )
+          break
+        case 'minio_health':
+          result = await this.minioHealth(account, req.signal)
+          break
+        case 'ceph_rgw_info':
+          result = await this.cephRgwInfo(account, req.signal)
+          break
+        default:
+          throw new SecurityPolicyError(
+            'UNKNOWN_NATIVE_ACTION',
+            `Unsupported native cloud action "${String(req.action)}".`,
+          )
+      }
+
+      this.audit.record({
+        sessionId: req.sessionId,
+        accountId: account.id,
+        risk: 'L0',
+        actor,
+        action: `native:${req.action}`,
+        target,
+        outcome: 'ok',
+      })
+      return redactValue(result)
+    } catch (err) {
+      this.audit.record({
+        sessionId: req.sessionId,
+        accountId: account?.id ?? null,
+        risk: 'L0',
+        actor,
+        action: `native:${req.action}`,
+        target,
+        outcome: err instanceof SecurityPolicyError ? 'refused' : 'error',
+        detail: err instanceof Error ? err.message.slice(0, 240) : String(err),
+      })
+      throw err
+    }
+  }
+
+  private gcsBase(account: AccountRecord): string {
+    return (account.endpoint || 'https://storage.googleapis.com').replace(/\/+$/, '')
+  }
+
+  private async fetchJson(
+    url: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const res = await fetch(url, { method: 'GET', headers, signal })
+    const text = await res.text()
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} from ${new URL(url).host}: ${text.slice(0, 300)}`)
+    }
+    try {
+      return JSON.parse(text)
+    } catch {
+      return { raw: text.slice(0, 4000) }
+    }
+  }
+
+  private async gcsListBuckets(
+    account: AccountRecord,
+    token: string | undefined,
+    projectId: string | undefined,
+    signal?: AbortSignal,
+  ) {
+    const proj =
+      projectId || (account.credentials.kind === 'keys' ? account.credentials.accessKeyId : '')
+    if (!proj) throw new Error('gcs_list_buckets requires tenantId (GCP project ID).')
+    const url = `${this.gcsBase(account)}/storage/v1/b?project=${encodeURIComponent(proj)}`
+    const data = (await this.fetchJson(
+      url,
+      token ? { authorization: `Bearer ${token}` } : {},
+      signal,
+    )) as { items?: Array<{ name?: string; [k: string]: unknown }> }
+    if (account.scope.buckets.length > 0 && Array.isArray(data.items)) {
+      data.items = data.items.filter((b) => b.name && account.scope.buckets.includes(b.name))
+    }
+    return data
+  }
+
+  private async gcsGetBucket(
+    account: AccountRecord,
+    token: string | undefined,
+    bucket: string | undefined,
+    signal?: AbortSignal,
+  ) {
+    if (!bucket) throw new Error('gcs_get_bucket requires bucket.')
+    const url = `${this.gcsBase(account)}/storage/v1/b/${encodeURIComponent(bucket)}?projection=full`
+    return this.fetchJson(url, token ? { authorization: `Bearer ${token}` } : {}, signal)
+  }
+
+  private async gcsGetIamPolicy(
+    account: AccountRecord,
+    token: string | undefined,
+    bucket: string | undefined,
+    signal?: AbortSignal,
+  ) {
+    if (!bucket) throw new Error('gcs_get_iam_policy requires bucket.')
+    const url = `${this.gcsBase(account)}/storage/v1/b/${encodeURIComponent(bucket)}/iam?optionsRequestedPolicyVersion=3`
+    const data = (await this.fetchJson(
+      url,
+      token ? { authorization: `Bearer ${token}` } : {},
+      signal,
+    )) as { bindings?: Array<{ role?: string; members?: string[] }> }
+    const publicBindings = (data.bindings ?? []).filter((b) =>
+      (b.members ?? []).some((m) => m === 'allUsers' || m === 'allAuthenticatedUsers'),
+    )
+    return {
+      ...data,
+      _analysis: {
+        isPublicViaIam: publicBindings.length > 0,
+        publicBindings,
+      },
+    }
+  }
+
+  private async gcsListObjects(
+    account: AccountRecord,
+    token: string | undefined,
+    bucket: string | undefined,
+    prefix: string | undefined,
+    maxResults = 1000,
+    signal?: AbortSignal,
+  ) {
+    if (!bucket) throw new Error('gcs_list_objects requires bucket.')
+    const q = new URLSearchParams({ maxResults: String(Math.min(maxResults, 1000)) })
+    if (prefix) q.set('prefix', prefix)
+    const url = `${this.gcsBase(account)}/storage/v1/b/${encodeURIComponent(bucket)}/o?${q.toString()}`
+    return this.fetchJson(url, token ? { authorization: `Bearer ${token}` } : {}, signal)
+  }
+
+  private async azureListContainers(
+    account: AccountRecord,
+    token: string | undefined,
+    signal?: AbortSignal,
+  ) {
+    if (!account.endpoint) {
+      throw new Error(
+        'azure_list_containers requires account endpoint (e.g. https://<acct>.blob.core.windows.net).',
+      )
+    }
+    const base = account.endpoint.replace(/\/+$/, '')
+    const isSas = token?.includes('sig=')
+    const url = isSas ? `${base}/?comp=list&${token!.replace(/^\?/, '')}` : `${base}/?comp=list`
+    const headers: Record<string, string> = { 'x-ms-version': '2023-11-03' }
+    if (token && !isSas) headers.authorization = `Bearer ${token}`
+    const res = await fetch(url, { method: 'GET', headers, signal })
+    const text = await res.text()
+    if (!res.ok) throw new Error(`Azure Blob HTTP ${res.status}: ${text.slice(0, 300)}`)
+    const names = [...text.matchAll(/<Name>([^<]+)<\/Name>/g)].map((m) => m[1]!)
+    const filtered =
+      account.scope.buckets.length > 0
+        ? names.filter((n) => account.scope.buckets.includes(n))
+        : names
+    return { containers: filtered, total: filtered.length }
+  }
+
+  private async azureListBlobs(
+    account: AccountRecord,
+    token: string | undefined,
+    container: string | undefined,
+    prefix: string | undefined,
+    maxResults = 1000,
+    signal?: AbortSignal,
+  ) {
+    if (!account.endpoint || !container) {
+      throw new Error('azure_list_blobs requires account endpoint and bucket (container name).')
+    }
+    const base = account.endpoint.replace(/\/+$/, '')
+    const q = new URLSearchParams({
+      restype: 'container',
+      comp: 'list',
+      maxresults: String(Math.min(maxResults, 5000)),
+    })
+    if (prefix) q.set('prefix', prefix)
+    const isSas = token?.includes('sig=')
+    const url = isSas
+      ? `${base}/${encodeURIComponent(container)}?${q.toString()}&${token!.replace(/^\?/, '')}`
+      : `${base}/${encodeURIComponent(container)}?${q.toString()}`
+    const headers: Record<string, string> = { 'x-ms-version': '2023-11-03' }
+    if (token && !isSas) headers.authorization = `Bearer ${token}`
+    const res = await fetch(url, { method: 'GET', headers, signal })
+    const text = await res.text()
+    if (!res.ok) throw new Error(`Azure Blob HTTP ${res.status}: ${text.slice(0, 300)}`)
+    const blobs = [
+      ...text.matchAll(
+        /<Blob>[\s\S]*?<Name>([^<]+)<\/Name>[\s\S]*?<Content-Length>(\d+)<\/Content-Length>[\s\S]*?<\/Blob>/g,
+      ),
+    ].map((m) => ({ key: m[1]!, size: Number(m[2]) }))
+    return { container, blobs, count: blobs.length }
+  }
+
+  private async r2ListBuckets(
+    account: AccountRecord,
+    token: string | undefined,
+    cfAccountId: string | undefined,
+    signal?: AbortSignal,
+  ) {
+    const id = cfAccountId || extractR2AccountId(account.endpoint)
+    if (!id) throw new Error('r2_list_buckets requires tenantId (Cloudflare Account ID).')
+    if (!token) throw new Error('r2_list_buckets requires a Cloudflare API Bearer token.')
+    const apiBase = account.endpoint?.startsWith('http://127.0.0.1')
+      ? account.endpoint.replace(/\/+$/, '')
+      : 'https://api.cloudflare.com'
+    const data = (await this.fetchJson(
+      `${apiBase}/client/v4/accounts/${encodeURIComponent(id)}/r2/buckets`,
+      { authorization: `Bearer ${token}` },
+      signal,
+    )) as { result?: { buckets?: Array<{ name?: string }> } }
+    if (account.scope.buckets.length > 0 && Array.isArray(data.result?.buckets)) {
+      data.result.buckets = data.result.buckets.filter(
+        (b) => b.name && account.scope.buckets.includes(b.name),
+      )
+    }
+    return data
+  }
+
+  private async r2GetPublicDomains(
+    account: AccountRecord,
+    token: string | undefined,
+    cfAccountId: string | undefined,
+    bucket: string | undefined,
+    signal?: AbortSignal,
+  ) {
+    const id = cfAccountId || extractR2AccountId(account.endpoint)
+    if (!id || !bucket) {
+      throw new Error('r2_get_public_domains requires bucket and Cloudflare Account ID (tenantId).')
+    }
+    if (!token) throw new Error('r2_get_public_domains requires a Cloudflare API Bearer token.')
+    const apiBase = account.endpoint?.startsWith('http://127.0.0.1')
+      ? account.endpoint.replace(/\/+$/, '')
+      : 'https://api.cloudflare.com'
+    const [managed, custom] = await Promise.all([
+      this.fetchJson(
+        `${apiBase}/client/v4/accounts/${encodeURIComponent(id)}/r2/buckets/${encodeURIComponent(bucket)}/domains/managed`,
+        { authorization: `Bearer ${token}` },
+        signal,
+      ).catch((e) => ({ error: String(e) })),
+      this.fetchJson(
+        `${apiBase}/client/v4/accounts/${encodeURIComponent(id)}/r2/buckets/${encodeURIComponent(bucket)}/domains/custom`,
+        { authorization: `Bearer ${token}` },
+        signal,
+      ).catch((e) => ({ error: String(e) })),
+    ])
+    return { bucket, managedR2Dev: managed, customDomains: custom }
+  }
+
+  private async minioHealth(account: AccountRecord, signal?: AbortSignal) {
+    if (!account.endpoint) throw new Error('minio_health requires a custom MinIO endpoint.')
+    const base = account.endpoint.replace(/\/+$/, '')
+    const [live, ready, cluster] = await Promise.all([
+      fetch(`${base}/minio/health/live`, { signal })
+        .then((r) => r.status)
+        .catch(() => 0),
+      fetch(`${base}/minio/health/ready`, { signal })
+        .then((r) => r.status)
+        .catch(() => 0),
+      fetch(`${base}/minio/health/cluster`, { signal })
+        .then((r) => r.status)
+        .catch(() => 0),
+    ])
+    return {
+      endpoint: base,
+      live: live === 200,
+      ready: ready === 200,
+      clusterQuorum: cluster === 200,
+      statuses: { live, ready, cluster },
+    }
+  }
+
+  private async cephRgwInfo(account: AccountRecord, signal?: AbortSignal) {
+    if (!account.endpoint) throw new Error('ceph_rgw_info requires a Ceph RGW endpoint.')
+    const base = account.endpoint.replace(/\/+$/, '')
+    const res = await fetch(`${base}/`, { method: 'HEAD', signal })
+    return {
+      endpoint: base,
+      status: res.status,
+      server: res.headers.get('server'),
+      requestId: res.headers.get('x-amz-request-id'),
+    }
+  }
+}
+
+function extractR2AccountId(endpoint: string): string | null {
+  const m = /^https?:\/\/([a-f0-9]{32})\.r2\.cloudflarestorage\.com/i.exec(endpoint)
+  return m?.[1] ?? null
+}

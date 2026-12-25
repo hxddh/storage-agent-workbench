@@ -1,0 +1,14 @@
+{
+  "name": "@storage-agent/bench",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "bench": "tsx src/run.ts"
+  },
+  "dependencies": {
+    "@storage-agent/core": "workspace:*"
+  }
+}

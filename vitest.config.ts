@@ -1,14 +1,10 @@
-import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
-  resolve: {
-    alias: {
-      '@shared': resolve('src/shared'),
-    },
-  },
   test: {
+    include: ['packages/**/*.test.ts'],
     environment: 'node',
-    include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
   },
 })

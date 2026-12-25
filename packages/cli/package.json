@@ -1,0 +1,17 @@
+{
+  "name": "@storage-agent/cli",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "bin": {
+    "sagent": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "sagent": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@storage-agent/core": "workspace:*"
+  }
+}
