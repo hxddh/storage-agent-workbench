@@ -103,30 +103,22 @@ function parseFlags(args: string[]): {
 }
 
 function printHelp(): void {
-  console.log(`Storage Agent v48 (sagent) — Frontier Object Storage Agent
+  console.log(`Storage Agent v50 (sagent) — Frontier Agent-Native Object Storage Specialist
 
-Usage:
-  sagent init [--auto]                        Day-0 zero-config discovery (AWS profiles, ADC, Ollama, MinIO)
-  sagent chat [--session <id>]                Modern interactive TUI (/fork, /cost, /plan, /gitops, Ctrl+C cancel)
-  sagent ask "<question>" [--json]            Run one investigation turn (pipe/CI-friendly)
-  sagent sql "<SELECT ...>" [--bucket B]      Run DuckDB SQL over S3 or live bucket listing
-  sagent fleet audit [--md] [--accounts a,b]  Multi-account cross-cloud posture audit & report
-  sagent diagnose presigned <url>             Decode & diagnose a SigV4 presigned URL
-  sagent diagnose probe <url> [--method GET]  Run DNS-pinned unsigned HTTP/CORS/TLS probe
-  sagent diagnose access-live --bucket B      Auto-collect 8-layer evidence & diagnose 403
-  sagent diagnose forensics --bucket B        CloudTrail "Who-Did-What" bucket change forensics
-  sagent account list|add|remove|probe        Manage encrypted/keyless storage accounts
-  sagent llm show|set|test|clear              Configure Vault-sealed primary & fast LLM models
-  sagent memory list|set|exempt|rm            Manage topology memory & compliance exemptions
-  sagent mcp-client list|add|sync|rm          Manage policy-scoped external read-only MCP servers
-  sagent skills list|add|rm                   Manage dynamic custom skills (~/.sagent/skills/)
-  sagent watch list|add|run|remove|alerts|ack|channel  Zero-LLM drift watches, auto-triage & webhooks
-  sagent plan list|show|approve|reject|rollback|gitops  Manage L2 plans & GitOps PR bundles
-  sagent job list|show|approve|retry|cancel|dlq  Manage L3 data-plane batch jobs
-  sagent audit [verify]                       Inspect or verify tamper-evident audit chain
-  sagent doctor [--probe]                     Check runtime, DuckDB, Vault, Audit chain & accounts
-  sagent serve [--port 7420]                  Start local 127.0.0.1 HTTP+SSE RPC daemon
+Primary Agent-First Verbs:
+  sagent                                      Start interactive Agent TUI (with /learn, /fork, Ctrl+C cancel)
+  sagent "<question>"                         Ask the Agent directly (alias: \`sagent ask "<question>" [--json]\`)
+  sagent serve [--port 7420]                  Start local 127.0.0.1 HTTP+SSE daemon & 3-Column Agent Canvas
   sagent mcp                                  Start policy-scoped read-only MCP server (stdio)
+  sagent ci review <path> [--format sarif|md] Shift-left Terraform / CloudFormation / Policy PR security gate
+  sagent approve [list|plan|job|simulate|reject|rollback] <id>
+                                              Unified L2 Change Plan & L3 Batch Job out-of-band governance
+  sagent config [init|account|llm|skills|mcp-client|vault|memory] ...
+                                              Day-0 discovery, clouds, LLM/failover, Living Skills & Vault
+  sagent doctor [--probe]                     Check runtime, DuckDB, Vault, Audit chain & connected clouds
+
+Legacy Aliases (still supported):
+  init, chat, ask, sql, fleet, diagnose, account, llm, memory, mcp-client, skills, watch, plan, job, audit, vault
 
 Env vars:
   SAGENT_DATA_DIR     Data directory (default ~/.sagent)
@@ -137,18 +129,119 @@ Env vars:
   SAGENT_BASE_URL     Optional custom endpoint (e.g. Ollama http://127.0.0.1:11434/v1)`)
 }
 
+const KNOWN_COMMANDS = new Set([
+  'help',
+  'init',
+  'chat',
+  'ask',
+  'serve',
+  'mcp',
+  'ci',
+  'approve',
+  'config',
+  'doctor',
+  'sql',
+  'fleet',
+  'diagnose',
+  'account',
+  'llm',
+  'memory',
+  'mcp-client',
+  'skills',
+  'watch',
+  'plan',
+  'job',
+  'audit',
+  'vault',
+])
+
 async function main(): Promise<void> {
   const { positional, flags } = parseFlags(process.argv.slice(2))
-  const cmd = positional[0]
+  let cmd = positional[0]
 
-  if (!cmd || cmd === 'help' || flags.help) {
+  if (cmd === 'help' || flags.help || flags.h) {
     printHelp()
     return
+  }
+
+  // Agent-First ergonomics: `sagent` with no args opens interactive chat;
+  // `sagent "<natural language question>"` dispatches straight to `ask`.
+  if (!cmd) {
+    cmd = 'chat'
+  } else if (cmd === 'config') {
+    const sub = positional[1]
+    if (!sub || sub === 'help') {
+      printHelp()
+      return
+    }
+    positional.shift()
+    cmd = positional[0]!
+  } else if (!KNOWN_COMMANDS.has(cmd)) {
+    positional.unshift('ask')
+    cmd = 'ask'
   }
 
   const core = new StorageAgentCore({ dataDir: defaultDataDir() })
 
   try {
+    if (cmd === 'approve') {
+      const action = positional[1] ?? 'list'
+      const targetId = positional[2]
+      if (action === 'list') {
+        const pendingPlans = core.plans
+          .list()
+          .filter((p) => p.status === 'pending_approval' || p.status === 'awaiting_second_approval')
+        const pendingJobs = core.jobs
+          .list()
+          .filter(
+            (j) =>
+              j.status === 'pending_approval' || j.status === 'dry_run' || j.status === 'running',
+          )
+        console.log(`Pending L2 Change Plans (${pendingPlans.length}):`)
+        for (const p of pendingPlans) {
+          console.log(`  ${p.id}  ${p.title} (${p.steps.length} steps, ${p.status})`)
+        }
+        console.log(`Pending L3 Batch Jobs (${pendingJobs.length}):`)
+        for (const j of pendingJobs) {
+          console.log(
+            `  ${j.id}  [${j.kind}] ${j.title} (${j.manifest.objectCount} objs, ${j.status})`,
+          )
+        }
+        return
+      }
+      if (!targetId) throw new Error(`Usage: sagent approve ${action} <planId|jobId>`)
+      if (action === 'plan') {
+        const applied = await core.plans.approve(targetId)
+        console.log(`Plan ${applied.id} -> ${applied.status}`)
+        return
+      }
+      if (action === 'job') {
+        const done = await core.jobs.approveAndRun(targetId)
+        console.log(
+          `Job ${done.id} -> ${done.status} (ok=${done.succeeded}, failed=${done.failed})`,
+        )
+        return
+      }
+      if (action === 'simulate') {
+        const sim = core.plans.simulateImpact(targetId)
+        console.log(JSON.stringify(sim, null, 2))
+        return
+      }
+      if (action === 'reject') {
+        core.plans.reject(targetId)
+        console.log(`Plan ${targetId} rejected.`)
+        return
+      }
+      if (action === 'rollback') {
+        const rolled = await core.plans.rollback(targetId)
+        console.log(`Plan ${rolled.id} -> ${rolled.status}`)
+        return
+      }
+      throw new Error(
+        `Unknown approve action "${action}". Use list|plan|job|simulate|reject|rollback.`,
+      )
+    }
+
     if (cmd === 'mcp') {
       await startMcpStdio(core)
       return
@@ -910,7 +1003,7 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
   process.on('SIGINT', onSigint)
 
   console.log(
-    `Storage Agent v48 — model ${activeCfg.provider}/${activeCfg.modelId}${fastLlm ? ` (fast: ${fastLlm.modelId ?? 'configured'})` : ''}`,
+    `Storage Agent v50 — model ${activeCfg.provider}/${activeCfg.modelId}${fastLlm ? ` (fast: ${fastLlm.modelId ?? 'configured'})` : ''}`,
   )
   console.log(`Session: ${session.id.slice(0, 8)} (${session.title})`)
   console.log(
@@ -918,11 +1011,11 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
       core.accounts
         .list()
         .map((a) => `${a.name}(${a.env})`)
-        .join(', ') || '(none — run sagent init)'
+        .join(', ') || '(none — run sagent config init)'
     }`,
   )
   console.log(
-    'Commands: /help /sessions /resume <id> /new /fork [title] /cost /traces /plan /gitops <id> /fleet /alerts /exit\n',
+    'Commands: /help /learn [name] /sessions /resume <id> /new /fork [title] /cost /traces /plan /gitops <id> /fleet /alerts /exit\n',
   )
 
   try {
@@ -933,6 +1026,7 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
       if (line === '/help') {
         console.log(
           [
+            '  /learn [name]   Distill this solved investigation into a reusable Living Skill (SKILL.md)',
             '  /sessions       List saved sessions with token & $USD cost',
             '  /resume <id>    Switch to an existing session',
             '  /new [title]    Start a new session',
@@ -946,6 +1040,14 @@ async function runInteractiveChat(core: StorageAgentCore, resumeId?: string): Pr
             '  Ctrl+C          Cancel active turn without exiting chat',
           ].join('\n'),
         )
+        continue
+      }
+      if (line === '/learn' || line.startsWith('/learn ')) {
+        const customName = line.slice('/learn'.length).trim() || undefined
+        const skill = await core.kernel.distillSkillFromSession(session.id, {
+          name: customName,
+        })
+        console.log(`Distilled Living Skill "${skill.name}" -> ${skill.path}\n`)
         continue
       }
       if (line === '/sessions') {

@@ -624,6 +624,17 @@ export class DesktopRpcClient {
     return this.post('/v1/vault/rotate')
   }
 
+  learnSession(
+    sessionId: string,
+    name?: string,
+  ): Promise<{ skill: { name: string; description: string; path: string } }> {
+    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/learn`, name ? { name } : {})
+  }
+
+  abortSession(sessionId: string): Promise<{ cancelled: boolean }> {
+    return this.post(`/v1/sessions/${encodeURIComponent(sessionId)}/cancel`)
+  }
+
   subscribeEvents(onEvent: (type: string, data: Record<string, unknown>) => void): () => void {
     const ac = new AbortController()
     const run = async () => {

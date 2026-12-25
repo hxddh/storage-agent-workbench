@@ -1,13 +1,15 @@
-# Storage Agent (`sagent`) — v49
+# Storage Agent (`sagent`) — v50
 
-A **headless-first, zero-trust, frontier AI specialist agent & Shift-Left CI guardian** engineered specifically for **object storage** across **AWS S3, MinIO, Cloudflare R2, Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS), Azure Blob Storage**, and **Apache Iceberg / Delta Lake / Apache Hudi** lakehouses.
+A **true Agent-Native, zero-trust, frontier AI specialist** engineered for **object storage** across **AWS S3, MinIO, Cloudflare R2, Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS), Azure Blob Storage**, and **Apache Iceberg / Delta Lake / Apache Hudi** lakehouses.
+
+**v50 Radical Reconstruction**: Replaced the traditional 9-tab admin workbench and rigid hardcoded workflows with an **Agent-Native Canvas**, **Ultra-Thin NSH Native Shell**, **Zero-Credential `sandbox_run` VM**, **Autonomous `/learn` Living Skills**, and **6 Agent-First CLI Verbs**.
 
 ---
 
 ## Install & Run in 30 Seconds
 
-### 1. Zero-Dependency Native Desktop App (No Node.js Required)
-Download the latest self-contained bundle from [GitHub Releases](https://github.com/hxddh/storage-agent-workbench/releases/latest) — built on [`longbridge/nsh`](https://github.com/longbridge/nsh) (zero Electron / zero Chromium) with embedded portable Node 22 + DuckDB + `sagent` + Web Workbench:
+### 1. Zero-Dependency Native Desktop Shell (No Node.js Required)
+Download the latest self-contained bundle from [GitHub Releases](https://github.com/hxddh/storage-agent-workbench/releases/latest) — built on [`longbridge/nsh`](https://github.com/longbridge/nsh) (zero Electron / zero Chromium) with embedded portable Node 22 + DuckDB + `sagent` + Web Agent-Native Canvas:
 - **macOS (Apple Silicon arm64)**: `storage-agent-desktop-macos-arm64.tar.gz`
 - **Windows (x86_64)**: `storage-agent-desktop-windows-x86_64.zip`
 - **Linux (x86_64)**: `storage-agent-desktop-linux-x86_64.tar.gz`
@@ -28,7 +30,7 @@ docker run -p 7420:7420 -v ~/.sagent:/data ghcr.io/hxddh/storage-agent-workbench
 
 ### 4. Shift-Left GitHub Action (Pre-Merge Terraform / CloudFormation Gate)
 ```yaml
-- uses: hxddh/storage-agent-workbench/.github/actions/storage-review@v49.0.0
+- uses: hxddh/storage-agent-workbench/.github/actions/storage-review@v50.0.0
   with:
     path: tfplan.json          # terraform show -json tfplan, .tf dir, or CFN template
     fail-on: high              # critical | high | medium | low | none
@@ -37,36 +39,37 @@ docker run -p 7420:7420 -v ~/.sagent:/data ghcr.io/hxddh/storage-agent-workbench
 
 ---
 
-## Core Architecture & Capabilities
+## Agent-Native Architecture (`v50`)
 
-### Frontier Agent Harness (`@storage-agent/core`)
+### 1. Composable Frontier Agent Harness (`@storage-agent/core`)
+- **Zero-Credential VM Sandbox (`sandbox_run`)**: Runs arbitrary pure JavaScript analysis inside a zero-credential, zero-network `node:vm` sandbox (`codeGeneration: { strings: false, wasm: false }`, 3s CPU timeout, blocks `process`/`require`/`fetch`/`Function`) over session `#ev-*` evidence and workspace files — eliminating rigid workflow ossification without sacrificing Zero-Trust.
+- **Autonomous Living Skills (`/learn` & `distill_skill`)**: Distill any solved investigation into a hot-reloaded `<dataDir>/skills/<slug>/SKILL.md` playbook (`POST /v1/sessions/:id/learn`, CLI `/learn`, or Agent tool `workspace(action="distill_skill")`), alongside declarative built-in playbooks.
 - **Plan-Act-Verify & Parallel Specialist Swarm**: Live investigation checklists (`update_investigation_plan`) plus concurrent read-only specialist sub-agents (`security_auditor`, `cost_finops`, `lakehouse_doctor`, `log_forensics`).
 - **True Streaming, Real Extended Thinking & Ordered Failover**: Native SSE token streaming for Anthropic (`thinking.budget_tokens` + multi-breakpoint Prompt Caching), OpenAI/Compatible/Ollama (`reasoning_effort`), and Gemini (`thinkingConfig.thinkingBudget`), with `429 Retry-After` backoff and ordered multi-model failover (`fallbackModels`).
-- **Interactive Control & Observability**: Mid-turn Cancel (`AbortRegistry`), Mid-Turn Steer injection, Time-Travel Session Forking, Fast-Model Semantic Compaction, Full-Text Session Search, **1-click Markdown Incident Postmortems**, real-time `$USD` cost ledger, and **OpenTelemetry OTLP JSON** trace export.
-- **Policy-Scoped MCP Ecosystem & Dynamic Skills**: Built-in read-only MCP Server (`sagent mcp`), Policy-Scoped External MCP Client (Streamable HTTP + stdio, default-deny write tools, IMDS SSRF block, redaction + nonce boundary), and hot-reloaded `<dataDir>/skills/` Markdown runbooks.
+- **Modular HTTP + SSE RPC Server**: Clean route modules (`routes/helpers.ts`, `routes/agent.ts`, `routes/storage.ts`, `routes/governance.ts`) behind a thin `rpc.ts` dispatcher with global `/v1/events` SSE hub and OpenTelemetry OTLP JSON trace export.
 
-### Deterministic Storage Truth Engines (Zero Hallucination)
+### 2. Deterministic Storage Truth Engines (Zero Hallucination)
 1. **9-Layer Effective Access Graph & Live 403 Collector**: Evaluates SCP, VPCe, Account/Bucket BPA, S3 Access Point / MRAP Policy, Bucket Policy (Service principals + `aws:SourceArn` + `s3:prefix`), Ownership/ACL, IAM Identity + Permission Boundary + Session Policy, and SSE-KMS.
 2. **Shift-Left IaC / PR Review Engine (`sagent ci review`)**: Deterministic zero-LLM audit of Terraform Plan JSON, `.tf` HCL, and CloudFormation YAML/JSON outputting **SARIF 2.1.0** + PR Markdown fix patches.
-3. **Storage Cost Simulator & 128 KiB-Safe Lifecycle Synthesizer**: Catches Standard-IA/Glacier 128 KiB traps, early-delete penalties, transition request fees, and auto-synthesizes optimal S3 Lifecycle JSON + Terraform HCL from live prefix distributions.
-4. **Lakehouse Table Health Inspector**: Auto-parses **Apache Iceberg** Avro OCF (`deflate`) manifest-lists/manifests, **Delta Lake** `.checkpoint.parquet` + incremental JSON logs, and **Apache Hudi** `.hoodie/` commits with fail-closed safety guards.
-5. **CloudTrail "Who-Did-What" Change Forensics**: Attributes security mutations across Console ClickOps, Terraform, CLI, and CI.
-6. **Hardened Multi-Cloud Embedded DuckDB**: Zero-copy `s3://`, `gs://`, `az://` Parquet/CSV/JSONL/Inventory/Access Log analytics with memory limits, thread caps, query timeout interruption, and CSV/JSONL export.
-7. **Continuous Watch Daemon & Global SSE Hub (`/v1/events`)**: Zero-LLM drift monitors (`public_exposure`, `compliance_drift`, `multipart_leak`, `version_bloat`) with bounded read-only `autoTriage`, Topology Memory exemptions, and HMAC-signed Slack/Discord/Webhook delivery.
+3. **Storage Cost Simulator & 128 KiB-Safe Lifecycle Synthesizer**: Catches Standard-IA/Glacier 128 KiB traps, early-delete penalties, transition request fees, and auto-synthesizes optimal S3 Lifecycle JSON + Terraform HCL.
+4. **Lakehouse Table Health Inspector**: Auto-parses **Apache Iceberg** Avro OCF (`deflate`), **Delta Lake** `.checkpoint.parquet` + JSON logs, and **Apache Hudi** `.hoodie/` commits with fail-closed safety guards.
+5. **Hardened Multi-Cloud Embedded DuckDB**: Zero-copy `s3://`, `gs://`, `az://` Parquet/CSV/JSONL/Inventory/Access Log analytics with memory limits, thread caps, query timeout interruption, and CSV/JSONL export.
+6. **Zero-Trust L2/L3 Governance**: AES-256-GCM Vault with OS Keychain (macOS/Linux/Windows DPAPI) + atomic Key Rotation, SHA-256 tamper-evident audit hash chain, L2 reversible plans with **Pre-Apply Access Graph Simulation** & Terraform 1.5 `import {}` GitOps bundles, and L3 Dry-Run + Canary batch jobs with cross-cloud streaming sync.
 
-### Zero-Trust Governance & Multi-Cloud Operations
-- **Security Invariants**: AES-256-GCM Vault with OS Keychain (**macOS Keychain, Linux Secret Service, Windows DPAPI**) + atomic **Master Key Rotation** (`sagent vault rotate`), bucket/prefix/env-tier Scope Enforcer, credential-handout blocking, secret redaction, randomized 64-bit `<untrusted-data-*>` envelopes, and SHA-256 tamper-evident audit hash chain.
-- **L2 Control-Plane Change Plans**: Reversible multi-step mutations across AWS S3, GCS, Cloudflare R2, and Azure Blob with pre-change snapshots, **Pre-Apply Access Graph Blast-Radius Simulation**, optional prod **Dual-Approval**, **Read-After-Write verification**, **Terraform 1.5 `import {}` / CloudFormation GitOps PR bundles**, and reverse-order rollback.
-- **L3 High-Throughput Data-Plane Batch Jobs**: Mandatory Dry-Run manifest, Canary execution, adaptive `503 SlowDown` backoff, SQLite checkpoints, **true cross-cloud streaming sync** (`S3/MinIO ↔ GCS ↔ Azure Blob` with SHA-256 read-back), and 24h in-flight-protected Lakehouse orphan cleanup.
-
-### Daily-Driver Surfaces (Web Workbench · NSH Desktop · CLI TUI v2)
-- **Web Workbench (`@storage-agent/web`)**: Ultra-light React 19 SPA (~85 kB gzipped) with **Day-0 Onboarding Wizard**, **`Cmd+K` Command Palette**, rich **Markdown + SQL-Lab one-click execution**, SVG SQL charts, live `/v1/events` SSE sync, interactive Object Browser (Parquet preview, streaming Download, Upload, Version/Schema Diff, 5m SigV4 Presign), and clickable `#ev-` Evidence Drawer.
-- **Native Shell Desktop (`@storage-agent/desktop`)**: Native AppKit / Win32 / GTK 4 thin shell with embedded zero-dependency runtime, live tray badges, and Pre-Apply L2 Simulation.
-- **CLI TUI v2 (`@storage-agent/cli`)**: `sagent init`, `sagent chat` (`/fork`, `/cost`, `/traces`, `/plan`, `/gitops`), `sagent ci review`, `sagent sql`, `sagent diagnose`, `sagent fleet audit`, `sagent watch`, `sagent plan`, `sagent job`, `sagent session`, `sagent vault rotate`, `sagent mcp`, `sagent mcp-client`, `sagent skills`, `sagent serve`.
+### 3. Slimmed, Purpose-Built Surfaces
+- **3-Column Agent-Native Web Canvas (`@storage-agent/web`)**: Thread & Action Inbox rail + live investigation stream with inline Generative Approval/Decision Cards + on-demand Contextual Right Drawer (`Evidence`, `Browse`, `SQL`, `Settings`) + `⌘K` Command Palette + Day-0 Auto-Discovery Wizard.
+- **Ultra-Thin NSH Desktop Shell (`@storage-agent/desktop`)**: Native AppKit / Win32 / GTK 4 shell focused strictly on zero-dependency embedded runtime supervision, live System Tray badges, Native Quick-Ask & 1-Click Approval HUD, and 1-click **`Open Full Canvas`**.
+- **6 Agent-First CLI Verbs (`@storage-agent/cli`)**:
+  - `sagent` / `sagent "<question>"` — Interactive Agent TUI (`/learn`, `/fork`, `Ctrl+C` turn cancel) or direct one-shot ask
+  - `sagent serve` — Local 127.0.0.1 HTTP+SSE daemon & 3-Column Agent Canvas
+  - `sagent mcp` — Policy-scoped read-only MCP server (`storage_read`, `sql_query`, `sandbox_run`, `diagnose`, `inspect`, `job`, read-only `workspace`)
+  - `sagent ci review <path>` — Shift-left IaC / PR security gate
+  - `sagent approve [list|plan|job|simulate|reject|rollback]` — Unified out-of-band L2/L3 approval
+  - `sagent config` / `sagent doctor` — Day-0 auto-discovery, clouds, LLM/failover, skills, Vault & health check
 
 ---
 
-## Development & Verification (`storage-bench v5` — 38 Cases)
+## Verification (`storage-bench v6` — 40 Cases)
 
 ```bash
 pnpm install
@@ -74,7 +77,7 @@ pnpm build
 pnpm typecheck
 pnpm lint
 pnpm test
-pnpm bench                                  # 38 deterministic + emulator + shift-left + red-team cases
+pnpm bench                                  # 40 deterministic + emulator + shift-left + agent-native + red-team cases
 SAGENT_LIVE_S3_ENDPOINT=http://127.0.0.1:9000 pnpm bench:s3
 ANTHROPIC_API_KEY=... pnpm --filter @storage-agent/bench bench:llm
 ```

@@ -14,7 +14,7 @@ const liveMode = process.argv.includes('--live')
 
 const report = await runStorageBench()
 console.log(
-  '\n=== storage-bench v5 (deterministic + emulator + shift-left + frontier + red-team) ===\n',
+  '\n=== storage-bench v6 (deterministic + emulator + shift-left + agent-native + red-team) ===\n',
 )
 for (const r of report.results) {
   const icon = r.passed ? 'PASS' : 'FAIL'

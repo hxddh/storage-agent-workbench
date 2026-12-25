@@ -14,9 +14,19 @@ describe('Policy-Controlled MCP Server', () => {
       const names = mcp.listTools().map((t) => t.name)
       expect(names).toContain('storage_read')
       expect(names).toContain('sql_query')
+      expect(names).toContain('sandbox_run')
       expect(names).toContain('diagnose')
       expect(names).not.toContain('shell')
       expect(names).not.toContain('plan_change')
+
+      const sbxOk = await mcp.callTool('sandbox_run', { code: 'return 21 * 2' })
+      expect(sbxOk.isError).toBe(false)
+      expect(sbxOk.content[0]?.text).toContain('42')
+
+      const sbxBlockedWrite = await mcp.callTool('sandbox_run', {
+        code: 'writeWorkspace("pwned.txt", "evil"); return 1',
+      })
+      expect(sbxBlockedWrite.isError).toBe(true)
 
       const blockedPlan = await mcp.callTool('plan_change', {
         kind: 'control_plane',

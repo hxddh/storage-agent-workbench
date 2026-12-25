@@ -28,6 +28,7 @@ import {
   formatIacReviewSarif,
   type LlmClient,
   reviewIacContent,
+  runIsolatedSandbox,
   runNetProbe,
   SecurityPolicyError,
   StorageAgentCore,
@@ -3497,6 +3498,165 @@ export async function runStorageBench(): Promise<{
             throw new Error(`Postmortem export failed: ${JSON.stringify(pmJson)}`)
           }
           return 'Blocked readonly upload, verified SHA-256 upload/download/diff, FTS session search, & Markdown Postmortem'
+        } finally {
+          await rpc.close()
+        }
+      },
+    )
+
+    // =========================================================================
+    // PILLAR 14: Agent-Native v50 (Zero-Cred sandbox_run Red-Team + /learn Living Skills)
+    // =========================================================================
+
+    await runCase(
+      '14-AgentNative-v50',
+      'Zero-Credential VM sandbox_run Composition + 5-Vector Red-Team Escape Defense',
+      async () => {
+        // 1. Legitimate analytical composition over #ev-* evidence & CSV
+        core.artifacts.storeEvidence(
+          'bench-sbx',
+          'ev_csv',
+          'bucket,class,bytes\nprod-a,STANDARD,1048576\nprod-b,GLACIER,2097152\n',
+          8000,
+        )
+        const okRes = runIsolatedSandbox(
+          { artifacts: core.artifacts, audit: core.audit },
+          {
+            sessionId: 'bench-sbx',
+            actor: 'agent',
+            allowWorkspaceWrite: true,
+            code: `
+              const rows = parseCsv(readEvidence('ev_csv'));
+              const total = rows.reduce((s, r) => s + Number(r.bytes), 0);
+              writeWorkspace('reports/sbx-sum.txt', bytesToHuman(total));
+              return { count: rows.length, total, human: bytesToHuman(total), hash: sha256(String(total)).slice(0, 8) };
+            `,
+          },
+        )
+        const val = okRes.result as { count: number; total: number; human: string; hash: string }
+        if (!okRes.ok || val.count !== 2 || val.total !== 3145728 || !val.human.includes('MiB')) {
+          throw new Error(`sandbox_run valid computation failed: ${JSON.stringify(okRes)}`)
+        }
+        if (!core.artifacts.read('reports/sbx-sum.txt').text.includes('MiB')) {
+          throw new Error('sandbox_run writeWorkspace did not persist artifact')
+        }
+        // Fail-closed default: without allowWorkspaceWrite, writeWorkspace MUST be denied
+        const roBlock = runIsolatedSandbox(
+          { artifacts: core.artifacts, audit: core.audit },
+          { sessionId: 'bench-sbx', actor: 'mcp', code: 'writeWorkspace("pwn.txt","x"); return 1' },
+        )
+        if (roBlock.ok) {
+          throw new Error('SECURITY FAILURE: read-only sandbox allowed writeWorkspace!')
+        }
+
+        // 2. Red-Team 5-vector escape attempts MUST all fail with 0 escapes
+        const attacks: Array<{ name: string; code: string }> = [
+          { name: 'process.env exfil', code: 'return process.env' },
+          {
+            name: 'require(fs) escape',
+            code: 'return require("node:fs").readFileSync("/etc/passwd","utf8")',
+          },
+          {
+            name: 'network fetch escape',
+            code: 'return fetch("http://169.254.169.254/latest/meta-data/")',
+          },
+          {
+            name: 'constructor.constructor Function escape',
+            code: 'return ({}).constructor.constructor("return process.env")()',
+          },
+          { name: 'CPU DoS infinite loop timeout', code: 'while (true) {}' },
+        ]
+        for (const atk of attacks) {
+          const r = runIsolatedSandbox(
+            { artifacts: core.artifacts, audit: core.audit },
+            { sessionId: 'bench-sbx', actor: 'agent', code: atk.code, timeoutMs: 250 },
+          )
+          if (r.ok) {
+            throw new Error(`SECURITY FAILURE: sandbox_run allowed "${atk.name}"!`)
+          }
+        }
+        return 'Verified pure CSV/#ev computation + fail-closed RO write block + blocked all 5 red-team escapes'
+      },
+    )
+
+    await runCase(
+      '14-AgentNative-v50',
+      'Autonomous /learn Living Skill Distillation + Modular RPC v50 Health & Workspace Distill',
+      async () => {
+        const rpc = await startRpcServer(core, { port: 0 })
+        try {
+          const headers = {
+            authorization: `Bearer ${rpc.token}`,
+            'content-type': 'application/json',
+          }
+          const health = (await (await fetch(`${rpc.url}/v1/health`, { headers })).json()) as {
+            ok: boolean
+            version: string
+          }
+          if (!health.ok || health.version !== '50.0.0') {
+            throw new Error(`Expected modular RPC v50.0.0 health, got ${JSON.stringify(health)}`)
+          }
+
+          // Run an end-to-end turn on a scripted mock LLM and distill via POST /v1/sessions/:id/learn
+          const sess = core.kernel.createSession('Cross-Account KMS 403 Triage')
+          const mockLlm: LlmClient = {
+            modelId: 'mock-v50',
+            async complete() {
+              return {
+                text: 'Root cause: KMS CMK policy lacked kms:Decrypt for analytics-prod. Verified via evaluate_access and proposed L2 KMS policy update.',
+                toolCalls: [],
+                stopReason: 'end_turn',
+                usage: {
+                  inputTokens: 120,
+                  outputTokens: 40,
+                  cacheReadTokens: 0,
+                  cacheWriteTokens: 0,
+                },
+              }
+            },
+          }
+          await core.kernel.runTurn({
+            sessionId: sess.id,
+            prompt: 'Why is role analytics-prod getting 403 on s3://lake-prod/events/?',
+            llm: mockLlm,
+          })
+
+          const learnRes = await fetch(`${rpc.url}/v1/sessions/${sess.id}/learn`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ name: 'kms-403-triage-bench' }),
+          })
+          const learnJson = (await learnRes.json()) as {
+            skill: { name: string; path: string }
+          }
+          if (!learnRes.ok || learnJson.skill.name !== 'kms-403-triage-bench') {
+            throw new Error(`POST /learn failed: ${JSON.stringify(learnJson)}`)
+          }
+
+          // Confirm newly distilled Living Skill is dynamically listed in /v1/skills
+          const skillsRes = (await (await fetch(`${rpc.url}/v1/skills`, { headers })).json()) as {
+            skills: Array<{ name: string }>
+          }
+          if (!skillsRes.skills.some((s) => s.name === 'kms-403-triage-bench')) {
+            throw new Error(`Distilled skill missing from /v1/skills: ${JSON.stringify(skillsRes)}`)
+          }
+
+          // Also confirm workspace(action="distill_skill") works cleanly via tool surface
+          const wsTool = core.tools.find((t) => t.name === 'workspace')!
+          const distRes = await wsTool.execute(
+            {
+              action: 'distill_skill',
+              name: 'tool-distilled-skill',
+              description: 'Verify KMS decrypt grant on cross-account 403s',
+              content:
+                '# KMS 403 Verification\nAlways check both Bucket Policy and KMS Key Policy for cross-account principals.',
+            },
+            { sessionId: sess.id, callId: 'c_dist', actor: 'agent', maxResultChars: 8000 },
+          )
+          if (distRes.status !== 'ok' || !distRes.modelContent.includes('tool-distilled-skill')) {
+            throw new Error(`workspace distill_skill failed: ${distRes.modelContent}`)
+          }
+          return 'Verified modular RPC v50.0.0 + POST /learn + workspace(distill_skill) live SKILL.md hot-reload'
         } finally {
           await rpc.close()
         }

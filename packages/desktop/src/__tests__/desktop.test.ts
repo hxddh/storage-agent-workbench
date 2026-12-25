@@ -21,7 +21,7 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       const client = new DesktopRpcClient({ baseUrl: rpc.url, token: rpc.token })
       const health = await client.health()
       expect(health.ok).toBe(true)
-      expect(health.version).toBe('49.0.0')
+      expect(health.version).toBe('50.0.0')
 
       // v49 Shift-Left IaC Review & Atomic Vault Key Rotation
       const iac = await client.reviewIac(
@@ -77,6 +77,9 @@ describe('NSH Desktop Shell — RPC Client & Sidecar Supervisor', () => {
       expect(searchRes.results.some((r) => r.sessionId === session.id)).toBe(true)
       const pm = await client.getPostmortem(session.id)
       expect(pm.markdown).toContain('# Incident Postmortem:')
+      const learned = await client.learnSession(session.id, 'desk-learned-skill')
+      expect(learned.skill.name).toBe('desk-learned-skill')
+      await client.deleteSkill('desk-learned-skill')
       const forked = await client.forkSession(session.id, 'Desktop Fork')
       expect(forked.session.title).toBe('Desktop Fork')
       await client.deleteSession(forked.session.id)

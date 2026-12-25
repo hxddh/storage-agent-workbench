@@ -55,6 +55,7 @@ import type { AgentEvent, BatchJobKind, InvestigationStep } from '../types.js'
 import type { ArtifactWorkspace } from './artifacts.js'
 import type { PlaybookStore } from './playbooks.js'
 import type { LlmToolSchema } from './providers.js'
+import { runIsolatedSandbox } from './sandbox.js'
 
 export interface ToolExecutionContext {
   sessionId: string
@@ -1343,8 +1344,16 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           type: 'object',
           required: ['action'],
           properties: {
-            action: { type: 'string', enum: ['list', 'read', 'write', 'search', 'delete'] },
+            action: {
+              type: 'string',
+              enum: ['list', 'read', 'write', 'search', 'delete', 'distill_skill'],
+            },
             path: { type: 'string' },
+            name: { type: 'string', description: 'Skill slug name when action="distill_skill".' },
+            description: {
+              type: 'string',
+              description: 'Short one-line description when action="distill_skill".',
+            },
             content: { type: 'string' },
             query: { type: 'string' },
           },
@@ -1379,6 +1388,23 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           if (action === 'delete') {
             deps.artifacts.delete(path)
             return wrapEvidence(ctx, 'workspace', { deleted: path }, `Deleted ${path}`)
+          }
+          if (action === 'distill_skill') {
+            const name = String(args.name ?? path ?? '').trim()
+            const desc = String(args.description ?? name)
+            const body = String(args.content ?? '').trim()
+            if (!name || !body) {
+              throw new Error(
+                'workspace(action="distill_skill") requires name (or path) and content.',
+              )
+            }
+            const saved = deps.playbooks.saveUserSkill(name, desc, body)
+            return wrapEvidence(
+              ctx,
+              'workspace',
+              saved,
+              `Distilled living skill "${saved.name}" into skills/`,
+            )
           }
           throw new Error(`Unknown workspace action "${action}".`)
         } catch (err) {
@@ -1590,6 +1616,57 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           evidenceId: ctx.callId,
           summary: `Investigation plan updated (${doneCount}/${steps.length} resolved)`,
         }
+      },
+    },
+
+    // 11. sandbox_run (Zero-Credential, Zero-Network Computation Sandbox over Evidence & Workspace)
+    {
+      name: 'sandbox_run',
+      readOnly: true,
+      schema: {
+        name: 'sandbox_run',
+        description:
+          'Execute short, pure JavaScript analysis inside a zero-credential, zero-network VM sandbox (3s timeout) over session #ev-* evidence and workspace files. Use for novel JSON/CSV/XML parsing, multi-bucket reconciliation, exact billing math, or custom correlations instead of guessing. Available globals: readEvidence(callId), readEvidenceJson(callId), readWorkspace(relPath), listWorkspace(), writeWorkspace(relPath, content), parseCsv(text), sha256(text), bytesToHuman(n), console.log(...). Return your final value.',
+        parameters: {
+          type: 'object',
+          required: ['code'],
+          properties: {
+            code: {
+              type: 'string',
+              description: 'JavaScript function body ending with `return ...`.',
+            },
+            timeout_ms: {
+              type: 'integer',
+              description: 'Optional timeout in ms (200-5000, default 3000).',
+            },
+          },
+        },
+      },
+      async execute(args, ctx) {
+        const res = runIsolatedSandbox(
+          { artifacts: deps.artifacts, audit: deps.broker.audit },
+          {
+            code: String(args.code ?? ''),
+            sessionId: ctx.sessionId,
+            actor: ctx.actor,
+            timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
+            allowWorkspaceWrite: ctx.actor !== 'mcp',
+          },
+        )
+        if (!res.ok) {
+          return {
+            modelContent: `Sandbox error (${res.elapsedMs}ms): ${res.error ?? 'Unknown error'}`,
+            status: res.error?.includes('blocked') ? 'refused' : 'error',
+            evidenceId: ctx.callId,
+            summary: `Sandbox failed: ${(res.error ?? '').slice(0, 100)}`,
+          }
+        }
+        return wrapEvidence(
+          ctx,
+          'sandbox',
+          { result: res.result, logs: res.logs, elapsedMs: res.elapsedMs },
+          `Sandbox computed result in ${res.elapsedMs}ms`,
+        )
       },
     },
   ]
