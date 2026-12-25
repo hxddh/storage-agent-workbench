@@ -24,6 +24,6 @@
     }
   },
   "files": {
-    "includes": ["packages/*/src/**/*.ts"]
+    "includes": ["packages/*/src/**/*.ts", "packages/*/src/**/*.tsx"]
   }
 }

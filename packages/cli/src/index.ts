@@ -128,13 +128,34 @@ async function main(): Promise<void> {
 
     if (cmd === 'serve') {
       const port = Number(flags.port ?? 7420)
+      const { existsSync } = await import('node:fs')
+      const { dirname, resolve } = await import('node:path')
+      const { fileURLToPath } = await import('node:url')
+      const defaultWebDir = resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        '..',
+        '..',
+        'web',
+        'dist',
+      )
+      const staticDir =
+        typeof flags['web-dir'] === 'string'
+          ? flags['web-dir']
+          : existsSync(defaultWebDir)
+            ? defaultWebDir
+            : undefined
       const running = await startRpcServer(core, {
         port,
         token: typeof flags.token === 'string' ? flags.token : undefined,
         defaultModel: resolveModelFromEnv,
+        staticDir,
       })
       console.log(`Storage Agent RPC daemon listening on ${running.url}`)
-      console.log(`Bearer token: ${running.token}`)
+      if (staticDir) {
+        console.log(`Web Workbench: ${running.url}/#token=${running.token}`)
+      } else {
+        console.log(`Bearer token: ${running.token}`)
+      }
       await new Promise(() => undefined)
     }
 

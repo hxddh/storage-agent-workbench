@@ -19,7 +19,9 @@ A headless-first, zero-trust specialist AI agent engineered for **object storage
   - **Model-Agnostic Agent Kernel**: Own-your-loop runtime supporting Anthropic, OpenAI/Compatible (Ollama/vLLM), and Google Gemini with 9 orthogonal tools and 7 progressive-disclosure domain Playbooks.
   - **Local HTTP + SSE RPC Server (`127.0.0.1`)**: Bearer-authenticated JSON/SSE protocol ready for a thin Web Workbench or future Native Shell (`nsh`) native clients.
 - **CLI & Policy-Controlled MCP Server (`@storage-agent/cli`)**: Interactive `sagent chat`, scriptable `sagent ask --json`, direct `sagent sql` / `sagent diagnose`, out-of-band `sagent plan` / `sagent job` approvals, and strictly read-only `sagent mcp` over stdio.
-- **Benchmark Suite (`@storage-agent/bench`)**: 4-pillar automated evaluation (`storage-bench`) with realistic in-process S3 emulator & red-team adversarial tests.
+- **Thin Web Workbench (`@storage-agent/web`)**: Ultra-light React 19 + Vite SPA (~76 kB gzipped) connecting exclusively to `/v1/*` HTTP/SSE RPC (Agent Console, Multi-Cloud Accounts, DuckDB SQL Lab, Truth Engines, Out-of-Band L2/L3 Governance Center, Tamper-Evident Audit Chain). Automatically hosted by `sagent serve`.
+- **Multi-Cloud & Native Admin Adapters**: AWS S3 (+ 10 cloud services), MinIO (S3 + Health), Cloudflare R2 (S3 + R2 REST `r2.dev` / Custom Domains), Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS JSON API + IAM public-binding analysis), and Azure Blob Storage (REST container/blob listing).
+- **Benchmark Suite (`@storage-agent/bench`)**: 5-pillar automated evaluation (`storage-bench`) with realistic in-process S3 + multi-cloud emulator, red-team security suite, and `--live` real-model E2E mode.
 
 ## Quick Start
 
@@ -30,6 +32,8 @@ pnpm typecheck
 pnpm lint
 pnpm test
 pnpm bench
+# Optional real-model end-to-end eval:
+SAGENT_PROVIDER=anthropic SAGENT_MODEL=claude-sonnet-4-5 ANTHROPIC_API_KEY=... pnpm bench -- --live
 ```
 
 ## CLI Examples
@@ -50,6 +54,6 @@ ANTHROPIC_API_KEY=... pnpm sagent chat
 # Start strictly read-only MCP server for Claude Code / Cursor / Antigravity
 pnpm sagent mcp
 
-# Start local HTTP+SSE RPC daemon (for Web Workbench or NSH client)
+# Start local HTTP+SSE RPC daemon + Web Workbench (ready for browser or future NSH client)
 pnpm sagent serve --port 7420
 ```

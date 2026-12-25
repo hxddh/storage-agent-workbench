@@ -4,10 +4,20 @@
  * Binds strictly to 127.0.0.1 with bearer-token auth so thin clients
  * (Web Workbench, CLI remote mode, or a future Native Shell / NSH app)
  * can drive StorageAgentCore cleanly over a stable JSON/SSE contract.
+ * Optionally serves static Web Workbench assets from `staticDir`.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { extname, resolve, sep } from 'node:path'
 import type { StorageAgentCore } from '../core'
+import {
+  type AccessRequestContext,
+  type AccessStateSnapshot,
+  evaluateAccess,
+} from '../diagnose/access-graph'
+import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim'
+import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe'
 import { createLlmClient, type LlmModelConfig } from '../kernel/providers'
 import type { AccountInput } from '../types'
 
@@ -16,6 +26,8 @@ export interface RpcServerOptions {
   host?: string
   token?: string
   defaultModel?: () => LlmModelConfig | null
+  /** Optional directory holding built static Web Workbench files (`packages/web/dist`). */
+  staticDir?: string
 }
 
 export interface RunningRpcServer {
@@ -23,6 +35,16 @@ export interface RunningRpcServer {
   url: string
   token: string
   close(): Promise<void>
+}
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
 }
 
 export async function startRpcServer(
@@ -33,6 +55,7 @@ export async function startRpcServer(
   const port = options.port ?? 0
   const token = options.token ?? randomBytes(24).toString('hex')
   const tokenBuf = Buffer.from(token)
+  const staticRoot = options.staticDir ? resolve(options.staticDir) : null
 
   const checkAuth = (req: IncomingMessage): boolean => {
     const auth = req.headers.authorization ?? ''
@@ -47,15 +70,40 @@ export async function startRpcServer(
       const path = url.pathname
       const method = req.method ?? 'GET'
 
+      // Local-only CORS for Vite dev server
+      const origin = req.headers.origin
+      if (origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+        res.setHeader('access-control-allow-origin', origin)
+        res.setHeader('access-control-allow-headers', 'authorization, content-type')
+        res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
+      }
+      if (method === 'OPTIONS') {
+        res.writeHead(204)
+        res.end()
+        return
+      }
+
       if (path === '/v1/health' && method === 'GET') {
-        return sendJson(res, 200, { ok: true, version: '2.0.0-alpha.1' })
+        return sendJson(res, 200, {
+          ok: true,
+          version: '2.0.0-alpha.2',
+          hasModel: Boolean(options.defaultModel?.()),
+        })
+      }
+
+      // Serve static Web Workbench files for non-/v1 routes when configured
+      if (!path.startsWith('/v1/')) {
+        if (staticRoot && existsSync(staticRoot)) {
+          return serveStatic(staticRoot, path, res)
+        }
+        return sendJson(res, 404, { error: `Route not found: ${method} ${path}` })
       }
 
       if (!checkAuth(req)) {
         return sendJson(res, 401, { error: 'Unauthorized: missing or invalid Bearer token.' })
       }
 
-      // Accounts
+      // Accounts & Capability Probing
       if (path === '/v1/accounts' && method === 'GET') {
         return sendJson(res, 200, { accounts: core.accounts.list() })
       }
@@ -63,10 +111,107 @@ export async function startRpcServer(
         const body = (await readJson(req)) as AccountInput
         return sendJson(res, 201, { account: core.accounts.save(body) })
       }
+      const probeAcctMatch = /^\/v1\/accounts\/([^/]+)\/probe$/.exec(path)
+      if (probeAcctMatch && method === 'POST') {
+        const id = decodeURIComponent(probeAcctMatch[1]!)
+        const caps = await core.broker.probeCapabilities(id)
+        return sendJson(res, 200, { capabilities: caps })
+      }
       const acctMatch = /^\/v1\/accounts\/([^/]+)$/.exec(path)
       if (acctMatch && method === 'DELETE') {
         core.accounts.remove(decodeURIComponent(acctMatch[1]!))
         return sendJson(res, 200, { deleted: true })
+      }
+
+      // Direct DuckDB SQL Lab endpoint
+      if (path === '/v1/sql' && method === 'POST') {
+        const body = (await readJson(req)) as {
+          sql: string
+          mode?: 'sql' | 'bucket_listing'
+          accountId?: string
+          bucket?: string
+          prefix?: string
+          maxRows?: number
+        }
+        const resSql =
+          body.mode === 'bucket_listing' && body.bucket
+            ? await core.duckdb.queryObjectsListing({
+                objects: (
+                  await core.broker.listObjectsParallel({
+                    accountId: body.accountId,
+                    bucket: body.bucket,
+                    prefix: body.prefix,
+                    sessionId: 'web-sql',
+                  })
+                ).objects,
+                sql: body.sql,
+                sessionId: 'web-sql',
+                maxRows: body.maxRows,
+              })
+            : await core.duckdb.query({
+                sql: body.sql,
+                accountId: body.accountId,
+                sessionId: 'web-sql',
+                maxRows: body.maxRows,
+              })
+        return sendJson(res, 200, resSql)
+      }
+
+      // Direct Truth Engines / Diagnostics endpoint
+      if (path === '/v1/diagnose' && method === 'POST') {
+        const body = (await readJson(req)) as {
+          kind: 'access_graph' | 'cost_sim' | 'net_probe' | 'presigned_url'
+          request?: AccessRequestContext
+          state?: AccessStateSnapshot
+          simulation?: LifecycleSimulationInput
+          url?: string
+          method?: 'HEAD' | 'GET' | 'OPTIONS'
+          headers?: Record<string, string>
+          accountId?: string
+        }
+        if (body.kind === 'access_graph') {
+          return sendJson(res, 200, evaluateAccess(body.request!, body.state!))
+        }
+        if (body.kind === 'cost_sim') {
+          return sendJson(res, 200, simulateLifecycle(body.simulation!))
+        }
+        if (body.kind === 'presigned_url') {
+          return sendJson(res, 200, diagnosePresignedUrl(body.url ?? ''))
+        }
+        if (body.kind === 'net_probe') {
+          let allowedPrivateHost: string | undefined
+          if (body.accountId) {
+            try {
+              const acct = core.accounts.resolve(body.accountId)
+              if (acct.endpoint) allowedPrivateHost = new URL(acct.endpoint).hostname
+            } catch {
+              // ignore
+            }
+          }
+          return sendJson(
+            res,
+            200,
+            await runNetProbe({
+              url: body.url ?? '',
+              method: body.method ?? 'HEAD',
+              headers: body.headers,
+              allowedPrivateHost,
+            }),
+          )
+        }
+        return sendJson(res, 400, { error: `Unknown diagnose kind "${String(body.kind)}".` })
+      }
+
+      // Playbooks & Workspace inspection
+      if (path === '/v1/playbooks' && method === 'GET') {
+        return sendJson(res, 200, {
+          playbooks: core.playbooks
+            .list()
+            .map((p) => ({ name: p.name, description: p.description })),
+        })
+      }
+      if (path === '/v1/workspace' && method === 'GET') {
+        return sendJson(res, 200, { entries: core.artifacts.list('', 4) })
       }
 
       // Sessions & SSE Agent Turns
@@ -77,13 +222,21 @@ export async function startRpcServer(
         const body = (await readJson(req)) as { title?: string }
         return sendJson(res, 201, { session: core.kernel.createSession(body.title) })
       }
+      const msgMatch = /^\/v1\/sessions\/([^/]+)\/messages$/.exec(path)
+      if (msgMatch && method === 'GET') {
+        const sessionId = decodeURIComponent(msgMatch[1]!)
+        return sendJson(res, 200, { messages: core.kernel.getMessages(sessionId) })
+      }
       const turnMatch = /^\/v1\/sessions\/([^/]+)\/turns$/.exec(path)
       if (turnMatch && method === 'POST') {
         const sessionId = decodeURIComponent(turnMatch[1]!)
         const body = (await readJson(req)) as { prompt: string; model?: LlmModelConfig }
         const modelCfg = body.model ?? options.defaultModel?.()
         if (!modelCfg) {
-          return sendJson(res, 400, { error: 'No LLM model configured.' })
+          return sendJson(res, 400, {
+            error:
+              'No LLM model configured. Pass `model` in body or set SAGENT_PROVIDER + API key.',
+          })
         }
 
         res.writeHead(200, {
@@ -193,6 +346,27 @@ export async function startRpcServer(
     token,
     close: () => new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res()))),
   }
+}
+
+function serveStatic(root: string, reqPath: string, res: ServerResponse): void {
+  const clean = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '')
+  let target = resolve(root, clean)
+  if (target !== root && !target.startsWith(root + sep)) {
+    res.writeHead(403)
+    res.end('Forbidden')
+    return
+  }
+  if (!existsSync(target) || statSync(target).isDirectory()) {
+    target = resolve(root, 'index.html')
+  }
+  if (!existsSync(target)) {
+    res.writeHead(404)
+    res.end('Not Found')
+    return
+  }
+  const ext = extname(target)
+  res.writeHead(200, { 'content-type': MIME[ext] ?? 'application/octet-stream' })
+  res.end(readFileSync(target))
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {

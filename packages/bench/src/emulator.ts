@@ -77,6 +77,79 @@ export async function startS3Emulator(seed?: {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const method = req.method ?? 'GET'
     const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
+
+    // MinIO native health endpoints
+    if (method === 'GET' && url.pathname.startsWith('/minio/health/')) {
+      res.writeHead(200)
+      res.end('ok')
+      return
+    }
+
+    // GCS JSON v1 native endpoints
+    if (method === 'GET' && url.pathname.startsWith('/storage/v1/b')) {
+      if (url.pathname === '/storage/v1/b') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                name: 'gcs-public-media',
+                location: 'US',
+                iamConfiguration: {
+                  publicAccessPrevention: 'inherited',
+                  uniformBucketLevelAccess: { enabled: true },
+                },
+              },
+              {
+                name: 'gcs-private-vault',
+                location: 'US',
+                iamConfiguration: {
+                  publicAccessPrevention: 'enforced',
+                  uniformBucketLevelAccess: { enabled: true },
+                },
+              },
+            ],
+          }),
+        )
+        return
+      }
+      if (url.pathname === '/storage/v1/b/gcs-public-media/iam') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            version: 3,
+            bindings: [{ role: 'roles/storage.objectViewer', members: ['allUsers'] }],
+          }),
+        )
+        return
+      }
+    }
+
+    // Cloudflare R2 Admin REST endpoints
+    if (method === 'GET' && url.pathname.startsWith('/client/v4/accounts/')) {
+      if (url.pathname.endsWith('/domains/managed')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({ success: true, result: { enabled: true, domain: 'pub-demo.r2.dev' } }),
+        )
+        return
+      }
+      if (url.pathname.endsWith('/domains/custom')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ success: true, result: { domains: [] } }))
+        return
+      }
+    }
+
+    // Azure Blob REST container list (`/?comp=list`)
+    if (method === 'GET' && url.pathname === '/' && url.searchParams.get('comp') === 'list') {
+      return xml(
+        res,
+        200,
+        `<EnumerationResults><Containers><Container><Name>az-logs</Name></Container><Container><Name>az-secret</Name></Container></Containers></EnumerationResults>`,
+      )
+    }
+
     const bucketName = parts[0]
     const key = parts.slice(1).join('/')
     const body = await readBody(req)

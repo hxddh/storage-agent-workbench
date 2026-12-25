@@ -16,6 +16,7 @@ import { ChangePlanEngine } from './plans/change-plan'
 import { BatchJobEngine } from './plans/job-engine'
 import { AuditLog } from './security/audit'
 import { Vault } from './security/vault'
+import { NativeCloudAdmin } from './storage/admin-apis'
 import { CapabilityBroker } from './storage/broker'
 import { AccountRegistry } from './storage/registry'
 
@@ -31,6 +32,7 @@ export class StorageAgentCore {
   readonly audit: AuditLog
   readonly accounts: AccountRegistry
   readonly broker: CapabilityBroker
+  readonly nativeAdmin: NativeCloudAdmin
   readonly artifacts: ArtifactWorkspace
   readonly playbooks: PlaybookStore
   readonly duckdb: DuckDbEngine
@@ -49,6 +51,7 @@ export class StorageAgentCore {
     this.audit = new AuditLog(this.db)
     this.accounts = new AccountRegistry(this.db, this.vault)
     this.broker = new CapabilityBroker(this.accounts, this.audit)
+    this.nativeAdmin = new NativeCloudAdmin(this.accounts, this.audit)
     this.artifacts = new ArtifactWorkspace(options.dataDir)
     this.playbooks = new PlaybookStore(options.playbooksDir)
     this.duckdb = new DuckDbEngine(this.broker, [
@@ -59,6 +62,7 @@ export class StorageAgentCore {
     this.jobs = new BatchJobEngine(this.db, this.broker)
     this.tools = createToolRegistry({
       broker: this.broker,
+      nativeAdmin: this.nativeAdmin,
       duckdb: this.duckdb,
       plans: this.plans,
       jobs: this.jobs,

@@ -3,7 +3,8 @@
  * Shared across the headless core, CLI/TUI, MCP server, RPC API, and future native clients (e.g. NSH).
  */
 
-export type ProviderKind = 'aws-s3' | 'minio' | 'r2' | 'ceph-rgw' | 'oss' | 's3-compatible'
+export type ProviderKind =
+  'aws-s3' | 'minio' | 'r2' | 'ceph-rgw' | 'oss' | 'gcs' | 'azure-blob' | 's3-compatible'
 
 export type EnvironmentTier = 'readonly' | 'dev' | 'staging' | 'prod'
 

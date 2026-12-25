@@ -1,0 +1,948 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { RpcClient } from './api'
+
+type Tab = 'agent' | 'accounts' | 'sql' | 'diagnose' | 'governance' | 'audit'
+
+interface AccountSummary {
+  id: string
+  name: string
+  kind: string
+  endpoint: string
+  region: string
+  env: string
+  scope: { buckets: string[] }
+  allowControlPlaneChanges: boolean
+  allowDataPlaneJobs: boolean
+  capabilities: Record<string, boolean | string | undefined>
+}
+
+interface ChangePlan {
+  id: string
+  title: string
+  summary: string
+  accountName: string
+  status: string
+  preflightNotes: string[]
+  steps: Array<{
+    index: number
+    service: string
+    operation: string
+    reason: string
+    status: string
+    input: unknown
+    snapshot: unknown
+  }>
+}
+
+interface BatchJob {
+  id: string
+  kind: string
+  title: string
+  status: string
+  processed: number
+  succeeded: number
+  failed: number
+  manifest: {
+    objectCount: number
+    totalBytes: number
+    estimatedApiCostUsd: number
+    irreversible: boolean
+    warnings: string[]
+    sampleKeys: string[]
+  }
+}
+
+interface AuditEntry {
+  id: number
+  timestamp: string
+  risk: string
+  actor: string
+  action: string
+  target: string
+  outcome: string
+  detail?: string | null
+  hash: string
+}
+
+function bootstrapToken(): string {
+  const hash = window.location.hash
+  const match = /token=([^&]+)/.exec(hash)
+  if (match?.[1]) {
+    const tok = decodeURIComponent(match[1])
+    sessionStorage.setItem('sagent_token', tok)
+    window.history.replaceState(null, '', window.location.pathname + window.location.search)
+    return tok
+  }
+  return sessionStorage.getItem('sagent_token') ?? ''
+}
+
+export function App() {
+  const [token, setToken] = useState<string>(bootstrapToken)
+  const [tokenDraft, setTokenDraft] = useState('')
+  const [baseUrl, setBaseUrl] = useState('')
+  const [tab, setTab] = useState<Tab>('agent')
+  const [error, setError] = useState<string | null>(null)
+
+  const client = useMemo(() => (token ? new RpcClient({ baseUrl, token }) : null), [baseUrl, token])
+
+  // Shared state
+  const [accounts, setAccounts] = useState<AccountSummary[]>([])
+  const [plans, setPlans] = useState<ChangePlan[]>([])
+  const [jobs, setJobs] = useState<BatchJob[]>([])
+  const [audit, setAudit] = useState<AuditEntry[]>([])
+  const [auditChain, setAuditChain] = useState<{ valid: boolean; count: number } | null>(null)
+
+  // Agent Console state
+  const [sessionId, setSessionId] = useState<string | null>(null)
+  const [prompt, setPrompt] = useState('')
+  const [running, setRunning] = useState(false)
+  const [events, setEvents] = useState<Record<string, unknown>[]>([])
+  const [answer, setAnswer] = useState('')
+
+  // Account form
+  const [accName, setAccName] = useState('')
+  const [accKind, setAccKind] = useState('aws-s3')
+  const [accEnv, setAccEnv] = useState('readonly')
+  const [accEndpoint, setAccEndpoint] = useState('')
+  const [accRegion, setAccRegion] = useState('us-east-1')
+  const [accKey, setAccKey] = useState('')
+  const [accSecret, setAccSecret] = useState('')
+  const [accBuckets, setAccBuckets] = useState('')
+  const [accAllowL2, setAccAllowL2] = useState(false)
+  const [accAllowL3, setAccAllowL3] = useState(false)
+
+  // DuckDB SQL Lab state
+  const [sqlText, setSqlText] = useState(
+    'SELECT prefix1, COUNT(*) AS files, SUM(size) AS total_bytes FROM objects GROUP BY 1 ORDER BY 3 DESC',
+  )
+  const [sqlMode, setSqlMode] = useState<'sql' | 'bucket_listing'>('bucket_listing')
+  const [sqlBucket, setSqlBucket] = useState('')
+  const [sqlAccount, setSqlAccount] = useState('')
+  const [sqlResult, setSqlResult] = useState<{
+    columns: string[]
+    rows: Record<string, unknown>[]
+    elapsedMs: number
+  } | null>(null)
+
+  // Truth Engines state
+  const [presignedInput, setPresignedInput] = useState('')
+  const [probeUrl, setProbeUrl] = useState('')
+  const [costObjects, setCostObjects] = useState('5000000')
+  const [costAvgKb, setCostAvgKb] = useState('16')
+  const [costTarget, setCostTarget] = useState('STANDARD_IA')
+  const [diagOutput, setDiagOutput] = useState<unknown>(null)
+
+  const refreshAll = useCallback(async () => {
+    if (!client) return
+    setError(null)
+    try {
+      const [a, p, j, au, ver] = await Promise.all([
+        client.get<{ accounts: AccountSummary[] }>('/v1/accounts'),
+        client.get<{ plans: ChangePlan[] }>('/v1/plans'),
+        client.get<{ jobs: BatchJob[] }>('/v1/jobs'),
+        client.get<{ entries: AuditEntry[] }>('/v1/audit'),
+        client.get<{ valid: boolean; count: number }>('/v1/audit/verify'),
+      ])
+      setAccounts(a.accounts)
+      setPlans(p.plans)
+      setJobs(j.jobs)
+      setAudit(au.entries)
+      setAuditChain(ver)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [client])
+
+  useEffect(() => {
+    void refreshAll()
+  }, [refreshAll])
+
+  if (!token) {
+    return (
+      <div className="auth-gate card">
+        <h1>Storage Agent v2 Workbench</h1>
+        <p style={{ color: 'var(--muted)', marginTop: 0 }}>
+          Connect to your local <code>sagent serve</code> daemon using its Bearer token.
+        </p>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <input
+            placeholder="Daemon URL (blank = same origin)"
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+          />
+          <input
+            type="password"
+            placeholder="Bearer token from `sagent serve`"
+            value={tokenDraft}
+            onChange={(e) => setTokenDraft(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => {
+              const clean = tokenDraft.trim()
+              if (!clean) return
+              sessionStorage.setItem('sagent_token', clean)
+              setToken(clean)
+            }}
+          >
+            Connect
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  const pendingCount =
+    plans.filter((p) => p.status === 'pending_approval').length +
+    jobs.filter((j) => j.status === 'pending_approval').length
+
+  const sendPrompt = async () => {
+    if (!client || !prompt.trim() || running) return
+    setRunning(true)
+    setError(null)
+    setEvents([])
+    setAnswer('')
+    try {
+      let sid = sessionId
+      if (!sid) {
+        const created = await client.post<{ session: { id: string } }>('/v1/sessions', {
+          title: prompt.slice(0, 60),
+        })
+        sid = created.session.id
+        setSessionId(sid)
+      }
+      await client.streamTurn(sid, prompt, (ev) => {
+        setEvents((prev) => [...prev, ev])
+        if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
+          setAnswer(ev.delta)
+        }
+        if (typeof ev.answer === 'string' && ev.answer) {
+          setAnswer(ev.answer)
+        }
+        if (ev.error && typeof ev.error === 'string') {
+          setError(ev.error)
+        }
+      })
+      setPrompt('')
+      await refreshAll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const saveAccount = async () => {
+    if (!client || !accName.trim()) return
+    setError(null)
+    try {
+      await client.post('/v1/accounts', {
+        name: accName.trim(),
+        kind: accKind,
+        env: accEnv,
+        endpoint: accEndpoint.trim(),
+        region: accRegion.trim() || 'us-east-1',
+        auth: 'keys',
+        accessKeyId: accKey.trim(),
+        secretAccessKey: accSecret.trim(),
+        scope: {
+          buckets: accBuckets
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+        allowControlPlaneChanges: accAllowL2,
+        allowDataPlaneJobs: accAllowL3,
+      })
+      setAccName('')
+      setAccKey('')
+      setAccSecret('')
+      await refreshAll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const runSql = async () => {
+    if (!client) return
+    setError(null)
+    try {
+      const res = await client.post<{
+        columns: string[]
+        rows: Record<string, unknown>[]
+        elapsedMs: number
+      }>('/v1/sql', {
+        sql: sqlText,
+        mode: sqlMode,
+        bucket: sqlBucket || undefined,
+        accountId: sqlAccount || undefined,
+      })
+      setSqlResult(res)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          Storage Agent v2
+          <span>Zero-Trust Object Storage Core</span>
+        </div>
+        <button
+          type="button"
+          className={`nav-btn ${tab === 'agent' ? 'active' : ''}`}
+          onClick={() => setTab('agent')}
+        >
+          Agent Console
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${tab === 'accounts' ? 'active' : ''}`}
+          onClick={() => setTab('accounts')}
+        >
+          Accounts <span className="pill">{accounts.length}</span>
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${tab === 'sql' ? 'active' : ''}`}
+          onClick={() => setTab('sql')}
+        >
+          DuckDB SQL Lab
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${tab === 'diagnose' ? 'active' : ''}`}
+          onClick={() => setTab('diagnose')}
+        >
+          Truth Engines
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${tab === 'governance' ? 'active' : ''}`}
+          onClick={() => setTab('governance')}
+        >
+          Plans & Jobs
+          {pendingCount > 0 && <span className="pill warn">{pendingCount}</span>}
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${tab === 'audit' ? 'active' : ''}`}
+          onClick={() => setTab('audit')}
+        >
+          Audit Chain
+          {auditChain && (
+            <span className={`pill ${auditChain.valid ? 'ok' : 'danger'}`}>
+              {auditChain.valid ? 'OK' : 'ERR'}
+            </span>
+          )}
+        </button>
+        <div style={{ marginTop: 'auto', paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+          <button
+            type="button"
+            className="btn"
+            style={{ width: '100%' }}
+            onClick={() => void refreshAll()}
+          >
+            Refresh State
+          </button>
+        </div>
+      </aside>
+
+      <main className="main">
+        {error && <div className="error-banner">{error}</div>}
+
+        {tab === 'agent' && (
+          <>
+            <h1>Agent Console</h1>
+            <div className="card">
+              <div className="row" style={{ marginBottom: 10 }}>
+                <textarea
+                  rows={3}
+                  style={{ flex: 1 }}
+                  placeholder="Ask anything about your object storage: e.g. 'Audit public exposure across all buckets', 'Explain why cross-account SSE-KMS returns 403', 'Simulate moving logs/ to Standard-IA'..."
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                />
+              </div>
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={running}
+                  onClick={() => void sendPrompt()}
+                >
+                  {running ? 'Investigating…' : 'Run Agent Turn'}
+                </button>
+                {sessionId && <span className="pill">session: {sessionId.slice(0, 8)}</span>}
+              </div>
+            </div>
+
+            {events.length > 0 && (
+              <div className="card">
+                <h2>Live Tool Trace</h2>
+                {events
+                  .filter(
+                    (e) =>
+                      e.type === 'tool_start' ||
+                      e.type === 'tool_end' ||
+                      e.type === 'plan_proposed' ||
+                      e.type === 'job_proposed',
+                  )
+                  .map((e, i) => (
+                    <div key={`${String(e.type)}-${i}`} className="trace-item">
+                      <strong>{String(e.type)}</strong> {e.tool ? `· ${String(e.tool)}` : ''}{' '}
+                      {e.summary
+                        ? `— ${String(e.summary)}`
+                        : e.target
+                          ? `— ${String(e.target)}`
+                          : ''}{' '}
+                      {e.evidenceId ? (
+                        <span className="pill">#ev-{String(e.evidenceId)}</span>
+                      ) : null}
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {answer && (
+              <div className="card">
+                <h2>Agent Answer</h2>
+                <pre>{answer}</pre>
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === 'accounts' && (
+          <>
+            <h1>Multi-Cloud Storage Accounts</h1>
+            <div className="card">
+              <h2>Add Storage Account</h2>
+              <div className="grid-2" style={{ marginBottom: 10 }}>
+                <input
+                  placeholder="Account name"
+                  value={accName}
+                  onChange={(e) => setAccName(e.target.value)}
+                />
+                <select value={accKind} onChange={(e) => setAccKind(e.target.value)}>
+                  <option value="aws-s3">AWS S3</option>
+                  <option value="minio">MinIO</option>
+                  <option value="r2">Cloudflare R2</option>
+                  <option value="ceph-rgw">Ceph RGW</option>
+                  <option value="oss">Alibaba OSS</option>
+                  <option value="gcs">Google Cloud Storage (GCS)</option>
+                  <option value="azure-blob">Azure Blob Storage</option>
+                  <option value="s3-compatible">Generic S3-Compatible</option>
+                </select>
+                <select value={accEnv} onChange={(e) => setAccEnv(e.target.value)}>
+                  <option value="readonly">readonly (L0/L1 only)</option>
+                  <option value="dev">dev</option>
+                  <option value="staging">staging</option>
+                  <option value="prod">prod</option>
+                </select>
+                <input
+                  placeholder="Endpoint URL (blank for AWS)"
+                  value={accEndpoint}
+                  onChange={(e) => setAccEndpoint(e.target.value)}
+                />
+                <input
+                  placeholder="Region (e.g. us-east-1 or auto)"
+                  value={accRegion}
+                  onChange={(e) => setAccRegion(e.target.value)}
+                />
+                <input
+                  placeholder="Bucket scope (comma-separated, blank=all)"
+                  value={accBuckets}
+                  onChange={(e) => setAccBuckets(e.target.value)}
+                />
+                <input
+                  placeholder="Access Key ID / Project ID"
+                  value={accKey}
+                  onChange={(e) => setAccKey(e.target.value)}
+                />
+                <input
+                  type="password"
+                  placeholder="Secret Key / Bearer Token (sealed in Vault)"
+                  value={accSecret}
+                  onChange={(e) => setAccSecret(e.target.value)}
+                />
+              </div>
+              <div className="row">
+                <label className="row" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={accAllowL2}
+                    onChange={(e) => setAccAllowL2(e.target.checked)}
+                  />
+                  Allow L2 Control-Plane Plans
+                </label>
+                <label className="row" style={{ gap: 6 }}>
+                  <input
+                    type="checkbox"
+                    checked={accAllowL3}
+                    onChange={(e) => setAccAllowL3(e.target.checked)}
+                  />
+                  Allow L3 Data-Plane Jobs
+                </label>
+                <button type="button" className="btn primary" onClick={() => void saveAccount()}>
+                  Save Account
+                </button>
+              </div>
+            </div>
+
+            <div className="card">
+              <h2>Configured Accounts</h2>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Provider</th>
+                    <th>Env</th>
+                    <th>Scope</th>
+                    <th>Governance</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {accounts.map((a) => (
+                    <tr key={a.id}>
+                      <td>
+                        <strong>{a.name}</strong>
+                      </td>
+                      <td>
+                        <span className="pill">{a.kind}</span>
+                      </td>
+                      <td>
+                        <span
+                          className={`pill ${a.env === 'prod' ? 'danger' : a.env === 'readonly' ? 'ok' : 'warn'}`}
+                        >
+                          {a.env}
+                        </span>
+                      </td>
+                      <td>{a.scope.buckets.length ? a.scope.buckets.join(', ') : 'all buckets'}</td>
+                      <td>
+                        L2:{a.allowControlPlaneChanges ? 'on' : 'off'} · L3:
+                        {a.allowDataPlaneJobs ? 'on' : 'off'}
+                      </td>
+                      <td className="row">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={async () => {
+                            await client?.post(`/v1/accounts/${encodeURIComponent(a.id)}/probe`)
+                            await refreshAll()
+                          }}
+                        >
+                          Probe
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger"
+                          onClick={async () => {
+                            await client?.del(`/v1/accounts/${encodeURIComponent(a.id)}`)
+                            await refreshAll()
+                          }}
+                        >
+                          Remove
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {accounts.length === 0 && (
+                    <tr>
+                      <td colSpan={6} style={{ color: 'var(--muted)' }}>
+                        No accounts configured yet.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {tab === 'sql' && (
+          <>
+            <h1>DuckDB Analytical SQL Lab</h1>
+            <div className="card">
+              <div className="row" style={{ marginBottom: 10 }}>
+                <select
+                  value={sqlMode}
+                  onChange={(e) => setSqlMode(e.target.value as 'sql' | 'bucket_listing')}
+                >
+                  <option value="bucket_listing">
+                    Live Parallel Bucket Listing (`objects` table)
+                  </option>
+                  <option value="sql">Direct DuckDB SQL (`s3://` or workspace files)</option>
+                </select>
+                <select value={sqlAccount} onChange={(e) => setSqlAccount(e.target.value)}>
+                  <option value="">Default Account</option>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+                {sqlMode === 'bucket_listing' && (
+                  <input
+                    placeholder="Bucket name"
+                    value={sqlBucket}
+                    onChange={(e) => setSqlBucket(e.target.value)}
+                  />
+                )}
+              </div>
+              <textarea
+                className="mono"
+                rows={5}
+                style={{ width: '100%', marginBottom: 10 }}
+                value={sqlText}
+                onChange={(e) => setSqlText(e.target.value)}
+              />
+              <button type="button" className="btn primary" onClick={() => void runSql()}>
+                Execute Read-Only DuckDB SQL
+              </button>
+            </div>
+            {sqlResult && (
+              <div className="card">
+                <h2>
+                  Result ({sqlResult.rows.length} rows · {sqlResult.elapsedMs}ms)
+                </h2>
+                <table>
+                  <thead>
+                    <tr>
+                      {sqlResult.columns.map((c) => (
+                        <th key={c}>{c}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sqlResult.rows.slice(0, 200).map((r, i) => (
+                      <tr key={i}>
+                        {sqlResult.columns.map((c) => (
+                          <td key={c}>{String(r[c] ?? '')}</td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === 'diagnose' && (
+          <>
+            <h1>Deterministic Truth Engines</h1>
+            <div className="grid-2">
+              <div className="card">
+                <h2>SigV4 Presigned URL Debugger</h2>
+                <textarea
+                  className="mono"
+                  rows={3}
+                  style={{ width: '100%', marginBottom: 8 }}
+                  placeholder="Paste an S3 presigned URL..."
+                  value={presignedInput}
+                  onChange={(e) => setPresignedInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={async () => {
+                    setDiagOutput(
+                      await client?.post('/v1/diagnose', {
+                        kind: 'presigned_url',
+                        url: presignedInput,
+                      }),
+                    )
+                  }}
+                >
+                  Diagnose URL
+                </button>
+              </div>
+
+              <div className="card">
+                <h2>Lifecycle & 128 KiB Cost Simulator</h2>
+                <div className="row" style={{ marginBottom: 8 }}>
+                  <input
+                    style={{ width: 120 }}
+                    value={costObjects}
+                    onChange={(e) => setCostObjects(e.target.value)}
+                    placeholder="Objects"
+                  />
+                  <input
+                    style={{ width: 100 }}
+                    value={costAvgKb}
+                    onChange={(e) => setCostAvgKb(e.target.value)}
+                    placeholder="Avg KiB"
+                  />
+                  <select value={costTarget} onChange={(e) => setCostTarget(e.target.value)}>
+                    <option value="STANDARD_IA">STANDARD_IA</option>
+                    <option value="GLACIER_IR">GLACIER_IR</option>
+                    <option value="INTELLIGENT_TIERING">INTELLIGENT_TIERING</option>
+                    <option value="DEEP_ARCHIVE">DEEP_ARCHIVE</option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={async () => {
+                    setDiagOutput(
+                      await client?.post('/v1/diagnose', {
+                        kind: 'cost_sim',
+                        simulation: {
+                          cohorts: [
+                            {
+                              label: 'cohort-1',
+                              objectCount: Number(costObjects) || 100000,
+                              avgObjectBytes: (Number(costAvgKb) || 16) * 1024,
+                              currentClass: 'STANDARD',
+                            },
+                          ],
+                          targetClass: costTarget,
+                        },
+                      }),
+                    )
+                  }}
+                >
+                  Simulate ROI
+                </button>
+              </div>
+
+              <div className="card">
+                <h2>DNS-Pinned Unsigned Net Probe</h2>
+                <input
+                  style={{ width: '100%', marginBottom: 8 }}
+                  placeholder="https://bucket.s3.us-east-1.amazonaws.com/"
+                  value={probeUrl}
+                  onChange={(e) => setProbeUrl(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={async () => {
+                    setDiagOutput(
+                      await client?.post('/v1/diagnose', {
+                        kind: 'net_probe',
+                        url: probeUrl,
+                        method: 'HEAD',
+                      }),
+                    )
+                  }}
+                >
+                  Run Unsigned Probe
+                </button>
+              </div>
+            </div>
+
+            {diagOutput !== null && (
+              <div className="card">
+                <h2>Deterministic Output</h2>
+                <pre>{JSON.stringify(diagOutput, null, 2)}</pre>
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === 'governance' && (
+          <>
+            <h1>Out-of-Band Governance Center (L2 Plans & L3 Batch Jobs)</h1>
+            <div className="card">
+              <h2>L2 Control-Plane Change Plans ({plans.length})</h2>
+              {plans.map((p) => (
+                <div key={p.id} className="card" style={{ background: 'var(--bg)' }}>
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <strong>
+                      {p.title} ({p.accountName})
+                    </strong>
+                    <span
+                      className={`pill ${p.status === 'applied' ? 'ok' : p.status === 'pending_approval' ? 'warn' : ''}`}
+                    >
+                      {p.status}
+                    </span>
+                  </div>
+                  <p style={{ color: 'var(--muted)', margin: '6px 0' }}>{p.summary}</p>
+                  {p.steps.map((s) => (
+                    <div key={s.index} className="trace-item">
+                      Step {s.index + 1}:{' '}
+                      <strong>
+                        {s.service}:{s.operation}
+                      </strong>{' '}
+                      — {s.reason} [{s.status}]
+                    </div>
+                  ))}
+                  <div className="row" style={{ marginTop: 10 }}>
+                    {p.status === 'pending_approval' && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn ok"
+                          onClick={async () => {
+                            await client?.post(`/v1/plans/${p.id}/approve`)
+                            await refreshAll()
+                          }}
+                        >
+                          Approve & Apply
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger"
+                          onClick={async () => {
+                            await client?.post(`/v1/plans/${p.id}/reject`)
+                            await refreshAll()
+                          }}
+                        >
+                          Reject
+                        </button>
+                      </>
+                    )}
+                    {(p.status === 'applied' || p.status === 'partially_failed') && (
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={async () => {
+                          await client?.post(`/v1/plans/${p.id}/rollback`)
+                          await refreshAll()
+                        }}
+                      >
+                        Roll Back
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {plans.length === 0 && (
+                <p style={{ color: 'var(--muted)' }}>No L2 change plans proposed yet.</p>
+              )}
+            </div>
+
+            <div className="card">
+              <h2>L3 Data-Plane Batch Jobs ({jobs.length})</h2>
+              {jobs.map((j) => (
+                <div key={j.id} className="card" style={{ background: 'var(--bg)' }}>
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <strong>
+                      [{j.kind}] {j.title}
+                    </strong>
+                    <span
+                      className={`pill ${j.status === 'completed' ? 'ok' : j.status === 'pending_approval' ? 'warn' : ''}`}
+                    >
+                      {j.status}
+                    </span>
+                  </div>
+                  <p style={{ color: 'var(--muted)', margin: '6px 0' }}>
+                    Objects: {j.manifest.objectCount} · Bytes: {j.manifest.totalBytes} · Est API
+                    Cost: ${j.manifest.estimatedApiCostUsd} · Progress: {j.succeeded}/
+                    {j.manifest.objectCount} (failed: {j.failed})
+                  </p>
+                  <div className="row">
+                    {j.status === 'pending_approval' && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn ok"
+                          onClick={async () => {
+                            await client?.post(`/v1/jobs/${j.id}/approve`)
+                            await refreshAll()
+                          }}
+                        >
+                          Approve & Run (with Canary)
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger"
+                          onClick={async () => {
+                            await client?.post(`/v1/jobs/${j.id}/cancel`)
+                            await refreshAll()
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    )}
+                    {j.failed > 0 && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          await client?.post(`/v1/jobs/${j.id}/retry`)
+                          await refreshAll()
+                        }}
+                      >
+                        Retry Dead-Letters
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {jobs.length === 0 && (
+                <p style={{ color: 'var(--muted)' }}>No L3 batch jobs proposed yet.</p>
+              )}
+            </div>
+          </>
+        )}
+
+        {tab === 'audit' && (
+          <>
+            <h1>Tamper-Evident Audit Chain</h1>
+            {auditChain && (
+              <div className="card row" style={{ justifyContent: 'space-between' }}>
+                <div>
+                  SHA-256 Hash Chain Status:{' '}
+                  <strong style={{ color: auditChain.valid ? 'var(--ok)' : 'var(--danger)' }}>
+                    {auditChain.valid ? 'VERIFIED INTACT' : 'TAMPER DETECTED'}
+                  </strong>
+                </div>
+                <span className="pill">{auditChain.count} entries</span>
+              </div>
+            )}
+            <div className="card">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Time</th>
+                    <th>Risk</th>
+                    <th>Actor</th>
+                    <th>Action</th>
+                    <th>Target</th>
+                    <th>Outcome</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {audit.map((e) => (
+                    <tr key={e.id}>
+                      <td>{e.id}</td>
+                      <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>
+                        {e.timestamp.slice(11, 19)}
+                      </td>
+                      <td>
+                        <span className="pill">{e.risk}</span>
+                      </td>
+                      <td>{e.actor}</td>
+                      <td>
+                        <code>{e.action}</code>
+                      </td>
+                      <td>
+                        <code>{e.target}</code>
+                      </td>
+                      <td>
+                        <span
+                          className={`pill ${e.outcome === 'ok' ? 'ok' : e.outcome === 'refused' ? 'warn' : 'danger'}`}
+                        >
+                          {e.outcome}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </main>
+    </div>
+  )
+}

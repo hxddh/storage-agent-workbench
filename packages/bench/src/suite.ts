@@ -571,22 +571,143 @@ export async function runStorageBench(): Promise<{
           throw new Error(`Audit chain invalid: ${JSON.stringify(chain)}`)
         }
 
-        // Verify RPC rejects unauthenticated requests
-        const rpc = await startRpcServer(core)
+        // Verify RPC rejects unauthenticated requests & serves built Web Workbench + /v1/sql
+        const webDist = join(process.cwd(), '..', 'web', 'dist')
+        const rpc = await startRpcServer(core, { staticDir: webDist })
         try {
           const unauth = await fetch(`${rpc.url}/v1/accounts`)
           if (unauth.status !== 401)
             throw new Error(`Expected 401 on unauth RPC, got ${unauth.status}`)
+          const unauthSql = await fetch(`${rpc.url}/v1/sql`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sql: 'SELECT 1' }),
+          })
+          if (unauthSql.status !== 401)
+            throw new Error(`Expected 401 on unauth /v1/sql, got ${unauthSql.status}`)
           const authed = await fetch(`${rpc.url}/v1/audit/verify`, {
             headers: { authorization: `Bearer ${rpc.token}` },
           })
           if (authed.status !== 200)
             throw new Error(`Expected 200 on authed RPC, got ${authed.status}`)
+
+          const sqlRes = await fetch(`${rpc.url}/v1/sql`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${rpc.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              mode: 'bucket_listing',
+              accountId: prodAcct.id,
+              bucket: 'web-assets',
+              sql: 'SELECT COUNT(*) AS cnt FROM objects',
+            }),
+          })
+          if (sqlRes.status !== 200)
+            throw new Error(`Expected 200 on /v1/sql, got ${sqlRes.status}`)
+          const sqlJson = (await sqlRes.json()) as { rows: Array<{ cnt: number }> }
+          if (Number(sqlJson.rows[0]?.cnt) < 2) {
+            throw new Error(`Expected >=2 objects from /v1/sql, got ${JSON.stringify(sqlJson)}`)
+          }
+
+          const htmlRes = await fetch(`${rpc.url}/`)
+          const htmlText = await htmlRes.text()
+          if (htmlRes.status !== 200 || !htmlText.includes('Storage Agent v2')) {
+            throw new Error(`Static Web Workbench not served cleanly (status ${htmlRes.status})`)
+          }
         } finally {
           await rpc.close()
         }
 
-        return `Secret scrubbed, randomized boundary intact, ${chain.count}-entry SHA-256 audit chain verified, RPC auth enforced`
+        return `Secret scrubbed, randomized boundary intact, ${chain.count}-entry SHA-256 audit chain verified, RPC + Web UI + /v1/sql verified`
+      },
+    )
+
+    // -------------------------------------------------------------------------
+    // PILLAR 5: Multi-Cloud Native Admin (GCS, Azure Blob, Cloudflare R2, MinIO)
+    // -------------------------------------------------------------------------
+    await runCase(
+      '5-MultiCloud',
+      'GCS allUsers IAM + Cloudflare R2 r2.dev + Azure Blob scope + MinIO health',
+      async () => {
+        const gcsAcct = core.accounts.save({
+          name: 'bench-gcs',
+          kind: 'gcs',
+          endpoint: emulator.endpoint,
+          env: 'readonly',
+          auth: 'keys',
+          accessKeyId: 'my-gcp-project',
+          secretAccessKey: 'ya29.fake-oauth-token',
+          scope: { buckets: ['gcs-public-media'] },
+        })
+        const gcsBuckets = (await core.nativeAdmin.read({
+          accountId: gcsAcct.id,
+          action: 'gcs_list_buckets',
+          sessionId: 'bench-mc',
+        })) as { items: Array<{ name: string }> }
+        if (gcsBuckets.items.length !== 1 || gcsBuckets.items[0]?.name !== 'gcs-public-media') {
+          throw new Error(`GCS scope filter failed: ${JSON.stringify(gcsBuckets)}`)
+        }
+        const gcsIam = (await core.nativeAdmin.read({
+          accountId: gcsAcct.id,
+          action: 'gcs_get_iam_policy',
+          bucket: 'gcs-public-media',
+          sessionId: 'bench-mc',
+        })) as { _analysis?: { isPublicViaIam?: boolean } }
+        if (!gcsIam._analysis?.isPublicViaIam) {
+          throw new Error('GCS IAM analyzer missed allUsers public binding!')
+        }
+
+        const r2Acct = core.accounts.save({
+          name: 'bench-r2',
+          kind: 'r2',
+          endpoint: emulator.endpoint,
+          env: 'readonly',
+          auth: 'keys',
+          accessKeyId: 'cf-r2',
+          secretAccessKey: 'cf-api-bearer-token',
+        })
+        const r2Domains = (await core.nativeAdmin.read({
+          accountId: r2Acct.id,
+          action: 'r2_get_public_domains',
+          tenantId: '0123456789abcdef0123456789abcdef',
+          bucket: 'public-assets',
+          sessionId: 'bench-mc',
+        })) as { managedR2Dev?: { result?: { enabled?: boolean } } }
+        if (!r2Domains.managedR2Dev?.result?.enabled) {
+          throw new Error(`R2 public domain detection failed: ${JSON.stringify(r2Domains)}`)
+        }
+
+        const azAcct = core.accounts.save({
+          name: 'bench-azure',
+          kind: 'azure-blob',
+          endpoint: emulator.endpoint,
+          env: 'readonly',
+          auth: 'keys',
+          accessKeyId: 'az-acct',
+          secretAccessKey: 'az-bearer-token',
+          scope: { buckets: ['az-logs'] },
+        })
+        const azContainers = (await core.nativeAdmin.read({
+          accountId: azAcct.id,
+          action: 'azure_list_containers',
+          sessionId: 'bench-mc',
+        })) as { containers: string[] }
+        if (azContainers.containers.length !== 1 || azContainers.containers[0] !== 'az-logs') {
+          throw new Error(`Azure Blob scope filter failed: ${JSON.stringify(azContainers)}`)
+        }
+
+        const minioHealth = (await core.nativeAdmin.read({
+          accountId: prodAcct.id,
+          action: 'minio_health',
+          sessionId: 'bench-mc',
+        })) as { live: boolean; ready: boolean; clusterQuorum: boolean }
+        if (!minioHealth.live || !minioHealth.ready || !minioHealth.clusterQuorum) {
+          throw new Error(`MinIO health check failed: ${JSON.stringify(minioHealth)}`)
+        }
+
+        return 'GCS IAM allUsers, R2 r2.dev exposure, Azure Blob container scope, and MinIO quorum health all verified'
       },
     )
   } finally {

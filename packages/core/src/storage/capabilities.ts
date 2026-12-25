@@ -104,6 +104,44 @@ export function defaultCapabilitiesFor(kind: ProviderKind): CapabilityMatrix {
         awsCloudContext: false,
         adminApi: true,
       }
+    case 'gcs':
+      return {
+        versioning: true,
+        acls: true,
+        blockPublicAccess: true, // Public Access Prevention (PAP)
+        bucketPolicy: true, // Cloud IAM Policy
+        policyStatus: false,
+        ownershipControls: true, // Uniform Bucket-Level Access (UBLA)
+        encryption: true,
+        lifecycle: true,
+        cors: true,
+        logging: true,
+        tagging: true, // Labels
+        objectLock: true, // Retention Policy / Bucket Lock
+        inventory: true, // Storage Insights
+        s3Control: false,
+        awsCloudContext: false,
+        adminApi: true,
+      }
+    case 'azure-blob':
+      return {
+        versioning: true,
+        acls: false,
+        blockPublicAccess: true, // allowBlobPublicAccess
+        bucketPolicy: false,
+        policyStatus: false,
+        ownershipControls: false,
+        encryption: true,
+        lifecycle: true,
+        cors: true,
+        logging: true,
+        tagging: true,
+        objectLock: true, // Immutability policies
+        inventory: true,
+        s3Control: false,
+        awsCloudContext: false,
+        adminApi: true,
+      }
     case 's3-compatible':
       return {
         versioning: true,
@@ -131,6 +169,8 @@ export function inferProviderKind(endpoint?: string): ProviderKind {
   if (!endpoint?.trim()) return 'aws-s3'
   const lower = endpoint.toLowerCase()
   if (lower.includes('r2.cloudflarestorage.com')) return 'r2'
+  if (lower.includes('storage.googleapis.com')) return 'gcs'
+  if (lower.includes('.blob.core.windows.net')) return 'azure-blob'
   if (lower.includes('aliyuncs.com')) return 'oss'
   if (lower.includes('minio') || lower.includes(':9000')) return 'minio'
   if (lower.includes('ceph') || lower.includes('rgw')) return 'ceph-rgw'

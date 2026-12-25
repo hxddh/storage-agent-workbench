@@ -23,6 +23,7 @@ import type { ChangePlanEngine } from '../plans/change-plan'
 import type { BatchJobEngine, CreateJobInput } from '../plans/job-engine'
 import { redactText, wrapUntrusted } from '../security/redact'
 import { SecurityPolicyError } from '../security/scope'
+import type { NativeAdminAction, NativeCloudAdmin } from '../storage/admin-apis'
 import { type CapabilityBroker, describeAwsError, SUPPORTED_SERVICES } from '../storage/broker'
 import type { AgentEvent, BatchJobKind } from '../types'
 import type { ArtifactWorkspace } from './artifacts'
@@ -60,6 +61,7 @@ export interface AgentTool {
 
 export interface ToolRegistryDeps {
   broker: CapabilityBroker
+  nativeAdmin?: NativeCloudAdmin
   duckdb: DuckDbEngine
   plans: ChangePlanEngine
   jobs: BatchJobEngine
@@ -111,13 +113,13 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       readOnly: true,
       schema: {
         name: 'storage_read',
-        description: `Read-only control-plane and object-listing tool across AWS S3 (${SUPPORTED_SERVICES.join(', ')}) and S3-compatible providers (MinIO, R2, Ceph RGW, OSS). Actions: "call" (one read operation), "list_parallel" (high-throughput prefix-split object listing), "probe_capabilities" (auto-detect endpoint feature matrix), "discover" (list supported services or read operations).`,
+        description: `Read-only control-plane, multi-cloud native admin, and object-listing tool across AWS S3 (${SUPPORTED_SERVICES.join(', ')}), MinIO, Cloudflare R2, Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS), and Azure Blob. Actions: "call" (one AWS/S3 read operation), "list_parallel" (high-throughput prefix-split object listing), "native_admin" (GCS/Azure/R2/MinIO/Ceph native read APIs), "probe_capabilities" (auto-detect endpoint feature matrix), "discover" (list supported services or read operations).`,
         parameters: {
           type: 'object',
           properties: {
             action: {
               type: 'string',
-              enum: ['call', 'list_parallel', 'probe_capabilities', 'discover'],
+              enum: ['call', 'list_parallel', 'native_admin', 'probe_capabilities', 'discover'],
               description: 'Default "call".',
             },
             account_id: {
@@ -130,7 +132,12 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             },
             operation: {
               type: 'string',
-              description: 'Read-only SDK operation, e.g. ListBuckets, GetBucketPolicy, GetObject.',
+              description:
+                'Read-only SDK operation (for action="call") OR native_admin action (gcs_list_buckets, gcs_get_bucket, gcs_get_iam_policy, gcs_list_objects, azure_list_containers, azure_list_blobs, r2_list_buckets, r2_get_public_domains, minio_health, ceph_rgw_info).',
+            },
+            tenant_id: {
+              type: 'string',
+              description: 'GCP Project ID or Cloudflare Account ID for native_admin.',
             },
             input: { type: 'object', description: 'Operation input matching SDK member names.' },
             region: { type: 'string', description: 'Optional region override.' },
@@ -140,9 +147,13 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             },
             bucket: {
               type: 'string',
-              description: 'Bucket name for list_parallel or probe_capabilities.',
+              description:
+                'Bucket or container name for list_parallel, native_admin, or probe_capabilities.',
             },
-            prefix: { type: 'string', description: 'Optional prefix for list_parallel.' },
+            prefix: {
+              type: 'string',
+              description: 'Optional prefix for list_parallel or native_admin.',
+            },
             max_keys: {
               type: 'integer',
               description: 'Max objects for list_parallel (default 100000).',
@@ -153,6 +164,23 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
       async execute(args, ctx) {
         const action = String(args.action ?? 'call')
         try {
+          if (action === 'native_admin') {
+            if (!deps.nativeAdmin) throw new Error('Native multi-cloud admin adapter unavailable.')
+            const op = String(args.operation ?? '') as NativeAdminAction
+            const res = await deps.nativeAdmin.read({
+              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+              action: op,
+              tenantId: typeof args.tenant_id === 'string' ? args.tenant_id : undefined,
+              bucket: typeof args.bucket === 'string' ? args.bucket : undefined,
+              prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
+              maxResults: typeof args.max_keys === 'number' ? args.max_keys : undefined,
+              sessionId: ctx.sessionId,
+              actor: ctx.actor,
+              signal: ctx.signal,
+            })
+            return wrapEvidence(ctx, 'native_admin', res, `native:${op}`)
+          }
+
           if (action === 'discover') {
             const svc = typeof args.service === 'string' ? args.service.toLowerCase() : ''
             if (!svc)
