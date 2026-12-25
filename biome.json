@@ -1,8 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.6.2/schema.json",
-  "files": {
-    "includes": ["src/**", "*.ts", "*.json", "!sbom.json"]
-  },
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "formatter": {
     "enabled": true,
     "indentStyle": "space",
@@ -12,32 +9,21 @@
   "javascript": {
     "formatter": {
       "quoteStyle": "single",
-      "semicolons": "asNeeded",
-      "trailingCommas": "all"
+      "semicolons": "asNeeded"
     }
   },
   "linter": {
     "enabled": true,
     "rules": {
-      "preset": "recommended",
       "style": {
-        "noNonNullAssertion": "off",
-        "noDescendingSpecificity": "off"
+        "noNonNullAssertion": "off"
       },
       "suspicious": {
-        "noExplicitAny": "off",
-        "noArrayIndexKey": "off"
-      },
-      "correctness": {
-        "usePlaywrightValidDescribeCallback": "off"
-      },
-      "complexity": {
-        "noImportantStyles": "off"
-      },
-      "a11y": {
-        "noAutofocus": "off",
-        "noStaticElementInteractions": "off"
+        "noExplicitAny": "off"
       }
     }
+  },
+  "files": {
+    "includes": ["packages/*/src/**/*.ts"]
   }
 }

@@ -1,34 +1,10 @@
-# ---- Node ----
 node_modules/
-out/
-release/
 dist/
-.vite/
-*.local
-
-# ---- Local app data ----
-data/
+*.tsbuildinfo
+.sagent/
 *.sqlite
-*.sqlite3
-*.duckdb
-
-# ---- Secrets ----
+*.sqlite-wal
+*.sqlite-shm
 .env
-.env.*
-*.pem
-*.key
-
-# ---- Review and test artifacts ----
-.amp/in/
-.amp/portals/
-playwright-report/
-test-results/
-
-# ---- OS / editor ----
-.DS_Store
-.idea/
-.vscode/
-*.swp
-
-# ---- Generated SBOM ----
-sbom.json
+.env.local
+coverage/

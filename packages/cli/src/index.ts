@@ -1,0 +1,402 @@
+#!/usr/bin/env node
+/**
+ * `sagent` — Storage Agent v2 CLI, Interactive TUI, RPC Daemon, and MCP Server.
+ *
+ * Works seamlessly on developer laptops, SSH bastion hosts inside private VPCs,
+ * Kubernetes pods, and CI/CD pipelines.
+ */
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
+import {
+  type AgentEvent,
+  createLlmClient,
+  diagnosePresignedUrl,
+  type EnvironmentTier,
+  type LlmModelConfig,
+  type LlmProviderKind,
+  type ProviderKind,
+  runNetProbe,
+  StorageAgentCore,
+  startRpcServer,
+} from '@storage-agent/core'
+import { startMcpStdio } from './mcp'
+
+function defaultDataDir(): string {
+  return process.env.SAGENT_DATA_DIR || join(homedir(), '.sagent')
+}
+
+function resolveModelFromEnv(): LlmModelConfig | null {
+  const provider = (process.env.SAGENT_PROVIDER ||
+    (process.env.ANTHROPIC_API_KEY
+      ? 'anthropic'
+      : process.env.GEMINI_API_KEY
+        ? 'gemini'
+        : process.env.OPENAI_API_KEY
+          ? 'openai'
+          : '')) as LlmProviderKind | ''
+  if (!provider) return null
+  const apiKey =
+    process.env.SAGENT_API_KEY ||
+    process.env.ANTHROPIC_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    ''
+  const modelId =
+    process.env.SAGENT_MODEL ||
+    (provider === 'anthropic'
+      ? 'claude-sonnet-4-5'
+      : provider === 'gemini'
+        ? 'gemini-2.5-pro'
+        : 'gpt-4.1')
+  return {
+    provider,
+    modelId,
+    apiKey,
+    baseUrl: process.env.SAGENT_BASE_URL || undefined,
+  }
+}
+
+function parseFlags(args: string[]): {
+  positional: string[]
+  flags: Record<string, string | boolean>
+} {
+  const positional: string[] = []
+  const flags: Record<string, string | boolean> = {}
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=')
+      if (eq >= 0) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1)
+      } else {
+        const next = args[i + 1]
+        if (next && !next.startsWith('--')) {
+          flags[a.slice(2)] = next
+          i++
+        } else {
+          flags[a.slice(2)] = true
+        }
+      }
+    } else {
+      positional.push(a)
+    }
+  }
+  return { positional, flags }
+}
+
+function printHelp(): void {
+  console.log(`Storage Agent v2 (sagent) — Top-Tier Object Storage Agent
+
+Usage:
+  sagent chat                                 Interactive terminal workbench (live traces + approvals)
+  sagent ask "<question>" [--json]            Run one investigation turn (pipe/CI-friendly)
+  sagent sql "<SELECT ...>" [--bucket B]      Run DuckDB SQL over S3 or live bucket listing
+  sagent diagnose presigned <url>             Decode & diagnose a SigV4 presigned URL
+  sagent diagnose probe <url> [--method GET]  Run DNS-pinned unsigned HTTP/CORS/TLS probe
+  sagent account list|add|remove|probe        Manage encrypted storage accounts
+  sagent plan list|show|approve|reject|rollback  Manage L2 control-plane change plans
+  sagent job list|show|approve|retry|cancel|dlq  Manage L3 data-plane batch jobs
+  sagent audit [verify]                       Inspect or verify tamper-evident audit chain
+  sagent serve [--port 7420]                  Start local 127.0.0.1 HTTP+SSE RPC daemon
+  sagent mcp                                  Start policy-scoped read-only MCP server (stdio)
+
+Env vars:
+  SAGENT_DATA_DIR    Data directory (default ~/.sagent)
+  SAGENT_PROVIDER    anthropic | openai | gemini | compatible
+  SAGENT_MODEL       Model id
+  SAGENT_API_KEY     API key (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY)
+  SAGENT_BASE_URL    Optional custom endpoint (e.g. Ollama http://127.0.0.1:11434/v1)`)
+}
+
+async function main(): Promise<void> {
+  const { positional, flags } = parseFlags(process.argv.slice(2))
+  const cmd = positional[0]
+
+  if (!cmd || cmd === 'help' || flags.help) {
+    printHelp()
+    return
+  }
+
+  const core = new StorageAgentCore({ dataDir: defaultDataDir() })
+
+  try {
+    if (cmd === 'mcp') {
+      await startMcpStdio(core)
+      return
+    }
+
+    if (cmd === 'serve') {
+      const port = Number(flags.port ?? 7420)
+      const running = await startRpcServer(core, {
+        port,
+        token: typeof flags.token === 'string' ? flags.token : undefined,
+        defaultModel: resolveModelFromEnv,
+      })
+      console.log(`Storage Agent RPC daemon listening on ${running.url}`)
+      console.log(`Bearer token: ${running.token}`)
+      await new Promise(() => undefined)
+    }
+
+    if (cmd === 'account') {
+      const sub = positional[1] ?? 'list'
+      if (sub === 'list') {
+        console.log(JSON.stringify(core.accounts.list(), null, 2))
+        return
+      }
+      if (sub === 'add') {
+        const acct = core.accounts.save({
+          name: String(flags.name ?? positional[2] ?? 'default'),
+          kind: flags.kind as ProviderKind | undefined,
+          endpoint: typeof flags.endpoint === 'string' ? flags.endpoint : '',
+          region: typeof flags.region === 'string' ? flags.region : undefined,
+          env: (flags.env as EnvironmentTier | undefined) ?? 'readonly',
+          auth: flags.profile ? 'profile' : 'keys',
+          profile: typeof flags.profile === 'string' ? flags.profile : undefined,
+          accessKeyId: typeof flags['access-key'] === 'string' ? flags['access-key'] : undefined,
+          secretAccessKey:
+            typeof flags['secret-key'] === 'string' ? flags['secret-key'] : undefined,
+          sessionToken:
+            typeof flags['session-token'] === 'string' ? flags['session-token'] : undefined,
+          scope: {
+            buckets:
+              typeof flags.buckets === 'string' ? flags.buckets.split(',').filter(Boolean) : [],
+          },
+          allowControlPlaneChanges: Boolean(flags['allow-l2']),
+          allowDataPlaneJobs: Boolean(flags['allow-l3']),
+        })
+        console.log(JSON.stringify(acct, null, 2))
+        return
+      }
+      if (sub === 'remove') {
+        core.accounts.remove(String(positional[2] ?? ''))
+        console.log('Removed account.')
+        return
+      }
+      if (sub === 'probe') {
+        const acct = core.accounts.resolve(positional[2])
+        const caps = await core.broker.probeCapabilities(acct.id)
+        console.log(JSON.stringify(caps, null, 2))
+        return
+      }
+      throw new Error(`Unknown account subcommand "${sub}".`)
+    }
+
+    if (cmd === 'sql') {
+      const sql = positional[1] ?? ''
+      const accountId = typeof flags.account === 'string' ? flags.account : undefined
+      const bucket = typeof flags.bucket === 'string' ? flags.bucket : undefined
+      const res = bucket
+        ? await core.duckdb.queryObjectsListing({
+            objects: (
+              await core.broker.listObjectsParallel({
+                accountId,
+                bucket,
+                prefix: typeof flags.prefix === 'string' ? flags.prefix : undefined,
+                sessionId: 'cli-sql',
+              })
+            ).objects,
+            sql,
+            sessionId: 'cli-sql',
+          })
+        : await core.duckdb.query({ sql, accountId, sessionId: 'cli-sql' })
+      console.log(JSON.stringify(res, null, 2))
+      return
+    }
+
+    if (cmd === 'diagnose') {
+      const sub = positional[1]
+      if (sub === 'presigned') {
+        console.log(JSON.stringify(diagnosePresignedUrl(positional[2] ?? ''), null, 2))
+        return
+      }
+      if (sub === 'probe') {
+        const res = await runNetProbe({
+          url: positional[2] ?? '',
+          method: (flags.method as 'HEAD' | 'GET' | 'OPTIONS' | undefined) ?? 'HEAD',
+        })
+        console.log(JSON.stringify(res, null, 2))
+        return
+      }
+      throw new Error(`Unknown diagnose subcommand "${sub}". Use presigned or probe.`)
+    }
+
+    if (cmd === 'plan') {
+      const sub = positional[1] ?? 'list'
+      const id = positional[2] ?? ''
+      if (sub === 'list') console.log(JSON.stringify(core.plans.list(), null, 2))
+      else if (sub === 'show') console.log(JSON.stringify(core.plans.get(id), null, 2))
+      else if (sub === 'approve') console.log(JSON.stringify(await core.plans.approve(id), null, 2))
+      else if (sub === 'reject') console.log(JSON.stringify(core.plans.reject(id), null, 2))
+      else if (sub === 'rollback')
+        console.log(JSON.stringify(await core.plans.rollback(id), null, 2))
+      else throw new Error(`Unknown plan subcommand "${sub}".`)
+      return
+    }
+
+    if (cmd === 'job') {
+      const sub = positional[1] ?? 'list'
+      const id = positional[2] ?? ''
+      if (sub === 'list') console.log(JSON.stringify(core.jobs.list(), null, 2))
+      else if (sub === 'show') console.log(JSON.stringify(core.jobs.get(id), null, 2))
+      else if (sub === 'approve')
+        console.log(JSON.stringify(await core.jobs.approveAndRun(id), null, 2))
+      else if (sub === 'retry') {
+        core.jobs.resetFailedForRetry(id)
+        console.log(JSON.stringify(await core.jobs.approveAndRun(id), null, 2))
+      } else if (sub === 'cancel') console.log(JSON.stringify(core.jobs.cancel(id), null, 2))
+      else if (sub === 'dlq') console.log(JSON.stringify(core.jobs.deadLetters(id), null, 2))
+      else throw new Error(`Unknown job subcommand "${sub}".`)
+      return
+    }
+
+    if (cmd === 'audit') {
+      if (positional[1] === 'verify') {
+        console.log(JSON.stringify(core.audit.verifyChain(), null, 2))
+      } else {
+        console.log(JSON.stringify(core.audit.list(50), null, 2))
+      }
+      return
+    }
+
+    if (cmd === 'ask') {
+      const prompt = positional.slice(1).join(' ').trim()
+      if (!prompt) throw new Error('Provide a question: sagent ask "Which buckets are public?"')
+      const modelCfg = resolveModelFromEnv()
+      if (!modelCfg) {
+        throw new Error(
+          'No model configured. Set SAGENT_PROVIDER + SAGENT_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY).',
+        )
+      }
+      const session = core.kernel.createSession(prompt.slice(0, 60))
+      const events: AgentEvent[] = []
+      const res = await core.kernel.runTurn({
+        sessionId: session.id,
+        prompt,
+        llm: createLlmClient(modelCfg),
+        emit: (e) => {
+          events.push(e)
+          if (!flags.json && e.type === 'tool_end') {
+            console.error(`  [${e.status}] ${e.tool}: ${e.summary} (${e.ms}ms)`)
+          }
+        },
+      })
+      if (flags.json) {
+        console.log(JSON.stringify({ ...res, events }, null, 2))
+      } else {
+        console.log(res.answer)
+      }
+      return
+    }
+
+    if (cmd === 'chat') {
+      await runInteractiveChat(core)
+      return
+    }
+
+    throw new Error(`Unknown command "${cmd}". Run \`sagent help\`.`)
+  } finally {
+    if (cmd !== 'mcp' && cmd !== 'serve') {
+      core.close()
+    }
+  }
+}
+
+async function runInteractiveChat(core: StorageAgentCore): Promise<void> {
+  const modelCfg = resolveModelFromEnv()
+  if (!modelCfg) {
+    console.error(
+      'Set SAGENT_PROVIDER + SAGENT_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY) before running `sagent chat`.',
+    )
+    process.exitCode = 1
+    return
+  }
+  const llm = createLlmClient(modelCfg)
+  const session = core.kernel.createSession('Interactive CLI')
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+
+  console.log(`Storage Agent v2 — model ${modelCfg.provider}/${modelCfg.modelId}`)
+  console.log(
+    `Accounts: ${
+      core.accounts
+        .list()
+        .map((a) => `${a.name}(${a.env})`)
+        .join(', ') || '(none)'
+    }`,
+  )
+  console.log('Type your storage question, or /exit to quit.\n')
+
+  try {
+    while (true) {
+      const line = (await rl.question('sagent> ')).trim()
+      if (!line) continue
+      if (line === '/exit' || line === '/quit') break
+
+      let proposedPlanId: string | null = null
+      let proposedJobId: string | null = null
+
+      const res = await core.kernel.runTurn({
+        sessionId: session.id,
+        prompt: line,
+        llm,
+        emit: (e) => {
+          if (e.type === 'tool_start') {
+            console.log(`  ▸ ${e.tool} ${e.target}`)
+          } else if (e.type === 'tool_end') {
+            console.log(`  ✓ ${e.tool} [${e.status}] ${e.summary} (${e.ms}ms)`)
+          } else if (e.type === 'plan_proposed') {
+            proposedPlanId = e.planId
+            console.log(
+              `\n  [L2 CHANGE PLAN PROPOSED] ${e.title} (${e.stepCount} step(s)) — id: ${e.planId}`,
+            )
+          } else if (e.type === 'job_proposed') {
+            proposedJobId = e.jobId
+            console.log(
+              `\n  [L3 BATCH JOB DRY-RUN] ${e.title} — ${e.manifest.objectCount} objects (${e.manifest.totalBytes} bytes) — id: ${e.jobId}`,
+            )
+          }
+        },
+      })
+
+      if (res.answer) {
+        console.log(`\n${res.answer}\n`)
+      }
+
+      // Out-of-band interactive approval right in the terminal
+      if (proposedPlanId) {
+        const decision = (await rl.question('Approve L2 Change Plan? (approve/reject/skip): '))
+          .trim()
+          .toLowerCase()
+        if (decision === 'approve') {
+          const applied = await core.plans.approve(proposedPlanId)
+          console.log(`Plan status: ${applied.status}\n`)
+        } else if (decision === 'reject') {
+          core.plans.reject(proposedPlanId)
+          console.log('Plan rejected.\n')
+        }
+      }
+
+      if (proposedJobId) {
+        const decision = (await rl.question('Approve & Run L3 Batch Job? (approve/cancel/skip): '))
+          .trim()
+          .toLowerCase()
+        if (decision === 'approve') {
+          const finished = await core.jobs.approveAndRun(proposedJobId)
+          console.log(
+            `Job ${finished.status}: succeeded=${finished.succeeded}, failed=${finished.failed}\n`,
+          )
+        } else if (decision === 'cancel') {
+          core.jobs.cancel(proposedJobId)
+          console.log('Job cancelled.\n')
+        }
+      }
+    }
+  } finally {
+    rl.close()
+  }
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err))
+  process.exitCode = 1
+})
