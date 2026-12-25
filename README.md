@@ -22,6 +22,7 @@ A headless-first, zero-trust specialist AI agent engineered for **object storage
   - **Local HTTP + SSE RPC Server (`127.0.0.1`)**: Bearer-authenticated JSON/SSE protocol ready for a thin Web Workbench or future Native Shell (`nsh`) native clients.
 - **CLI & Policy-Controlled MCP Server (`@storage-agent/cli`)**: Interactive `sagent chat`, scriptable `sagent ask --json`, direct `sagent sql` / `sagent diagnose`, `sagent fleet audit`, `sagent watch` (with `channel` webhooks), out-of-band `sagent plan` / `sagent job` approvals, and strictly read-only `sagent mcp` over stdio.
 - **Thin Web Workbench (`@storage-agent/web`)**: Ultra-light React 19 + Vite SPA connecting exclusively to `/v1/*` HTTP/SSE RPC (Agent Console, Multi-Cloud Accounts, DuckDB SQL Lab, Truth Engines + Fleet Posture, Out-of-Band L2/L3 Governance Center, Watch & Alerts + Webhook Channels, Tamper-Evident Audit Chain). Automatically hosted by `sagent serve`.
+- **Ultra-Thin Native Shell Desktop App (`@storage-agent/desktop`)**: Built on [`longbridge/nsh`](https://github.com/longbridge/nsh) (zero Electron / zero Chromium) rendering natively via AppKit (macOS), Win32/Direct2D (Windows), GTK 4 (Linux), GPUI, or Terminal Cell Grid, with a sidecar `sagent serve` supervisor (`0600` session file), native custom title bar, keyboard menu bar, and live system tray badge (`pnpm desktop`).
 - **Multi-Cloud & Native Admin Adapters**: AWS S3 (+ 10 cloud services), MinIO (S3 + Health), Cloudflare R2 (S3 + R2 REST `r2.dev` / Custom Domains), Ceph RGW, Alibaba OSS, Google Cloud Storage (GCS JSON API + IAM public-binding analysis), and Azure Blob Storage (REST container/blob listing).
 - **Benchmark Suite (`@storage-agent/bench`)**: 7-pillar automated evaluation (`storage-bench`, enforced in GitHub Actions CI) with realistic in-process S3 + multi-cloud emulator, red-team security suite, and `--live` real-model E2E mode.
 
@@ -62,9 +63,15 @@ pnpm sagent diagnose presigned "https://..."
 # Interactive agent workbench with out-of-band L2/L3 approvals
 ANTHROPIC_API_KEY=... pnpm sagent chat
 
+# Check runtime, DuckDB, Vault permissions, audit chain & accounts
+pnpm sagent doctor
+
 # Start strictly read-only MCP server for Claude Code / Cursor / Antigravity
 pnpm sagent mcp
 
 # Start local HTTP+SSE RPC daemon + Web Workbench + background Watch Daemon
 pnpm sagent serve --port 7420
+
+# Launch ultra-thin Native Shell (longbridge/nsh) desktop app + managed sidecar daemon
+pnpm desktop
 ```

@@ -14,7 +14,10 @@
     "lint": "biome check packages/",
     "format": "biome check --write packages/",
     "bench": "pnpm --filter @storage-agent/bench bench",
-    "sagent": "pnpm --filter @storage-agent/cli sagent"
+    "sagent": "pnpm --filter @storage-agent/cli sagent",
+    "desktop": "pnpm --filter @storage-agent/desktop dev",
+    "desktop:gpui": "pnpm --filter @storage-agent/desktop dev:gpui",
+    "desktop:tui": "pnpm --filter @storage-agent/desktop dev:tui"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",

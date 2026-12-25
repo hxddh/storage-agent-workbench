@@ -1,0 +1,21 @@
+{
+  "name": "@storage-agent/desktop",
+  "version": "2.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.sidecar.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.sidecar.json",
+    "dev": "node scripts/launch.mjs",
+    "dev:gpui": "node scripts/launch.mjs --target gpui",
+    "dev:tui": "node scripts/launch.mjs --target tui",
+    "dev:web": "node scripts/launch.mjs --target web",
+    "package:macos": "nsh package --target macos",
+    "package:windows": "nsh package --target windows",
+    "package:linux": "nsh package --target linux"
+  },
+  "dependencies": {
+    "@storage-agent/cli": "workspace:*",
+    "@storage-agent/core": "workspace:*"
+  }
+}

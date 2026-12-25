@@ -81,6 +81,15 @@ importers:
         specifier: ^3.24.2
         version: 3.25.76
 
+  packages/desktop:
+    dependencies:
+      '@storage-agent/cli':
+        specifier: workspace:*
+        version: link:../cli
+      '@storage-agent/core':
+        specifier: workspace:*
+        version: link:../core
+
   packages/web:
     dependencies:
       react:
