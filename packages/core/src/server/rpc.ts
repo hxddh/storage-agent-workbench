@@ -20,6 +20,7 @@ import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/co
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe'
 import { createLlmClient, type LlmModelConfig } from '../kernel/providers'
 import type { AccountInput } from '../types'
+import type { CreateWatchInput } from '../watch/daemon'
 
 export interface RpcServerOptions {
   port?: number
@@ -28,6 +29,8 @@ export interface RpcServerOptions {
   defaultModel?: () => LlmModelConfig | null
   /** Optional directory holding built static Web Workbench files (`packages/web/dist`). */
   staticDir?: string
+  /** Start the background WatchDaemon loop while the server is running. */
+  enableWatchLoop?: boolean
 }
 
 export interface RunningRpcServer {
@@ -318,6 +321,45 @@ export async function startRpcServer(
         }
       }
 
+      // Watch Daemon & Alert Inbox
+      if (path === '/v1/watches' && method === 'GET') {
+        return sendJson(res, 200, { watches: core.watches.list() })
+      }
+      if (path === '/v1/watches' && method === 'POST') {
+        const body = (await readJson(req)) as CreateWatchInput
+        return sendJson(res, 201, { watch: core.watches.create(body) })
+      }
+      const watchRunMatch = /^\/v1\/watches\/([^/]+)\/run$/.exec(path)
+      if (watchRunMatch && method === 'POST') {
+        const id = decodeURIComponent(watchRunMatch[1]!)
+        return sendJson(res, 200, { report: await core.watches.runOnce(id) })
+      }
+      const watchToggleMatch = /^\/v1\/watches\/([^/]+)\/toggle$/.exec(path)
+      if (watchToggleMatch && method === 'POST') {
+        const id = decodeURIComponent(watchToggleMatch[1]!)
+        const body = (await readJson(req)) as { enabled?: boolean }
+        return sendJson(res, 200, { watch: core.watches.setEnabled(id, Boolean(body.enabled)) })
+      }
+      const watchDelMatch = /^\/v1\/watches\/([^/]+)$/.exec(path)
+      if (watchDelMatch && method === 'DELETE') {
+        core.watches.remove(decodeURIComponent(watchDelMatch[1]!))
+        return sendJson(res, 200, { deleted: true })
+      }
+
+      if (path === '/v1/alerts' && method === 'GET') {
+        const unreadOnly = url.searchParams.get('unread') === '1'
+        return sendJson(res, 200, { alerts: core.watches.listAlerts(unreadOnly) })
+      }
+      if (path === '/v1/alerts/ack-all' && method === 'POST') {
+        core.watches.acknowledgeAll()
+        return sendJson(res, 200, { acknowledged: true })
+      }
+      const alertAckMatch = /^\/v1\/alerts\/([^/]+)\/ack$/.exec(path)
+      if (alertAckMatch && method === 'POST') {
+        core.watches.acknowledgeAlert(decodeURIComponent(alertAckMatch[1]!))
+        return sendJson(res, 200, { acknowledged: true })
+      }
+
       // Audit Log & Chain Integrity
       if (path === '/v1/audit' && method === 'GET') {
         return sendJson(res, 200, { entries: core.audit.list(100) })
@@ -337,6 +379,10 @@ export async function startRpcServer(
     server.listen(port, host, () => resolveListen())
   })
 
+  if (options.enableWatchLoop) {
+    core.watches.startLoop()
+  }
+
   const addr = server.address()
   const actualPort = typeof addr === 'object' && addr ? addr.port : port
 
@@ -344,7 +390,10 @@ export async function startRpcServer(
     server,
     url: `http://${host}:${actualPort}`,
     token,
-    close: () => new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res()))),
+    close: () => {
+      if (options.enableWatchLoop) core.watches.stopLoop()
+      return new Promise<void>((res, rej) => server.close((e) => (e ? rej(e) : res())))
+    },
   }
 }
 

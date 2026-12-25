@@ -19,6 +19,7 @@ import {
   runNetProbe,
   StorageAgentCore,
   startRpcServer,
+  type WatchKind,
 } from '@storage-agent/core'
 import { startMcpStdio } from './mcp'
 
@@ -95,6 +96,7 @@ Usage:
   sagent diagnose presigned <url>             Decode & diagnose a SigV4 presigned URL
   sagent diagnose probe <url> [--method GET]  Run DNS-pinned unsigned HTTP/CORS/TLS probe
   sagent account list|add|remove|probe        Manage encrypted storage accounts
+  sagent watch list|add|run|remove|alerts|ack Continuous zero-LLM drift watches & alert inbox
   sagent plan list|show|approve|reject|rollback  Manage L2 control-plane change plans
   sagent job list|show|approve|retry|cancel|dlq  Manage L3 data-plane batch jobs
   sagent audit [verify]                       Inspect or verify tamper-evident audit chain
@@ -149,6 +151,7 @@ async function main(): Promise<void> {
         token: typeof flags.token === 'string' ? flags.token : undefined,
         defaultModel: resolveModelFromEnv,
         staticDir,
+        enableWatchLoop: !flags['no-watch'],
       })
       console.log(`Storage Agent RPC daemon listening on ${running.url}`)
       if (staticDir) {
@@ -269,6 +272,64 @@ async function main(): Promise<void> {
       else if (sub === 'dlq') console.log(JSON.stringify(core.jobs.deadLetters(id), null, 2))
       else throw new Error(`Unknown job subcommand "${sub}".`)
       return
+    }
+
+    if (cmd === 'watch') {
+      const sub = positional[1] ?? 'list'
+      if (sub === 'list') {
+        console.log(JSON.stringify(core.watches.list(), null, 2))
+        return
+      }
+      if (sub === 'add') {
+        const name = String(flags.name ?? positional[2] ?? '').trim()
+        const kind = (flags.kind as WatchKind | undefined) ?? 'public_exposure'
+        if (!name) throw new Error('Provide --name <watch-name>')
+        const options: Record<string, unknown> = {}
+        if (typeof flags.days === 'string') options.olderThanDays = Number(flags.days)
+        if (typeof flags['max-markers'] === 'string') {
+          options.maxDeleteMarkers = Number(flags['max-markers'])
+        }
+        const watch = core.watches.create({
+          name,
+          kind,
+          accountId: typeof flags.account === 'string' ? flags.account : undefined,
+          intervalMinutes: typeof flags.interval === 'string' ? Number(flags.interval) : 60,
+          buckets:
+            typeof flags.buckets === 'string' ? flags.buckets.split(',').filter(Boolean) : [],
+          options,
+        })
+        console.log(JSON.stringify(watch, null, 2))
+        return
+      }
+      if (sub === 'run') {
+        if (flags.due) {
+          console.log(JSON.stringify(await core.watches.runDue(), null, 2))
+        } else {
+          const target = positional[2] ?? ''
+          if (!target) throw new Error('Provide watch id/name or --due')
+          console.log(JSON.stringify(await core.watches.runOnce(target), null, 2))
+        }
+        return
+      }
+      if (sub === 'remove') {
+        core.watches.remove(String(positional[2] ?? ''))
+        console.log('Removed watch.')
+        return
+      }
+      if (sub === 'alerts') {
+        console.log(JSON.stringify(core.watches.listAlerts(Boolean(flags.unread)), null, 2))
+        return
+      }
+      if (sub === 'ack') {
+        if (flags.all) {
+          core.watches.acknowledgeAll()
+        } else {
+          core.watches.acknowledgeAlert(String(positional[2] ?? ''))
+        }
+        console.log('Acknowledged.')
+        return
+      }
+      throw new Error(`Unknown watch subcommand "${sub}".`)
     }
 
     if (cmd === 'audit') {

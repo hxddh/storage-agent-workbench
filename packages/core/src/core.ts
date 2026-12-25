@@ -19,6 +19,7 @@ import { Vault } from './security/vault'
 import { NativeCloudAdmin } from './storage/admin-apis'
 import { CapabilityBroker } from './storage/broker'
 import { AccountRegistry } from './storage/registry'
+import { WatchDaemon } from './watch/daemon'
 
 export interface CoreOptions {
   dataDir: string
@@ -38,6 +39,7 @@ export class StorageAgentCore {
   readonly duckdb: DuckDbEngine
   readonly plans: ChangePlanEngine
   readonly jobs: BatchJobEngine
+  readonly watches: WatchDaemon
   readonly tools: AgentTool[]
   readonly kernel: AgentKernel
 
@@ -60,6 +62,7 @@ export class StorageAgentCore {
     ])
     this.plans = new ChangePlanEngine(this.db, this.broker)
     this.jobs = new BatchJobEngine(this.db, this.broker)
+    this.watches = new WatchDaemon(this.db, this.broker)
     this.tools = createToolRegistry({
       broker: this.broker,
       nativeAdmin: this.nativeAdmin,
@@ -79,6 +82,7 @@ export class StorageAgentCore {
   }
 
   close(): void {
+    this.watches.stopLoop()
     this.accounts.close()
     this.duckdb.close()
     this.db.close()

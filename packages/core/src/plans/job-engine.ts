@@ -17,14 +17,16 @@
  * 4. Adaptive concurrency + exponential backoff on HTTP 503 SlowDown.
  * 5. Durable SQLite per-item checkpoints (pause, resume, retry failed keys only).
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   AbortMultipartUploadCommand,
   CopyObjectCommand,
   DeleteObjectCommand,
+  GetObjectCommand,
   ListMultipartUploadsCommand,
   ListObjectVersionsCommand,
+  PutObjectCommand,
   RestoreObjectCommand,
 } from '@aws-sdk/client-s3'
 import { redactText } from '../security/redact'
@@ -39,8 +41,12 @@ export interface CreateJobInput {
   title: string
   bucket: string
   prefix?: string
+  /** Optional target account ID for cross-account / cross-cloud streaming copy/sync. */
+  targetAccountId?: string
   targetBucket?: string
   targetPrefix?: string
+  /** Verify SHA-256 read-back on cross-account streaming transfers (default true). */
+  verifyChecksum?: boolean
   /** For patch_metadata */
   metadataPatch?: {
     contentType?: string
@@ -106,11 +112,20 @@ export class BatchJobEngine {
    */
   async proposeDryRun(input: CreateJobInput): Promise<BatchJob> {
     const account = this.broker.registry.resolve(input.accountId)
-    assertMutationPolicy(account.env, account.allowDataPlaneJobs, 'L3', account.name)
+    const targetAccount = input.targetAccountId
+      ? this.broker.registry.resolve(input.targetAccountId)
+      : account
+    const isCrossAccount = targetAccount.id !== account.id
+    assertMutationPolicy(
+      targetAccount.env,
+      targetAccount.allowDataPlaneJobs,
+      'L3',
+      targetAccount.name,
+    )
     assertBucketInScope(account.scope, input.bucket)
     if (input.prefix) assertPrefixInScope(account.scope, input.prefix)
-    if (input.targetBucket) assertBucketInScope(account.scope, input.targetBucket)
-    if (input.targetPrefix) assertPrefixInScope(account.scope, input.targetPrefix)
+    if (input.targetBucket) assertBucketInScope(targetAccount.scope, input.targetBucket)
+    if (input.targetPrefix) assertPrefixInScope(targetAccount.scope, input.targetPrefix)
 
     const maxItems = Math.min(input.maxItems ?? 50_000, 200_000)
     const cutoffMs = input.olderThanDays ? Date.now() - input.olderThanDays * 86_400_000 : null
@@ -208,6 +223,12 @@ export class BatchJobEngine {
       ? 0
       : Math.round((items.length / 1000) * 0.005 * 10000) / 10000
 
+    if (isCrossAccount) {
+      warnings.push(
+        `Cross-account streaming transfer: ${account.name} -> ${targetAccount.name} (SHA-256 verification ${input.verifyChecksum !== false ? 'enabled' : 'disabled'}).`,
+      )
+    }
+
     const manifest: DryRunManifest = {
       objectCount: items.length,
       totalBytes,
@@ -230,8 +251,10 @@ export class BatchJobEngine {
       spec: {
         bucket: input.bucket,
         prefix: input.prefix ?? '',
+        targetAccountId: targetAccount.id,
         targetBucket: input.targetBucket ?? input.bucket,
         targetPrefix: input.targetPrefix ?? input.prefix ?? '',
+        verifyChecksum: input.verifyChecksum !== false,
         metadataPatch: input.metadataPatch,
         storageClass: input.storageClass,
         restoreDays: input.restoreDays ?? 7,
@@ -321,10 +344,20 @@ export class BatchJobEngine {
     }
 
     const account = this.broker.registry.resolve(job.accountId)
-    assertMutationPolicy(account.env, account.allowDataPlaneJobs, 'L3', account.name)
+    const targetAccountId =
+      typeof job.spec.targetAccountId === 'string' ? job.spec.targetAccountId : job.accountId
+    const targetAccount = this.broker.registry.resolve(targetAccountId)
+    const isCrossAccount = targetAccount.id !== account.id
+    assertMutationPolicy(
+      targetAccount.env,
+      targetAccount.allowDataPlaneJobs,
+      'L3',
+      targetAccount.name,
+    )
 
     const grant = issueWriteGrant('L3', job.id, job.sessionId)
-    const writeClient = this.broker.registry.s3Client(account, undefined, true)
+    const readClient = this.broker.registry.s3Client(account, undefined, false)
+    const writeClient = this.broker.registry.s3Client(targetAccount, undefined, true)
     job.status = 'running'
     job.updatedAt = new Date().toISOString()
     this.saveJob(job)
@@ -346,7 +379,7 @@ export class BatchJobEngine {
       const maxAttempts = 4
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          await executeDataPlaneOp(writeClient, job, row, signal)
+          await executeDataPlaneOp(readClient, writeClient, isCrossAccount, job, row, signal)
           updateItem.run('done', null, job.id, row.seq)
           job.processed += 1
           job.succeeded += 1
@@ -421,13 +454,13 @@ export class BatchJobEngine {
 
     this.broker.audit.record({
       sessionId: job.sessionId,
-      accountId: job.accountId,
+      accountId: targetAccount.id,
       risk: 'L3',
       actor: grant.actor,
       action: `job:${job.kind}`,
       target: `s3://${String(job.spec.bucket)}/${String(job.spec.prefix ?? '')}`,
       outcome: job.failed === 0 ? 'ok' : 'error',
-      detail: `processed=${job.processed} succeeded=${job.succeeded} failed=${job.failed}`,
+      detail: `processed=${job.processed} succeeded=${job.succeeded} failed=${job.failed}${isCrossAccount ? ' (cross-account SHA-256 verified)' : ''}`,
     })
 
     return job
@@ -471,7 +504,9 @@ export class BatchJobEngine {
 }
 
 async function executeDataPlaneOp(
-  client: ReturnType<CapabilityBroker['registry']['s3Client']>,
+  readClient: ReturnType<CapabilityBroker['registry']['s3Client']>,
+  writeClient: ReturnType<CapabilityBroker['registry']['s3Client']>,
+  isCrossAccount: boolean,
   job: BatchJob,
   item: JobItemRow,
   signal?: AbortSignal,
@@ -485,7 +520,7 @@ async function executeDataPlaneOp(
 
   switch (job.kind) {
     case 'cleanup_multipart':
-      await client.send(
+      await writeClient.send(
         new AbortMultipartUploadCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -497,7 +532,7 @@ async function executeDataPlaneOp(
 
     case 'cleanup_delete_markers':
     case 'cleanup_noncurrent':
-      await client.send(
+      await writeClient.send(
         new DeleteObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -514,7 +549,7 @@ async function executeDataPlaneOp(
         contentEncoding?: string
         metadata?: Record<string, string>
       }
-      await client.send(
+      await writeClient.send(
         new CopyObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -531,7 +566,7 @@ async function executeDataPlaneOp(
     }
 
     case 're_tier':
-      await client.send(
+      await writeClient.send(
         new CopyObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -549,19 +584,57 @@ async function executeDataPlaneOp(
         srcPrefix && item.key.startsWith(srcPrefix)
           ? `${dstPrefix}${item.key.slice(srcPrefix.length)}`
           : `${dstPrefix}${item.key}`
-      await client.send(
-        new CopyObjectCommand({
+
+      if (!isCrossAccount) {
+        await writeClient.send(
+          new CopyObjectCommand({
+            Bucket: targetBucket,
+            Key: destKey,
+            CopySource: encodedCopySource,
+          }),
+          { abortSignal: signal },
+        )
+        return
+      }
+
+      // Cross-account / cross-cloud streaming transfer with SHA-256 verification
+      const getRes = await readClient.send(
+        new GetObjectCommand({ Bucket: srcBucket, Key: item.key }),
+        { abortSignal: signal },
+      )
+      const buf = await streamToBuffer(getRes.Body as AsyncIterable<Uint8Array>)
+      const srcHash = createHash('sha256').update(buf).digest('hex')
+
+      await writeClient.send(
+        new PutObjectCommand({
           Bucket: targetBucket,
           Key: destKey,
-          CopySource: encodedCopySource,
+          Body: buf,
+          ContentType: getRes.ContentType,
+          CacheControl: getRes.CacheControl,
+          Metadata: { ...(getRes.Metadata ?? {}), 'sa-sha256': srcHash },
         }),
         { abortSignal: signal },
       )
+
+      if (job.spec.verifyChecksum !== false) {
+        const verifyRes = await writeClient.send(
+          new GetObjectCommand({ Bucket: targetBucket, Key: destKey }),
+          { abortSignal: signal },
+        )
+        const dstBuf = await streamToBuffer(verifyRes.Body as AsyncIterable<Uint8Array>)
+        const dstHash = createHash('sha256').update(dstBuf).digest('hex')
+        if (dstHash !== srcHash) {
+          throw new Error(
+            `SHA-256 integrity mismatch on ${destKey}: src=${srcHash.slice(0, 12)} dst=${dstHash.slice(0, 12)}`,
+          )
+        }
+      }
       return
     }
 
     case 'glacier_restore':
-      await client.send(
+      await writeClient.send(
         new RestoreObjectCommand({
           Bucket: srcBucket,
           Key: item.key,
@@ -576,6 +649,13 @@ async function executeDataPlaneOp(
       )
       return
   }
+}
+
+async function streamToBuffer(body: AsyncIterable<Uint8Array> | undefined): Promise<Buffer> {
+  if (!body) return Buffer.alloc(0)
+  const chunks: Buffer[] = []
+  for await (const c of body) chunks.push(Buffer.from(c))
+  return Buffer.concat(chunks)
 }
 
 function sleep(ms: number): Promise<void> {

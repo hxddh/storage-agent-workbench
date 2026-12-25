@@ -18,7 +18,11 @@ import {
 } from '../diagnose/access-graph'
 import { type LifecycleSimulationInput, simulateLifecycle } from '../diagnose/cost-sim'
 import { diagnosePresignedUrl, runNetProbe } from '../diagnose/net-probe'
-import { analyzeTableHealth } from '../diagnose/table-health'
+import {
+  analyzeTableHealth,
+  parseDeltaLogCommits,
+  parseIcebergMetadataJson,
+} from '../diagnose/table-health'
 import type { ChangePlanEngine } from '../plans/change-plan'
 import type { BatchJobEngine, CreateJobInput } from '../plans/job-engine'
 import { redactText, wrapUntrusted } from '../security/redact'
@@ -420,21 +424,73 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
           if (kind === 'table_health') {
             const bucket = String(args.bucket ?? '')
             const prefix = String(args.prefix ?? '')
+            const accountId = typeof args.account_id === 'string' ? args.account_id : undefined
             const listed = await deps.broker.listObjectsParallel({
-              accountId: typeof args.account_id === 'string' ? args.account_id : undefined,
+              accountId,
               bucket,
               prefix,
               sessionId: ctx.sessionId,
               signal: ctx.signal,
             })
+
+            let referencedDataKeys = Array.isArray(args.referenced_data_keys)
+              ? (args.referenced_data_keys as string[])
+              : undefined
+            let snapshotCount =
+              typeof args.snapshot_count === 'number' ? args.snapshot_count : undefined
+
+            // Auto-parse Iceberg metadata or Delta Lake commit log when caller didn't pass explicit refs
+            if (!referencedDataKeys) {
+              const icebergMetas = listed.objects
+                .filter((o) => /(?:^|\/)metadata\/.*\.metadata\.json$/i.test(o.key))
+                .sort((a, b) => a.key.localeCompare(b.key))
+              const deltaLogs = listed.objects
+                .filter((o) => /(?:^|\/)_delta_log\/\d+\.json$/i.test(o.key))
+                .sort((a, b) => a.key.localeCompare(b.key))
+
+              if (deltaLogs.length > 0) {
+                const commits: string[] = []
+                for (const logObj of deltaLogs.slice(-50)) {
+                  const res = (await deps.broker.read({
+                    accountId,
+                    service: 's3',
+                    operation: 'GetObject',
+                    input: { Bucket: bucket, Key: logObj.key },
+                    sessionId: ctx.sessionId,
+                    actor: ctx.actor,
+                    signal: ctx.signal,
+                  })) as { Body?: { text?: string } }
+                  if (res.Body?.text) commits.push(res.Body.text)
+                }
+                const parsedDelta = parseDeltaLogCommits(commits)
+                referencedDataKeys = parsedDelta.activePaths
+                snapshotCount ??= parsedDelta.commitCount
+              } else if (icebergMetas.length > 0) {
+                const latestMeta = icebergMetas.at(-1)!
+                const res = (await deps.broker.read({
+                  accountId,
+                  service: 's3',
+                  operation: 'GetObject',
+                  input: { Bucket: bucket, Key: latestMeta.key },
+                  sessionId: ctx.sessionId,
+                  actor: ctx.actor,
+                  signal: ctx.signal,
+                })) as { Body?: { text?: string } }
+                if (res.Body?.text) {
+                  const parsedIce = parseIcebergMetadataJson(res.Body.text)
+                  snapshotCount ??= parsedIce.snapshotCount
+                  if (parsedIce.referencedPaths.length > 0) {
+                    referencedDataKeys = parsedIce.referencedPaths
+                  }
+                }
+              }
+            }
+
             const report = analyzeTableHealth({
               prefix,
               objects: listed.objects,
-              referencedDataKeys: Array.isArray(args.referenced_data_keys)
-                ? (args.referenced_data_keys as string[])
-                : undefined,
-              snapshotCount:
-                typeof args.snapshot_count === 'number' ? args.snapshot_count : undefined,
+              referencedDataKeys,
+              snapshotCount,
             })
             return wrapEvidence(
               ctx,
@@ -604,8 +660,18 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
             },
             bucket: { type: 'string' },
             prefix: { type: 'string' },
+            target_account_id: {
+              type: 'string',
+              description:
+                'Optional destination account for cross-account/cross-cloud streaming copy/sync.',
+            },
             target_bucket: { type: 'string' },
             target_prefix: { type: 'string' },
+            verify_checksum: {
+              type: 'boolean',
+              description:
+                'Verify SHA-256 read-back on cross-account streaming transfers (default true).',
+            },
             metadata_patch: { type: 'object' },
             storage_class: { type: 'string' },
             restore_days: { type: 'integer' },
@@ -673,8 +739,12 @@ export function createToolRegistry(deps: ToolRegistryDeps): AgentTool[] {
               title: String(args.title ?? 'Batch Job'),
               bucket: String(args.bucket ?? ''),
               prefix: typeof args.prefix === 'string' ? args.prefix : undefined,
+              targetAccountId:
+                typeof args.target_account_id === 'string' ? args.target_account_id : undefined,
               targetBucket: typeof args.target_bucket === 'string' ? args.target_bucket : undefined,
               targetPrefix: typeof args.target_prefix === 'string' ? args.target_prefix : undefined,
+              verifyChecksum:
+                typeof args.verify_checksum === 'boolean' ? args.verify_checksum : undefined,
               metadataPatch: args.metadata_patch as CreateJobInput['metadataPatch'],
               storageClass: typeof args.storage_class === 'string' ? args.storage_class : undefined,
               restoreDays: typeof args.restore_days === 'number' ? args.restore_days : undefined,

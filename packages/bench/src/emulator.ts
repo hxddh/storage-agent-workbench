@@ -440,6 +440,30 @@ export async function startS3Emulator(seed?: {
         )
       }
 
+      // PutObject (plain PUT without x-amz-copy-source)
+      if (method === 'PUT') {
+        if (state.injectSlowDownCount > 0) {
+          state.injectSlowDownCount -= 1
+          return xmlError(res, 503, 'SlowDown', 'Please reduce your request rate.')
+        }
+        const newObj: EmulatedObject = {
+          key,
+          body: Buffer.from(body),
+          contentType: String(req.headers['content-type'] ?? 'application/octet-stream'),
+          cacheControl: req.headers['cache-control'] as string | undefined,
+          storageClass: String(req.headers['x-amz-storage-class'] ?? 'STANDARD'),
+          lastModified: new Date(),
+          versionId: `v-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        }
+        if (bucket.versioning !== 'Enabled') {
+          bucket.objects = bucket.objects.filter((o) => o.key !== key)
+        }
+        bucket.objects.push(newObj)
+        res.writeHead(200, { etag: `"etag-${newObj.body.length}"` })
+        res.end()
+        return
+      }
+
       // GetObject / HeadObject
       if (method === 'GET' || method === 'HEAD') {
         const obj = [...bucket.objects].reverse().find((o) => o.key === key && !o.isDeleteMarker)

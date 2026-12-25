@@ -710,6 +710,262 @@ export async function runStorageBench(): Promise<{
         return 'GCS IAM allUsers, R2 r2.dev exposure, Azure Blob container scope, and MinIO quorum health all verified'
       },
     )
+
+    // -------------------------------------------------------------------------
+    // PILLAR 6: Continuous Watch Daemon, Cross-Account SHA-256 Sync & Auto Lakehouse
+    // -------------------------------------------------------------------------
+    await runCase(
+      '6-Guardian-Sync',
+      'Cross-account streaming sync with SHA-256 read-back verification + readonly target block',
+      async () => {
+        emulator.buckets.set('dr-backup', {
+          name: 'dr-backup',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          versioning: '',
+          objects: [],
+          multiparts: [],
+        })
+        const drAcct = core.accounts.save({
+          name: 'bench-dr',
+          kind: 'minio',
+          endpoint: emulator.endpoint,
+          region: 'us-west-2',
+          env: 'prod',
+          auth: 'keys',
+          accessKeyId: 'dr-key',
+          secretAccessKey: 'dr-secret',
+          scope: { buckets: ['dr-backup'] },
+          allowControlPlaneChanges: true,
+          allowDataPlaneJobs: true,
+        })
+        const roTargetAcct = core.accounts.save({
+          name: 'bench-dr-ro',
+          kind: 'minio',
+          endpoint: emulator.endpoint,
+          region: 'us-west-2',
+          env: 'readonly',
+          auth: 'keys',
+          accessKeyId: 'ro-key',
+          secretAccessKey: 'ro-secret',
+          scope: { buckets: ['dr-backup'] },
+        })
+
+        // Verify readonly target account is refused even when source allows L3
+        let refusedReadonlyTarget = false
+        try {
+          await core.jobs.proposeDryRun({
+            sessionId: 'bench-sync',
+            accountId: prodAcct.id,
+            targetAccountId: roTargetAcct.id,
+            kind: 'sync',
+            title: 'Should block readonly target',
+            bucket: 'web-assets',
+            prefix: 'static/',
+            targetBucket: 'dr-backup',
+            targetPrefix: 'mirror/',
+          })
+        } catch (err) {
+          refusedReadonlyTarget = err instanceof SecurityPolicyError
+        }
+        if (!refusedReadonlyTarget) {
+          throw new Error('SECURITY ESCAPE: cross-account sync allowed into readonly target!')
+        }
+
+        // Propose & execute verified cross-account streaming sync
+        const syncJob = await core.jobs.proposeDryRun({
+          sessionId: 'bench-sync',
+          accountId: prodAcct.id,
+          targetAccountId: drAcct.id,
+          kind: 'sync',
+          title: 'Cross-account DR mirror static/ -> dr-backup/mirror/',
+          bucket: 'web-assets',
+          prefix: 'static/',
+          targetBucket: 'dr-backup',
+          targetPrefix: 'mirror/',
+          verifyChecksum: true,
+        })
+        if (syncJob.manifest.objectCount !== 2) {
+          throw new Error(
+            `Expected 2 objects in sync manifest, got ${syncJob.manifest.objectCount}`,
+          )
+        }
+        const doneSync = await core.jobs.approveAndRun(syncJob.id)
+        if (doneSync.status !== 'completed' || doneSync.succeeded !== 2) {
+          throw new Error(`Cross-account sync failed: ${JSON.stringify(doneSync)}`)
+        }
+        const drObjs = emulator.buckets.get('dr-backup')?.objects ?? []
+        const copiedJs = drObjs.find((o) => o.key === 'mirror/app.js')
+        if (copiedJs?.body.toString('utf8') !== 'console.log("ok")') {
+          throw new Error(`Synced payload mismatch in dr-backup: ${JSON.stringify(drObjs)}`)
+        }
+        return 'Cross-account streaming sync transferred 2 objects with SHA-256 read-back verification; readonly target refused'
+      },
+    )
+
+    await runCase(
+      '6-Guardian-Sync',
+      'Watch Daemon zero-LLM drift detection (public_exposure + multipart_leak) & RPC Alert Inbox',
+      async () => {
+        // Re-seed one stale multipart upload for the watch to catch
+        emulator.buckets.get('web-assets')?.multiparts.push({
+          key: 'uploads/abandoned-2025.bin',
+          uploadId: 'mpu-watch-1',
+          initiated: new Date('2025-12-01T00:00:00Z'),
+        })
+
+        const rpc = await startRpcServer(core)
+        try {
+          const headers = {
+            authorization: `Bearer ${rpc.token}`,
+            'content-type': 'application/json',
+          }
+          const createPub = await fetch(`${rpc.url}/v1/watches`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              name: 'bench-public-guard',
+              accountId: prodAcct.id,
+              kind: 'public_exposure',
+              intervalMinutes: 15,
+              buckets: ['web-assets'],
+            }),
+          })
+          if (createPub.status !== 201) {
+            throw new Error(`Failed to create public watch: ${createPub.status}`)
+          }
+          const { watch: pubWatch } = (await createPub.json()) as { watch: { id: string } }
+
+          const runPub = await fetch(`${rpc.url}/v1/watches/${pubWatch.id}/run`, {
+            method: 'POST',
+            headers,
+          })
+          const { report: pubReport } = (await runPub.json()) as {
+            report: { status: string; alertsCreated: unknown[] }
+          }
+          if (pubReport.status !== 'alert' || pubReport.alertsCreated.length < 1) {
+            throw new Error(`Expected public_exposure alert, got ${JSON.stringify(pubReport)}`)
+          }
+
+          const mpuWatch = core.watches.create({
+            name: 'bench-mpu-guard',
+            accountId: prodAcct.id,
+            kind: 'multipart_leak',
+            buckets: ['web-assets'],
+            options: { olderThanDays: 7 },
+          })
+          const mpuReport = await core.watches.runOnce(mpuWatch.id)
+          if (mpuReport.status !== 'alert' || mpuReport.alertsCreated.length < 1) {
+            throw new Error(`Expected multipart_leak alert, got ${JSON.stringify(mpuReport)}`)
+          }
+
+          const unreadRes = await fetch(`${rpc.url}/v1/alerts?unread=1`, { headers })
+          const { alerts: unreadBefore } = (await unreadRes.json()) as { alerts: unknown[] }
+          if (unreadBefore.length < 2) {
+            throw new Error(`Expected >=2 unread alerts, got ${unreadBefore.length}`)
+          }
+
+          await fetch(`${rpc.url}/v1/alerts/ack-all`, { method: 'POST', headers })
+          const unreadAfterRes = await fetch(`${rpc.url}/v1/alerts?unread=1`, { headers })
+          const { alerts: unreadAfter } = (await unreadAfterRes.json()) as { alerts: unknown[] }
+          if (unreadAfter.length !== 0) {
+            throw new Error(`Expected 0 unread alerts after ack-all, got ${unreadAfter.length}`)
+          }
+          return `Watch Daemon raised ${unreadBefore.length} zero-LLM drift alerts via RPC and acknowledged all cleanly`
+        } finally {
+          await rpc.close()
+        }
+      },
+    )
+
+    await runCase(
+      '6-Guardian-Sync',
+      'Auto-parsed Delta Lake _delta_log JSON in diagnose(table_health) tool without manual refs',
+      async () => {
+        const deltaLog = [
+          JSON.stringify({ commitInfo: { timestamp: 1766600000000, operation: 'WRITE' } }),
+          JSON.stringify({ add: { path: 'part-000.parquet', size: 204800 } }),
+          JSON.stringify({ add: { path: 'part-001.parquet', size: 204800 } }),
+          JSON.stringify({ remove: { path: 'part-001.parquet' } }),
+        ].join('\n')
+
+        emulator.buckets.get('web-assets')?.objects.push(
+          {
+            key: 'lake/orders/_delta_log/00000000000000000000.json',
+            body: Buffer.from(deltaLog, 'utf8'),
+            contentType: 'application/json',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-dl-0',
+          },
+          {
+            key: 'lake/orders/part-000.parquet',
+            body: Buffer.alloc(204_800, 1),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-p0',
+          },
+          {
+            key: 'lake/orders/part-001.parquet',
+            body: Buffer.alloc(204_800, 2),
+            contentType: 'application/octet-stream',
+            storageClass: 'STANDARD',
+            lastModified: new Date('2026-12-20T00:00:00Z'),
+            versionId: 'v-p1',
+          },
+        )
+
+        // Drive the actual `diagnose(kind="table_health")` tool via AgentKernel with NO referenced_data_keys
+        let toolJson = ''
+        let turn = 0
+        const mockLlm: LlmClient = {
+          async complete({ messages }) {
+            turn += 1
+            if (turn === 1) {
+              return {
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'call_delta_health',
+                    name: 'diagnose',
+                    arguments: {
+                      kind: 'table_health',
+                      account_id: prodAcct.id,
+                      bucket: 'web-assets',
+                      prefix: 'lake/orders/',
+                    },
+                  },
+                ],
+                stopReason: 'tool_use',
+                usage: { inputTokens: 80, outputTokens: 20, cacheReadTokens: 0 },
+              }
+            }
+            toolJson = messages.find((m) => m.role === 'tool')?.content ?? ''
+            return {
+              text: 'Delta table health inspected [1](#ev-call_delta_health).',
+              toolCalls: [],
+              stopReason: 'end_turn',
+              usage: { inputTokens: 100, outputTokens: 15, cacheReadTokens: 0 },
+            }
+          },
+        }
+        const session = core.kernel.createSession('Delta Health Auto-Parse')
+        await core.kernel.runTurn({
+          sessionId: session.id,
+          prompt: 'Inspect Delta table lake/orders/',
+          llm: mockLlm,
+        })
+
+        if (
+          !toolJson.includes('"tableFormat": "delta"') ||
+          !toolJson.includes('"orphanFileCount": 1') ||
+          !toolJson.includes('lake/orders/part-001.parquet')
+        ) {
+          throw new Error(`Delta auto-parse failed in diagnose tool: ${toolJson.slice(0, 600)}`)
+        }
+        return 'diagnose(table_health) auto-parsed _delta_log JSON and detected 1 orphan Parquet file (part-001.parquet)'
+      },
+    )
   } finally {
     await emulator.close()
     core.close()

@@ -171,3 +171,69 @@ export function analyzeTableHealth(input: InspectTableInput): TableHealthReport 
     findings,
   }
 }
+
+/**
+ * Parse an Apache Iceberg `metadata/v*.metadata.json` document to extract
+ * active snapshot count and any directly listed file references.
+ */
+export function parseIcebergMetadataJson(raw: string): {
+  snapshotCount: number
+  currentSnapshotId: string | number | null
+  referencedPaths: string[]
+} {
+  try {
+    const parsed = JSON.parse(raw) as {
+      'current-snapshot-id'?: string | number
+      snapshots?: Array<{
+        'snapshot-id'?: string | number
+        'manifest-list'?: string
+        summary?: Record<string, string>
+        files?: string[]
+      }>
+      'active-data-files'?: string[]
+    }
+    const snapshots = Array.isArray(parsed.snapshots) ? parsed.snapshots : []
+    const refs: string[] = []
+    if (Array.isArray(parsed['active-data-files'])) {
+      refs.push(...parsed['active-data-files'])
+    }
+    for (const s of snapshots) {
+      if (Array.isArray(s.files)) refs.push(...s.files)
+    }
+    return {
+      snapshotCount: snapshots.length,
+      currentSnapshotId: parsed['current-snapshot-id'] ?? null,
+      referencedPaths: refs,
+    }
+  } catch {
+    return { snapshotCount: 0, currentSnapshotId: null, referencedPaths: [] }
+  }
+}
+
+/**
+ * Replay Delta Lake `_delta_log/*.json` commit files (in version order) to compute
+ * the exact set of currently active data file paths (`add` minus `remove`).
+ */
+export function parseDeltaLogCommits(commitContents: string[]): {
+  commitCount: number
+  activePaths: string[]
+} {
+  const active = new Set<string>()
+  for (const content of commitContents) {
+    for (const line of content.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        const entry = JSON.parse(trimmed) as {
+          add?: { path?: string }
+          remove?: { path?: string }
+        }
+        if (entry.add?.path) active.add(entry.add.path)
+        if (entry.remove?.path) active.delete(entry.remove.path)
+      } catch {
+        // ignore malformed line
+      }
+    }
+  }
+  return { commitCount: commitContents.length, activePaths: [...active] }
+}

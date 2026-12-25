@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { RpcClient } from './api'
 
-type Tab = 'agent' | 'accounts' | 'sql' | 'diagnose' | 'governance' | 'audit'
+type Tab = 'agent' | 'accounts' | 'sql' | 'diagnose' | 'governance' | 'watches' | 'audit'
 
 interface AccountSummary {
   id: string
@@ -52,6 +52,32 @@ interface BatchJob {
   }
 }
 
+interface WatchConfig {
+  id: string
+  name: string
+  accountId: string
+  kind: string
+  intervalMinutes: number
+  enabled: boolean
+  buckets: string[]
+  lastRunAt: string | null
+  lastStatus: string
+  lastSummary: string | null
+}
+
+interface WatchAlert {
+  id: string
+  watchId: string
+  watchName: string
+  accountId: string
+  severity: 'critical' | 'high' | 'medium' | 'info'
+  title: string
+  body: string
+  bucket?: string | null
+  acknowledged: boolean
+  createdAt: string
+}
+
 interface AuditEntry {
   id: number
   timestamp: string
@@ -89,6 +115,8 @@ export function App() {
   const [accounts, setAccounts] = useState<AccountSummary[]>([])
   const [plans, setPlans] = useState<ChangePlan[]>([])
   const [jobs, setJobs] = useState<BatchJob[]>([])
+  const [watches, setWatches] = useState<WatchConfig[]>([])
+  const [alerts, setAlerts] = useState<WatchAlert[]>([])
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [auditChain, setAuditChain] = useState<{ valid: boolean; count: number } | null>(null)
 
@@ -132,20 +160,33 @@ export function App() {
   const [costTarget, setCostTarget] = useState('STANDARD_IA')
   const [diagOutput, setDiagOutput] = useState<unknown>(null)
 
+  // Watch Daemon form
+  const [watchName, setWatchName] = useState('')
+  const [watchKind, setWatchKind] = useState<
+    'public_exposure' | 'multipart_leak' | 'version_bloat'
+  >('public_exposure')
+  const [watchAccount, setWatchAccount] = useState('')
+  const [watchInterval, setWatchInterval] = useState('60')
+  const [watchBuckets, setWatchBuckets] = useState('')
+
   const refreshAll = useCallback(async () => {
     if (!client) return
     setError(null)
     try {
-      const [a, p, j, au, ver] = await Promise.all([
+      const [a, p, j, w, al, au, ver] = await Promise.all([
         client.get<{ accounts: AccountSummary[] }>('/v1/accounts'),
         client.get<{ plans: ChangePlan[] }>('/v1/plans'),
         client.get<{ jobs: BatchJob[] }>('/v1/jobs'),
+        client.get<{ watches: WatchConfig[] }>('/v1/watches'),
+        client.get<{ alerts: WatchAlert[] }>('/v1/alerts'),
         client.get<{ entries: AuditEntry[] }>('/v1/audit'),
         client.get<{ valid: boolean; count: number }>('/v1/audit/verify'),
       ])
       setAccounts(a.accounts)
       setPlans(p.plans)
       setJobs(j.jobs)
+      setWatches(w.watches)
+      setAlerts(al.alerts)
       setAudit(au.entries)
       setAuditChain(ver)
     } catch (err) {
@@ -196,6 +237,29 @@ export function App() {
   const pendingCount =
     plans.filter((p) => p.status === 'pending_approval').length +
     jobs.filter((j) => j.status === 'pending_approval').length
+  const unreadAlerts = alerts.filter((a) => !a.acknowledged).length
+
+  const createWatch = async () => {
+    if (!client || !watchName.trim()) return
+    setError(null)
+    try {
+      await client.post('/v1/watches', {
+        name: watchName.trim(),
+        kind: watchKind,
+        accountId: watchAccount || undefined,
+        intervalMinutes: Math.max(1, Number(watchInterval) || 60),
+        buckets: watchBuckets
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      })
+      setWatchName('')
+      setWatchBuckets('')
+      await refreshAll()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
 
   const sendPrompt = async () => {
     if (!client || !prompt.trim() || running) return
@@ -326,6 +390,14 @@ export function App() {
         >
           Plans & Jobs
           {pendingCount > 0 && <span className="pill warn">{pendingCount}</span>}
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${tab === 'watches' ? 'active' : ''}`}
+          onClick={() => setTab('watches')}
+        >
+          Watch & Alerts
+          {unreadAlerts > 0 && <span className="pill danger">{unreadAlerts}</span>}
         </button>
         <button
           type="button"
@@ -879,6 +951,194 @@ export function App() {
               ))}
               {jobs.length === 0 && (
                 <p style={{ color: 'var(--muted)' }}>No L3 batch jobs proposed yet.</p>
+              )}
+            </div>
+          </>
+        )}
+
+        {tab === 'watches' && (
+          <>
+            <h1>Watch Daemon & Alert Inbox</h1>
+            <div className="card">
+              <h2>Create Zero-LLM Drift Watch</h2>
+              <div className="grid-2" style={{ marginBottom: 10 }}>
+                <input
+                  placeholder="Watch name (e.g. prod-public-guard)"
+                  value={watchName}
+                  onChange={(e) => setWatchName(e.target.value)}
+                />
+                <select
+                  value={watchKind}
+                  onChange={(e) =>
+                    setWatchKind(
+                      e.target.value as 'public_exposure' | 'multipart_leak' | 'version_bloat',
+                    )
+                  }
+                >
+                  <option value="public_exposure">Public Exposure Guard (BPA + Policy)</option>
+                  <option value="multipart_leak">Stale Multipart Upload Leak</option>
+                  <option value="version_bloat">Version / Delete-Marker Bloat</option>
+                </select>
+                <select value={watchAccount} onChange={(e) => setWatchAccount(e.target.value)}>
+                  <option value="">Default account</option>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} ({a.kind})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="Interval (minutes)"
+                  value={watchInterval}
+                  onChange={(e) => setWatchInterval(e.target.value)}
+                />
+                <input
+                  placeholder="Buckets filter (comma-separated, blank = all)"
+                  value={watchBuckets}
+                  onChange={(e) => setWatchBuckets(e.target.value)}
+                />
+              </div>
+              <button type="button" className="btn primary" onClick={() => void createWatch()}>
+                Create Watch
+              </button>
+            </div>
+
+            <div className="card">
+              <h2>Active Watches</h2>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Kind</th>
+                    <th>Interval</th>
+                    <th>Last Status</th>
+                    <th>Last Summary</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {watches.map((w) => (
+                    <tr key={w.id}>
+                      <td>
+                        <strong>{w.name}</strong>
+                      </td>
+                      <td>
+                        <code>{w.kind}</code>
+                      </td>
+                      <td>{w.intervalMinutes}m</td>
+                      <td>
+                        <span
+                          className={`pill ${
+                            w.lastStatus === 'ok'
+                              ? 'ok'
+                              : w.lastStatus === 'alert' || w.lastStatus === 'error'
+                                ? 'danger'
+                                : ''
+                          }`}
+                        >
+                          {w.lastStatus}
+                        </span>
+                      </td>
+                      <td style={{ fontSize: 12, color: 'var(--muted)' }}>
+                        {w.lastSummary ?? 'Not yet run'}
+                      </td>
+                      <td>
+                        <div className="row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={async () => {
+                              if (!client) return
+                              try {
+                                await client.post(`/v1/watches/${encodeURIComponent(w.id)}/run`)
+                                await refreshAll()
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : String(err))
+                              }
+                            }}
+                          >
+                            Run Now
+                          </button>
+                          <button
+                            type="button"
+                            className="btn danger"
+                            onClick={async () => {
+                              if (!client) return
+                              await client.del(`/v1/watches/${encodeURIComponent(w.id)}`)
+                              await refreshAll()
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {watches.length === 0 && (
+                <p style={{ color: 'var(--muted)' }}>No watches configured yet.</p>
+              )}
+            </div>
+
+            <div className="card">
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
+                <h2 style={{ margin: 0 }}>Alert Inbox</h2>
+                {unreadAlerts > 0 && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={async () => {
+                      if (!client) return
+                      await client.post('/v1/alerts/ack-all')
+                      await refreshAll()
+                    }}
+                  >
+                    Acknowledge All ({unreadAlerts})
+                  </button>
+                )}
+              </div>
+              {alerts.map((al) => (
+                <div
+                  key={al.id}
+                  className="trace-item"
+                  style={{ opacity: al.acknowledged ? 0.6 : 1 }}
+                >
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <div>
+                      <span
+                        className={`pill ${
+                          al.severity === 'critical' || al.severity === 'high' ? 'danger' : 'warn'
+                        }`}
+                      >
+                        {al.severity.toUpperCase()}
+                      </span>{' '}
+                      <strong>{al.title}</strong>{' '}
+                      <span style={{ color: 'var(--muted)', fontSize: 12 }}>
+                        ({al.watchName} · {al.createdAt.slice(0, 19)})
+                      </span>
+                    </div>
+                    {!al.acknowledged && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          if (!client) return
+                          await client.post(`/v1/alerts/${encodeURIComponent(al.id)}/ack`)
+                          await refreshAll()
+                        }}
+                      >
+                        Ack
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ marginTop: 4, fontSize: 12, color: 'var(--muted)' }}>{al.body}</div>
+                </div>
+              ))}
+              {alerts.length === 0 && (
+                <p style={{ color: 'var(--muted)' }}>No drift alerts recorded.</p>
               )}
             </div>
           </>
