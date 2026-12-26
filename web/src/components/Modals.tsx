@@ -26,6 +26,9 @@ import type {
   TransferJob,
 } from '../types'
 
+const INPUT_CLS =
+  'rounded-lg border px-3 py-2 text-xs outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15'
+
 // ── 1. Connect Cloud Storage + Auto-Import Modal ─────────────────────────────────────────────
 export function ConnectCloudModal(props: {
   open: boolean
@@ -121,47 +124,79 @@ export function ConnectCloudModal(props: {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-md"
+      onClick={props.onClose}
+    >
       <div
-        className="w-full max-w-xl rounded-2xl border shadow-2xl"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+        className="surface-modal animate-modal w-full max-w-xl overflow-hidden rounded-2xl border"
+        style={{ borderColor: 'var(--border-subtle)' }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-3.5"
+          className="flex items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div className="font-semibold text-[14px]">
-            Connect Cloud Object Storage (Official SDK)
+          <div>
+            <div className="font-semibold text-[14.5px] tracking-tight">
+              Connect Cloud Object Storage
+            </div>
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Official SDK connections · credentials stay encrypted locally
+            </div>
           </div>
-          <button type="button" onClick={props.onClose} className="opacity-60 hover:opacity-100">
+          <button
+            type="button"
+            onClick={props.onClose}
+            className="btn-ghost rounded-lg p-1.5"
+            aria-label="Close"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div
-          className="flex gap-1 border-b px-5 py-2"
+          className="flex items-center border-b px-5 py-2.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <button
-            type="button"
-            onClick={() => setTab('new')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium ${tab === 'new' ? 'bg-sky-500/20 text-sky-400' : 'opacity-70'}`}
+          <div
+            className="inline-flex items-center gap-0.5 rounded-xl p-1"
+            style={{ backgroundColor: 'var(--bg-elevated)' }}
           >
-            <Plus className="h-3.5 w-3.5" /> New Connection
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('discover')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium ${tab === 'discover' ? 'bg-sky-500/20 text-sky-400' : 'opacity-70'}`}
-          >
-            <DownloadCloud className="h-3.5 w-3.5" /> Auto-Import Local Creds ({discovered.length})
-          </button>
+            <button
+              type="button"
+              onClick={() => setTab('new')}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition-all ${
+                tab === 'new' ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
+              }`}
+              style={{
+                backgroundColor: tab === 'new' ? 'var(--bg-panel)' : 'transparent',
+                color: tab === 'new' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" /> New Connection
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('discover')}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition-all ${
+                tab === 'discover' ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
+              }`}
+              style={{
+                backgroundColor: tab === 'discover' ? 'var(--bg-panel)' : 'transparent',
+                color: tab === 'discover' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              }}
+            >
+              <DownloadCloud className="h-3.5 w-3.5" /> Auto-Import Local Creds ({discovered.length}
+              )
+            </button>
+          </div>
         </div>
 
         {tab === 'discover' ? (
           <div className="space-y-2.5 p-5">
             {discovered.length === 0 ? (
-              <div className="py-8 text-center text-xs opacity-65">
+              <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
                 No ambient credentials found in ~/.aws, ~/.ossutilconfig, ~/.cos.yaml, rclone.conf,
                 or ~/.mc/config.json.
               </div>
@@ -169,7 +204,7 @@ export function ConnectCloudModal(props: {
               discovered.map((d) => (
                 <div
                   key={d.suggestedName}
-                  className="flex items-center justify-between rounded-xl border p-3"
+                  className="flex items-center justify-between rounded-xl border p-3.5"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     backgroundColor: 'var(--bg-canvas)',
@@ -178,11 +213,13 @@ export function ConnectCloudModal(props: {
                   <div>
                     <div className="font-semibold text-[12.5px]">
                       {d.suggestedName}{' '}
-                      <span className="font-mono-num text-[11px] text-sky-400">
+                      <span className="font-mono-num text-[11px] text-indigo-600 dark:text-indigo-400">
                         ({d.provider.toUpperCase()} · {d.region})
                       </span>
                     </div>
-                    <div className="text-[11px] opacity-65">{d.detail}</div>
+                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {d.detail}
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -195,7 +232,7 @@ export function ConnectCloudModal(props: {
                       props.onSaved()
                       props.onClose()
                     }}
-                    className="rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                    className="btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium"
                   >
                     Import
                   </button>
@@ -204,24 +241,35 @@ export function ConnectCloudModal(props: {
             )}
           </div>
         ) : (
-          <div className="space-y-3 p-5">
-            <div className="grid grid-cols-3 gap-1.5">
-              {props.catalog.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => selectProvider(c.id)}
-                  className={`rounded-lg border px-2.5 py-2 text-left text-[12px] font-medium transition ${
-                    provider === c.id
-                      ? 'border-sky-500 bg-sky-500/15 text-sky-300'
-                      : 'opacity-75 hover:opacity-100'
-                  }`}
-                  style={{ borderColor: provider === c.id ? undefined : 'var(--border-subtle)' }}
-                >
-                  <div className="font-mono-num text-[10px] opacity-70">{c.badge}</div>
-                  <div className="truncate">{c.label}</div>
-                </button>
-              ))}
+          <div className="space-y-3.5 p-5">
+            <div className="grid grid-cols-3 gap-2">
+              {props.catalog.map((c) => {
+                const active = provider === c.id
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => selectProvider(c.id)}
+                    className={`rounded-xl border px-3 py-2 text-left text-[12px] font-medium transition-all ${
+                      active
+                        ? 'border-indigo-500/60 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                        : 'opacity-80 hover:opacity-100'
+                    }`}
+                    style={{
+                      borderColor: active ? undefined : 'var(--border-subtle)',
+                      backgroundColor: active ? undefined : 'var(--bg-canvas)',
+                    }}
+                  >
+                    <div
+                      className="font-mono-num text-[10px] font-semibold"
+                      style={{ color: active ? undefined : 'var(--text-muted)' }}
+                    >
+                      {c.badge}
+                    </div>
+                    <div className="truncate">{c.label}</div>
+                  </button>
+                )
+              })}
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">
@@ -229,7 +277,7 @@ export function ConnectCloudModal(props: {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Connection name"
-                className="rounded-md border px-3 py-1.5 text-xs outline-none focus:border-sky-500"
+                className={INPUT_CLS}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
               <input
@@ -237,7 +285,7 @@ export function ConnectCloudModal(props: {
                 onChange={(e) => setRegion(e.target.value)}
                 placeholder={curCat?.defaultRegion || 'Region'}
                 list="region-suggestions"
-                className="rounded-md border px-3 py-1.5 text-xs outline-none focus:border-sky-500"
+                className={INPUT_CLS}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
               <datalist id="region-suggestions">
@@ -251,7 +299,7 @@ export function ConnectCloudModal(props: {
               value={endpoint}
               onChange={(e) => setEndpoint(e.target.value)}
               placeholder={curCat?.endpointPlaceholder || 'Endpoint URL'}
-              className="w-full rounded-md border px-3 py-1.5 text-xs outline-none focus:border-sky-500"
+              className={`w-full ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
 
@@ -260,7 +308,7 @@ export function ConnectCloudModal(props: {
                 value={accessKeyId}
                 onChange={(e) => setAccessKeyId(e.target.value)}
                 placeholder="Access Key ID / SecretId"
-                className="rounded-md border px-3 py-1.5 font-mono-num text-xs outline-none focus:border-sky-500"
+                className={`font-mono-num ${INPUT_CLS}`}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
               <input
@@ -268,7 +316,7 @@ export function ConnectCloudModal(props: {
                 value={secretAccessKey}
                 onChange={(e) => setSecretAccessKey(e.target.value)}
                 placeholder="Secret Access Key / SecretKey"
-                className="rounded-md border px-3 py-1.5 font-mono-num text-xs outline-none focus:border-sky-500"
+                className={`font-mono-num ${INPUT_CLS}`}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
             </div>
@@ -277,16 +325,16 @@ export function ConnectCloudModal(props: {
               value={defaultBucket}
               onChange={(e) => setDefaultBucket(e.target.value)}
               placeholder="Optional Default Bucket (required if IAM denies ListBuckets; COS include -AppID)"
-              className="w-full rounded-md border px-3 py-1.5 text-xs outline-none focus:border-sky-500"
+              className={`w-full ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
 
             {testRes && (
               <div
-                className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
+                className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
                   testRes.ok
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                    : 'border-rose-500/35 bg-rose-500/10 text-rose-300'
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                    : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                 }`}
               >
                 {testRes.ok ? (
@@ -303,7 +351,7 @@ export function ConnectCloudModal(props: {
                 type="button"
                 onClick={() => void handleTest()}
                 disabled={testing}
-                className="rounded-md border px-3.5 py-1.5 text-xs font-medium hover:border-sky-500"
+                className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
                 {testing ? 'Testing...' : 'Test Live Connection'}
@@ -311,7 +359,7 @@ export function ConnectCloudModal(props: {
               <button
                 type="button"
                 onClick={() => void handleSave()}
-                className="rounded-md bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
               >
                 Save Connection
               </button>
@@ -389,43 +437,63 @@ export function ModelSetupModal(props: {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-md"
+      onClick={props.onClose}
+    >
       <div
-        className="w-full max-w-2xl rounded-2xl border shadow-2xl"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+        className="surface-modal animate-modal w-full max-w-2xl overflow-hidden rounded-2xl border"
+        style={{ borderColor: 'var(--border-subtle)' }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-3.5"
+          className="flex items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2 font-semibold text-[14px]">
-            <Cpu className="h-4 w-4 text-sky-400" /> Configure AI Copilot Model
+          <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
+            <Cpu className="h-4 w-4 text-indigo-600 dark:text-indigo-400" /> Configure AI Copilot
+            Model
           </div>
-          <button type="button" onClick={props.onClose} className="opacity-60 hover:opacity-100">
+          <button
+            type="button"
+            onClick={props.onClose}
+            className="btn-ghost rounded-lg p-1.5"
+            aria-label="Close"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="space-y-4 p-5">
-          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-            {props.presets.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => pickPreset(p)}
-                className={`rounded-lg border px-2.5 py-2 text-left text-[11.5px] font-medium transition ${
-                  selectedId === p.id
-                    ? 'border-sky-500 bg-sky-500/15 text-sky-300'
-                    : 'opacity-75 hover:opacity-100'
-                }`}
-                style={{ borderColor: selectedId === p.id ? undefined : 'var(--border-subtle)' }}
-              >
-                <div className="truncate">{p.label}</div>
-              </button>
-            ))}
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            {props.presets.map((p) => {
+              const active = selectedId === p.id
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => pickPreset(p)}
+                  className={`rounded-xl border px-3 py-2 text-left text-[12px] font-medium transition-all ${
+                    active
+                      ? 'border-indigo-500/60 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                      : 'opacity-80 hover:opacity-100'
+                  }`}
+                  style={{
+                    borderColor: active ? undefined : 'var(--border-subtle)',
+                    backgroundColor: active ? undefined : 'var(--bg-canvas)',
+                  }}
+                >
+                  <div className="truncate">{p.label}</div>
+                </button>
+              )
+            })}
           </div>
 
-          {preset && <div className="text-xs opacity-70">{preset.hint}</div>}
+          {preset && (
+            <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              {preset.hint}
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-2.5">
             <input
@@ -433,7 +501,7 @@ export function ModelSetupModal(props: {
               onChange={(e) => setModelId(e.target.value)}
               list="model-suggestions"
               placeholder="Model ID"
-              className="rounded-md border px-3 py-1.5 font-mono-num text-xs outline-none focus:border-sky-500"
+              className={`font-mono-num ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
             <datalist id="model-suggestions">
@@ -450,7 +518,7 @@ export function ModelSetupModal(props: {
                   ? 'API Key (stored in secrets.json)'
                   : 'Optional (Ollama needs no key)'
               }
-              className="rounded-md border px-3 py-1.5 font-mono-num text-xs outline-none focus:border-sky-500"
+              className={`font-mono-num ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
           </div>
@@ -460,29 +528,29 @@ export function ModelSetupModal(props: {
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
               placeholder="Base URL (https://.../v1)"
-              className="w-full rounded-md border px-3 py-1.5 font-mono-num text-xs outline-none focus:border-sky-500"
+              className={`w-full font-mono-num ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
           )}
 
           {testRes && (
             <div
-              className={`rounded-lg border px-3 py-2 text-xs ${
+              className={`rounded-xl border px-3.5 py-2.5 text-xs ${
                 testRes.ok
-                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                  : 'border-rose-500/35 bg-rose-500/10 text-rose-300'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
               }`}
             >
               {testRes.msg}
             </div>
           )}
 
-          <div className="flex justify-end gap-2">
+          <div className="flex justify-end gap-2 pt-1">
             <button
               type="button"
               onClick={() => void handleTest()}
               disabled={testing}
-              className="rounded-md border px-3.5 py-1.5 text-xs font-medium hover:border-sky-500"
+              className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               {testing ? 'Verifying...' : 'Verify Key'}
@@ -490,7 +558,7 @@ export function ModelSetupModal(props: {
             <button
               type="button"
               onClick={() => void handleSave()}
-              className="rounded-md bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+              className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
             >
               Save Model
             </button>
@@ -561,29 +629,38 @@ export function CopySyncModal(props: {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-md"
+      onClick={props.onClose}
+    >
       <div
-        className="w-full max-w-lg rounded-2xl border shadow-2xl"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+        className="surface-modal animate-modal w-full max-w-lg overflow-hidden rounded-2xl border"
+        style={{ borderColor: 'var(--border-subtle)' }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-3.5"
+          className="flex items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2 font-semibold text-[14px]">
-            <ArrowRightLeft className="h-4 w-4 text-sky-400" />
+          <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
+            <ArrowRightLeft className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
             {isCopy
               ? `Copy ${props.sourceKeys.length} Selected Object(s)`
               : 'Cross-Cloud Streaming Prefix Sync'}
           </div>
-          <button type="button" onClick={props.onClose} className="opacity-60 hover:opacity-100">
+          <button
+            type="button"
+            onClick={props.onClose}
+            className="btn-ghost rounded-lg p-1.5"
+            aria-label="Close"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-3 p-5 text-xs">
+        <div className="space-y-3.5 p-5 text-xs">
           <div
-            className="rounded-lg border p-2.5 font-mono-num"
+            className="rounded-xl border p-3 font-mono-num"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
           >
             Source: {props.sourceConn}/{props.sourceBucket}/
@@ -594,7 +671,7 @@ export function CopySyncModal(props: {
             <select
               value={destConn}
               onChange={(e) => setDestConn(e.target.value)}
-              className="rounded-md border px-2.5 py-1.5"
+              className={INPUT_CLS}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             >
               {props.connections.map((c) => (
@@ -608,7 +685,7 @@ export function CopySyncModal(props: {
               onChange={(e) => setDestBucket(e.target.value)}
               list="dest-buckets"
               placeholder="Destination Bucket"
-              className="rounded-md border px-2.5 py-1.5"
+              className={INPUT_CLS}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
             <datalist id="dest-buckets">
@@ -623,13 +700,13 @@ export function CopySyncModal(props: {
               value={destPrefix}
               onChange={(e) => setDestPrefix(e.target.value)}
               placeholder="Destination prefix (e.g. archive/)"
-              className="rounded-md border px-2.5 py-1.5 font-mono-num"
+              className={`font-mono-num ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
             <select
               value={storageClass}
               onChange={(e) => setStorageClass(e.target.value)}
-              className="rounded-md border px-2.5 py-1.5"
+              className={INPUT_CLS}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             >
               <option value="">Keep original StorageClass</option>
@@ -643,7 +720,7 @@ export function CopySyncModal(props: {
             <button
               type="button"
               onClick={props.onClose}
-              className="rounded-md border px-3 py-1.5"
+              className="btn-ghost rounded-lg border px-3.5 py-1.5 font-medium"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               Cancel
@@ -651,7 +728,7 @@ export function CopySyncModal(props: {
             <button
               type="button"
               onClick={() => void handleStart()}
-              className="rounded-md bg-sky-500 px-4 py-1.5 font-semibold text-slate-950 hover:bg-sky-400"
+              className="btn-accent rounded-lg px-4 py-1.5 font-medium"
             >
               Start Streaming Transfer
             </button>
@@ -693,37 +770,52 @@ export function SafeFixDiffModal(props: {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-md"
+      onClick={props.onClose}
+    >
       <div
-        className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl border shadow-2xl"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+        className="surface-modal animate-modal flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border"
+        style={{ borderColor: 'var(--border-subtle)' }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-3.5"
+          className="flex items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div>
-            <div className="font-semibold text-[14px]">
+            <div className="font-semibold text-[14.5px] tracking-tight">
               Safe Mutation Protocol — Diff & Terraform Preview
             </div>
-            <div className="font-mono-num text-[11px] opacity-65">
+            <div
+              className="mt-0.5 font-mono-num text-[11px]"
+              style={{ color: 'var(--text-muted)' }}
+            >
               Snapshot {snap.id} · s3://{snap.bucket} · 1-Click Rollback Guaranteed
             </div>
           </div>
-          <button type="button" onClick={props.onClose} className="opacity-60 hover:opacity-100">
+          <button
+            type="button"
+            onClick={props.onClose}
+            className="btn-ghost rounded-lg p-1.5"
+            aria-label="Close"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
-          <div className="font-semibold text-[13px]">{snap.title}</div>
+          <div className="font-semibold text-[13.5px]">{snap.title}</div>
 
           <div>
-            <div className="mb-1 text-[11px] font-semibold uppercase opacity-60">
+            <div
+              className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider"
+              style={{ color: 'var(--text-muted)' }}
+            >
               Unified Structural Diff
             </div>
             <pre
-              className="max-h-56 overflow-auto rounded-lg border p-3 font-mono-num text-[11.5px]"
+              className="max-h-56 overflow-auto rounded-xl border p-3.5 font-mono-num text-[11.5px] leading-relaxed"
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             >
               {snap.diff.split('\n').map((ln, i) => (
@@ -731,9 +823,9 @@ export function SafeFixDiffModal(props: {
                   key={i}
                   className={
                     ln.startsWith('+ ')
-                      ? 'text-emerald-400'
+                      ? 'text-emerald-700 dark:text-emerald-400'
                       : ln.startsWith('- ')
-                        ? 'text-rose-400'
+                        ? 'text-rose-600 dark:text-rose-400'
                         : 'opacity-75'
                   }
                 >
@@ -744,8 +836,11 @@ export function SafeFixDiffModal(props: {
           </div>
 
           <div>
-            <div className="mb-1 flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase opacity-60">
+            <div className="mb-1.5 flex items-center justify-between">
+              <span
+                className="text-[10.5px] font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--text-muted)' }}
+              >
                 Equivalent Terraform HCL
               </span>
               <button
@@ -755,14 +850,14 @@ export function SafeFixDiffModal(props: {
                   setCopiedTf(true)
                   setTimeout(() => setCopiedTf(false), 1500)
                 }}
-                className="flex items-center gap-1 text-[11px] text-sky-400"
+                className="flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
               >
                 {copiedTf ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                 Copy HCL
               </button>
             </div>
             <pre
-              className="overflow-auto rounded-lg border p-3 font-mono-num text-[11.5px] text-sky-300"
+              className="overflow-auto rounded-xl border p-3.5 font-mono-num text-[11.5px] leading-relaxed text-indigo-700 dark:text-indigo-300"
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             >
               {snap.terraformHcl}
@@ -771,13 +866,13 @@ export function SafeFixDiffModal(props: {
         </div>
 
         <div
-          className="flex justify-end gap-2 border-t px-5 py-3"
+          className="flex justify-end gap-2 border-t px-5 py-3.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <button
             type="button"
             onClick={props.onClose}
-            className="rounded-md border px-3.5 py-1.5 text-xs"
+            className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
             Cancel
@@ -786,7 +881,7 @@ export function SafeFixDiffModal(props: {
             type="button"
             onClick={() => void handleApply()}
             disabled={applying}
-            className="rounded-md bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+            className="btn-accent rounded-lg px-4 py-1.5 text-xs font-medium"
           >
             {applying ? 'Applying...' : 'Apply & Keep Snapshot'}
           </button>
@@ -821,38 +916,51 @@ export function SnapshotsModal(props: {
   if (!props.open) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-md"
+      onClick={props.onClose}
+    >
       <div
-        className="flex max-h-[80vh] w-full max-w-2xl flex-col rounded-2xl border shadow-2xl"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+        className="surface-modal animate-modal flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border"
+        style={{ borderColor: 'var(--border-subtle)' }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-3.5"
+          className="flex items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2 font-semibold text-[14px]">
-            <History className="h-4 w-4 text-sky-400" /> Pre-Flight Snapshots & 1-Click Rollback
+          <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
+            <History className="h-4 w-4 text-indigo-600 dark:text-indigo-400" /> Pre-Flight
+            Snapshots & 1-Click Rollback
           </div>
-          <button type="button" onClick={props.onClose} className="opacity-60 hover:opacity-100">
+          <button
+            type="button"
+            onClick={props.onClose}
+            className="btn-ghost rounded-lg p-1.5"
+            aria-label="Close"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="flex-1 space-y-2.5 overflow-y-auto p-5">
           {snaps.length === 0 ? (
-            <div className="py-10 text-center text-xs opacity-60">
+            <div className="py-12 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
               No mutation snapshots yet. Use Audit → Preview Safe Fix to apply tracked changes.
             </div>
           ) : (
             snaps.map((s) => (
               <div
                 key={s.id}
-                className="flex items-center justify-between gap-3 rounded-xl border p-3 text-xs"
+                className="flex items-center justify-between gap-3 rounded-xl border p-3.5 text-xs"
                 style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
               >
                 <div className="min-w-0">
                   <div className="font-semibold">{s.title}</div>
-                  <div className="font-mono-num text-[11px] opacity-65">
+                  <div
+                    className="mt-0.5 font-mono-num text-[11px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
                     {s.id} · {s.connectionId}/{s.bucket} · {s.createdAt.slice(0, 19)}
                     {s.rolledBackAt ? ' · ROLLED BACK' : s.applied ? ' · APPLIED' : ' · PREVIEW'}
                   </div>
@@ -874,10 +982,10 @@ export function SnapshotsModal(props: {
                       void load()
                       props.onRolledBack()
                     }}
-                    className={`flex shrink-0 items-center gap-1 rounded-md px-3 py-1.5 font-semibold ${
+                    className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
                       confirmId === s.id
-                        ? 'bg-rose-500 text-white'
-                        : 'border border-amber-500/40 bg-amber-500/10 text-amber-300'
+                        ? 'bg-rose-600 text-white hover:bg-rose-500'
+                        : 'border border-amber-500/35 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300'
                     }`}
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
@@ -979,27 +1087,32 @@ export function CommandPaletteModal(props: {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-24 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-24 backdrop-blur-md"
       onClick={props.onClose}
     >
       <div
-        className="w-full max-w-lg overflow-hidden rounded-2xl border shadow-2xl"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+        className="surface-modal animate-modal w-full max-w-lg overflow-hidden rounded-2xl border"
+        style={{ borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center gap-2 border-b px-4 py-3"
+          className="flex items-center gap-2.5 border-b px-4 py-3.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <Search className="h-4 w-4 opacity-55" />
+          <Search className="h-4 w-4 text-indigo-500" />
           <input
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Jump to bucket, view, or action..."
-            className="flex-1 bg-transparent text-[13px] outline-none"
+            className="flex-1 bg-transparent text-[13.5px] outline-none"
           />
-          <span className="font-mono-num text-[11px] opacity-50">ESC</span>
+          <kbd
+            className="rounded-md border px-1.5 py-0.5 font-mono-num text-[10px]"
+            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+          >
+            ESC
+          </kbd>
         </div>
         <div className="max-h-80 overflow-y-auto p-2">
           {filtered.map((it) => (
@@ -1010,10 +1123,15 @@ export function CommandPaletteModal(props: {
                 it.run()
                 props.onClose()
               }}
-              className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[12.5px] transition hover:bg-sky-500/15"
+              className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[12.5px] transition hover:bg-indigo-500/10"
             >
-              <span>{it.label}</span>
-              <span className="font-mono-num text-[10.5px] opacity-55">{it.group}</span>
+              <span className="font-medium">{it.label}</span>
+              <span
+                className="rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
+                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+              >
+                {it.group}
+              </span>
             </button>
           ))}
         </div>
@@ -1031,32 +1149,39 @@ export function TransfersDrawer(props: {
   if (!props.open) return null
   return (
     <div
-      className="fixed right-4 bottom-10 z-40 w-[440px] max-w-[92vw] overflow-hidden rounded-xl border shadow-2xl"
-      style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+      className="surface-glass animate-modal fixed right-4 bottom-10 z-40 w-[440px] max-w-[92vw] overflow-hidden rounded-2xl border"
+      style={{ borderColor: 'var(--border-strong)' }}
     >
       <div
-        className="flex items-center justify-between border-b px-3.5 py-2.5"
+        className="flex items-center justify-between border-b px-4 py-3"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <span className="font-semibold text-[12.5px]">
+        <span className="font-semibold text-[12.5px] tracking-tight">
           Background Transfer Queue ({props.jobs.length})
         </span>
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => void apiJson('/api/transfers/clear', { method: 'POST' })}
-            className="flex items-center gap-1 text-[11px] opacity-70 hover:opacity-100"
+            className="btn-ghost flex items-center gap-1 rounded-md px-2 py-1 text-[11px]"
           >
             <Trash2 className="h-3 w-3" /> Clear
           </button>
-          <button type="button" onClick={props.onClose} className="opacity-60 hover:opacity-100">
+          <button
+            type="button"
+            onClick={props.onClose}
+            className="btn-ghost rounded-md p-1"
+            aria-label="Close"
+          >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
-      <div className="max-h-64 space-y-2 overflow-y-auto p-3">
+      <div className="max-h-64 space-y-2 overflow-y-auto p-3.5">
         {props.jobs.length === 0 ? (
-          <div className="py-6 text-center text-xs opacity-60">No transfers yet.</div>
+          <div className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+            No transfers yet.
+          </div>
         ) : (
           props.jobs.map((j) => {
             const pct =
@@ -1070,33 +1195,42 @@ export function TransfersDrawer(props: {
             return (
               <div
                 key={j.id}
-                className="rounded-lg border p-2.5 text-[11.5px]"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                className="rounded-xl border p-3 text-[11.5px]"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-semibold">{j.title}</span>
                   <span
-                    className={`font-mono-num text-[10.5px] uppercase ${
+                    className={`font-mono-num text-[10.5px] font-semibold uppercase ${
                       j.status === 'completed'
-                        ? 'text-emerald-400'
+                        ? 'text-emerald-600 dark:text-emerald-400'
                         : j.status === 'failed'
-                          ? 'text-rose-400'
-                          : 'text-sky-400'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-indigo-600 dark:text-indigo-400'
                     }`}
                   >
                     {j.status}
                   </span>
                 </div>
                 <div
-                  className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
+                  className="mt-2 h-1.5 w-full overflow-hidden rounded-full"
                   style={{ backgroundColor: 'var(--bg-elevated)' }}
                 >
                   <div
-                    className={`h-full transition-all ${j.status === 'failed' ? 'bg-rose-500' : 'bg-sky-400'}`}
+                    className={`h-full rounded-full transition-all ${
+                      j.status === 'failed'
+                        ? 'bg-rose-500'
+                        : j.status === 'completed'
+                          ? 'bg-emerald-500'
+                          : 'bg-indigo-500'
+                    }`}
                     style={{ width: `${pct}%` }}
                   />
                 </div>
-                <div className="mt-1 flex justify-between font-mono-num text-[10.5px] opacity-70">
+                <div
+                  className="mt-1.5 flex justify-between font-mono-num text-[10.5px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
                   <span>
                     {j.itemsDone}/{j.itemsTotal} · {formatBytes(j.bytesDone)}
                     {j.speedBytesPerSec > 0 ? ` · ${formatBytes(j.speedBytesPerSec)}/s` : ''}
@@ -1109,13 +1243,17 @@ export function TransfersDrawer(props: {
                           method: 'POST',
                         })
                       }
-                      className="text-rose-400 hover:underline"
+                      className="text-rose-600 hover:underline dark:text-rose-400"
                     >
                       Cancel
                     </button>
                   )}
                 </div>
-                {j.error && <div className="mt-1 text-[10.5px] text-rose-400">{j.error}</div>}
+                {j.error && (
+                  <div className="mt-1 text-[10.5px] text-rose-600 dark:text-rose-400">
+                    {j.error}
+                  </div>
+                )}
               </div>
             )
           })

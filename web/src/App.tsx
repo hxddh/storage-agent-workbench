@@ -1,6 +1,8 @@
 import {
+  AlertCircle,
   ArrowDownUp,
   BarChart3,
+  CheckCircle2,
   Command,
   Cpu,
   FolderOpen,
@@ -73,15 +75,13 @@ export function App() {
     setToasts((prev) => [...prev.slice(-3), { id, msg, tone }])
     setTimeout(() => {
       setToasts((prev) => prev.filter((x) => x.id !== id))
-    }, 3800)
+    }, 3600)
   }, [])
 
-  // Theme class sync
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
   }, [dark])
 
-  // Global keyboard shortcuts (⌘K Command Palette, ⌘L AI Copilot)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -144,7 +144,6 @@ export function App() {
     void refreshState(true)
   }, [refreshState])
 
-  // Live SSE stream for background Transfer Queue
   useEffect(() => {
     const es = new EventSource('/api/transfers/stream')
     es.addEventListener('init', (ev) => {
@@ -178,10 +177,9 @@ export function App() {
   const totalSpeed = activeJobs.reduce((s, j) => s + j.speedBytesPerSec, 0)
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden">
+    <div className="ambient-mesh flex h-screen w-screen flex-col overflow-hidden">
       {/* Main 3-Pane Workbench Body */}
       <div className="flex flex-1 overflow-hidden">
-        {/* Left Sidebar */}
         <Sidebar
           lang={lang}
           connections={state?.connections || []}
@@ -227,12 +225,19 @@ export function App() {
 
         {/* Center Main Workspace */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Top Workspace Tab & Controls Bar */}
+          {/* Airy Linear/Apple Top Header */}
           <header
-            className="flex h-11 shrink-0 items-center justify-between border-b px-3"
+            className="flex h-12 shrink-0 items-center justify-between border-b px-4"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
           >
-            <nav className="flex items-center gap-1">
+            {/* Segmented Pill Navigation */}
+            <nav
+              className="flex items-center gap-0.5 rounded-lg p-0.5"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                boxShadow: 'inset 0 1px 2px rgba(0,0,0,0.06)',
+              }}
+            >
               {(
                 [
                   { id: 'objects', label: t(lang, 'objects'), icon: FolderOpen },
@@ -248,69 +253,71 @@ export function App() {
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
-                    className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] font-medium transition ${
-                      active ? 'text-sky-400' : 'opacity-70 hover:opacity-100'
+                    className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition-all ${
+                      active ? '' : 'opacity-65 hover:opacity-100'
                     }`}
-                    style={{ backgroundColor: active ? 'var(--accent-soft)' : 'transparent' }}
+                    style={{
+                      backgroundColor: active ? 'var(--bg-panel)' : 'transparent',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      boxShadow: active ? 'var(--shadow-card)' : 'none',
+                    }}
                   >
-                    <Icon className="h-3.5 w-3.5" />
+                    <Icon
+                      className={`h-3.5 w-3.5 ${active ? 'text-indigo-500 dark:text-indigo-400' : ''}`}
+                    />
                     {tab.label}
                   </button>
                 )
               })}
             </nav>
 
-            <div className="flex items-center gap-1.5">
+            {/* Quiet Utility Controls */}
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}
-                className="hidden items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] opacity-75 transition hover:border-sky-500/50 hover:opacity-100 sm:flex"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  backgroundColor: 'var(--bg-elevated)',
-                }}
+                className="btn-ghost hidden items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] sm:flex"
+                style={{ borderColor: 'var(--border-subtle)' }}
               >
-                <Command className="h-3 w-3" />
+                <Command className="h-3 w-3 opacity-65" />
                 <span>{t(lang, 'commandHint')}</span>
-                <span className="font-mono-num opacity-60">⌘K</span>
+                <kbd
+                  className="rounded px-1 py-0.2 font-mono-num text-[10px]"
+                  style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                >
+                  ⌘K
+                </kbd>
               </button>
 
               <button
                 type="button"
                 onClick={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
                 title="Switch Language"
-                className="flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] opacity-80 hover:opacity-100"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  backgroundColor: 'var(--bg-elevated)',
-                }}
+                className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium"
               >
                 <Languages className="h-3.5 w-3.5" />
-                {lang === 'zh' ? '中' : 'EN'}
+                <span>{lang === 'zh' ? '中' : 'EN'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setDark((d) => !d)}
                 title="Toggle Theme"
-                className="rounded-md border p-1.5 opacity-80 hover:opacity-100"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  backgroundColor: 'var(--bg-elevated)',
-                }}
+                className="btn-ghost rounded-lg p-1.5"
               >
                 {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
               </button>
 
+              <div className="mx-1 h-4 w-px" style={{ backgroundColor: 'var(--border-subtle)' }} />
+
               <button
                 type="button"
                 onClick={() => setCopilotOpen((v) => !v)}
-                className={`flex items-center gap-1 rounded-md border px-2.5 py-1 text-[12px] font-medium transition ${
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition ${
                   copilotOpen
-                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-400'
-                    : 'opacity-80 hover:opacity-100'
+                    ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300'
+                    : 'btn-ghost'
                 }`}
-                style={{ borderColor: copilotOpen ? undefined : 'var(--border-subtle)' }}
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Copilot
@@ -322,12 +329,21 @@ export function App() {
           <div className="flex-1 overflow-hidden">
             {!activeBucket ? (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
-                <FolderOpen className="h-10 w-10 opacity-30" />
-                <div className="text-sm font-semibold">Select a bucket on the left to start</div>
+                <div
+                  className="flex h-12 w-12 items-center justify-center rounded-2xl border"
+                  style={{
+                    backgroundColor: 'var(--bg-panel)',
+                    borderColor: 'var(--border-subtle)',
+                    boxShadow: 'var(--shadow-card)',
+                  }}
+                >
+                  <FolderOpen className="h-5 w-5 opacity-45" />
+                </div>
+                <div className="text-sm font-medium">Select a bucket on the left to begin</div>
                 <button
                   type="button"
                   onClick={() => setConnectModal({ open: true, tab: 'new' })}
-                  className="rounded-md bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950"
+                  className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
                 >
                   + Connect Cloud Storage
                 </button>
@@ -382,7 +398,6 @@ export function App() {
           </div>
         </main>
 
-        {/* Right Dockable AI Copilot Sidebar */}
         <CopilotSidebar
           lang={lang}
           open={copilotOpen}
@@ -412,23 +427,23 @@ export function App() {
         />
       </div>
 
-      {/* Bottom Status Strip */}
+      {/* Minimalist Precision Status Bar */}
       <footer
-        className="flex h-7 shrink-0 items-center justify-between border-t px-3 font-mono-num text-[11px] select-none"
+        className="flex h-7 shrink-0 items-center justify-between border-t px-3.5 font-mono-num text-[11px] select-none"
         style={{
           borderColor: 'var(--border-subtle)',
-          backgroundColor: 'var(--bg-panel)',
-          color: 'var(--text-secondary)',
+          backgroundColor: 'var(--bg-sidebar)',
+          color: 'var(--text-muted)',
         }}
       >
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-4">
           <button
             type="button"
             onClick={() => setTransfersOpen((v) => !v)}
-            className="flex items-center gap-1.5 hover:text-sky-400"
+            className="flex items-center gap-1.5 transition hover:text-indigo-500 dark:hover:text-indigo-400"
           >
             <ArrowDownUp
-              className={`h-3 w-3 ${activeJobs.length > 0 ? 'animate-pulse text-sky-400' : ''}`}
+              className={`h-3 w-3 ${activeJobs.length > 0 ? 'animate-pulse text-indigo-400' : ''}`}
             />
             <span>
               {t(lang, 'transfers')}:{' '}
@@ -441,7 +456,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setSnapshotsOpen(true)}
-            className="flex items-center gap-1.5 hover:text-sky-400"
+            className="flex items-center gap-1.5 transition hover:text-indigo-500 dark:hover:text-indigo-400"
           >
             <History className="h-3 w-3" />
             <span>
@@ -450,16 +465,16 @@ export function App() {
           </button>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-4">
           <button
             type="button"
             onClick={() => setModelModalOpen(true)}
-            className="flex items-center gap-1 hover:text-sky-400"
+            className="flex items-center gap-1.5 transition hover:text-indigo-500 dark:hover:text-indigo-400"
           >
-            <Cpu className="h-3 w-3 text-sky-400" />
-            <span>{state?.model || 'AI: Optional (Zero-Key Ready)'}</span>
+            <Cpu className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
+            <span>{state?.model || 'AI: Optional'}</span>
           </button>
-          <span className="opacity-55">v{state?.version || '55.0.0'}</span>
+          <span className="opacity-60">v{state?.version || '55.2.0'}</span>
         </div>
       </footer>
 
@@ -537,18 +552,19 @@ export function App() {
         onClose={() => setTransfersOpen(false)}
       />
 
-      {/* Toasts */}
-      <div className="pointer-events-none fixed right-4 bottom-10 z-50 flex flex-col gap-2">
+      {/* Frosted Glass Floating Toasts */}
+      <div className="pointer-events-none fixed right-5 bottom-11 z-50 flex flex-col gap-2">
         {toasts.map((toast) => (
           <div
             key={toast.id}
-            className={`rounded-lg border px-3.5 py-2 text-xs font-medium shadow-lg ${
-              toast.tone === 'err'
-                ? 'border-rose-500/40 bg-rose-950/90 text-rose-200'
-                : 'border-emerald-500/40 bg-slate-900/95 text-emerald-300'
-            }`}
+            className="surface-glass animate-modal flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium"
           >
-            {toast.msg}
+            {toast.tone === 'err' ? (
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+            )}
+            <span>{toast.msg}</span>
           </div>
         ))}
       </div>

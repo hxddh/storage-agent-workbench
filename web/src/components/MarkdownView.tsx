@@ -5,12 +5,16 @@ function CodeBlock(props: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false)
   return (
     <div
-      className="my-2 overflow-hidden rounded-lg border"
-      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+      className="my-2.5 overflow-hidden rounded-xl border"
+      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
     >
       <div
-        className="flex items-center justify-between border-b px-2.5 py-1 font-mono-num text-[10.5px]"
-        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+        className="flex items-center justify-between border-b px-3 py-1.5 font-mono-num text-[10.5px]"
+        style={{
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-muted)',
+          backgroundColor: 'var(--bg-panel)',
+        }}
       >
         <span>{props.lang || 'code'}</span>
         <button
@@ -20,13 +24,17 @@ function CodeBlock(props: { lang: string; code: string }) {
             setCopied(true)
             setTimeout(() => setCopied(false), 1500)
           }}
-          className="flex items-center gap-1 hover:text-sky-400"
+          className="btn-ghost flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px]"
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          {copied ? (
+            <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+          ) : (
+            <Copy className="h-3 w-3" />
+          )}
           {copied ? 'Copied' : 'Copy'}
         </button>
       </div>
-      <pre className="overflow-x-auto p-2.5 font-mono-num text-[11px] leading-relaxed">
+      <pre className="overflow-x-auto p-3 font-mono-num text-[11px] leading-relaxed">
         <code>{props.code}</code>
       </pre>
     </div>
@@ -41,7 +49,7 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
       return (
         <code
           key={idx}
-          className="rounded px-1 py-0.5 font-mono-num text-[11px] text-sky-300"
+          className="rounded-md px-1.5 py-0.5 font-mono-num text-[11px] text-indigo-700 dark:text-indigo-300"
           style={{ backgroundColor: 'var(--bg-elevated)' }}
         >
           {part.slice(1, -1)}
@@ -61,7 +69,7 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
           key={idx}
           type="button"
           onClick={() => onJumpUri(part)}
-          className="font-mono-num text-[11.5px] text-sky-400 underline decoration-sky-400/40 hover:decoration-sky-400"
+          className="font-mono-num text-[11.5px] text-indigo-600 underline decoration-indigo-500/35 hover:decoration-indigo-500 dark:text-indigo-400"
         >
           {part}
         </button>
@@ -187,9 +195,9 @@ export function MarkdownView(props: { text: string; onJumpUri?: (uri: string) =>
         if (b.kind === 'heading') {
           const cls =
             b.level === 1
-              ? 'text-[14px] font-bold pt-1'
+              ? 'text-[14px] font-bold tracking-tight pt-1'
               : b.level === 2
-                ? 'text-[13px] font-bold pt-1'
+                ? 'text-[13px] font-semibold tracking-tight pt-1'
                 : 'text-[12.5px] font-semibold'
           return (
             <div key={idx} className={cls}>
@@ -201,7 +209,7 @@ export function MarkdownView(props: { text: string; onJumpUri?: (uri: string) =>
           return (
             <div
               key={idx}
-              className="overflow-x-auto rounded-lg border"
+              className="overflow-x-auto rounded-xl border"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               <table className="w-full border-collapse text-left font-mono-num text-[11px]">
@@ -210,7 +218,7 @@ export function MarkdownView(props: { text: string; onJumpUri?: (uri: string) =>
                     {b.headers.map((h, hi) => (
                       <th
                         key={hi}
-                        className="whitespace-nowrap border-b px-2 py-1 font-semibold"
+                        className="whitespace-nowrap border-b px-2.5 py-1.5 font-semibold"
                         style={{ borderColor: 'var(--border-subtle)' }}
                       >
                         {h}
@@ -222,11 +230,11 @@ export function MarkdownView(props: { text: string; onJumpUri?: (uri: string) =>
                   {b.rows.map((r, ri) => (
                     <tr
                       key={ri}
-                      className="border-b"
+                      className="border-b last:border-b-0"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
                       {r.map((c, ci) => (
-                        <td key={ci} className="px-2 py-1">
+                        <td key={ci} className="px-2.5 py-1.5">
                           {renderInline(c, props.onJumpUri)}
                         </td>
                       ))}
@@ -249,7 +257,11 @@ export function MarkdownView(props: { text: string; onJumpUri?: (uri: string) =>
         }
         if (b.kind === 'quote') {
           return (
-            <blockquote key={idx} className="border-l-2 border-sky-500/50 pl-2.5 italic opacity-85">
+            <blockquote
+              key={idx}
+              className="border-l-2 border-indigo-500/50 pl-3 italic"
+              style={{ color: 'var(--text-secondary)' }}
+            >
               {renderInline(b.text, props.onJumpUri)}
             </blockquote>
           )

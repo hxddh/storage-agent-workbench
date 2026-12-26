@@ -22,10 +22,66 @@ import type {
 } from '../types'
 
 const SEV_CLS: Record<string, string> = {
-  critical: 'bg-rose-500/15 text-rose-400 border-rose-500/35',
-  high: 'bg-amber-500/15 text-amber-400 border-amber-500/35',
-  medium: 'bg-sky-500/15 text-sky-400 border-sky-500/35',
-  info: 'bg-slate-500/15 text-slate-400 border-slate-500/30',
+  critical: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  high: 'bg-amber-500/12 text-amber-800 dark:text-amber-300 border-amber-500/30',
+  medium: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/30',
+  info: 'bg-slate-500/12 text-slate-700 dark:text-slate-300 border-slate-500/25',
+}
+
+const SEV_BAR: Record<string, string> = {
+  critical: 'bg-rose-500',
+  high: 'bg-amber-500',
+  medium: 'bg-indigo-500',
+  info: 'bg-slate-400',
+}
+
+function HealthScoreRing(props: { score: number; grade: string }) {
+  const clamped = Math.max(0, Math.min(100, props.score))
+  const r = 32
+  const circumference = 2 * Math.PI * r
+  const offset = circumference * (1 - clamped / 100)
+  const tone =
+    clamped >= 85
+      ? { stroke: '#10b981', text: 'text-emerald-600 dark:text-emerald-400' }
+      : clamped >= 65
+        ? { stroke: '#f59e0b', text: 'text-amber-600 dark:text-amber-400' }
+        : { stroke: '#f43f5e', text: 'text-rose-600 dark:text-rose-400' }
+
+  return (
+    <div className="relative flex h-[76px] w-[76px] shrink-0 items-center justify-center">
+      <svg viewBox="0 0 80 80" className="h-full w-full -rotate-90" aria-hidden="true">
+        <circle
+          cx="40"
+          cy="40"
+          r={r}
+          fill="none"
+          stroke="var(--border-strong)"
+          strokeWidth="5.5"
+          opacity="0.55"
+        />
+        <circle
+          cx="40"
+          cy="40"
+          r={r}
+          fill="none"
+          stroke={tone.stroke}
+          strokeWidth="5.5"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={offset}
+          style={{ transition: 'stroke-dashoffset 600ms cubic-bezier(0.16, 1, 0.3, 1)' }}
+        />
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center font-mono-num">
+        <span className={`text-[21px] font-bold leading-none tracking-tight ${tone.text}`}>
+          {props.grade}
+        </span>
+        <span className="mt-0.5 text-[10px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+          {clamped}/100
+        </span>
+      </div>
+    </div>
+  )
 }
 
 export function GovernanceOpsView(props: {
@@ -213,10 +269,13 @@ export function GovernanceOpsView(props: {
     <div className="flex h-full flex-col overflow-hidden">
       {/* Sub-tab bar */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2"
+        className="flex flex-wrap items-center justify-between gap-2.5 border-b px-6 py-2.5"
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
       >
-        <div className="flex items-center gap-1">
+        <div
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-xl p-1"
+          style={{ backgroundColor: 'var(--bg-elevated)' }}
+        >
           {[
             { id: 'audit', label: t(props.lang, 'runAudit'), icon: ShieldAlert },
             {
@@ -235,12 +294,17 @@ export function GovernanceOpsView(props: {
                 key={item.id}
                 type="button"
                 onClick={() => setSubTab(item.id as any)}
-                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] font-medium transition ${
-                  active ? 'text-sky-400' : 'opacity-70 hover:opacity-100'
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all ${
+                  active ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
                 }`}
-                style={{ backgroundColor: active ? 'var(--accent-soft)' : 'transparent' }}
+                style={{
+                  backgroundColor: active ? 'var(--bg-panel)' : 'transparent',
+                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                }}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon
+                  className={`h-3.5 w-3.5 ${active ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
+                />
                 {item.label}
               </button>
             )
@@ -254,10 +318,10 @@ export function GovernanceOpsView(props: {
                 href="/api/audit/report.html"
                 target="_blank"
                 rel="noreferrer"
-                className="flex items-center gap-1 rounded-md border px-2.5 py-1 text-[12px] hover:border-sky-500/50"
+                className="btn-ghost flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
                 style={{
                   borderColor: 'var(--border-subtle)',
-                  backgroundColor: 'var(--bg-elevated)',
+                  backgroundColor: 'var(--bg-canvas)',
                 }}
               >
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -267,7 +331,7 @@ export function GovernanceOpsView(props: {
             <button
               type="button"
               onClick={() => void runAudit()}
-              className="flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1 text-[12px] font-medium text-slate-950 hover:bg-sky-400"
+              className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
               Rescan {props.bucket}
@@ -277,44 +341,34 @@ export function GovernanceOpsView(props: {
       </div>
 
       {/* Sub-tab body */}
-      <div className="flex-1 overflow-y-auto p-4">
+      <div className="flex-1 overflow-y-auto px-6 py-5">
         {subTab === 'audit' && audit && (
           <div className="space-y-4">
-            {/* Health Score Banner */}
-            <div
-              className="flex flex-wrap items-center justify-between gap-4 rounded-xl border p-4"
-              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-            >
+            {/* Health Score Banner with Circular SVG Ring */}
+            <div className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5">
               <div className="flex items-center gap-4">
-                <div
-                  className={`flex h-14 w-14 flex-col items-center justify-center rounded-xl border-2 font-mono-num ${
-                    audit.healthScore.score >= 85
-                      ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-400'
-                      : audit.healthScore.score >= 65
-                        ? 'border-amber-500/60 bg-amber-500/10 text-amber-400'
-                        : 'border-rose-500/60 bg-rose-500/10 text-rose-400'
-                  }`}
-                >
-                  <span className="text-xl font-extrabold leading-none">
-                    {audit.healthScore.grade}
-                  </span>
-                  <span className="text-[10.5px] font-semibold">{audit.healthScore.score}/100</span>
-                </div>
+                <HealthScoreRing score={audit.healthScore.score} grade={audit.healthScore.grade} />
                 <div>
-                  <div className="text-[14px] font-bold">
-                    Storage Health Score: {audit.healthScore.score}/100
+                  <div className="flex flex-wrap items-center gap-2 text-[14.5px] font-semibold tracking-tight">
+                    <span>Storage Health Score: {audit.healthScore.score}/100</span>
                     {audit.healthScore.projectedScore > audit.healthScore.score && (
-                      <span className="ml-2 text-xs font-normal text-emerald-400">
-                        → {audit.healthScore.projectedScore}/100 after Critical/High fixes
+                      <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono-num text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        → {audit.healthScore.projectedScore}/100 after fixes
                       </span>
                     )}
                   </div>
-                  <div className="mt-1 flex flex-wrap gap-3 font-mono-num text-[12px]">
-                    <span className="text-rose-400">{audit.summary.critical} critical</span>
-                    <span className="text-amber-400">{audit.summary.high} high</span>
-                    <span className="text-sky-400">{audit.summary.medium} medium</span>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-3 font-mono-num text-[12px]">
+                    <span className="font-medium text-rose-600 dark:text-rose-400">
+                      {audit.summary.critical} critical
+                    </span>
+                    <span className="font-medium text-amber-700 dark:text-amber-400">
+                      {audit.summary.high} high
+                    </span>
+                    <span className="font-medium text-indigo-600 dark:text-indigo-400">
+                      {audit.summary.medium} medium
+                    </span>
                     {audit.summary.estimatedMonthlyWasteUsd > 0 && (
-                      <span className="text-emerald-400">
+                      <span className="font-medium text-emerald-600 dark:text-emerald-400">
                         Est. waste: ${audit.summary.estimatedMonthlyWasteUsd}/mo
                       </span>
                     )}
@@ -323,17 +377,21 @@ export function GovernanceOpsView(props: {
               </div>
 
               <div
-                className="flex items-center gap-1 rounded-lg border p-1 text-[11.5px]"
-                style={{ borderColor: 'var(--border-subtle)' }}
+                className="inline-flex items-center gap-0.5 rounded-xl p-1 text-[11.5px]"
+                style={{ backgroundColor: 'var(--bg-elevated)' }}
               >
                 {(['all', 'critical', 'high', 'medium'] as const).map((sev) => (
                   <button
                     key={sev}
                     type="button"
                     onClick={() => setSevFilter(sev)}
-                    className={`rounded-md px-2.5 py-1 capitalize ${
-                      sevFilter === sev ? 'bg-sky-500/20 font-semibold text-sky-400' : 'opacity-70'
+                    className={`rounded-lg px-2.5 py-1 capitalize transition-all ${
+                      sevFilter === sev ? 'font-semibold shadow-xs' : 'opacity-70 hover:opacity-100'
                     }`}
+                    style={{
+                      backgroundColor: sevFilter === sev ? 'var(--bg-panel)' : 'transparent',
+                      color: sevFilter === sev ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
                   >
                     {sev}
                   </button>
@@ -343,50 +401,58 @@ export function GovernanceOpsView(props: {
 
             {/* Findings List with 1-Click Safe Fix (Zero AI Key!) */}
             {findings.length === 0 ? (
-              <div
-                className="flex flex-col items-center justify-center gap-2 rounded-xl border py-12 text-center"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-              >
-                <CheckCircle2 className="h-9 w-9 text-emerald-400" />
-                <div className="text-sm font-semibold">Zero issues detected on {props.bucket}!</div>
-                <div className="text-xs opacity-60">
+              <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
+                <CheckCircle2 className="h-9 w-9 text-emerald-500" />
+                <div className="text-[13.5px] font-semibold">
+                  Zero issues detected on {props.bucket}!
+                </div>
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                   All security and cost hygiene checks passed.
                 </div>
               </div>
             ) : (
-              <div className="space-y-2.5">
+              <div className="space-y-3">
                 {findings.map((f, idx) => (
                   <div
                     key={`${f.bucket}-${f.code}-${idx}`}
-                    className="flex flex-wrap items-start justify-between gap-3 rounded-xl border p-3.5"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                      backgroundColor: 'var(--bg-panel)',
-                    }}
+                    className="surface-card relative flex flex-wrap items-start justify-between gap-4 overflow-hidden rounded-2xl py-4 pl-5 pr-4"
                   >
-                    <div className="min-w-0 flex-1 space-y-1">
+                    <span
+                      className={`absolute inset-y-0 left-0 w-[3px] ${SEV_BAR[f.severity] || SEV_BAR.info}`}
+                    />
+                    <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span
-                          className={`rounded border px-1.5 py-0.5 font-mono-num text-[10px] font-bold uppercase ${
+                          className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase ${
                             SEV_CLS[f.severity] || SEV_CLS.info
                           }`}
                         >
                           {f.severity}
                         </span>
-                        <span className="font-mono-num text-[11px] opacity-60">{f.category}</span>
-                        <span className="font-semibold text-[13px]">{f.title}</span>
+                        <span
+                          className="font-mono-num text-[11px]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {f.category}
+                        </span>
+                        <span className="font-semibold text-[13px] tracking-tight">{f.title}</span>
                       </div>
-                      <p className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                      <p
+                        className="text-[12.5px] leading-relaxed"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
                         {f.detail}
                       </p>
-                      <div className="text-[11.5px] text-emerald-400">→ {f.remediation}</div>
+                      <div className="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
+                        → {f.remediation}
+                      </div>
                     </div>
 
                     {f.fixActionId && (
                       <button
                         type="button"
                         onClick={() => void handlePreviewFix(f.bucket, f.fixActionId!)}
-                        className="flex shrink-0 items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-[12px] font-semibold text-slate-950 transition hover:bg-sky-400"
+                        className="btn-primary flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
                       >
                         <Wrench className="h-3.5 w-3.5" />
                         {f.fixLabel || 'Preview Safe Fix'}
@@ -402,12 +468,12 @@ export function GovernanceOpsView(props: {
         {/* Time-Travel Undelete */}
         {subTab === 'undelete' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="text-[13.5px] font-semibold">
+                <h3 className="text-[14px] font-semibold tracking-tight">
                   Time-Travel Undelete (Delete Marker Scanner)
                 </h3>
-                <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
                   Recovers accidentally deleted objects on versioned buckets by removing Delete
                   Markers
                 </p>
@@ -417,7 +483,7 @@ export function GovernanceOpsView(props: {
                   <button
                     type="button"
                     onClick={() => void handleRestoreSelected()}
-                    className="flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-[12px] font-semibold text-slate-950 hover:bg-emerald-400"
+                    className="btn-accent flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     Restore {delSelected.size} Object(s)
@@ -426,7 +492,7 @@ export function GovernanceOpsView(props: {
                 <button
                   type="button"
                   onClick={() => void loadDeleted()}
-                  className="flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12px]"
+                  className="btn-ghost flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     backgroundColor: 'var(--bg-panel)',
@@ -440,27 +506,28 @@ export function GovernanceOpsView(props: {
 
             {deleted.length === 0 ? (
               <div
-                className="rounded-xl border py-12 text-center text-xs opacity-60"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+                className="surface-card rounded-2xl py-14 text-center text-xs"
+                style={{ color: 'var(--text-muted)' }}
               >
                 No Delete Markers found in {props.bucket}/{props.prefix || ''}.
               </div>
             ) : (
-              <div
-                className="overflow-hidden rounded-xl border"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-              >
+              <div className="surface-card overflow-hidden rounded-2xl">
                 <table className="w-full text-left text-[12px]">
                   <thead>
                     <tr
-                      className="border-b text-[11px] uppercase"
-                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                      className="border-b text-[10.5px] font-semibold uppercase tracking-wider"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-muted)',
+                        backgroundColor: 'var(--bg-canvas)',
+                      }}
                     >
-                      <th className="w-8 p-2.5" />
-                      <th className="p-2.5">Deleted Object Key</th>
-                      <th className="p-2.5">Recoverable Size</th>
-                      <th className="p-2.5">Deleted At</th>
-                      <th className="p-2.5 text-right">Action</th>
+                      <th className="w-9 px-3 py-2.5" />
+                      <th className="px-3 py-2.5">Deleted Object Key</th>
+                      <th className="px-3 py-2.5">Recoverable Size</th>
+                      <th className="px-3 py-2.5">Deleted At</th>
+                      <th className="px-3 py-2.5 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -469,10 +536,10 @@ export function GovernanceOpsView(props: {
                       return (
                         <tr
                           key={d.deleteMarkerVersionId}
-                          className="border-b"
+                          className="border-b last:border-b-0 transition hover:bg-black/[0.025] dark:hover:bg-white/[0.025]"
                           style={{ borderColor: 'var(--border-subtle)' }}
                         >
-                          <td className="p-2.5">
+                          <td className="px-3 py-2.5">
                             <input
                               type="checkbox"
                               checked={checked}
@@ -482,15 +549,23 @@ export function GovernanceOpsView(props: {
                                 else next.add(d.deleteMarkerVersionId)
                                 setDelSelected(next)
                               }}
-                              className="accent-emerald-500"
+                              className="accent-indigo-500"
                             />
                           </td>
-                          <td className="p-2.5 font-mono-num font-medium">{d.key}</td>
-                          <td className="p-2.5 font-mono-num">{formatBytes(d.previousSize)}</td>
-                          <td className="p-2.5 font-mono-num opacity-70">
+                          <td className="px-3 py-2.5 font-mono-num font-medium">{d.key}</td>
+                          <td
+                            className="px-3 py-2.5 font-mono-num"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            {formatBytes(d.previousSize)}
+                          </td>
+                          <td
+                            className="px-3 py-2.5 font-mono-num"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
                             {d.deletedAt.slice(0, 19)}
                           </td>
-                          <td className="p-2.5 text-right">
+                          <td className="px-3 py-2.5 text-right">
                             <button
                               type="button"
                               onClick={async () => {
@@ -510,7 +585,7 @@ export function GovernanceOpsView(props: {
                                 props.onNotify(`Restored ${d.key}`)
                                 void loadDeleted()
                               }}
-                              className="rounded bg-emerald-500/15 px-2.5 py-1 text-[11.5px] font-medium text-emerald-400 hover:bg-emerald-500/25"
+                              className="rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-400"
                             >
                               Restore Now
                             </button>
@@ -528,11 +603,8 @@ export function GovernanceOpsView(props: {
         {/* CORS Live Preflight Probe */}
         {subTab === 'cors' && (
           <div className="max-w-3xl space-y-4">
-            <div
-              className="rounded-xl border p-4 space-y-3"
-              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-            >
-              <h3 className="text-[13.5px] font-semibold">
+            <div className="surface-card rounded-2xl p-5 space-y-3.5">
+              <h3 className="text-[14px] font-semibold tracking-tight">
                 Live CORS Preflight Probe (HTTP OPTIONS)
               </h3>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
@@ -540,7 +612,7 @@ export function GovernanceOpsView(props: {
                   value={corsOrigin}
                   onChange={(e) => setCorsOrigin(e.target.value)}
                   placeholder="https://your-frontend.com"
-                  className="sm:col-span-2 rounded-md border px-3 py-1.5 text-[12.5px] outline-none focus:border-sky-500"
+                  className="sm:col-span-2 rounded-lg border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -549,7 +621,7 @@ export function GovernanceOpsView(props: {
                 <select
                   value={corsMethod}
                   onChange={(e) => setCorsMethod(e.target.value)}
-                  className="rounded-md border px-3 py-1.5 text-[12.5px]"
+                  className="rounded-lg border px-3 py-2 text-[12.5px] outline-none focus:border-indigo-500"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -566,33 +638,33 @@ export function GovernanceOpsView(props: {
                 value={corsUrl}
                 onChange={(e) => setCorsUrl(e.target.value)}
                 placeholder="Optional live object URL (leave empty to evaluate bucket CORS rules directly)"
-                className="w-full rounded-md border px-3 py-1.5 text-[12.5px] outline-none focus:border-sky-500"
+                className="w-full rounded-lg border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
               <button
                 type="button"
                 onClick={() => void handleCorsProbe()}
                 disabled={corsLoading}
-                className="rounded-md bg-sky-500 px-4 py-1.5 text-[12px] font-semibold text-slate-950 hover:bg-sky-400"
+                className="btn-primary rounded-lg px-4 py-2 text-[12px] font-medium"
               >
                 {corsLoading ? 'Probing...' : 'Run CORS Preflight Test'}
               </button>
             </div>
 
             {corsResult && (
-              <div
-                className="rounded-xl border p-4 space-y-3"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-              >
-                <div className="flex items-center justify-between">
+              <div className="surface-card rounded-2xl p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 font-semibold">
                     {corsResult.allowed ? (
-                      <CheckCircle2 className="h-5 w-5 text-emerald-400" />
+                      <CheckCircle2 className="h-5 w-5 text-emerald-500" />
                     ) : (
-                      <XCircle className="h-5 w-5 text-rose-400" />
+                      <XCircle className="h-5 w-5 text-rose-500" />
                     )}
                     <span>{corsResult.allowed ? 'CORS Allowed' : 'CORS Blocked'}</span>
-                    <span className="font-mono-num text-[11px] opacity-60">
+                    <span
+                      className="font-mono-num text-[11px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
                       ({corsResult.mode})
                     </span>
                   </div>
@@ -606,14 +678,19 @@ export function GovernanceOpsView(props: {
                           corsResult.suggestedRule,
                         )
                       }
-                      className="flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1.5 text-[12px] font-semibold text-slate-950"
+                      className="btn-accent flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
                     >
                       <Wrench className="h-3.5 w-3.5" />
                       Preview & Apply Suggested CORS Rule
                     </button>
                   )}
                 </div>
-                <div className="text-[12.5px]">{corsResult.diagnosis}</div>
+                <div
+                  className="text-[12.5px] leading-relaxed"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {corsResult.diagnosis}
+                </div>
               </div>
             )}
           </div>
@@ -622,32 +699,28 @@ export function GovernanceOpsView(props: {
         {/* Presigned URL 403 X-Ray */}
         {subTab === 'xray' && (
           <div className="max-w-3xl space-y-4">
-            <div
-              className="rounded-xl border p-4 space-y-3"
-              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-            >
-              <h3 className="text-[13.5px] font-semibold">Offline Presigned URL 403 X-Ray</h3>
+            <div className="surface-card rounded-2xl p-5 space-y-3.5">
+              <h3 className="text-[14px] font-semibold tracking-tight">
+                Offline Presigned URL 403 X-Ray
+              </h3>
               <textarea
                 rows={3}
                 value={xrayInput}
                 onChange={(e) => setXrayInput(e.target.value)}
                 placeholder="Paste any AWS S3 / R2 / OSS / MinIO Presigned URL (X-Amz-Algorithm=AWS4-HMAC-SHA256...)"
-                className="w-full rounded-md border p-2.5 font-mono-num text-[12px] outline-none focus:border-sky-500"
+                className="w-full rounded-xl border p-3 font-mono-num text-[12px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
               <button
                 type="button"
                 onClick={() => void handleXray()}
-                className="rounded-md bg-sky-500 px-4 py-1.5 text-[12px] font-semibold text-slate-950 hover:bg-sky-400"
+                className="btn-primary rounded-lg px-4 py-2 text-[12px] font-medium"
               >
                 Decode & Diagnose
               </button>
             </div>
             {xrayResult && (
-              <pre
-                className="overflow-auto rounded-xl border p-4 font-mono-num text-[11.5px]"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-              >
+              <pre className="surface-card overflow-auto rounded-2xl p-4 font-mono-num text-[11.5px] leading-relaxed">
                 {JSON.stringify(xrayResult, null, 2)}
               </pre>
             )}
@@ -658,8 +731,11 @@ export function GovernanceOpsView(props: {
         {subTab === 'config' && (
           <div className="max-w-4xl space-y-4">
             {govLoading && !gov ? (
-              <div className="flex h-36 items-center justify-center gap-2 text-xs opacity-60">
-                <RefreshCw className="h-4 w-4 animate-spin" />
+              <div
+                className="flex h-36 items-center justify-center gap-2.5 text-xs"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <RefreshCw className="h-4 w-4 animate-spin text-indigo-500" />
                 Loading live bucket configuration...
               </div>
             ) : gov ? (
@@ -671,43 +747,37 @@ export function GovernanceOpsView(props: {
                     ['Ownership / ACL', String(gov.ownership || gov.acl || 'Standard')],
                     ['Lifecycle Rules', `${(gov.lifecycleRules || []).length} rule(s)`],
                   ].map(([k, v]) => (
-                    <div
-                      key={k}
-                      className="rounded-xl border p-3"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        backgroundColor: 'var(--bg-panel)',
-                      }}
-                    >
-                      <div className="text-[10.5px] opacity-60">{k}</div>
-                      <div className="mt-1 font-mono-num text-xs font-semibold">{v}</div>
+                    <div key={k} className="surface-card rounded-2xl p-3.5">
+                      <div
+                        className="text-[11px] font-medium"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {k}
+                      </div>
+                      <div className="mt-1.5 font-mono-num text-[13px] font-semibold">{v}</div>
                     </div>
                   ))}
                 </div>
 
                 {gov.publicAccessBlock && (
-                  <div
-                    className="space-y-3 rounded-xl border p-4"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                      backgroundColor: 'var(--bg-panel)',
-                    }}
-                  >
+                  <div className="surface-card space-y-3.5 rounded-2xl p-5">
                     <div className="flex items-center justify-between">
-                      <h3 className="text-[13px] font-semibold">Block Public Access</h3>
+                      <h3 className="text-[13.5px] font-semibold tracking-tight">
+                        Block Public Access
+                      </h3>
                       <button
                         type="button"
                         disabled={savingKind === 'bpa'}
                         onClick={() =>
                           void saveGov('bpa', { publicAccessBlock: gov.publicAccessBlock })
                         }
-                        className="flex items-center gap-1 rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                        className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
                       >
                         <Save className="h-3.5 w-3.5" />
                         {savingKind === 'bpa' ? 'Saving...' : 'Save BPA'}
                       </button>
                     </div>
-                    <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
                       {(
                         [
                           'blockPublicAcls',
@@ -718,7 +788,7 @@ export function GovernanceOpsView(props: {
                       ).map((flag) => (
                         <label
                           key={flag}
-                          className="flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2"
+                          className="flex cursor-pointer items-center gap-2.5 rounded-xl border px-3.5 py-2.5 transition hover:border-indigo-500/40"
                           style={{
                             borderColor: 'var(--border-subtle)',
                             backgroundColor: 'var(--bg-canvas)',
@@ -736,7 +806,7 @@ export function GovernanceOpsView(props: {
                                 },
                               })
                             }
-                            className="accent-sky-500"
+                            className="accent-indigo-500"
                           />
                           <span className="font-mono-num">{flag}</span>
                         </label>
@@ -745,15 +815,11 @@ export function GovernanceOpsView(props: {
                   </div>
                 )}
 
-                <div
-                  className="space-y-2.5 rounded-xl border p-4"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    backgroundColor: 'var(--bg-panel)',
-                  }}
-                >
+                <div className="surface-card space-y-3 rounded-2xl p-5">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-[13px] font-semibold">Bucket Policy JSON</h3>
+                    <h3 className="text-[13.5px] font-semibold tracking-tight">
+                      Bucket Policy JSON
+                    </h3>
                     <button
                       type="button"
                       disabled={savingKind === 'policy'}
@@ -768,7 +834,7 @@ export function GovernanceOpsView(props: {
                           )
                         }
                       }}
-                      className="flex items-center gap-1 rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                      className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
                     >
                       <Save className="h-3.5 w-3.5" />
                       {savingKind === 'policy' ? 'Saving...' : 'Save Policy'}
@@ -779,7 +845,7 @@ export function GovernanceOpsView(props: {
                     value={policyDraft}
                     onChange={(e) => setPolicyDraft(e.target.value)}
                     placeholder="(Empty — no bucket policy attached)"
-                    className="w-full rounded-lg border p-2.5 font-mono-num text-[11.5px] outline-none focus:border-sky-500"
+                    className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-subtle)',
@@ -787,15 +853,9 @@ export function GovernanceOpsView(props: {
                   />
                 </div>
 
-                <div
-                  className="space-y-2.5 rounded-xl border p-4"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    backgroundColor: 'var(--bg-panel)',
-                  }}
-                >
+                <div className="surface-card space-y-3 rounded-2xl p-5">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-[13px] font-semibold">CORS Rules JSON</h3>
+                    <h3 className="text-[13.5px] font-semibold tracking-tight">CORS Rules JSON</h3>
                     <button
                       type="button"
                       disabled={savingKind === 'cors'}
@@ -810,7 +870,7 @@ export function GovernanceOpsView(props: {
                           )
                         }
                       }}
-                      className="flex items-center gap-1 rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                      className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
                     >
                       <Save className="h-3.5 w-3.5" />
                       {savingKind === 'cors' ? 'Saving...' : 'Save CORS'}
@@ -820,7 +880,7 @@ export function GovernanceOpsView(props: {
                     rows={6}
                     value={corsDraft}
                     onChange={(e) => setCorsDraft(e.target.value)}
-                    className="w-full rounded-lg border p-2.5 font-mono-num text-[11.5px] outline-none focus:border-sky-500"
+                    className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-subtle)',
