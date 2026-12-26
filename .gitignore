@@ -10,3 +10,6 @@ dist/
 coverage/
 .nsh/
 target/
+dist-bin/
+.tmp-bun-stage/
+src/generated/

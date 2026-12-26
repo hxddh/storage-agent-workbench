@@ -2,12 +2,34 @@
  * Clean File Primitives (`read_file`, `write_file`, `edit_file`) with Permission Gate & redaction.
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import type { PermissionGate } from '../safety/policy.js'
-import { redactSecrets } from '../safety/redact.js'
+import { isProtectedCredentialPath, redactSecrets } from '../safety/redact.js'
 import { getTmpDir } from '../state/files.js'
 
 const MAX_READ_CHARS = 32_000
+
+function resolveUserPath(rawPath: string, cwd: string): string {
+  if (rawPath === '~') return homedir()
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return resolve(homedir(), rawPath.slice(2))
+  }
+  return resolve(cwd, rawPath)
+}
+
+function isInsideDir(parentDir: string, candidate: string): boolean {
+  const rel = relative(resolve(parentDir), resolve(candidate))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+function assertNotProtectedCredential(rawPath: string, cwd: string): void {
+  if (isProtectedCredentialPath(rawPath, cwd)) {
+    throw new Error(
+      `Security boundary: access to protected credential file "${rawPath}" is blocked.`,
+    )
+  }
+}
 
 export function execReadFile(params: {
   cwd: string
@@ -15,7 +37,8 @@ export function execReadFile(params: {
   offset?: number
   limit?: number
 }): string {
-  const abs = resolve(params.cwd, params.path)
+  assertNotProtectedCredential(params.path, params.cwd)
+  const abs = resolveUserPath(params.path, params.cwd)
   if (!existsSync(abs)) throw new Error(`File not found: ${abs}`)
   const st = statSync(abs)
   if (st.isDirectory()) throw new Error(`Path is a directory (use bash ls): ${abs}`)
@@ -39,9 +62,9 @@ export async function execWriteFile(params: {
   content: string
   gate: PermissionGate
 }): Promise<string> {
-  const abs = resolve(params.cwd, params.path)
-  const tmpDir = resolve(getTmpDir())
-  const isTemp = abs.startsWith(`${tmpDir}/`) || abs === tmpDir
+  assertNotProtectedCredential(params.path, params.cwd)
+  const abs = resolveUserPath(params.path, params.cwd)
+  const isTemp = isInsideDir(getTmpDir(), abs)
   const existed = existsSync(abs)
 
   if (!isTemp) {
@@ -67,7 +90,8 @@ export async function execEditFile(params: {
   replaceAll?: boolean
   gate: PermissionGate
 }): Promise<string> {
-  const abs = resolve(params.cwd, params.path)
+  assertNotProtectedCredential(params.path, params.cwd)
+  const abs = resolveUserPath(params.path, params.cwd)
   if (!existsSync(abs)) throw new Error(`File not found: ${abs}`)
   const current = readFileSync(abs, 'utf8')
   if (!params.oldString) throw new Error('old_string must be non-empty')

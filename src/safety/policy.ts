@@ -10,6 +10,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { referencesProtectedCredentialPath } from './redact.js'
 
 export type RiskLevel = 'read' | 'write' | 'destructive'
 export type SafetyMode = 'default' | 'plan' | 'auto-edit' | 'yolo'
@@ -231,6 +232,9 @@ function classifySingleSegment(segment: string) {
   }
 
   if (bin === 'rclone') {
+    if (sub1 === 'config' && ['show', 'dump'].includes(sub2)) {
+      return mk('destructive', 'security', `rclone config ${sub2} exposes plaintext credentials`)
+    }
     if (
       [
         'ls',
@@ -247,7 +251,7 @@ function classifySingleSegment(segment: string) {
         'listremotes',
         'version',
       ].includes(sub1) ||
-      (sub1 === 'config' && ['show', 'file', 'dump'].includes(sub2))
+      (sub1 === 'config' && sub2 === 'file')
     ) {
       return mk('read', 'rclone', `Read-only rclone ${sub1}`)
     }
@@ -289,11 +293,28 @@ function classifySingleSegment(segment: string) {
   }
 
   if (
-    bin === 'node' &&
-    (joined.includes('eval-access.mjs') || joined.includes('inspect-table.mjs'))
+    (bin === 'node' &&
+      (joined.includes('eval-access.mjs') || joined.includes('inspect-table.mjs'))) ||
+    (bin === 'sagent' &&
+      [
+        'eval-access',
+        'inspect-table',
+        's3',
+        'audit',
+        'explain-url',
+        'cost',
+        'snapshots',
+        'env',
+        'doctor',
+        'skills',
+        '--version',
+        '-v',
+      ].includes(sub1))
   ) {
-    return mk('read', 'skill-script', 'Bundled read-only diagnostic script')
+    return mk('read', 'skill-script', 'Bundled read-only diagnostic command')
   }
+  if (['env', 'printenv', 'export'].includes(bin))
+    return mk('destructive', 'security', `Environment inspection (${bin}) may expose secrets`)
   if (['rm', 'rmdir', 'shred', 'dd', 'mkfs'].includes(bin))
     return mk('destructive', 'filesystem', `Destructive OS command: ${bin}`)
   if (bin === 'find') {
@@ -325,6 +346,14 @@ function classifySingleSegment(segment: string) {
 }
 
 export function classifyBashCommand(command: string): PolicyClassification {
+  if (referencesProtectedCredentialPath(command)) {
+    return {
+      risk: 'destructive',
+      category: 'security',
+      reason: 'Command references protected local credential files',
+      commandPreview: command.trim().slice(0, 400),
+    }
+  }
   const { segments, hasRedirect } = splitShellSegments(command)
   let worst = mk('read', 'shell', 'Read-only command')
   for (const seg of segments) {

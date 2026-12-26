@@ -1,8 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { formatFriendlyError, hasConfiguredModel, parseModelSpec } from '../src/agent/model.js'
 import { classifyBashCommand, PermissionGate } from '../src/safety/policy.js'
 import { redactSecrets } from '../src/safety/redact.js'
 import {
@@ -14,8 +16,17 @@ import {
   loadMemory,
   loadSession,
   probeEnvironment,
+  readUserConfig,
+  updateUserConfig,
 } from '../src/state/files.js'
 import { listSkillSummaries, loadSkill, saveUserSkill } from '../src/state/skills.js'
+import {
+  s3HeadBytes,
+  s3InspectBucket,
+  s3List,
+  s3Stat,
+  testStorageProfile,
+} from '../src/storage/s3.js'
 import { runBashCommand } from '../src/tools/bash.js'
 import { execEditFile, execReadFile, execWriteFile } from '../src/tools/files.js'
 import { startWebServer } from '../src/web/server.js'
@@ -496,8 +507,14 @@ describe('Ultra-Thin Web Chat Server & Official Read-Only MCP Server', () => {
       send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
       const listRes = (await waitForId(2)) as { result?: { tools?: Array<{ name: string }> } }
       const toolNames = (listRes.result?.tools ?? []).map((t) => t.name)
-      expect(toolNames).toContain('storage_readonly_exec')
-      expect(toolNames).toContain('load_storage_skill')
+      expect(toolNames).toContain('storage_audit')
+      expect(toolNames).toContain('storage_eval_access')
+      expect(toolNames).toContain('storage_explain_url')
+      expect(toolNames).toContain('storage_cost_simulate')
+      expect(toolNames).toContain('lakehouse_inspect')
+      expect(toolNames).toContain('storage_s3_read')
+      expect(toolNames).toContain('storage_shell_read')
+      expect(toolNames).toContain('storage_skills')
 
       // Destructive command MUST be blocked over MCP!
       send({
@@ -505,7 +522,7 @@ describe('Ultra-Thin Web Chat Server & Official Read-Only MCP Server', () => {
         id: 3,
         method: 'tools/call',
         params: {
-          name: 'storage_readonly_exec',
+          name: 'storage_shell_read',
           arguments: { command: 'aws s3 rm s3://prod/secret' },
         },
       })
@@ -606,6 +623,210 @@ describe('Ultra-Thin Web Chat Server & Official Read-Only MCP Server', () => {
       if (prevHome === undefined) delete process.env.SAGENT_HOME
       else process.env.SAGENT_HOME = prevHome
       rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('persists provider/API key config safely across CLI & Web UI and allows read-only sagent diagnostics', async () => {
+    expect(classifyBashCommand('sagent eval-access --input /tmp/a.json').risk).toBe('read')
+    expect(classifyBashCommand('sagent inspect-table --format delta --dir /tmp/t').risk).toBe(
+      'read',
+    )
+    expect(classifyBashCommand('sagent doctor').risk).toBe('read')
+
+    const home = mkdtempSync(join(tmpdir(), 'sagent-cfg-'))
+    const prevHome = process.env.SAGENT_HOME
+    const savedEnv: Record<string, string | undefined> = {}
+    for (const k of [
+      'ANTHROPIC_API_KEY',
+      'OPENAI_API_KEY',
+      'GEMINI_API_KEY',
+      'GOOGLE_API_KEY',
+      'SAGENT_API_KEY',
+      'SAGENT_MODEL',
+      'SAGENT_PROVIDER',
+      'SAGENT_BASE_URL',
+      'OLLAMA_HOST',
+    ]) {
+      savedEnv[k] = process.env[k]
+      delete process.env[k]
+    }
+    process.env.SAGENT_HOME = home
+
+    const srv = await startWebServer({ cwd: REPO_ROOT, mode: 'default', port: 0 })
+    try {
+      expect(hasConfiguredModel()).toBe(false)
+
+      // Configure via Web API /api/config
+      const res = await fetch(`${srv.url}/api/config`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${srv.token}`,
+        },
+        body: JSON.stringify({
+          provider: 'anthropic',
+          apiKey: 'sk-ant-test-saved-key-123456',
+          model: 'claude-sonnet-4-5',
+        }),
+      })
+      expect(res.status).toBe(200)
+      const body = (await res.json()) as { configured: boolean; model: string; apiKey?: string }
+      expect(body.configured).toBe(true)
+      expect(body.model).toBe('anthropic/claude-sonnet-4-5')
+      // Never echo API key back over HTTP
+      expect(body.apiKey).toBeUndefined()
+
+      expect(hasConfiguredModel()).toBe(true)
+      expect(parseModelSpec()).toEqual({ provider: 'anthropic', modelId: 'claude-sonnet-4-5' })
+
+      // Updating model preserves saved apiKeys
+      updateUserConfig({ model: 'anthropic/claude-opus-4-1' })
+      expect(readUserConfig().apiKeys?.anthropic).toBe('sk-ant-test-saved-key-123456')
+
+      // Cookie bootstrap (`/?token=...` -> HttpOnly Set-Cookie -> `/api/state` without Bearer)
+      const boot = await fetch(`${srv.url}/?token=${srv.token}`, { redirect: 'manual' })
+      expect(boot.status).toBe(302)
+      const setCookie = boot.headers.get('set-cookie') || ''
+      expect(setCookie).toContain('sagent_auth=')
+      expect(setCookie).toContain('HttpOnly')
+      const cookiePair = setCookie.split(';')[0]!
+      const stateWithCookie = await fetch(`${srv.url}/api/state`, {
+        headers: { cookie: cookiePair },
+      })
+      expect(stateWithCookie.status).toBe(200)
+
+      // Storage profile CRUD via Web API never leaks secretAccessKey
+      const saveSt = await fetch(`${srv.url}/api/storage`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: cookiePair },
+        body: JSON.stringify({
+          name: 'my-r2',
+          provider: 'r2',
+          region: 'auto',
+          endpoint: 'https://acct.r2.cloudflarestorage.com',
+          accessKeyId: 'AKIAEXAMPLE123456',
+          secretAccessKey: 'super-secret-r2-key-never-echo',
+        }),
+      })
+      expect(saveSt.status).toBe(200)
+      const stText = await saveSt.text()
+      expect(stText).toContain('my-r2')
+      expect(stText).not.toContain('super-secret-r2-key-never-echo')
+    } finally {
+      await srv.close()
+      if (prevHome === undefined) delete process.env.SAGENT_HOME
+      else process.env.SAGENT_HOME = prevHome
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('built-in zero-CLI S3-Compatible SigV4 client signs requests and parses buckets, objects, stats, and bucket audits', async () => {
+    expect(classifyBashCommand('sagent s3 ls s3://prod-bucket').risk).toBe('read')
+    expect(classifyBashCommand('sagent s3 inspect-bucket prod-bucket').risk).toBe('read')
+    expect(formatFriendlyError(new Error('401 invalid x-api-key'))).toContain('/connect')
+    expect(formatFriendlyError(new Error('ExpiredToken: SSO token expired'))).toContain(
+      'aws sso login',
+    )
+
+    const seenAuthHeaders: string[] = []
+    const mockS3 = createServer((req, res) => {
+      seenAuthHeaders.push(req.headers.authorization || '')
+      const u = new URL(req.url || '/', 'http://127.0.0.1')
+      if (req.method === 'HEAD' && u.pathname === '/prod/data.json') {
+        res.writeHead(200, {
+          'content-length': '2048',
+          'content-type': 'application/json',
+          etag: '"abc123"',
+          'x-amz-storage-class': 'STANDARD_IA',
+          'x-amz-server-side-encryption': 'aws:kms',
+        })
+        res.end()
+        return
+      }
+      if (req.method === 'GET' && u.pathname === '/prod/data.json') {
+        res.writeHead(206, { 'content-range': 'bytes 0-12/2048' })
+        res.end('{"ok":true}\n')
+        return
+      }
+      if (u.pathname === '/') {
+        res.writeHead(200, { 'content-type': 'application/xml' })
+        res.end(
+          '<ListAllMyBucketsResult><Buckets><Bucket><Name>prod</Name><CreationDate>2026-01-01T00:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>',
+        )
+        return
+      }
+      if (u.pathname === '/prod' && u.searchParams.has('list-type')) {
+        res.writeHead(200, { 'content-type': 'application/xml' })
+        res.end(
+          '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>data.json</Key><Size>2048</Size><LastModified>2026-01-02T00:00:00Z</LastModified><StorageClass>STANDARD</StorageClass><ETag>"abc"</ETag></Contents></ListBucketResult>',
+        )
+        return
+      }
+      if (u.pathname === '/prod' && u.searchParams.has('versioning')) {
+        res.writeHead(200)
+        res.end('<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>')
+        return
+      }
+      if (u.pathname === '/prod' && u.searchParams.has('publicAccessBlock')) {
+        res.writeHead(200)
+        res.end(
+          '<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>',
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end('<Error><Code>NoSuchKey</Code></Error>')
+    })
+
+    await new Promise<void>((r) => mockS3.listen(0, '127.0.0.1', () => r()))
+    const port = (mockS3.address() as { port: number }).port
+    const profile = {
+      name: 'local-minio',
+      provider: 'minio' as const,
+      region: 'us-east-1',
+      endpoint: `http://127.0.0.1:${port}`,
+      accessKeyId: 'MINIOKEY123',
+      secretAccessKey: 'MINIOSECRET456',
+      forcePathStyle: true,
+    }
+
+    try {
+      const tested = await testStorageProfile(profile)
+      expect(tested.ok).toBe(true)
+      expect(tested.buckets).toEqual(['prod'])
+
+      const listed = (await s3List(profile, 's3://prod/', 10)) as {
+        count: number
+        smallObjectsUnder128KiB: number
+      }
+      expect(listed.count).toBe(1)
+      expect(listed.smallObjectsUnder128KiB).toBe(1)
+
+      const st = await s3Stat(profile, 's3://prod/data.json')
+      expect(st.size).toBe(2048)
+      expect(st.storageClass).toBe('STANDARD_IA')
+      expect(st.sse).toBe('aws:kms')
+
+      const preview = await s3HeadBytes(profile, 's3://prod/data.json', 128)
+      expect(preview.preview).toContain('{"ok":true}')
+
+      const audit = await s3InspectBucket(profile, 'prod')
+      expect(audit.versioning).toBe('Enabled')
+      expect((audit.publicAccessBlock as { blockPublicAcls: boolean }).blockPublicAcls).toBe(true)
+
+      // Every request was properly AWS4-HMAC-SHA256 signed
+      expect(seenAuthHeaders.length).toBeGreaterThanOrEqual(5)
+      for (const h of seenAuthHeaders) {
+        expect(h).toMatch(
+          /^AWS4-HMAC-SHA256 Credential=MINIOKEY123\/\d{8}\/us-east-1\/s3\/aws4_request/,
+        )
+      }
+    } finally {
+      await new Promise<void>((r) => mockS3.close(() => r()))
     }
   })
 })

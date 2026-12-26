@@ -273,7 +273,7 @@ export function inspectLocalTable(format, dir, options = {}) {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1]?.endsWith('inspect-table.mjs') && import.meta.url === `file://${process.argv[1]}`) {
   const fmtIdx = process.argv.indexOf('--format')
   const dirIdx = process.argv.indexOf('--dir')
   const retIdx = process.argv.indexOf('--retention-days')

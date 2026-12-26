@@ -1,7 +1,7 @@
 {
   "name": "storage-agent",
-  "version": "53.0.0",
-  "description": "Frontier Code-as-Action Object Storage Agent — Ink TUI, thin Web Chat, MCP, and semantic cloud safety gate.",
+  "version": "54.0.0",
+  "description": "Storage Agent (sagent) — Frontier Object Storage Agent with zero-key audits, 9-layer 403 & Presigned URL X-Ray, Safe Mutation Protocol (auto-snapshot, diff, Terraform export & rollback), TUI & Web UI.",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -20,11 +20,13 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.copyFileSync('src/web/ui.html','dist/web/ui.html');fs.chmodSync('dist/index.js',0o755)\"",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
-    "lint": "biome check src test skills",
-    "format": "biome check --write src test skills",
-    "test": "vitest run",
+    "embed": "node scripts/embed-assets.mjs",
+    "build": "node scripts/embed-assets.mjs && node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/generated',{recursive:true});fs.copyFileSync('src/web/ui.html','dist/web/ui.html');fs.copyFileSync('src/generated/eval-access.mjs','dist/generated/eval-access.mjs');fs.copyFileSync('src/generated/inspect-table.mjs','dist/generated/inspect-table.mjs');fs.chmodSync('dist/index.js',0o755)\"",
+    "build:binary": "bun scripts/build-binary.mjs",
+    "typecheck": "node scripts/embed-assets.mjs && tsc --noEmit -p tsconfig.json",
+    "lint": "biome check src test",
+    "format": "biome check --write src test",
+    "test": "node scripts/embed-assets.mjs && vitest run",
     "dev": "pnpm build && node dist/index.js"
   },
   "dependencies": {

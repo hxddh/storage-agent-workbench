@@ -1,0 +1,271 @@
+/**
+ * Deterministic Object Storage Cost Math Engine (`sagent cost`).
+ *
+ * Eliminates LLM billing hallucinations by calculating exact storage tier economics:
+ *   - 128 KiB minimum billable object size amplification (Standard-IA / OneZone-IA / Glacier IR)
+ *   - Lifecycle transition PUT request fees ($0.01 - $0.05 per 1,000 objects)
+ *   - Minimum storage duration early-deletion risk (30d / 90d / 180d)
+ *   - Incomplete multipart & noncurrent version monthly waste
+ *   - Exact breakeven months & TRAP_MORE_EXPENSIVE detection
+ */
+export type StorageTier =
+  | 'STANDARD'
+  | 'STANDARD_IA'
+  | 'ONEZONE_IA'
+  | 'GLACIER_IR'
+  | 'GLACIER_FLEXIBLE'
+  | 'DEEP_ARCHIVE'
+  | 'INTELLIGENT_TIERING'
+  | 'R2_STANDARD'
+  | 'OSS_STANDARD'
+  | 'OSS_IA'
+
+interface TierSpec {
+  gbMonthUsd: number
+  minBillableBytes: number
+  minDays: number
+  transitionPer1kUsd: number
+  monitoringPer1kUsd: number
+}
+
+/** Reference US-East-1 / global baseline rates (USD). */
+export const TIER_PRICING: Record<StorageTier, TierSpec> = {
+  STANDARD: {
+    gbMonthUsd: 0.023,
+    minBillableBytes: 0,
+    minDays: 0,
+    transitionPer1kUsd: 0,
+    monitoringPer1kUsd: 0,
+  },
+  STANDARD_IA: {
+    gbMonthUsd: 0.0125,
+    minBillableBytes: 131_072, // 128 KiB minimum!
+    minDays: 30,
+    transitionPer1kUsd: 0.01,
+    monitoringPer1kUsd: 0,
+  },
+  ONEZONE_IA: {
+    gbMonthUsd: 0.01,
+    minBillableBytes: 131_072,
+    minDays: 30,
+    transitionPer1kUsd: 0.01,
+    monitoringPer1kUsd: 0,
+  },
+  GLACIER_IR: {
+    gbMonthUsd: 0.004,
+    minBillableBytes: 131_072,
+    minDays: 90,
+    transitionPer1kUsd: 0.02,
+    monitoringPer1kUsd: 0,
+  },
+  GLACIER_FLEXIBLE: {
+    gbMonthUsd: 0.0036,
+    minBillableBytes: 40_960, // 40 KiB metadata overhead
+    minDays: 90,
+    transitionPer1kUsd: 0.03,
+    monitoringPer1kUsd: 0,
+  },
+  DEEP_ARCHIVE: {
+    gbMonthUsd: 0.00099,
+    minBillableBytes: 40_960,
+    minDays: 180,
+    transitionPer1kUsd: 0.05,
+    monitoringPer1kUsd: 0,
+  },
+  INTELLIGENT_TIERING: {
+    gbMonthUsd: 0.0125, // assuming IA tier reached
+    minBillableBytes: 0, // objects <128 KiB stay in Frequent tier (no monitoring fee)
+    minDays: 0,
+    transitionPer1kUsd: 0,
+    monitoringPer1kUsd: 0.0025,
+  },
+  R2_STANDARD: {
+    gbMonthUsd: 0.015,
+    minBillableBytes: 0,
+    minDays: 0,
+    transitionPer1kUsd: 0,
+    monitoringPer1kUsd: 0,
+  },
+  OSS_STANDARD: {
+    gbMonthUsd: 0.017,
+    minBillableBytes: 0,
+    minDays: 0,
+    transitionPer1kUsd: 0,
+    monitoringPer1kUsd: 0,
+  },
+  OSS_IA: {
+    gbMonthUsd: 0.011,
+    minBillableBytes: 65_536, // Aliyun OSS IA 64 KiB minimum
+    minDays: 30,
+    transitionPer1kUsd: 0.01,
+    monitoringPer1kUsd: 0,
+  },
+}
+
+export interface TransitionSimulationInput {
+  objectCount: number
+  avgObjectBytes: number
+  fromTier?: StorageTier
+  toTier: StorageTier
+  expectedRetentionDays?: number
+}
+
+export interface TransitionSimulationResult {
+  fromTier: StorageTier
+  toTier: StorageTier
+  objectCount: number
+  avgObjectBytes: number
+  actualTotalGiB: number
+  billableGiBFrom: number
+  billableGiBTo: number
+  monthlyCostFromUsd: number
+  monthlyCostToUsd: number
+  monthlySavingsUsd: number
+  oneTimeTransitionFeeUsd: number
+  breakevenMonths: number | null
+  verdict: 'RECOMMENDED' | 'LONG_PAYBACK' | 'TRAP_MORE_EXPENSIVE' | 'EARLY_DELETION_RISK'
+  warnings: string[]
+}
+
+const GIB = 1024 ** 3
+const round2 = (n: number) => Math.round(n * 100) / 100
+
+export function simulateStorageTransition(
+  input: TransitionSimulationInput,
+): TransitionSimulationResult {
+  const fromTier: StorageTier = input.fromTier || 'STANDARD'
+  const toTier = input.toTier
+  const fromSpec = TIER_PRICING[fromTier]
+  const toSpec = TIER_PRICING[toTier]
+
+  const count = Math.max(0, Math.floor(input.objectCount))
+  const avgBytes = Math.max(0, input.avgObjectBytes)
+  const actualTotalGiB = (count * avgBytes) / GIB
+
+  const billablePerObjFrom = Math.max(avgBytes, fromSpec.minBillableBytes)
+  const billablePerObjTo =
+    toTier === 'INTELLIGENT_TIERING' && avgBytes < 131_072
+      ? avgBytes
+      : Math.max(avgBytes, toSpec.minBillableBytes)
+
+  const billableGiBFrom = (count * billablePerObjFrom) / GIB
+  const billableGiBTo = (count * billablePerObjTo) / GIB
+
+  const effectiveToRate =
+    toTier === 'INTELLIGENT_TIERING' && avgBytes < 131_072
+      ? TIER_PRICING.STANDARD.gbMonthUsd
+      : toSpec.gbMonthUsd
+  const monitoringUsd =
+    toTier === 'INTELLIGENT_TIERING' && avgBytes >= 131_072
+      ? (count / 1000) * toSpec.monitoringPer1kUsd
+      : 0
+
+  const monthlyCostFromUsd = billableGiBFrom * fromSpec.gbMonthUsd
+  const monthlyCostToUsd = billableGiBTo * effectiveToRate + monitoringUsd
+  const monthlySavingsUsd = monthlyCostFromUsd - monthlyCostToUsd
+  const oneTimeTransitionFeeUsd = (count / 1000) * toSpec.transitionPer1kUsd
+  const breakevenMonths = monthlySavingsUsd > 0 ? oneTimeTransitionFeeUsd / monthlySavingsUsd : null
+
+  const warnings: string[] = []
+  if (toSpec.minBillableBytes > 0 && avgBytes < toSpec.minBillableBytes) {
+    const ratio = toSpec.minBillableBytes / Math.max(avgBytes, 1)
+    warnings.push(
+      `Minimum billable size trap: avg object (${Math.round(avgBytes / 1024)} KiB) < ${Math.round(toSpec.minBillableBytes / 1024)} KiB minimum on ${toTier} (${ratio.toFixed(1)}x storage billing amplification).`,
+    )
+  }
+  if (
+    input.expectedRetentionDays !== undefined &&
+    toSpec.minDays > 0 &&
+    input.expectedRetentionDays < toSpec.minDays
+  ) {
+    warnings.push(
+      `Early deletion penalty: expected retention (${input.expectedRetentionDays}d) < ${toTier} minimum duration (${toSpec.minDays}d).`,
+    )
+  }
+  if (oneTimeTransitionFeeUsd > 0 && breakevenMonths !== null && breakevenMonths > 6) {
+    warnings.push(
+      `Transition PUT fee ($${round2(oneTimeTransitionFeeUsd)}) takes ${round2(breakevenMonths)} months to pay back.`,
+    )
+  }
+
+  let verdict: TransitionSimulationResult['verdict'] = 'RECOMMENDED'
+  if (monthlySavingsUsd <= 0) {
+    verdict = 'TRAP_MORE_EXPENSIVE'
+    warnings.push(
+      `Transitioning increases monthly bill by $${round2(-monthlySavingsUsd)}/mo PLUS $${round2(oneTimeTransitionFeeUsd)} transition fee. Add ObjectSizeGreaterThan >= ${toSpec.minBillableBytes || 131_072} or compact small files first.`,
+    )
+  } else if (
+    input.expectedRetentionDays !== undefined &&
+    toSpec.minDays > 0 &&
+    input.expectedRetentionDays < toSpec.minDays
+  ) {
+    verdict = 'EARLY_DELETION_RISK'
+  } else if (breakevenMonths !== null && breakevenMonths > 6) {
+    verdict = 'LONG_PAYBACK'
+  }
+
+  return {
+    fromTier,
+    toTier,
+    objectCount: count,
+    avgObjectBytes: avgBytes,
+    actualTotalGiB: round2(actualTotalGiB),
+    billableGiBFrom: round2(billableGiBFrom),
+    billableGiBTo: round2(billableGiBTo),
+    monthlyCostFromUsd: round2(monthlyCostFromUsd),
+    monthlyCostToUsd: round2(monthlyCostToUsd),
+    monthlySavingsUsd: round2(monthlySavingsUsd),
+    oneTimeTransitionFeeUsd: round2(oneTimeTransitionFeeUsd),
+    breakevenMonths: breakevenMonths !== null ? round2(breakevenMonths) : null,
+    verdict,
+    warnings,
+  }
+}
+
+export function estimateMonthlyWasteUsd(bytes: number, tier: StorageTier = 'STANDARD'): number {
+  return round2((Math.max(0, bytes) / GIB) * TIER_PRICING[tier].gbMonthUsd)
+}
+
+export function formatCostTerminal(sim: TransitionSimulationResult): string {
+  const b = (s: string) => `\x1b[1m${s}\x1b[0m`
+  const red = (s: string) => `\x1b[31m${s}\x1b[0m`
+  const yel = (s: string) => `\x1b[33m${s}\x1b[0m`
+  const grn = (s: string) => `\x1b[32m${s}\x1b[0m`
+  const dim = (s: string) => `\x1b[2m${s}\x1b[0m`
+
+  const verdictBadge =
+    sim.verdict === 'RECOMMENDED'
+      ? grn('✓ RECOMMENDED')
+      : sim.verdict === 'TRAP_MORE_EXPENSIVE'
+        ? red('✗ TRAP: MORE EXPENSIVE')
+        : yel(`! ${sim.verdict.replace(/_/g, ' ')}`)
+
+  const avgKiB = Math.round((sim.avgObjectBytes / 1024) * 10) / 10
+  const deltaStr =
+    sim.monthlySavingsUsd >= 0
+      ? grn(`-$${sim.monthlySavingsUsd}/mo saved`)
+      : red(`+$${round2(-sim.monthlySavingsUsd)}/mo MORE expensive`)
+
+  const lines = [
+    '',
+    `${b('Storage Cost Simulation')}   ${verdictBadge}`,
+    dim(
+      `  ${sim.objectCount.toLocaleString()} objects × ${avgKiB} KiB (${sim.actualTotalGiB} GiB actual) · ${sim.fromTier} → ${sim.toTier}`,
+    ),
+    '',
+    `  Actual size        : ${sim.actualTotalGiB} GiB`,
+    `  Billable (${sim.fromTier.padEnd(11)}): ${sim.billableGiBFrom} GiB   →  $${sim.monthlyCostFromUsd}/mo`,
+    `  Billable (${sim.toTier.padEnd(11)}): ${sim.billableGiBTo} GiB   →  $${sim.monthlyCostToUsd}/mo`,
+    `  Monthly impact     : ${deltaStr}`,
+    `  Transition PUT fee : $${sim.oneTimeTransitionFeeUsd} one-time${sim.breakevenMonths !== null ? ` (payback: ${sim.breakevenMonths} months)` : ' (never pays back)'}`,
+  ]
+
+  if (sim.warnings.length > 0) {
+    lines.push('')
+    for (const w of sim.warnings) {
+      lines.push(`  ${sim.verdict === 'TRAP_MORE_EXPENSIVE' ? red('!') : yel('!')} ${w}`)
+    }
+  }
+  lines.push('')
+  return lines.join('\n')
+}

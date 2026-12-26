@@ -5,13 +5,17 @@
  * - AbortSignal kill (SIGTERM -> SIGKILL) + timeout
  * - Automatic large-output spillover to ~/.sagent/tmp/
  */
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { classifyBashCommand, type PermissionGate } from '../safety/policy.js'
-import { redactSecrets } from '../safety/redact.js'
-import { getTmpDir } from '../state/files.js'
+import {
+  buildSanitizedChildEnv,
+  redactSecrets,
+  referencesProtectedCredentialPath,
+} from '../safety/redact.js'
+import { detectPreferredShell, getTmpDir } from '../state/files.js'
 
 const MAX_INLINE_CHARS = 14_000
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024
@@ -35,6 +39,13 @@ export async function runBashCommand(params: {
   const { command, cwd, gate, signal, onOutput } = params
   const timeoutMs = Math.max(1000, Math.min(params.timeoutMs ?? 120_000, 600_000))
 
+  // 0. Hard credential security boundary (cannot be bypassed by Prompt Injection or --yolo)
+  if (referencesProtectedCredentialPath(command)) {
+    throw new Error(
+      'Security boundary: shell commands referencing local credential files (~/.sagent/*, ~/.aws/credentials, ~/.ssh/*, secret env vars) are blocked.',
+    )
+  }
+
   // 1. Semantic Permission Gate BEFORE spawning anything
   const cls = classifyBashCommand(command)
   await gate.check({
@@ -50,12 +61,19 @@ export async function runBashCommand(params: {
   }
 
   return new Promise<BashResult>((resolvePromise) => {
-    const shell = process.platform === 'win32' ? 'powershell.exe' : 'bash'
+    const detected = detectPreferredShell()
     const args =
-      process.platform === 'win32' ? ['-NoProfile', '-Command', command] : ['-lc', command]
-    const child = spawn(shell, args, {
+      detected.kind === 'powershell' ? ['-NoProfile', '-Command', command] : ['-lc', command]
+    const exeDir = dirname(process.execPath)
+    const curPath = process.env.PATH || ''
+    const mergedPath = curPath.split(delimiter).includes(exeDir)
+      ? curPath
+      : `${exeDir}${delimiter}${curPath}`
+    const useProcessGroup = process.platform !== 'win32'
+    const child = spawn(detected.executable, args, {
       cwd,
-      env: { ...process.env, PAGER: 'cat', AWS_PAGER: '' },
+      detached: useProcessGroup,
+      env: buildSanitizedChildEnv({ PATH: mergedPath, PAGER: 'cat', AWS_PAGER: '' }),
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
@@ -64,19 +82,36 @@ export async function runBashCommand(params: {
     let timedOut = false
     let aborted = false
 
-    const killTree = () => {
+    const signalTree = (sig: NodeJS.Signals) => {
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            timeout: 2000,
+          })
+          return
+        } catch {
+          // fallback to direct kill
+        }
+      }
+      if (useProcessGroup && child.pid) {
+        try {
+          process.kill(-child.pid, sig)
+          return
+        } catch {
+          // fallback to direct kill
+        }
+      }
       try {
-        child.kill('SIGTERM')
+        child.kill(sig)
       } catch {
         // ignore
       }
-      setTimeout(() => {
-        try {
-          child.kill('SIGKILL')
-        } catch {
-          // ignore
-        }
-      }, 1500).unref()
+    }
+
+    const killTree = () => {
+      signalTree('SIGTERM')
+      setTimeout(() => signalTree('SIGKILL'), 1500).unref()
     }
 
     const onAbort = () => {

@@ -60,6 +60,42 @@ export interface RunTurnResult {
   aborted: boolean
 }
 
+const AUTO_COMPACT_CHAR_THRESHOLD = 140_000
+
+/**
+ * Split session messages strictly on a `user` turn boundary so compaction NEVER
+ * orphans a `tool` result message or splits an `assistant(tool-call)` + `tool(result)` pair.
+ */
+export function splitSafeCompactionBoundary(
+  messages: ModelMessage[],
+  minKeep = 4,
+): { older: ModelMessage[]; keepRecent: ModelMessage[] } {
+  if (messages.length <= minKeep + 2) return { older: [], keepRecent: messages }
+  const desired = Math.max(1, messages.length - minKeep)
+
+  // Search backwards from desired cut for a clean `user` message boundary
+  for (let i = desired; i >= 1; i--) {
+    if (messages[i]?.role === 'user') {
+      return { older: messages.slice(0, i), keepRecent: messages.slice(i) }
+    }
+  }
+  // Fallback: search forwards for the next `user` message boundary
+  for (let i = desired + 1; i < messages.length; i++) {
+    if (messages[i]?.role === 'user') {
+      return { older: messages.slice(0, i), keepRecent: messages.slice(i) }
+    }
+  }
+  return { older: [], keepRecent: messages }
+}
+
+function estimateMessagesChars(messages: ModelMessage[]): number {
+  let total = 0
+  for (const m of messages) {
+    total += typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content).length
+  }
+  return total
+}
+
 export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
   const {
     session,
@@ -75,6 +111,15 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   } = opts
   const maxSteps = opts.maxSteps ?? (isSubagent ? 12 : 28)
   const resolved = opts.model ?? resolveLanguageModel(opts.modelSpec ?? session.meta.model)
+
+  // Automatic safe context compaction on very long sessions before hitting API context limits
+  if (
+    !isSubagent &&
+    session.messages.length >= 12 &&
+    estimateMessagesChars(session.messages) > AUTO_COMPACT_CHAR_THRESHOLD
+  ) {
+    await compactSession(session, resolved.spec, resolved).catch(() => {})
+  }
 
   const env = probeEnvironment(cwd)
   const skills = listSkillSummaries(cwd)
@@ -269,17 +314,16 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   }
 }
 
-/** Semantically compact older messages in a long session while preserving recent context. */
+/** Semantically compact older messages in a long session while preserving recent context & tool pairs. */
 export async function compactSession(
   session: SessionData,
   modelSpec?: string,
   model?: ResolvedModel,
 ): Promise<{ before: number; after: number }> {
   const before = session.messages.length
-  if (before <= 6) return { before, after: before }
+  const { older, keepRecent } = splitSafeCompactionBoundary(session.messages, 4)
+  if (older.length === 0) return { before, after: before }
   const resolved = model ?? resolveLanguageModel(modelSpec ?? session.meta.model)
-  const keepRecent = session.messages.slice(-4)
-  const older = session.messages.slice(0, -4)
 
   const res = await generateText({
     model: resolved.model,

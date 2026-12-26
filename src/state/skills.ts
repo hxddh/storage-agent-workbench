@@ -10,6 +10,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { EMBEDDED_SKILLS } from '../generated/assets.js'
 import { getHomeDir } from './files.js'
 
 export interface SkillSummary {
@@ -45,6 +46,26 @@ function parseFrontmatter(raw: string): { name?: string; description?: string; b
     return val
   }
   return { name: getField('name'), description: getField('description'), body }
+}
+
+function loadEmbeddedSkills(out: Map<string, LoadedSkill>): void {
+  for (const item of EMBEDDED_SKILLS) {
+    const parsed = parseFrontmatter(item.markdown)
+    const name = parsed.name || item.dirName
+    out.set(name, {
+      name,
+      description: parsed.description || 'Domain skill',
+      source: 'builtin',
+      dir: `<builtin>/${item.dirName}`,
+      scripts:
+        name === 's3-403-triage'
+          ? ['sagent eval-access']
+          : name === 'lakehouse-tables'
+            ? ['sagent inspect-table']
+            : [],
+      body: parsed.body,
+    })
+  }
 }
 
 function scanSkillDir(
@@ -83,6 +104,7 @@ function scanSkillDir(
 
 export function discoverSkills(cwd: string): Map<string, LoadedSkill> {
   const map = new Map<string, LoadedSkill>()
+  loadEmbeddedSkills(map)
   scanSkillDir(getBuiltinSkillsDir(), 'builtin', map)
   scanSkillDir(join(getHomeDir(), 'skills'), 'user', map)
   scanSkillDir(join(cwd, '.sagent', 'skills'), 'project', map)

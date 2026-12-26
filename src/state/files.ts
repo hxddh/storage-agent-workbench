@@ -8,7 +8,7 @@
  * - Temp/Log : ~/.sagent/tmp/ (large command output spillover)
  */
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -22,6 +22,7 @@ import {
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ModelMessage } from 'ai'
+import { registerRuntimeSecret } from '../safety/redact.js'
 
 export interface SessionMeta {
   id: string
@@ -39,6 +40,7 @@ export interface SessionData {
 
 export interface AmbientEnv {
   cwd: string
+  shell: 'bash' | 'powershell'
   tools: string[]
   awsProfiles: string[]
   awsEnvActive: boolean
@@ -47,6 +49,7 @@ export interface AmbientEnv {
   azureCli: boolean
   rcloneRemotes: string[]
   minioAliases: string[]
+  sagentProfiles: Array<{ name: string; provider: string; region: string; defaultBucket?: string }>
 }
 
 export function getHomeDir(): string {
@@ -190,20 +193,214 @@ export function appendMemory(note: string): string {
   return file
 }
 
-export function readUserConfig(): { model?: string; baseUrl?: string } {
-  const p = join(getHomeDir(), 'config.json')
+export interface StorageProfile {
+  name: string
+  provider: 'aws' | 'r2' | 'oss' | 'cos' | 'minio' | 's3-compatible'
+  region: string
+  endpoint?: string
+  accessKeyId: string
+  secretAccessKey: string
+  sessionToken?: string
+  forcePathStyle?: boolean
+  defaultBucket?: string
+}
+
+export interface UserConfig {
+  provider?: 'anthropic' | 'openai' | 'gemini' | 'compatible'
+  model?: string
+  baseUrl?: string
+  baseUrls?: Partial<Record<'anthropic' | 'openai' | 'gemini' | 'compatible', string>>
+  apiKeys?: Partial<Record<'anthropic' | 'openai' | 'gemini' | 'compatible', string>>
+  storageProfiles?: StorageProfile[]
+  defaultStorageProfile?: string
+}
+
+export function getConfigPath(): string {
+  return join(getHomeDir(), 'config.json')
+}
+
+export function getSecretsPath(): string {
+  return join(getHomeDir(), 'secrets.json')
+}
+
+interface StoredSecrets {
+  apiKeys?: Partial<Record<'anthropic' | 'openai' | 'gemini' | 'compatible', string>>
+  storageSecrets?: Record<string, { secretAccessKey: string; sessionToken?: string }>
+}
+
+function readStoredSecrets(): StoredSecrets {
+  const p = getSecretsPath()
   if (!existsSync(p)) return {}
   try {
-    return JSON.parse(readFileSync(p, 'utf8')) as { model?: string; baseUrl?: string }
+    return JSON.parse(readFileSync(p, 'utf8')) as StoredSecrets
   } catch {
     return {}
   }
 }
 
-export function writeUserConfig(cfg: { model?: string; baseUrl?: string }): void {
+function registerConfigSecrets(cfg: UserConfig): void {
+  if (cfg.apiKeys) {
+    for (const v of Object.values(cfg.apiKeys)) registerRuntimeSecret(v)
+  }
+  for (const sp of cfg.storageProfiles || []) {
+    registerRuntimeSecret(sp.secretAccessKey)
+    registerRuntimeSecret(sp.sessionToken)
+  }
+}
+
+export function readUserConfig(): UserConfig {
+  const p = getConfigPath()
+  let base: UserConfig = {}
+  if (existsSync(p)) {
+    try {
+      base = JSON.parse(readFileSync(p, 'utf8')) as UserConfig
+    } catch {
+      base = {}
+    }
+  }
+  const sec = readStoredSecrets()
+  const merged: UserConfig = {
+    ...base,
+    apiKeys: {
+      ...(base.apiKeys || {}),
+      ...(sec.apiKeys || {}),
+    },
+    storageProfiles: (base.storageProfiles || []).map((sp) => {
+      const s = sec.storageSecrets?.[sp.name]
+      return {
+        ...sp,
+        secretAccessKey: s?.secretAccessKey || sp.secretAccessKey || '',
+        ...(s?.sessionToken || sp.sessionToken
+          ? { sessionToken: s?.sessionToken || sp.sessionToken }
+          : {}),
+      }
+    }),
+  }
+  registerConfigSecrets(merged)
+  return merged
+}
+
+export function writeUserConfig(cfg: UserConfig): void {
   const dir = getHomeDir()
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'config.json'), `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o600 })
+
+  // Split secrets strictly into ~/.sagent/secrets.json (0600); keep config.json secret-free
+  const storageSecrets: Record<string, { secretAccessKey: string; sessionToken?: string }> = {}
+  const cleanProfiles = (cfg.storageProfiles || []).map((sp) => {
+    if (sp.secretAccessKey || sp.sessionToken) {
+      storageSecrets[sp.name] = {
+        secretAccessKey: sp.secretAccessKey,
+        ...(sp.sessionToken ? { sessionToken: sp.sessionToken } : {}),
+      }
+    }
+    const { secretAccessKey: _sk, sessionToken: _st, ...rest } = sp
+    return { ...rest, secretAccessKey: '' }
+  })
+
+  const { apiKeys, ...restCfg } = cfg
+  const nonSecretCfg = { ...restCfg, storageProfiles: cleanProfiles }
+  writeFileSync(getConfigPath(), `${JSON.stringify(nonSecretCfg, null, 2)}\n`, { mode: 0o600 })
+
+  const secretsPayload: StoredSecrets = {
+    ...(apiKeys && Object.keys(apiKeys).length > 0 ? { apiKeys } : {}),
+    ...(Object.keys(storageSecrets).length > 0 ? { storageSecrets } : {}),
+  }
+  if (Object.keys(secretsPayload).length > 0) {
+    writeFileSync(getSecretsPath(), `${JSON.stringify(secretsPayload, null, 2)}\n`, { mode: 0o600 })
+  }
+  registerConfigSecrets(cfg)
+}
+
+export function updateUserConfig(patch: Partial<UserConfig>): UserConfig {
+  const cur = readUserConfig()
+  const targetProvider = patch.provider ?? cur.provider
+  const nextBaseUrls = {
+    ...(cur.baseUrls || {}),
+    ...(patch.baseUrls || {}),
+  }
+  if (patch.baseUrl !== undefined && targetProvider) {
+    if (patch.baseUrl) nextBaseUrls[targetProvider] = patch.baseUrl
+    else delete nextBaseUrls[targetProvider]
+  }
+  const next: UserConfig = {
+    ...cur,
+    ...patch,
+    ...(Object.keys(nextBaseUrls).length > 0 ? { baseUrls: nextBaseUrls } : {}),
+    apiKeys: {
+      ...(cur.apiKeys || {}),
+      ...(patch.apiKeys || {}),
+    },
+  }
+  writeUserConfig(next)
+  return next
+}
+
+export function upsertStorageProfile(profile: StorageProfile, makeDefault = true): UserConfig {
+  const cur = readUserConfig()
+  const list = (cur.storageProfiles || []).filter(
+    (p) => p.name.toLowerCase() !== profile.name.toLowerCase(),
+  )
+  list.push(profile)
+  return updateUserConfig({
+    storageProfiles: list,
+    ...(makeDefault || !cur.defaultStorageProfile ? { defaultStorageProfile: profile.name } : {}),
+  })
+}
+
+export function removeStorageProfile(name: string): boolean {
+  const cur = readUserConfig()
+  const before = cur.storageProfiles || []
+  const after = before.filter((p) => p.name.toLowerCase() !== name.toLowerCase())
+  if (after.length === before.length) return false
+  updateUserConfig({
+    storageProfiles: after,
+    defaultStorageProfile:
+      cur.defaultStorageProfile?.toLowerCase() === name.toLowerCase()
+        ? after[0]?.name
+        : cur.defaultStorageProfile,
+  })
+  return true
+}
+
+/** Persistent per-user loopback Web UI token (chmod 600) so browser refreshes survive restarts. */
+export function getOrCreateWebSecret(): string {
+  const dir = getHomeDir()
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'web.secret')
+  if (existsSync(file)) {
+    const existing = readFileSync(file, 'utf8').trim()
+    if (existing.length >= 24) {
+      registerRuntimeSecret(existing)
+      return existing
+    }
+  }
+  const secret = randomBytes(24).toString('hex')
+  writeFileSync(file, `${secret}\n`, { mode: 0o600 })
+  registerRuntimeSecret(secret)
+  return secret
+}
+
+export function loadPromptHistory(limit = 100): string[] {
+  const file = join(getHomeDir(), 'history.txt')
+  if (!existsSync(file)) return []
+  try {
+    return readFileSync(file, 'utf8')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-limit)
+  } catch {
+    return []
+  }
+}
+
+export function appendPromptHistory(prompt: string): void {
+  const single = prompt.replace(/\s+/g, ' ').trim()
+  if (!single) return
+  const dir = getHomeDir()
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'history.txt')
+  appendFileSync(file, `${single}\n`, { encoding: 'utf8', mode: 0o600 })
 }
 
 function hasBinary(bin: string): boolean {
@@ -216,6 +413,22 @@ function hasBinary(bin: string): boolean {
   } catch {
     return false
   }
+}
+
+/** Detect best available shell executable (prefers Git Bash on Windows for POSIX skill compatibility). */
+export function detectPreferredShell(): { kind: 'bash' | 'powershell'; executable: string } {
+  if (process.platform !== 'win32') {
+    return { kind: 'bash', executable: 'bash' }
+  }
+  const gitBashCandidates = [
+    process.env.SAGENT_BASH,
+    'C:\\Program Files\\Git\\bin\\bash.exe',
+    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+  ].filter(Boolean) as string[]
+  for (const p of gitBashCandidates) {
+    if (existsSync(p)) return { kind: 'bash', executable: p }
+  }
+  return { kind: 'powershell', executable: 'powershell.exe' }
 }
 
 /** Fast (<20ms), zero-network passive probe of installed storage CLIs & ambient cloud credentials. */
@@ -297,8 +510,17 @@ export function probeEnvironment(cwd: string): AmbientEnv {
     }
   }
 
+  const userCfg = readUserConfig()
+  const sagentProfiles = (userCfg.storageProfiles || []).map((p) => ({
+    name: p.name,
+    provider: p.provider,
+    region: p.region,
+    defaultBucket: p.defaultBucket,
+  }))
+
   return {
     cwd,
+    shell: detectPreferredShell().kind,
     tools,
     awsProfiles: [...awsProfiles],
     awsEnvActive,
@@ -307,5 +529,6 @@ export function probeEnvironment(cwd: string): AmbientEnv {
     azureCli,
     rcloneRemotes,
     minioAliases,
+    sagentProfiles,
   }
 }

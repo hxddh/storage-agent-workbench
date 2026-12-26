@@ -1,28 +1,171 @@
 #!/usr/bin/env sh
-# Storage Agent (sagent) installer — downloads the latest release tarball and installs globally via npm.
+# Storage Agent (sagent) one-line installer — zero runtime dependencies (no Node.js / npm required).
+#
+# Standard install:
+#   curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
+#
+# Behind a firewall / China mirror:
+#   SAGENT_MIRROR="https://gh-proxy.com" curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
 set -eu
 
 REPO="hxddh/storage-agent-workbench"
 VERSION="${SAGENT_VERSION:-latest}"
+INSTALL_DIR="${SAGENT_INSTALL_DIR:-$HOME/.local/bin}"
+MIRROR="${SAGENT_MIRROR:-${GITHUB_PROXY:-}}"
+MIRROR=$(printf '%s' "$MIRROR" | sed 's:/*$::')
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "Error: Node.js >= 22 is required. Install from https://nodejs.org" >&2
+OS_RAW=$(uname -s)
+ARCH_RAW=$(uname -m)
+
+case "$OS_RAW" in
+  Darwin) OS="darwin" ;;
+  Linux)  OS="linux" ;;
+  *)
+    echo "Error: Unsupported OS '$OS_RAW'. On Windows, run scripts/install.ps1 in PowerShell." >&2
+    exit 1
+    ;;
+esac
+
+case "$ARCH_RAW" in
+  arm64|aarch64) ARCH="arm64" ;;
+  x86_64|amd64)  ARCH="x64" ;;
+  *)
+    echo "Error: Unsupported architecture '$ARCH_RAW'." >&2
+    exit 1
+    ;;
+esac
+
+if [ "$OS" = "darwin" ] && [ "$ARCH" = "x64" ]; then
+  echo "Error: Prebuilt macOS binaries target Apple Silicon (arm64). On Intel Mac, run via Docker (ghcr.io/$REPO:latest) or Node.js >= 22." >&2
   exit 1
 fi
 
+ASSET="sagent-${OS}-${ARCH}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
-  API_URL="https://api.github.com/repos/$REPO/releases/latest"
+  RAW_BASE="https://github.com/${REPO}/releases/latest/download"
 else
-  API_URL="https://api.github.com/repos/$REPO/releases/tags/$VERSION"
+  RAW_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
-TGZ_URL=$(curl -fsSL "$API_URL" | node -e "
-  const d = JSON.parse(require('fs').readFileSync(0,'utf8'));
-  const a = (d.assets || []).find(x => /^storage-agent-.*\.tgz$/.test(x.name));
-  if (!a) process.exit(1);
-  console.log(a.browser_download_url);
-")
+wrap_url() {
+  if [ -n "$MIRROR" ]; then
+    printf '%s/%s' "$MIRROR" "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
 
-echo "Installing Storage Agent from $TGZ_URL ..."
-npm install -g "$TGZ_URL"
-echo "Done! Run 'sagent env' or 'sagent' to start."
+BIN_URL=$(wrap_url "${RAW_BASE}/${ASSET}")
+SUM_URL=$(wrap_url "${RAW_BASE}/SHA256SUMS.txt")
+
+TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t sagent-install)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+download_file() {
+  URL="$1"
+  OUT="$2"
+  SHOW_PROGRESS="${3:-0}"
+  if [ "$SHOW_PROGRESS" = "1" ] && [ -t 2 ]; then
+    curl -fL# --retry 2 --connect-timeout 15 "$URL" -o "$OUT"
+  else
+    curl -fsSL --retry 2 --connect-timeout 15 "$URL" -o "$OUT"
+  fi
+}
+
+echo "Installing Storage Agent (${OS}/${ARCH})..."
+if [ -n "$MIRROR" ]; then
+  echo "  Mirror: ${MIRROR}"
+fi
+
+if ! download_file "$BIN_URL" "${TMP_DIR}/${ASSET}" 1; then
+  echo "" >&2
+  echo "Error: Failed to download ${ASSET}." >&2
+  echo "Tip: If GitHub is slow or blocked in your network, set HTTPS_PROXY or SAGENT_MIRROR:" >&2
+  echo "  SAGENT_MIRROR=\"https://gh-proxy.com\" curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sh" >&2
+  exit 1
+fi
+
+if ! download_file "$SUM_URL" "${TMP_DIR}/SHA256SUMS.txt" 0; then
+  echo "Error: Failed to download SHA256SUMS.txt for integrity verification." >&2
+  exit 1
+fi
+
+EXPECTED_SHA=$(awk -v f="$ASSET" '$2 == f || $2 == "*"f { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")
+if [ -z "$EXPECTED_SHA" ]; then
+  echo "Error: Checksum for ${ASSET} not found in SHA256SUMS.txt." >&2
+  exit 1
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA=$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA=$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')
+else
+  echo "Warning: neither sha256sum nor shasum found; skipping checksum verification." >&2
+  ACTUAL_SHA="$EXPECTED_SHA"
+fi
+
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+  echo "Error: SHA256 checksum mismatch for ${ASSET}!" >&2
+  echo "  expected: $EXPECTED_SHA" >&2
+  echo "  actual  : $ACTUAL_SHA" >&2
+  exit 1
+fi
+
+PREV_VER=""
+if [ -x "${INSTALL_DIR}/sagent" ]; then
+  PREV_VER=$("${INSTALL_DIR}/sagent" --version 2>/dev/null || true)
+fi
+
+tar -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}"
+mkdir -p "$INSTALL_DIR"
+STAGED="${INSTALL_DIR}/.sagent.new.$$"
+cp "${TMP_DIR}/sagent" "$STAGED"
+chmod 755 "$STAGED"
+mv -f "$STAGED" "${INSTALL_DIR}/sagent"
+
+ADDED_RC=""
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *)
+    SHELL_NAME=$(basename "${SHELL:-sh}")
+    if [ "$SHELL_NAME" = "fish" ]; then
+      FISH_CFG="$HOME/.config/fish/config.fish"
+      mkdir -p "$(dirname "$FISH_CFG")"
+      printf '\n# Storage Agent (sagent)\nfish_add_path "%s"\n' "$INSTALL_DIR" >> "$FISH_CFG"
+      ADDED_RC="$FISH_CFG"
+    else
+      if [ "$SHELL_NAME" = "zsh" ]; then
+        RC_FILE="$HOME/.zshrc"
+      elif [ "$SHELL_NAME" = "bash" ] && [ -f "$HOME/.bashrc" ]; then
+        RC_FILE="$HOME/.bashrc"
+      else
+        RC_FILE="$HOME/.profile"
+      fi
+      if [ ! -f "$RC_FILE" ] || ! grep -Fq "$INSTALL_DIR" "$RC_FILE"; then
+        printf '\n# Storage Agent (sagent)\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$RC_FILE"
+        ADDED_RC="$RC_FILE"
+      fi
+    fi
+    ;;
+esac
+
+INSTALLED_VER=$("${INSTALL_DIR}/sagent" --version 2>/dev/null || echo "sagent")
+echo ""
+if [ -n "$PREV_VER" ] && [ "$PREV_VER" != "$INSTALLED_VER" ]; then
+  echo "✓ Upgraded ${PREV_VER} -> ${INSTALLED_VER} (${INSTALL_DIR}/sagent, SHA256 verified)"
+else
+  echo "✓ Installed ${INSTALLED_VER} -> ${INSTALL_DIR}/sagent (SHA256 verified)"
+fi
+if [ -n "$ADDED_RC" ]; then
+  echo "  Added ${INSTALL_DIR} to ${ADDED_RC}"
+  echo "  Restart your terminal (or run: export PATH=\"${INSTALL_DIR}:\$PATH\")"
+fi
+echo ""
+echo "Get started in 5 seconds (no AI API key needed for audit or URL X-Ray):"
+echo "  sagent audit --demo     # Try offline demo audit right now (zero credentials)"
+echo "  sagent audit            # 5-second zero-key security & cost audit on your buckets"
+echo "  sagent explain-url URL  # Offline Presigned URL 403 X-Ray"
+echo "  sagent                  # Interactive terminal agent (TUI)"
+echo "  sagent web              # Local Web UI (auto-opens browser)"
+echo "  sagent mcp config       # Print MCP setup for Claude Code / Cursor / Codex"

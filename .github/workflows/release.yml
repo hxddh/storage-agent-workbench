@@ -11,8 +11,8 @@ permissions:
   packages: write
 
 jobs:
-  verify-and-pack:
-    name: Verify Gates & Pack npm Tarball
+  verify-and-build-linux-win:
+    name: Verify Gates & Build Linux/Windows Binaries + npm Tarball
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,29 +23,79 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.14
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
-      - name: Smoke-test CLI
-        env:
-          SAGENT_HOME: /tmp/sagent-smoke
-        run: node dist/index.js env
-      - name: Pack npm tarball
+      - run: sh -n scripts/install.sh
+
+      - name: Build standalone binaries (linux-x64, linux-arm64, windows-x64)
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
+          bun scripts/build-binary.mjs --target linux-x64 --outfile dist-bin/linux-x64/sagent
+          bun scripts/build-binary.mjs --target linux-arm64 --outfile dist-bin/linux-arm64/sagent
+          bun scripts/build-binary.mjs --target windows-x64 --outfile dist-bin/windows-x64/sagent.exe
+
+          # Smoke-test native linux-x64 standalone binary (run from /tmp so zero repo files are adjacent)
+          SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/linux-x64/sagent --version
+          SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/linux-x64/sagent doctor
+          SAGENT_HOME=/tmp/sagent-smoke bash -c 'cd /tmp && '"$GITHUB_WORKSPACE"'/dist-bin/linux-x64/sagent env' | grep -q '"skillsCount": 6'
+
+          tar -czf "$GITHUB_WORKSPACE/release-artifacts/sagent-linux-x64.tar.gz" -C dist-bin/linux-x64 sagent
+          tar -czf "$GITHUB_WORKSPACE/release-artifacts/sagent-linux-arm64.tar.gz" -C dist-bin/linux-arm64 sagent
+          (cd dist-bin/windows-x64 && zip -q "$GITHUB_WORKSPACE/release-artifacts/sagent-windows-x64.zip" sagent.exe)
+
+      - name: Pack npm tarball
+        run: |
           pnpm pack --pack-destination "$GITHUB_WORKSPACE/release-artifacts"
+          ls -lh "$GITHUB_WORKSPACE/release-artifacts"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-win-npm
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build & Ad-Hoc Sign macOS Apple Silicon Binary
+    needs: verify-and-build-linux-win
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.14
+      - run: pnpm install --frozen-lockfile
+      - name: Build, sign & smoke-test darwin-arm64 binary
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
+          bun scripts/build-binary.mjs --target host --outfile dist-bin/darwin-arm64/sagent
+          codesign --force --sign - dist-bin/darwin-arm64/sagent
+          SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/darwin-arm64/sagent --version
+          SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/darwin-arm64/sagent doctor
+          SAGENT_HOME=/tmp/sagent-smoke bash -c 'cd /tmp && '"$GITHUB_WORKSPACE"'/dist-bin/darwin-arm64/sagent env' | grep -q '"skillsCount": 6'
+          tar -czf "$GITHUB_WORKSPACE/release-artifacts/sagent-darwin-arm64.tar.gz" -C dist-bin/darwin-arm64 sagent
           ls -lh "$GITHUB_WORKSPACE/release-artifacts"
       - uses: actions/upload-artifact@v4
         with:
-          name: release-tarball
-          path: release-artifacts/*.tgz
+          name: release-darwin-arm64
+          path: release-artifacts/sagent-darwin-arm64.tar.gz
           if-no-files-found: error
 
   docker:
     name: Build & Publish Docker Image (GHCR)
-    needs: verify-and-pack
+    needs: verify-and-build-linux-win
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -75,13 +125,14 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: [verify-and-pack, docker]
+    needs: [verify-and-build-linux-win, build-macos-arm64, docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: release-tarball
+          pattern: release-*
+          merge-multiple: true
           path: dist-release
       - name: Generate SHA256SUMS.txt
         working-directory: dist-release

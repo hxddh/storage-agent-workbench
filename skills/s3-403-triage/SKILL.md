@@ -26,7 +26,7 @@ aws kms get-key-policy --key-id "$KMS_KEY_ARN" --policy-name default
 ## Step 2 — Run Deterministic 9-Layer Evaluator
 Write a JSON payload `{ "request": { ... }, "state": { ... } }` to `~/.sagent/tmp/access.json` and run:
 ```bash
-node <path-to-this-skill>/scripts/eval-access.mjs --input ~/.sagent/tmp/access.json
+sagent eval-access --input ~/.sagent/tmp/access.json
 ```
 
 ## Classic S3 403 Traps to Always Check

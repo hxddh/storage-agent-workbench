@@ -3,48 +3,159 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f1624'/%3E%3Cpath d='M16 5L26 10.5V21.5L16 27L6 21.5V10.5L16 5Z' fill='none' stroke='%2338bdf8' stroke-width='2.2'/%3E%3Cpath d='M6 10.5L16 16L26 10.5M16 16V27' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3C/svg%3E" />
 <title>Storage Agent — Frontier Object Storage Agent</title>
 <style>
-  :root { --bg:#090d16; --panel:#101726; --panel2:#172033; --bdr:#24314a; --fg:#e6edf7; --mut:#8fa0bd; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; --mono:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  :root { --bg:#080c14; --panel:#0f1624; --panel2:#162033; --bdr:#22304a; --fg:#e8eef8; --mut:#8fa2c0; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
   * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.55 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); height:100vh; display:flex; }
-  aside { width:240px; border-right:1px solid var(--bdr); background:var(--panel); display:flex; flex-direction:column; padding:12px; gap:10px; }
+  body { margin:0; font:14px/1.6 system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--fg); height:100vh; display:flex; }
+  aside { width:260px; border-right:1px solid var(--bdr); background:var(--panel); display:flex; flex-direction:column; padding:14px 12px; gap:8px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
-  header { padding:10px 16px; border-bottom:1px solid var(--bdr); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
-  .stream { flex:1; overflow-y:auto; padding:18px; display:flex; flex-direction:column; gap:12px; max-width:920px; width:100%; margin:0 auto; }
-  .composer { border-top:1px solid var(--bdr); padding:12px 16px; background:var(--panel); display:flex; gap:8px; max-width:920px; width:100%; margin:0 auto; }
-  input, textarea, select { background:var(--panel2); color:var(--fg); border:1px solid var(--bdr); border-radius:8px; padding:8px 10px; font:inherit; }
-  textarea { flex:1; resize:vertical; min-height:42px; }
-  button { background:var(--panel2); color:var(--fg); border:1px solid var(--bdr); border-radius:8px; padding:7px 12px; cursor:pointer; font:inherit; font-size:12.5px; }
+  header { padding:10px 18px; border-bottom:1px solid var(--bdr); background:var(--panel); display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .stream { flex:1; overflow-y:auto; padding:20px; display:flex; flex-direction:column; gap:14px; max-width:960px; width:100%; margin:0 auto; }
+  .composer-wrap { border-top:1px solid var(--bdr); background:var(--panel); padding:12px 18px; }
+  .composer { display:flex; gap:8px; max-width:960px; width:100%; margin:0 auto; align-items:flex-end; }
+  input, textarea, select { background:var(--panel2); color:var(--fg); border:1px solid var(--bdr); border-radius:8px; padding:8px 11px; font:inherit; outline:none; }
+  input:focus, textarea:focus, select:focus { border-color:var(--acc); }
+  textarea { flex:1; resize:vertical; min-height:44px; max-height:200px; }
+  button { background:var(--panel2); color:var(--fg); border:1px solid var(--bdr); border-radius:8px; padding:7px 12px; cursor:pointer; font:inherit; font-size:12.5px; transition:border-color .15s, background .15s; }
   button:hover { border-color:var(--acc); }
-  button.primary { background:var(--acc); color:#06121d; border-color:var(--acc); font-weight:600; }
+  button.primary { background:var(--acc); color:#05131f; border-color:var(--acc); font-weight:600; }
   button.ok { background:var(--ok); color:#052016; border-color:var(--ok); font-weight:600; }
   button.danger { border-color:var(--err); color:var(--err); }
   button:disabled { opacity:0.45; cursor:not-allowed; }
-  .pill { font:11px var(--mono); padding:2px 7px; border-radius:999px; border:1px solid var(--bdr); color:var(--mut); }
+  .pill { font:11.5px var(--mono); padding:3px 9px; border-radius:999px; border:1px solid var(--bdr); color:var(--mut); background:transparent; }
   .pill.ok { color:var(--ok); border-color:rgba(52,211,153,.4); }
-  .pill.warn { color:var(--warn); border-color:rgba(251,191,36,.4); }
-  .pill.err { color:var(--err); border-color:rgba(248,113,113,.4); }
-  .msg-user { align-self:flex-end; background:#153252; border:1px solid #235080; padding:9px 13px; border-radius:12px; max-width:85%; white-space:pre-wrap; }
-  .msg-asst { background:var(--panel); border:1px solid var(--bdr); padding:12px 14px; border-radius:10px; white-space:pre-wrap; word-break:break-word; }
-  .tool-card { font:12px var(--mono); background:var(--panel2); border-left:3px solid var(--acc); padding:7px 10px; border-radius:6px; }
-  .tool-card.ok { border-left-color:var(--ok); }
-  .tool-card.err { border-left-color:var(--err); }
-  .perm-card { background:#1d160c; border:1.5px solid var(--warn); border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:8px; }
+  .pill.warn { color:var(--warn); border-color:rgba(251,191,36,.45); }
+  .pill.err { color:var(--err); border-color:rgba(248,113,113,.45); }
+  .msg-user { align-self:flex-end; background:#153252; border:1px solid #245386; padding:10px 14px; border-radius:14px 14px 4px 14px; max-width:85%; white-space:pre-wrap; }
+  .msg-asst { background:var(--panel); border:1px solid var(--bdr); padding:14px 16px; border-radius:12px; word-break:break-word; }
+  .msg-asst h1,.msg-asst h2,.msg-asst h3 { margin:12px 0 6px; color:#f0f6ff; }
+  .msg-asst h1 { font-size:18px; } .msg-asst h2 { font-size:16px; } .msg-asst h3 { font-size:14.5px; color:var(--acc); }
+  .msg-asst p { margin:6px 0; } .msg-asst ul { margin:6px 0; padding-left:20px; }
+  .msg-asst code { font:12.5px var(--mono); background:#0c1322; border:1px solid var(--bdr); padding:1px 5px; border-radius:5px; color:#7dd3fc; }
+  .msg-asst blockquote { margin:8px 0; padding:4px 12px; border-left:3px solid var(--acc); color:var(--mut); background:#0c1322; border-radius:0 6px 6px 0; }
+  .code-wrap { margin:8px 0; border:1px solid var(--bdr); border-radius:8px; overflow:hidden; background:#060a11; }
+  .code-hdr { display:flex; justify-content:space-between; align-items:center; padding:4px 10px; background:#101829; border-bottom:1px solid var(--bdr); font:11px var(--mono); color:var(--mut); }
+  .code-hdr button { padding:2px 8px; font-size:11px; }
+  .code-wrap pre { margin:0; padding:10px 12px; overflow-x:auto; font:12.5px/1.5 var(--mono); color:#d9e8ff; max-height:360px; }
+  table { border-collapse:collapse; width:100%; margin:10px 0; font-size:13px; }
+  th, td { border:1px solid var(--bdr); padding:7px 10px; text-align:left; vertical-align:top; }
+  th { background:#131e33; color:var(--acc); font-weight:600; }
+  tr:nth-child(even) td { background:rgba(255,255,255,.02); }
+  details.tool-card { font:12px var(--mono); background:var(--panel2); border-left:3px solid var(--acc); padding:7px 10px; border-radius:8px; }
+  details.tool-card.ok { border-left-color:var(--ok); }
+  details.tool-card.err { border-left-color:var(--err); }
+  details.tool-card summary { cursor:pointer; list-style:none; display:flex; justify-content:space-between; gap:8px; }
+  details.tool-card pre { margin:8px 0 0; padding:8px; background:#060a11; border-radius:6px; overflow-x:auto; max-height:240px; }
+  .perm-card { background:#1d160c; border:1.5px solid var(--warn); border-radius:10px; padding:14px; display:flex; flex-direction:column; gap:8px; }
   .perm-card.destructive { background:#230f13; border-color:var(--err); }
-  pre { margin:6px 0 0; padding:8px; background:#070b12; border-radius:6px; overflow-x:auto; font:12px var(--mono); max-height:220px; }
-  .sess-btn { width:100%; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .diff-box { margin:0; padding:10px; background:#060a11; border-radius:6px; overflow-x:auto; font:12px/1.5 var(--mono); max-height:320px; }
+  .diff-add { color:#34d399; display:block; background:rgba(52,211,153,.09); }
+  .diff-del { color:#f87171; display:block; background:rgba(248,113,113,.09); }
+  .diff-ctx { color:#9fb0cc; display:block; }
+  .sess-row { display:flex; gap:4px; align-items:center; }
+  .sess-btn { flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .sess-btn.active { border-color:var(--acc); background:#13233a; }
-  .think { font:12px var(--mono); color:var(--mut); border-left:2px solid var(--bdr); padding-left:10px; white-space:pre-wrap; }
-  .gate { margin:auto; max-width:420px; background:var(--panel); border:1px solid var(--bdr); border-radius:12px; padding:20px; }
-  @media (max-width:760px) { aside { display:none; } }
+  .sess-del { padding:6px 8px; color:var(--mut); }
+  .think { font:12px var(--mono); color:var(--mut); border-left:2px solid var(--bdr); padding-left:10px; margin-bottom:8px; white-space:pre-wrap; }
+  .card { margin:16px auto; max-width:600px; width:100%; background:var(--panel); border:1px solid var(--bdr); border-radius:14px; padding:22px; }
+  .audit-card { background:var(--panel); border:1px solid var(--bdr); border-radius:12px; padding:16px; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:8px; margin:12px 0; }
+  .kpi { background:var(--panel2); border:1px solid var(--bdr); border-radius:8px; padding:10px; }
+  .kpi .v { font-size:20px; font-weight:700; } .kpi .l { font-size:11px; color:var(--mut); text-transform:uppercase; }
+  .starters { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px; margin-top:16px; width:100%; }
+  .starter { text-align:left; padding:12px; border-radius:10px; background:var(--panel); border:1px solid var(--bdr); display:flex; flex-direction:column; gap:4px; }
+  .starter:hover { border-color:var(--acc); background:#121e33; }
+  .starter strong { font-size:13px; color:var(--fg); } .starter span { font-size:12px; color:var(--mut); }
+  .chips { display:flex; gap:6px; flex-wrap:wrap; margin-top:4px; }
+  .chip { font:11px var(--mono); padding:3px 8px; border-radius:6px; background:#0d1729; border:1px solid var(--bdr); color:var(--acc); }
+  .row { display:flex; gap:8px; align-items:center; }
+  .side-btn { width:100%; text-align:left; }
+  .side-sec { border-top:1px solid var(--bdr); padding-top:8px; margin-top:4px; display:flex; flex-direction:column; gap:4px; }
+  .side-hdr { display:flex; justify-content:space-between; align-items:center; font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--mut); }
+  .bk-row { display:flex; gap:4px; align-items:center; font:12px var(--mono); }
+  .bk-name { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:4px 6px; border-radius:6px; background:var(--panel2); border:1px solid transparent; color:#cbe4ff; text-align:left; }
+  .bk-name:hover { border-color:var(--acc); }
+  .bk-act { padding:4px 6px; font-size:11px; }
+  .spin { display:inline-block; width:12px; height:12px; border:2px solid rgba(56,189,248,.25); border-top-color:var(--acc); border-radius:50%; animation:sp .7s linear infinite; vertical-align:-2px; margin-right:6px; }
+  @keyframes sp { to { transform:rotate(360deg); } }
+  .toast-wrap { position:fixed; right:18px; bottom:18px; z-index:999; display:flex; flex-direction:column; gap:8px; pointer-events:none; }
+  .toast { background:#111c30; border:1px solid var(--acc); color:var(--fg); padding:9px 14px; border-radius:10px; font-size:12.5px; box-shadow:0 8px 24px rgba(0,0,0,.45); max-width:360px; }
+  .toast.ok { border-color:var(--ok); }
+  .toast.err { border-color:var(--err); }
+  .mobile-only { display:none; }
+  @media (max-width:780px) { aside { display:none; } .mobile-only { display:inline-flex; } }
 </style>
 </head>
 <body>
 <div id="app" style="display:flex;width:100%;height:100%;"></div>
+<div id="toast-wrap" class="toast-wrap"></div>
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function showToast(msg, kind = 'info') {
+  const wrap = $('#toast-wrap');
+  if (!wrap) return;
+  const el = document.createElement('div');
+  el.className = `toast ${kind === 'ok' ? 'ok' : kind === 'err' ? 'err' : ''}`;
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function inlineMd(s) {
+  return esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+}
+
+function renderMarkdown(raw) {
+  const lines = String(raw || '').replace(/\r\n/g, '\n').split('\n');
+  let html = '', i = 0, inList = false;
+  const closeList = () => { if (inList) { html += '</ul>'; inList = false; } };
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = /^```([^\s`]*)/.exec(line.trim());
+    if (fence) {
+      closeList();
+      const lang = fence[1] || 'text', code = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) { code.push(lines[i]); i++; }
+      i++;
+      const text = code.join('\n');
+      html += `<div class="code-wrap"><div class="code-hdr"><span>${esc(lang)}</span><button class="copy-code" data-copy="${encodeURIComponent(text)}">Copy</button></div><pre>${esc(text)}</pre></div>`;
+      continue;
+    }
+    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      closeList();
+      const split = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      const head = split(line);
+      i += 2;
+      const body = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) { body.push(split(lines[i])); i++; }
+      html += `<table><thead><tr>${head.map((h) => `<th>${inlineMd(h)}</th>`).join('')}</tr></thead><tbody>${body.map((r) => `<tr>${r.map((c) => `<td>${inlineMd(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+      continue;
+    }
+    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (h) { closeList(); html += `<h${h[1].length}>${inlineMd(h[2])}</h${h[1].length}>`; i++; continue; }
+    if (/^\s*[-*]\s+/.test(line)) { if (!inList) { html += '<ul>'; inList = true; } html += `<li>${inlineMd(line.replace(/^\s*[-*]\s+/, ''))}</li>`; i++; continue; }
+    if (line.trim().startsWith('> ')) { closeList(); html += `<blockquote>${inlineMd(line.trim().slice(2))}</blockquote>`; i++; continue; }
+    if (!line.trim()) { closeList(); i++; continue; }
+    closeList();
+    html += `<p>${inlineMd(line)}</p>`;
+    i++;
+  }
+  closeList();
+  return html;
+}
+
+function renderDiffHtml(text) {
+  return String(text || '').split('\n').map((ln) => {
+    if (ln.startsWith('+ ')) return `<span class="diff-add">${esc(ln)}</span>`;
+    if (ln.startsWith('- ')) return `<span class="diff-del">${esc(ln)}</span>`;
+    return `<span class="diff-ctx">${esc(ln)}</span>`;
+  }).join('');
+}
 
 const state = {
   token: (() => {
@@ -54,67 +165,781 @@ const state = {
     return localStorage.getItem('sagent_tok') || '';
   })(),
   connected: false,
+  shellMounted: false,
+  version: '54.0.0',
+  configured: false,
+  modal: 'none', // 'none' | 'model' | 'storage' | 'url' | 'snapshots'
   mode: 'default',
   model: '',
   env: null,
+  storageProfiles: [],
+  storagePresets: [],
+  buckets: [],
+  bucketsLoading: false,
   sessions: [],
+  snapshots: [],
+  snapshotsCount: 0,
+  confirmRollbackId: null,
+  auditing: false,
+  tokens: { in: 0, out: 0 },
   sessionId: null,
   items: [],
   running: false,
   pendingPerm: null,
   error: '',
+  testStatus: '',
+  testOk: false,
+  discoveredModels: [],
+  urlResult: null,
 };
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}`, ...(opts.headers || {}) },
-  });
+  const headers = { 'content-type': 'application/json', ...(opts.headers || {}) };
+  if (state.token) headers.authorization = `Bearer ${state.token}`;
+  const res = await fetch(path, { ...opts, credentials: 'same-origin', headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) { const e = new Error(data.error || `HTTP ${res.status}`); e.status = res.status; throw e; }
   return data;
 }
 
-async function refresh() {
-  if (!state.token) return render();
+function bindCopyButtons(container) {
+  container.querySelectorAll('.copy-code').forEach((el) => {
+    if (el.dataset.bound) return;
+    el.dataset.bound = '1';
+    el.onclick = async () => {
+      await navigator.clipboard.writeText(decodeURIComponent(el.dataset.copy)).catch(() => {});
+      el.textContent = 'Copied!';
+      showToast('Copied snippet to clipboard', 'ok');
+      setTimeout(() => { el.textContent = 'Copy'; }, 1200);
+    };
+  });
+}
+
+function scrollStreamIfNearBottom() {
+  const s = $('#stream');
+  if (!s) return;
+  if (s.scrollHeight - s.scrollTop - s.clientHeight < 180) {
+    s.scrollTop = s.scrollHeight;
+  }
+}
+
+async function loadBuckets(silent = true) {
+  if (!state.connected) return;
+  if (state.storageProfiles.length === 0) { state.buckets = []; renderBucketsPanel(); return; }
+  state.bucketsLoading = true;
+  renderBucketsPanel();
   try {
+    const r = await api('/api/storage/buckets');
+    state.buckets = r.ok ? (r.buckets || []) : [];
+    if (!silent) showToast(r.ok ? `Loaded ${state.buckets.length} bucket(s)` : (r.error || 'Could not list buckets'), r.ok ? 'ok' : 'err');
+  } catch (e) {
+    if (!silent) showToast(e.message, 'err');
+  } finally {
+    state.bucketsLoading = false;
+    renderBucketsPanel();
+  }
+}
+
+async function refresh() {
+  try {
+    if (state.token && !state.connected) {
+      await fetch('/api/auth', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: state.token }),
+      }).catch(() => {});
+    }
     const s = await api('/api/state');
     state.connected = true;
+    state.version = s.version || '54.0.0';
+    state.configured = Boolean(s.configured);
     state.mode = s.mode;
-    state.model = s.model || '(no API key)';
+    state.model = s.model || 'No AI key (Audit still works)';
     state.env = s.env;
+    state.storageProfiles = s.storageProfiles || [];
+    state.storagePresets = s.storagePresets || [];
     state.sessions = s.sessions || [];
+    state.snapshotsCount = s.snapshotsCount || 0;
     state.error = '';
   } catch (e) {
-    if (e.status === 401 || !state.connected) state.connected = false;
+    if (e.status === 401 || !state.connected) { state.connected = false; state.shellMounted = false; }
     state.error = e.message;
   }
-  render();
+  renderShellAndChrome();
+  renderStreamFull();
+  if (state.connected && state.storageProfiles.length > 0 && state.buckets.length === 0 && !state.bucketsLoading) {
+    void loadBuckets(true);
+  }
+}
+
+function ensureShell() {
+  const root = $('#app');
+  if (!state.connected) {
+    state.shellMounted = false;
+    root.innerHTML = `<div class="card" style="max-width:420px">
+      <h2 style="margin-top:0">Storage Agent v${esc(state.version)}</h2>
+      <p style="color:var(--mut);font-size:13px">Paste the access token printed by <code>sagent web</code> (remembered automatically via HttpOnly cookie).</p>
+      ${state.error ? `<div class="pill err" style="display:block;margin-bottom:8px;padding:6px 10px">${esc(state.error)}</div>` : ''}
+      <div class="row">
+        <input id="tok" type="password" placeholder="Access token" style="flex:1" />
+        <button class="primary" id="connectBtn">Connect</button>
+      </div>
+    </div>`;
+    $('#connectBtn').onclick = () => { state.token = $('#tok').value.trim(); localStorage.setItem('sagent_tok', state.token); refresh(); };
+    return false;
+  }
+  if (state.shellMounted) return true;
+  state.shellMounted = true;
+  root.innerHTML = `
+    <aside>
+      <div class="row" style="justify-content:space-between">
+        <strong>Storage Agent</strong><span class="pill ok" id="verPill"></span>
+      </div>
+      <button class="primary side-btn" id="newBtn">+ New Session</button>
+      <button class="side-btn" id="runAuditBtn">⚡ 5s Audit (No AI Key)</button>
+      <button class="side-btn" id="openUrlBtn">🔗 Presigned URL X-Ray</button>
+      <button class="side-btn" id="openStorageBtn">☁ Object Storage (0)</button>
+      <button class="side-btn" id="openSnapsBtn">↺ Snapshots (0)</button>
+      <div id="bucketsSec" class="side-sec" style="display:none">
+        <div class="side-hdr"><span>Buckets</span><button id="refreshBucketsBtn" style="padding:1px 6px;font-size:11px" title="Refresh buckets">↻</button></div>
+        <div id="bucketList" style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:4px"></div>
+      </div>
+      <div class="side-sec" style="flex:1;min-height:0">
+        <div class="side-hdr"><span>Sessions</span></div>
+        <div id="sessList" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:5px"></div>
+      </div>
+      <div id="cwdLabel" style="font-size:11px;color:var(--mut);font-family:var(--mono);overflow:hidden;text-overflow:ellipsis"></div>
+    </aside>
+    <main>
+      <header>
+        <div class="row" style="flex-wrap:wrap" id="hdrBadges"></div>
+        <div class="row" id="hdrActions">
+          <button class="mobile-only" id="mobAuditBtn">⚡ Audit</button>
+          <button class="mobile-only" id="mobStorageBtn">☁ Storage</button>
+          <button class="mobile-only" id="mobSnapsBtn">↺ Snaps</button>
+          <select id="modeSel">
+            <option value="default">mode: default</option>
+            <option value="plan">mode: plan</option>
+            <option value="auto-edit">mode: auto-edit</option>
+            <option value="yolo">mode: yolo</option>
+          </select>
+          <button id="compactBtn" style="display:none">/compact</button>
+          <button id="learnBtn" style="display:none">/learn</button>
+        </div>
+      </header>
+      <div class="stream" id="stream"></div>
+      <div class="composer-wrap">
+        <div class="composer">
+          <textarea id="prompt" rows="2" placeholder="Ask about S3/R2/OSS/COS/GCS buckets, paste any Presigned URL for instant offline X-Ray, or drop a .json/.tf/.log file..."></textarea>
+          <button class="primary" id="sendBtn">Send</button>
+          <button class="danger" id="stopBtn" style="display:none">Stop</button>
+        </div>
+      </div>
+    </main>`;
+
+  $('#newBtn').onclick = () => newSession();
+  $('#runAuditBtn').onclick = () => triggerZeroKeyAudit(false);
+  $('#openUrlBtn').onclick = () => { state.urlResult = null; state.modal = state.modal === 'url' ? 'none' : 'url'; renderStreamFull(); };
+  $('#openStorageBtn').onclick = () => { state.testStatus = ''; state.modal = state.modal === 'storage' ? 'none' : 'storage'; renderStreamFull(); };
+  $('#openSnapsBtn').onclick = () => openSnapshotsModal();
+  $('#refreshBucketsBtn').onclick = () => loadBuckets(false);
+  $('#mobAuditBtn').onclick = () => triggerZeroKeyAudit(false);
+  $('#mobStorageBtn').onclick = () => { state.testStatus = ''; state.modal = state.modal === 'storage' ? 'none' : 'storage'; renderStreamFull(); };
+  $('#mobSnapsBtn').onclick = () => openSnapshotsModal();
+  $('#modeSel').onchange = async (e) => { await api('/api/config', { method: 'POST', body: JSON.stringify({ mode: e.target.value }) }); showToast(`Safety mode -> ${e.target.value}`, 'ok'); refresh(); };
+  if (!window.__sagentEscBound) {
+    window.__sagentEscBound = true;
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.modal !== 'none') {
+        state.modal = 'none';
+        state.testStatus = '';
+        state.confirmRollbackId = null;
+        renderStreamFull();
+      }
+    });
+  }
+  $('#compactBtn').onclick = async () => {
+    if (!state.sessionId) return;
+    const r = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/compact`, { method: 'POST' });
+    appendSystemNotice(`Compacted: ${r.before} -> ${r.after} msgs`);
+    showToast(`Compacted session (${r.before} -> ${r.after} msgs)`, 'ok');
+  };
+  $('#learnBtn').onclick = async () => {
+    if (!state.sessionId) return;
+    const r = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/learn`, { method: 'POST' });
+    appendSystemNotice(`Saved Skill "${r.skill.name}" -> ${r.skill.path}`);
+    showToast(`Saved Skill "${r.skill.name}"`, 'ok');
+  };
+  $('#stopBtn').onclick = () => {
+    if (state.sessionId) api(`/api/sessions/${encodeURIComponent(state.sessionId)}/abort`, { method: 'POST' });
+  };
+  $('#sendBtn').onclick = () => sendPrompt();
+  const promptEl = $('#prompt');
+  promptEl.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); } };
+  promptEl.ondragover = (e) => e.preventDefault();
+  promptEl.ondrop = async (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer?.files?.[0];
+    if (!f) return;
+    const content = (await f.text()).slice(0, 24000);
+    promptEl.value = `${promptEl.value ? promptEl.value + '\n\n' : ''}Attached file (${f.name}):\n\`\`\`\n${content}\n\`\`\``;
+    showToast(`Attached ${f.name}`, 'ok');
+  };
+  return true;
+}
+
+function renderBucketsPanel() {
+  const sec = $('#bucketsSec');
+  const list = $('#bucketList');
+  if (!sec || !list) return;
+  if (state.storageProfiles.length === 0) {
+    sec.style.display = 'none';
+    return;
+  }
+  sec.style.display = 'flex';
+  if (state.bucketsLoading) {
+    list.innerHTML = `<div style="font-size:11.5px;color:var(--mut)"><span class="spin"></span>Loading buckets...</div>`;
+    return;
+  }
+  if (state.buckets.length === 0) {
+    list.innerHTML = `<div style="font-size:11.5px;color:var(--mut)">Click ↻ to load buckets</div>`;
+    return;
+  }
+  list.innerHTML = state.buckets.slice(0, 20).map((bk) => `<div class="bk-row">
+    <button class="bk-name" data-bk-audit="${esc(bk)}" title="Click to audit s3://${esc(bk)}">s3://${esc(bk)}</button>
+    <button class="bk-act" data-bk-ask="${esc(bk)}" title="Ask Agent about s3://${esc(bk)}">💬</button>
+  </div>`).join('');
+  list.querySelectorAll('[data-bk-audit]').forEach((el) => {
+    el.onclick = () => triggerZeroKeyAudit(false, el.dataset.bkAudit);
+  });
+  list.querySelectorAll('[data-bk-ask]').forEach((el) => {
+    el.onclick = () => sendPrompt(`Inspect bucket s3://${el.dataset.bkAsk} (security, lifecycle, cost traps, and encryption) using inspect_storage.`);
+  });
+}
+
+function updateComposerMode() {
+  if (!state.shellMounted) return;
+  const sendBtn = $('#sendBtn'), stopBtn = $('#stopBtn'), promptEl = $('#prompt');
+  if (sendBtn) sendBtn.textContent = state.running ? 'Steer' : 'Send';
+  if (stopBtn) stopBtn.style.display = state.running ? '' : 'none';
+  if (promptEl) {
+    promptEl.placeholder = state.running
+      ? 'Type a live steering note mid-turn (Enter to send)...'
+      : 'Ask about S3/R2/OSS/COS/GCS buckets, paste any Presigned URL for instant offline X-Ray, or drop a .json/.tf/.log file...';
+  }
+}
+
+function renderShellAndChrome() {
+  if (!ensureShell()) return;
+  $('#verPill').textContent = `v${state.version}`;
+  $('#openStorageBtn').textContent = `☁ Object Storage (${state.storageProfiles.length})`;
+  $('#openSnapsBtn').textContent = `↺ Snapshots (${state.snapshotsCount})`;
+  $('#runAuditBtn').innerHTML = state.auditing ? `<span class="spin"></span>Auditing buckets...` : '⚡ 5s Audit (No AI Key)';
+  $('#runAuditBtn').disabled = state.auditing;
+  $('#cwdLabel').textContent = state.env?.cwd || '';
+  $('#cwdLabel').title = state.env?.cwd || '';
+  $('#modeSel').value = state.mode;
+  $('#compactBtn').style.display = state.sessionId ? '' : 'none';
+  $('#learnBtn').style.display = state.sessionId ? '' : 'none';
+  renderBucketsPanel();
+
+  const sessList = $('#sessList');
+  sessList.innerHTML = state.sessions.map((s) => `<div class="sess-row">
+    <button class="sess-btn ${s.id === state.sessionId ? 'active' : ''}" data-sid="${esc(s.id)}">${esc(s.title)}</button>
+    <button class="sess-del" data-del-sid="${esc(s.id)}" title="Delete session">×</button>
+  </div>`).join('');
+  sessList.querySelectorAll('[data-sid]').forEach((el) => { el.onclick = () => openSession(el.dataset.sid); });
+  sessList.querySelectorAll('[data-del-sid]').forEach((el) => { el.onclick = (e) => { e.stopPropagation(); delSession(el.dataset.delSid); }; });
+
+  const totalTok = (state.tokens.in || 0) + (state.tokens.out || 0);
+  const badges = $('#hdrBadges');
+  badges.innerHTML = `
+    <button id="setupBtn" class="pill ${state.configured ? 'ok' : 'warn'}">${esc(state.model)} ⚙</button>
+    ${totalTok > 0 ? `<span class="pill" id="tokPill">${totalTok} tok</span>` : ''}
+    ${state.storageProfiles.map((p) => `<span class="pill ok">${esc(p.name)}:${esc(p.provider)}</span>`).join('')}
+    ${state.env?.gcpAdc ? `<span class="pill ok">gcp</span>` : ''}
+    ${state.env?.tools?.includes('duckdb') ? `<span class="pill ok">duckdb</span>` : ''}`;
+  $('#setupBtn').onclick = () => { state.testStatus = ''; state.modal = state.modal === 'model' ? 'none' : 'model'; renderStreamFull(); };
+  updateComposerMode();
+}
+
+function renderAuditCardHtml(r) {
+  const hs = r.healthScore || {
+    score: Math.max(0, 100 - r.summary.critical * 20 - r.summary.high * 8 - r.summary.medium * 3),
+    grade: r.summary.critical > 1 ? 'D' : r.summary.critical > 0 ? 'C' : r.summary.high > 0 ? 'B' : 'A',
+    projectedScore: Math.max(0, 100 - r.summary.medium * 3),
+  };
+  const hsClass = hs.score >= 85 ? 'ok' : hs.score >= 65 ? 'warn' : 'err';
+  const actionable = r.buckets.flatMap((bk) =>
+    bk.findings.filter((f) => f.severity === 'critical' || f.severity === 'high').map((f) => ({ bucket: bk.bucket, ...f }))
+  );
+  const anyTruncated = r.buckets.some((bk) => bk.truncated);
+  const fixAllPrompt = actionable.length
+    ? `Use propose_bucket_change (Safe Mutation Protocol with pre-flight snapshots and Terraform HCL) to safely remediate these ${actionable.length} Critical/High audit findings on profile "${r.profile}":\n` +
+      actionable.slice(0, 12).map((f) => `- [${f.severity.toUpperCase()}] s3://${f.bucket} (${f.code}): ${f.title}`).join('\n')
+    : '';
+  const rows = r.buckets.flatMap((bk) =>
+    bk.findings.length
+      ? bk.findings.map((f) => {
+          const fixOne = `Safely fix [${f.severity.toUpperCase()}] ${f.code} on bucket s3://${bk.bucket} (profile "${r.profile}"): ${f.title}. Use propose_bucket_change so I can review the unified diff, guardrails, and Terraform HCL before applying.`;
+          return `<tr>
+          <td><code>s3://${esc(bk.bucket)}</code>${bk.truncated ? `<div style="font-size:11px;color:var(--mut)">[sampled ${bk.sampledObjects}+]</div>` : ''}</td>
+          <td><span class="pill ${f.severity === 'critical' ? 'err' : f.severity === 'high' ? 'warn' : 'ok'}">${esc(f.severity.toUpperCase())}</span></td>
+          <td><strong>${esc(f.title)}</strong><div style="font-size:12px;color:var(--mut)">${esc(f.detail)}</div></td>
+          <td style="font-size:12.5px">
+            <div>${esc(f.remediation)}</div>
+            ${f.severity !== 'info' ? `<button style="margin-top:6px;padding:3px 9px;font-size:11.5px" data-fix-prompt="${encodeURIComponent(fixOne)}">🤖 Fix with Agent</button>` : ''}
+          </td>
+        </tr>`;
+        })
+      : [`<tr><td><code>s3://${esc(bk.bucket)}</code></td><td><span class="pill ok">PASS</span></td><td>No issues (${bk.sampledObjects}${bk.truncated ? '+ [sampled]' : ''} objs)</td><td>—</td></tr>`]
+  ).join('');
+  return `<div class="audit-card">
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap">
+      <div class="row" style="flex-wrap:wrap">
+        <strong>⚡ Zero-Key Storage Audit — ${esc(r.profile)}</strong>
+        <span class="pill ${hsClass}">Health ${hs.score}/100 (${esc(hs.grade)})</span>
+        <span class="pill">${esc(r.provider)} / ${esc(r.region)}</span>
+      </div>
+      <div class="row">
+        ${fixAllPrompt ? `<button class="ok" data-fix-prompt="${encodeURIComponent(fixAllPrompt)}">🤖 Fix ${actionable.length} Critical/High</button>` : ''}
+        <a href="/api/audit/report.html" target="_blank"><button class="primary">Download / Print PDF Report</button></a>
+      </div>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><div class="v">${r.bucketsScanned}</div><div class="l">Buckets</div></div>
+      <div class="kpi"><div class="v" style="color:var(--err)">${r.summary.critical}</div><div class="l">Critical</div></div>
+      <div class="kpi"><div class="v" style="color:var(--warn)">${r.summary.high}</div><div class="l">High</div></div>
+      <div class="kpi"><div class="v" style="color:var(--acc)">${r.summary.medium}</div><div class="l">Medium</div></div>
+      <div class="kpi"><div class="v" style="color:var(--ok)">$${r.summary.estimatedMonthlyWasteUsd}</div><div class="l">Est. Waste/Mo</div></div>
+    </div>
+    <table><thead><tr><th>Bucket</th><th>Severity</th><th>Finding</th><th>Remediation</th></tr></thead><tbody>${rows}</tbody></table>
+    ${anyTruncated ? `<div style="margin-top:8px;font-size:12px;color:var(--mut)">Note: Buckets marked [sampled] inspect the first lexicographic keys; use S3 Inventory / Storage Lens + DuckDB for full multi-million-object totals.</div>` : ''}
+  </div>`;
+}
+
+function renderItemNode(it) {
+  if (it.kind === 'user') return `<div class="msg-user">${esc(it.text)}</div>`;
+  if (it.kind === 'system') return `<div class="pill" style="align-self:flex-start">${esc(it.text)}</div>`;
+  if (it.kind === 'subagent') return `<div class="pill" style="align-self:flex-start;border-color:rgba(192,132,252,.45);color:#d8b4fe">⇢ subagent:${esc(it.role)} — ${esc(it.text)}</div>`;
+  if (it.kind === 'audit') return renderAuditCardHtml(it.report);
+  if (it.kind === 'tool') {
+    return `<details id="tool-${esc(it.id)}" class="tool-card ${it.status === 'ok' ? 'ok' : it.status === 'err' ? 'err' : ''}" ${it.status === 'running' ? 'open' : ''}>
+      <summary><span><strong class="t-ico">${it.status === 'ok' ? '✓' : it.status === 'err' ? '✗' : '▸'} ${esc(it.name)}</strong>: ${esc(it.cmd)}</span><span class="t-sum" style="color:var(--mut)">${esc(it.summary || it.status)}</span></summary>
+      <pre class="t-out" style="${it.out ? '' : 'display:none'}">${esc(it.out || '')}</pre>
+    </details>`;
+  }
+  return `<div class="msg-asst">${it.thinking ? `<div class="think">thinking: ${esc(it.thinking.slice(-400))}</div>` : ''}${renderMarkdown(it.text)}</div>`;
+}
+
+function renderModalHtml() {
+  if (state.modal === 'model') {
+    const aiPresets = [
+      { label: 'Anthropic', provider: 'anthropic', baseUrl: '', model: 'claude-sonnet-4-5' },
+      { label: 'OpenAI', provider: 'openai', baseUrl: '', model: 'gpt-4.1' },
+      { label: 'Gemini', provider: 'gemini', baseUrl: '', model: 'gemini-2.5-pro' },
+      { label: 'DeepSeek', provider: 'compatible', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+      { label: 'OpenRouter', provider: 'compatible', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4-5' },
+      { label: 'Local Ollama', provider: 'compatible', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5-coder:14b' },
+    ];
+    return `<div class="card">
+      <h3 style="margin:0 0 6px">Connect AI Model</h3>
+      <p style="color:var(--mut);font-size:12.5px;margin:0 0 10px">Keys are isolated in <code>~/.sagent/secrets.json</code> (chmod 600, physically blocked from Agent tools). Pick a quick preset or enter custom settings:</p>
+      <div class="chips" style="margin-bottom:10px">${aiPresets.map((p, idx) => `<button class="chip" data-ai-preset="${idx}">${esc(p.label)}</button>`).join('')}</div>
+      <div style="display:flex;flex-direction:column;gap:9px">
+        <select id="cfgProvider">
+          <option value="anthropic">Anthropic Claude (claude-sonnet-4-5)</option>
+          <option value="openai">OpenAI (gpt-4.1)</option>
+          <option value="gemini">Google Gemini (gemini-2.5-pro)</option>
+          <option value="compatible">DeepSeek / OpenRouter / Local Ollama / OpenAI-Compatible</option>
+        </select>
+        <input id="cfgKey" type="password" placeholder="API key (leave empty for local Ollama)" />
+        <input id="cfgBaseUrl" type="text" placeholder="Base URL (optional — e.g. http://127.0.0.1:11434/v1)" />
+        <input id="cfgModel" type="text" placeholder="Model ID (optional, auto-filled on test)" />
+        ${state.discoveredModels.length ? `<div class="chips">${state.discoveredModels.slice(0, 8).map((m) => `<button class="chip" data-pick-model="${esc(m)}">${esc(m)}</button>`).join('')}</div>` : ''}
+        ${state.testStatus ? `<div class="pill ${state.testOk ? 'ok' : 'err'}" style="padding:6px 10px;border-radius:8px">${esc(state.testStatus)}</div>` : ''}
+        <div class="row" style="justify-content:flex-end;margin-top:4px">
+          <button id="closeModal">Cancel</button>
+          <button id="testModelBtn">Test Connection</button>
+          <button class="primary" id="saveModelBtn">Save & Start</button>
+        </div>
+      </div>
+    </div>`;
+  }
+  if (state.modal === 'storage') {
+    const presets = state.storagePresets.length ? state.storagePresets : [
+      { id:'aws', label:'AWS S3', defaultRegion:'us-east-1', endpointHint:'(leave empty for standard AWS S3)' },
+      { id:'r2', label:'Cloudflare R2', defaultRegion:'auto', endpointHint:'https://<account-id>.r2.cloudflarestorage.com' },
+      { id:'oss', label:'Alibaba Cloud OSS', defaultRegion:'cn-hangzhou', endpointHint:'https://oss-cn-hangzhou.aliyuncs.com' },
+      { id:'cos', label:'Tencent Cloud COS', defaultRegion:'ap-guangzhou', endpointHint:'https://cos.ap-guangzhou.myqcloud.com' },
+      { id:'minio', label:'MinIO / Self-Hosted S3', defaultRegion:'us-east-1', endpointHint:'http://127.0.0.1:9000' },
+    ];
+    return `<div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px;flex-wrap:wrap">
+        <h3 style="margin:0">Connect Object Storage (Zero-CLI SigV4)</h3>
+        <button id="demoFromStorageBtn" style="font-size:12px">▶ Try Offline Demo Audit</button>
+      </div>
+      <p style="color:var(--mut);font-size:12.5px;margin:0 0 12px">Works immediately with AWS S3, Cloudflare R2, Aliyun OSS, Tencent COS, and MinIO. Secrets are stored in <code>~/.sagent/secrets.json</code> (chmod 600).</p>
+      ${state.storageProfiles.length ? `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px">
+        ${state.storageProfiles.map((p) => `<div class="row" style="justify-content:space-between;padding:6px 10px;background:var(--panel2);border-radius:8px">
+          <span><strong>${esc(p.name)}</strong> <span class="pill ok">${esc(p.provider)}</span> <span style="color:var(--mut);font-size:12px">${esc(p.region)}</span></span>
+          ${p.source === 'sagent-config' ? `<button class="danger" data-del-storage="${esc(p.name)}">Remove</button>` : `<span class="pill">ambient</span>`}
+        </div>`).join('')}
+      </div>` : ''}
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <select id="stProvider">${presets.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select>
+        <div class="row"><input id="stName" placeholder="Profile name (e.g. prod-aws)" style="flex:1" /><input id="stRegion" placeholder="Region (us-east-1)" style="flex:1" /></div>
+        <input id="stEndpoint" placeholder="Endpoint URL (leave empty for standard AWS S3)" />
+        <input id="stBucket" placeholder="Default bucket (optional — leave empty to list all)" />
+        <input id="stAk" placeholder="Access Key ID" />
+        <input id="stSk" type="password" placeholder="Secret Access Key" />
+        ${state.testStatus ? `<div class="pill ${state.testOk ? 'ok' : 'err'}" style="padding:6px 10px;border-radius:8px">${esc(state.testStatus)}</div>` : ''}
+        <div class="row" style="justify-content:flex-end;margin-top:4px">
+          <button id="closeModal">Close</button>
+          <button id="testStorageBtn">Test SigV4</button>
+          <button class="primary" id="saveStorageBtn">Save Profile</button>
+        </div>
+      </div>
+    </div>`;
+  }
+  if (state.modal === 'url') {
+    const r = state.urlResult;
+    return `<div class="card">
+      <h3 style="margin:0 0 6px">Offline Presigned URL X-Ray</h3>
+      <p style="color:var(--mut);font-size:12.5px;margin:0 0 12px">100% offline — detects expiration, missing STS security token, region mismatch, and required signed headers.</p>
+      <div class="row">
+        <input id="urlInput" placeholder="Paste any S3 / R2 / OSS / COS / GCS presigned URL..." style="flex:1" />
+        <button class="primary" id="analyzeUrlBtn">Analyze</button>
+        <button id="closeModal">Close</button>
+      </div>
+      ${r ? `<div style="margin-top:12px">
+        <div class="row"><span class="pill ${r.valid ? 'ok' : 'err'}">${r.valid ? 'VALID' : 'LIKELY 403 / INVALID'}</span><span class="pill">${esc(r.scheme)}</span><span class="pill">${esc(r.status)}${r.humanTimeDelta ? ` (${esc(r.humanTimeDelta)})` : ''}</span></div>
+        ${r.issues.map((iss) => `<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--panel2);border-left:3px solid ${iss.severity === 'critical' ? 'var(--err)' : iss.severity === 'warning' ? 'var(--warn)' : 'var(--acc)'}">
+          <strong>${esc(iss.code)}</strong>: ${esc(iss.message)}<div style="font-size:12px;color:var(--mut)">Fix: ${esc(iss.fix)}</div>
+        </div>`).join('')}
+      </div>` : ''}
+    </div>`;
+  }
+  if (state.modal === 'snapshots') {
+    return `<div class="card" style="max-width:740px">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">↺ Pre-Flight Mutation Snapshots & 1-Click Rollback</h3>
+        <button id="closeModal">Close</button>
+      </div>
+      <p style="color:var(--mut);font-size:12.5px;margin:0 0 12px">Every Safe Mutation automatically saves the previous bucket configuration to <code>~/.sagent/snapshots/</code> before applying changes.</p>
+      ${state.testStatus ? `<div class="pill ${state.testOk ? 'ok' : 'err'}" style="display:block;margin-bottom:10px;padding:6px 10px;border-radius:8px">${esc(state.testStatus)}</div>` : ''}
+      ${state.snapshots.length === 0
+        ? `<div style="padding:18px;text-align:center;color:var(--mut);background:var(--panel2);border-radius:8px">No bucket mutation snapshots saved yet. Ask Storage Agent to update a bucket's Policy, Lifecycle, BPA, or Encryption via Safe Mutation Protocol.</div>`
+        : `<div style="display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto">
+            ${state.snapshots.map((s) => `<div class="row" style="justify-content:space-between;padding:10px 12px;background:var(--panel2);border-radius:8px;flex-wrap:wrap">
+              <div>
+                <strong>s3://${esc(s.bucket)}</strong> <span class="pill">${esc(s.kind)}</span>
+                <span class="pill ${s.rolledBackAt ? 'warn' : s.applied ? 'ok' : ''}">${s.rolledBackAt ? 'rolled back' : s.applied ? 'applied' : 'proposed'}</span>
+                <div style="font:11.5px var(--mono);color:var(--mut);margin-top:3px">${esc(s.id)} · ${esc(String(s.createdAt || '').slice(0, 19).replace('T', ' '))}</div>
+              </div>
+              ${state.confirmRollbackId === s.id
+                ? `<div class="row"><button class="danger" data-confirm-rb="${esc(s.id)}">Confirm Rollback</button><button data-cancel-rb="1">Cancel</button></div>`
+                : `<button class="danger" data-rollback-id="${esc(s.id)}">↺ Rollback</button>`}
+            </div>`).join('')}
+          </div>`}
+    </div>`;
+  }
+  return '';
+}
+
+function renderPermSlot() {
+  const slot = $('#perm-slot');
+  if (!slot) return;
+  if (!state.pendingPerm) { slot.innerHTML = ''; return; }
+  const p = state.pendingPerm;
+  slot.innerHTML = `<div class="perm-card ${p.risk === 'destructive' ? 'destructive' : ''}">
+    <strong>PERMISSION REQUIRED [${esc(p.risk.toUpperCase())} · ${esc(p.category)}]</strong>
+    <div>${esc(p.reason)}</div>
+    <pre class="diff-box">${renderDiffHtml(p.preview)}</pre>
+    <div class="row">
+      <button class="ok" id="allowOnce">Allow & Apply</button>
+      ${p.risk !== 'destructive' ? `<button id="allowSess">Allow Category This Session</button>` : ''}
+      <button class="danger" id="denyPerm">Deny</button>
+    </div>
+  </div>`;
+  $('#allowOnce').onclick = () => decidePerm(p.id, 'allow-once');
+  if ($('#allowSess')) $('#allowSess').onclick = () => decidePerm(p.id, 'allow-session');
+  $('#denyPerm').onclick = () => decidePerm(p.id, 'deny');
+  scrollStreamIfNearBottom();
+}
+
+function renderStreamFull() {
+  if (!state.shellMounted) return;
+  const stream = $('#stream');
+  const errHtml = state.error ? `<div id="err-banner" class="pill err" style="padding:8px 12px;border-radius:8px;white-space:pre-wrap">${esc(state.error)}</div>` : '';
+  const bodyHtml = state.modal !== 'none'
+    ? renderModalHtml()
+    : state.items.length === 0
+      ? `<div style="margin:auto;text-align:center;max-width:740px;width:100%">
+          <h2 style="margin-bottom:6px">Storage Agent — Object Storage Specialist</h2>
+          <p style="color:var(--mut);margin-top:0">Run a 5-second zero-key storage audit, preview an offline Demo right now, paste any Presigned URL for instant X-Ray, or ask the AI agent to fix findings safely with auto-snapshots & Terraform HCL.</p>
+          <div class="starters">
+            <button class="starter" id="cardAudit"><strong>⚡ 5s Zero-Key Audit</strong><span>Scan BPA, public policies, multiparts & 128 KiB traps</span></button>
+            <button class="starter" id="cardDemo"><strong>▶ Try Offline Demo Audit</strong><span>Zero credentials needed — preview scorecard & HTML report</span></button>
+            <button class="starter" id="cardUrl"><strong>🔗 Presigned URL X-Ray</strong><span>Offline check for expiry, STS tokens & signed headers</span></button>
+            <button class="starter" data-starter="Help me diagnose an S3 HTTP 403 AccessDenied error across all 9 IAM/Bucket/KMS/ACL layers and produce the minimal fix."><strong>🔍 9-Layer 403 Triage</strong><span>Deterministic IAM + Bucket Policy + KMS :root evaluator</span></button>
+          </div>
+        </div>`
+      : state.items.map(renderItemNode).join('');
+
+  stream.innerHTML = `${errHtml}${bodyHtml}<div id="live-slot"></div><div id="perm-slot"></div>`;
+  bindCopyButtons(stream);
+  renderPermSlot();
+
+  if ($('#cardAudit')) $('#cardAudit').onclick = () => triggerZeroKeyAudit(false);
+  if ($('#cardDemo')) $('#cardDemo').onclick = () => triggerZeroKeyAudit(true);
+  if ($('#demoFromStorageBtn')) $('#demoFromStorageBtn').onclick = () => triggerZeroKeyAudit(true);
+  if ($('#cardUrl')) $('#cardUrl').onclick = () => { state.urlResult = null; state.modal = 'url'; renderStreamFull(); };
+  stream.querySelectorAll('[data-starter]').forEach((el) => { el.onclick = () => sendPrompt(el.dataset.starter); });
+  stream.querySelectorAll('[data-fix-prompt]').forEach((el) => {
+    el.onclick = () => sendPrompt(decodeURIComponent(el.dataset.fixPrompt));
+  });
+  stream.querySelectorAll('[data-rollback-id]').forEach((el) => {
+    el.onclick = () => { state.confirmRollbackId = el.dataset.rollbackId; renderStreamFull(); };
+  });
+  stream.querySelectorAll('[data-cancel-rb]').forEach((el) => {
+    el.onclick = () => { state.confirmRollbackId = null; renderStreamFull(); };
+  });
+  stream.querySelectorAll('[data-confirm-rb]').forEach((el) => {
+    el.onclick = async () => {
+      const sid = el.dataset.confirmRb;
+      state.confirmRollbackId = null;
+      state.testStatus = `Rolling back ${sid}...`; state.testOk = false; renderStreamFull();
+      try {
+        const res = await api(`/api/snapshots/${encodeURIComponent(sid)}/rollback`, { method: 'POST' });
+        state.testOk = true;
+        state.testStatus = `✓ Rolled back s3://${res.bucket} (${res.action})`;
+        showToast(`Rolled back s3://${res.bucket} (${res.action})`, 'ok');
+        await openSnapshotsModal(true);
+      } catch (e) {
+        state.testOk = false; state.testStatus = e.message; showToast(e.message, 'err'); renderStreamFull();
+      }
+    };
+  });
+  if ($('#closeModal')) $('#closeModal').onclick = () => { state.modal = 'none'; state.testStatus = ''; state.confirmRollbackId = null; renderStreamFull(); };
+  stream.querySelectorAll('[data-pick-model]').forEach((el) => { el.onclick = () => { if ($('#cfgModel')) $('#cfgModel').value = el.dataset.pickModel; }; });
+  stream.querySelectorAll('[data-ai-preset]').forEach((el) => {
+    const aiPresets = [
+      { provider: 'anthropic', baseUrl: '', model: 'claude-sonnet-4-5' },
+      { provider: 'openai', baseUrl: '', model: 'gpt-4.1' },
+      { provider: 'gemini', baseUrl: '', model: 'gemini-2.5-pro' },
+      { provider: 'compatible', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+      { provider: 'compatible', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4-5' },
+      { provider: 'compatible', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5-coder:14b' },
+    ];
+    el.onclick = () => {
+      const p = aiPresets[Number(el.dataset.aiPreset)];
+      if (!p) return;
+      if ($('#cfgProvider')) $('#cfgProvider').value = p.provider;
+      if ($('#cfgBaseUrl')) $('#cfgBaseUrl').value = p.baseUrl;
+      if ($('#cfgModel')) $('#cfgModel').value = p.model;
+    };
+  });
+  stream.querySelectorAll('[data-del-storage]').forEach((el) => {
+    el.onclick = async () => {
+      await api(`/api/storage/${encodeURIComponent(el.dataset.delStorage)}`, { method: 'DELETE' });
+      state.buckets = [];
+      showToast(`Removed profile "${el.dataset.delStorage}"`, 'ok');
+      await refresh();
+    };
+  });
+
+  if ($('#stProvider')) {
+    const syncStoragePresetHints = () => {
+      const id = $('#stProvider').value;
+      const preset = (state.storagePresets || []).find((p) => p.id === id) || {
+        id, defaultRegion: id === 'r2' ? 'auto' : id === 'oss' ? 'cn-hangzhou' : id === 'cos' ? 'ap-guangzhou' : 'us-east-1',
+        endpointHint: id === 'r2' ? 'https://<account-id>.r2.cloudflarestorage.com' : id === 'oss' ? 'https://oss-cn-hangzhou.aliyuncs.com' : id === 'cos' ? 'https://cos.ap-guangzhou.myqcloud.com' : id === 'minio' ? 'http://127.0.0.1:9000' : '(leave empty for standard AWS S3)',
+      };
+      if ($('#stName')) $('#stName').placeholder = `Profile name (e.g. prod-${id})`;
+      if ($('#stRegion')) {
+        $('#stRegion').placeholder = `Region (${preset.defaultRegion})`;
+        if (!$('#stRegion').value || ['us-east-1', 'auto', 'cn-hangzhou', 'ap-guangzhou'].includes($('#stRegion').value)) {
+          $('#stRegion').value = preset.defaultRegion;
+        }
+      }
+      if ($('#stEndpoint')) $('#stEndpoint').placeholder = `Endpoint URL — ${preset.endpointHint}`;
+    };
+    $('#stProvider').onchange = syncStoragePresetHints;
+    syncStoragePresetHints();
+  }
+
+  if ($('#analyzeUrlBtn')) $('#analyzeUrlBtn').onclick = async () => {
+    const raw = $('#urlInput').value.trim();
+    if (!raw) return;
+    try { state.urlResult = await api('/api/explain-url', { method: 'POST', body: JSON.stringify({ url: raw }) }); renderStreamFull(); if ($('#urlInput')) $('#urlInput').value = raw; }
+    catch (e) { state.error = e.message; renderStreamFull(); }
+  };
+
+  if ($('#testModelBtn')) $('#testModelBtn').onclick = async () => {
+    const provider = $('#cfgProvider').value, apiKey = $('#cfgKey').value.trim(), baseUrl = $('#cfgBaseUrl').value.trim();
+    state.testStatus = 'Testing connection...'; state.testOk = false; renderStreamFull();
+    try {
+      const r = await api('/api/test-model', { method: 'POST', body: JSON.stringify({ provider, apiKey, baseUrl }) });
+      state.testOk = Boolean(r.ok);
+      state.discoveredModels = r.models || [];
+      state.testStatus = r.ok ? `✓ Verified in ${r.latencyMs}ms (${r.models.length} models found)` : `${r.error}${r.hint ? ` — ${r.hint}` : ''}`;
+    } catch (e) { state.testOk = false; state.testStatus = e.message; }
+    renderStreamFull();
+    if ($('#cfgProvider')) $('#cfgProvider').value = provider;
+    if ($('#cfgKey')) $('#cfgKey').value = apiKey;
+    if ($('#cfgBaseUrl')) $('#cfgBaseUrl').value = baseUrl;
+    if ($('#cfgModel') && state.discoveredModels.length && !$('#cfgModel').value) $('#cfgModel').value = state.discoveredModels[0];
+  };
+
+  if ($('#saveModelBtn')) $('#saveModelBtn').onclick = async () => {
+    try {
+      await api('/api/config', {
+        method: 'POST',
+        body: JSON.stringify({ provider: $('#cfgProvider').value, apiKey: $('#cfgKey').value.trim(), model: $('#cfgModel').value.trim(), baseUrl: $('#cfgBaseUrl').value.trim() }),
+      });
+      state.modal = 'none'; state.testStatus = '';
+      showToast('AI model saved & ready', 'ok');
+      await refresh();
+    } catch (e) { state.error = e.message; showToast(e.message, 'err'); renderStreamFull(); }
+  };
+
+  const readSt = () => ({
+    provider: $('#stProvider').value,
+    name: $('#stName').value.trim() || $('#stProvider').value,
+    region: $('#stRegion').value.trim() || ($('#stProvider').value === 'r2' ? 'auto' : 'us-east-1'),
+    endpoint: $('#stEndpoint').value.trim(),
+    defaultBucket: $('#stBucket').value.trim(),
+    accessKeyId: $('#stAk').value.trim(),
+    secretAccessKey: $('#stSk').value.trim(),
+  });
+  if ($('#testStorageBtn')) $('#testStorageBtn').onclick = async () => {
+    const f = readSt();
+    state.testStatus = 'Testing SigV4...'; state.testOk = false; renderStreamFull();
+    try {
+      const r = await api('/api/storage/test', { method: 'POST', body: JSON.stringify(f) });
+      state.testOk = Boolean(r.ok);
+      state.testStatus = r.ok ? `✓ Connected in ${r.latencyMs}ms (${r.buckets ? `${r.buckets.length} buckets` : r.checkedBucket})` : `${r.error}${r.hint ? ` — ${r.hint}` : ''}`;
+    } catch (e) { state.testOk = false; state.testStatus = e.message; }
+    renderStreamFull();
+    if ($('#stProvider')) $('#stProvider').value = f.provider;
+    if ($('#stName')) $('#stName').value = f.name;
+    if ($('#stRegion')) $('#stRegion').value = f.region;
+    if ($('#stEndpoint')) $('#stEndpoint').value = f.endpoint;
+    if ($('#stBucket')) $('#stBucket').value = f.defaultBucket;
+    if ($('#stAk')) $('#stAk').value = f.accessKeyId;
+    if ($('#stSk')) $('#stSk').value = f.secretAccessKey;
+  };
+  if ($('#saveStorageBtn')) $('#saveStorageBtn').onclick = async () => {
+    try {
+      const st = readSt();
+      await api('/api/storage', { method: 'POST', body: JSON.stringify(st) });
+      state.modal = 'none'; state.testStatus = ''; state.buckets = [];
+      showToast(`Saved storage profile "${st.name}"`, 'ok');
+      await refresh();
+      void loadBuckets(true);
+    } catch (e) { state.testOk = false; state.testStatus = e.message; showToast(e.message, 'err'); renderStreamFull(); }
+  };
+  stream.scrollTop = stream.scrollHeight;
+}
+
+async function openSnapshotsModal(keepStatus = false) {
+  if (!keepStatus && state.modal === 'snapshots') { state.modal = 'none'; state.confirmRollbackId = null; renderStreamFull(); return; }
+  if (!keepStatus) { state.testStatus = ''; state.confirmRollbackId = null; }
+  try {
+    const r = await api('/api/snapshots');
+    state.snapshots = r.snapshots || [];
+    state.snapshotsCount = state.snapshots.length;
+    state.modal = 'snapshots';
+    renderShellAndChrome();
+    renderStreamFull();
+  } catch (e) {
+    state.error = e.message;
+    renderStreamFull();
+  }
+}
+
+function appendSystemNotice(msg) {
+  state.items.push({ kind: 'system', text: msg });
+  const slot = $('#live-slot');
+  if (slot) {
+    const d = document.createElement('div');
+    d.className = 'pill';
+    d.style.alignSelf = 'flex-start';
+    d.textContent = msg;
+    slot.parentElement.insertBefore(d, slot);
+    scrollStreamIfNearBottom();
+  } else {
+    renderStreamFull();
+  }
+}
+
+async function triggerZeroKeyAudit(demo = false, bucket = '') {
+  if (state.auditing) return;
+  state.modal = 'none';
+  state.error = '';
+  state.auditing = true;
+  renderShellAndChrome();
+  try {
+    const payload = demo ? { demo: true } : bucket ? { bucket } : {};
+    const report = await api('/api/audit', { method: 'POST', body: JSON.stringify(payload) });
+    state.items.push({ kind: 'audit', report });
+    showToast(
+      `Audit done: Health ${report.healthScore?.score ?? '?'}/100 (${report.summary.critical} critical, ${report.summary.high} high)`,
+      report.summary.critical > 0 ? 'err' : 'ok',
+    );
+    renderStreamFull();
+  } catch (e) {
+    if (!demo && /No storage profile or AWS credentials found/i.test(e.message)) {
+      state.testOk = false;
+      state.testStatus = 'Connect an S3/R2/OSS/COS/MinIO profile below, or click "Try Offline Demo Audit" above.';
+      state.modal = 'storage';
+      renderStreamFull();
+      return;
+    }
+    state.error = e.message;
+    showToast(e.message, 'err');
+    renderStreamFull();
+  } finally {
+    state.auditing = false;
+    renderShellAndChrome();
+  }
 }
 
 async function openSession(id) {
-  state.sessionId = id;
+  state.sessionId = id; state.modal = 'none';
   const d = await api(`/api/sessions/${encodeURIComponent(id)}`);
   state.items = (d.messages || []).filter((m) => m.role === 'user' || m.role === 'assistant').map((m) => ({
     kind: m.role,
     text: typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n') : '',
   })).filter((x) => x.text.trim());
-  render();
+  renderShellAndChrome();
+  renderStreamFull();
 }
 
 async function newSession() {
   const d = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ title: 'New Session' }) });
-  state.sessionId = d.session.id;
-  state.items = [];
+  state.sessionId = d.session.id; state.items = []; state.tokens = { in: 0, out: 0 }; state.modal = 'none';
+  await refresh();
+}
+
+async function delSession(id) {
+  await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (state.sessionId === id) { state.sessionId = null; state.items = []; }
   await refresh();
 }
 
 async function decidePerm(id, decision) {
   await api(`/api/approve/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ decision }) });
   state.pendingPerm = null;
-  render();
+  renderPermSlot();
 }
 
+function isPresignedUrlInput(text) {
+  return /^https?:\/\/\S+$/i.test(text) && /[?&](?:X-Amz-Signature|X-Amz-Algorithm|X-Goog-Signature|X-Goog-Algorithm|Signature|OSSAccessKeyId|q-signature)=/i.test(text);
+}
+
+// INCREMENTAL STREAMING: never touches #prompt textarea or collapses <details> tool cards!
 async function sendPrompt(rawText) {
   const text = (rawText ?? ($('#prompt')?.value || '')).trim();
   if (!text) return;
@@ -122,24 +947,68 @@ async function sendPrompt(rawText) {
 
   if (state.running && state.sessionId) {
     await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/steer`, { method: 'POST', body: JSON.stringify({ note: text }) });
-    state.items.push({ kind: 'system', text: `[Steer sent] ${text}` });
-    return render();
+    appendSystemNotice(`[Steer sent] ${text}`);
+    return;
+  }
+
+  // Zero-friction auto-X-Ray: pasting a Presigned URL directly into chat runs offline with ZERO AI key!
+  if (isPresignedUrlInput(text)) {
+    try {
+      state.urlResult = await api('/api/explain-url', { method: 'POST', body: JSON.stringify({ url: text }) });
+      state.modal = 'url';
+      renderStreamFull();
+      if ($('#urlInput')) $('#urlInput').value = text;
+      return;
+    } catch (e) {
+      state.error = e.message;
+      renderStreamFull();
+      return;
+    }
+  }
+
+  if (!state.configured) {
+    state.modal = 'model';
+    renderStreamFull();
+    return;
   }
 
   if (!state.sessionId) await newSession();
   const sid = state.sessionId;
+  state.modal = 'none';
   state.items.push({ kind: 'user', text });
   state.running = true;
   state.error = '';
+  renderStreamFull();
+  updateComposerMode();
+
+  const liveSlot = $('#live-slot');
   const liveAsst = { kind: 'assistant', text: '', thinking: '' };
-  state.items.push(liveAsst);
-  render();
+  const asstEl = document.createElement('div');
+  asstEl.className = 'msg-asst';
+  asstEl.style.display = 'none';
+  asstEl.innerHTML = `<div class="think" style="display:none"></div><div class="asst-md"></div>`;
+  liveSlot.appendChild(asstEl);
+  const thinkEl = asstEl.querySelector('.think');
+  const mdEl = asstEl.querySelector('.asst-md');
+
+  let mdRenderScheduled = false;
+  const scheduleMd = () => {
+    if (mdRenderScheduled) return;
+    mdRenderScheduled = true;
+    requestAnimationFrame(() => {
+      mdRenderScheduled = false;
+      asstEl.style.display = '';
+      mdEl.innerHTML = renderMarkdown(liveAsst.text);
+      bindCopyButtons(mdEl);
+      scrollStreamIfNearBottom();
+    });
+  };
 
   try {
+    const headers = { 'content-type': 'application/json' };
+    if (state.token) headers.authorization = `Bearer ${state.token}`;
     const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/turn`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
-      body: JSON.stringify({ prompt: text }),
+      method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ prompt: text }),
     });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
     const reader = res.body.getReader();
@@ -155,23 +1024,65 @@ async function sendPrompt(rawText) {
         const line = f.split('\n').find((l) => l.startsWith('data:'));
         if (!line) continue;
         const ev = JSON.parse(line.slice(5).trim());
-        if (ev.type === 'thinking') liveAsst.thinking += ev.delta;
-        else if (ev.type === 'text') liveAsst.text += ev.delta;
-        else if (ev.type === 'tool_start') {
+        if (ev.type === 'thinking') {
+          liveAsst.thinking += ev.delta;
+          asstEl.style.display = '';
+          thinkEl.style.display = '';
+          thinkEl.textContent = `thinking: ${liveAsst.thinking.slice(-400)}`;
+          scrollStreamIfNearBottom();
+        } else if (ev.type === 'text') {
+          liveAsst.text += ev.delta;
+          scheduleMd();
+        } else if (ev.type === 'tool_start') {
           const cmd = ev.input?.command ? ev.input.command : JSON.stringify(ev.input || '').slice(0, 120);
-          state.items.splice(state.items.length - 1, 0, { kind: 'tool', id: ev.callId, name: ev.name, cmd, out: '', status: 'running' });
+          const item = { kind: 'tool', id: ev.callId, name: ev.name, cmd, out: '', status: 'running' };
+          state.items.push(item);
+          const wrap = document.createElement('div');
+          wrap.innerHTML = renderItemNode(item);
+          liveSlot.insertBefore(wrap.firstElementChild, asstEl);
+          scrollStreamIfNearBottom();
         } else if (ev.type === 'tool_output') {
-          const tc = state.items.find((x) => x.kind === 'tool' && x.id === ev.callId);
-          if (tc) tc.out = (tc.out + ev.chunk).slice(-1200);
+          const item = state.items.find((x) => x.kind === 'tool' && x.id === ev.callId);
+          if (item) item.out = (item.out + ev.chunk).slice(-3000);
+          const det = document.getElementById(`tool-${ev.callId}`);
+          if (det) {
+            const pre = det.querySelector('.t-out');
+            if (pre) { pre.style.display = ''; pre.textContent = item ? item.out : ev.chunk; }
+          }
+          scrollStreamIfNearBottom();
         } else if (ev.type === 'tool_end') {
-          const tc = state.items.find((x) => x.kind === 'tool' && x.id === ev.callId);
-          if (tc) { tc.status = ev.ok ? 'ok' : 'err'; tc.summary = ev.summary; }
+          const item = state.items.find((x) => x.kind === 'tool' && x.id === ev.callId);
+          if (item) { item.status = ev.ok ? 'ok' : 'err'; item.summary = ev.summary; }
+          const det = document.getElementById(`tool-${ev.callId}`);
+          if (det) {
+            det.classList.add(ev.ok ? 'ok' : 'err');
+            const ico = det.querySelector('.t-ico');
+            if (ico) ico.textContent = `${ev.ok ? '✓' : '✗'} ${ev.name}`;
+            const sum = det.querySelector('.t-sum');
+            if (sum) sum.textContent = ev.summary;
+          }
+        } else if (ev.type === 'subagent_start' || ev.type === 'subagent_end') {
+          const item = {
+            kind: 'subagent',
+            role: ev.role,
+            text: ev.type === 'subagent_start' ? `started — ${ev.prompt}` : `done — ${ev.summary}`,
+          };
+          state.items.push(item);
+          const wrap = document.createElement('div');
+          wrap.innerHTML = renderItemNode(item);
+          liveSlot.insertBefore(wrap.firstElementChild, asstEl);
+          scrollStreamIfNearBottom();
+        } else if (ev.type === 'usage') {
+          state.tokens.in += ev.inputTokens || 0;
+          state.tokens.out += ev.outputTokens || 0;
+          renderShellAndChrome();
         } else if (ev.type === 'approval_request') {
           state.pendingPerm = ev.request;
+          renderPermSlot();
         } else if (ev.type === 'error') {
           state.error = ev.message;
+          appendSystemNotice(`Error: ${ev.message}`);
         }
-        render();
       }
     }
   } catch (e) {
@@ -179,106 +1090,9 @@ async function sendPrompt(rawText) {
   } finally {
     state.running = false;
     state.pendingPerm = null;
-    if (!liveAsst.text.trim() && !liveAsst.thinking.trim()) state.items.pop();
+    if (liveAsst.text.trim() || liveAsst.thinking.trim()) state.items.push(liveAsst);
     await refresh();
   }
-}
-
-function render() {
-  const root = $('#app');
-  if (!state.token || !state.connected) {
-    root.innerHTML = `<div class="gate">
-      <h2 style="margin-top:0">Storage Agent v53</h2>
-      <p style="color:var(--mut);font-size:13px">Paste the Bearer token printed by <code>sagent web</code>.</p>
-      ${state.error ? `<div class="pill err" style="display:block;margin-bottom:8px">${esc(state.error)}</div>` : ''}
-      <div style="display:flex;gap:8px">
-        <input id="tok" type="password" placeholder="Bearer token" style="flex:1" />
-        <button class="primary" id="connectBtn">Connect</button>
-      </div>
-    </div>`;
-    $('#connectBtn').onclick = () => { state.token = $('#tok').value.trim(); localStorage.setItem('sagent_tok', state.token); refresh(); };
-    return;
-  }
-
-  const envBadges = [];
-  if (state.env?.awsProfiles?.length || state.env?.awsEnvActive) envBadges.push('aws');
-  if (state.env?.gcpAdc) envBadges.push('gcp');
-  if (state.env?.azureCli) envBadges.push('azure');
-  if (state.env?.rcloneRemotes?.length) envBadges.push('rclone');
-  if (state.env?.tools?.includes('duckdb')) envBadges.push('duckdb');
-
-  root.innerHTML = `
-    <aside>
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <strong>Storage Agent</strong><span class="pill ok">v53</span>
-      </div>
-      <button class="primary" id="newBtn">+ New Session</button>
-      <div style="flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:5px">
-        ${state.sessions.map((s) => `<button class="sess-btn ${s.id === state.sessionId ? 'active' : ''}" data-sid="${esc(s.id)}">${esc(s.title)}</button>`).join('')}
-      </div>
-      <div style="font-size:11px;color:var(--mut);font-family:var(--mono)">${esc(state.env?.cwd || '')}</div>
-    </aside>
-    <main>
-      <header>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <span class="pill">${esc(state.model)}</span>
-          ${envBadges.map((b) => `<span class="pill ok">${esc(b)}</span>`).join('')}
-        </div>
-        <div style="display:flex;gap:6px;align-items:center">
-          <select id="modeSel">
-            ${['default','plan','auto-edit','yolo'].map((m) => `<option value="${m}" ${m === state.mode ? 'selected' : ''}>mode: ${m}</option>`).join('')}
-          </select>
-          ${state.sessionId ? `<button id="compactBtn">/compact</button><button id="learnBtn">/learn</button>` : ''}
-        </div>
-      </header>
-      <div class="stream" id="stream">
-        ${state.error ? `<div class="pill err" style="padding:8px 10px">${esc(state.error)}</div>` : ''}
-        ${state.items.length === 0 ? `<div style="margin:auto;text-align:center;max-width:520px;color:var(--mut)">
-          <h2 style="color:var(--fg)">Code-as-Action Object Storage Agent</h2>
-          <p>Ask anything about S3, R2, GCS, Azure Blob, MinIO, 403 AccessDenied, Iceberg/Delta tables, or lifecycle costs. Read-only commands auto-run; mutations pause for your approval.</p>
-        </div>` : ''}
-        ${state.items.map((it) => {
-          if (it.kind === 'user') return `<div class="msg-user">${esc(it.text)}</div>`;
-          if (it.kind === 'system') return `<div class="pill">${esc(it.text)}</div>`;
-          if (it.kind === 'tool') return `<div class="tool-card ${it.status === 'ok' ? 'ok' : it.status === 'err' ? 'err' : ''}">
-            <strong>${it.status === 'ok' ? '✓' : it.status === 'err' ? '✗' : '▸'} ${esc(it.name)}</strong>: ${esc(it.cmd)}
-            ${it.out ? `<pre>${esc(it.out)}</pre>` : it.summary ? `<div style="color:var(--mut);margin-top:4px">${esc(it.summary)}</div>` : ''}
-          </div>`;
-          return `<div class="msg-asst">${it.thinking ? `<div class="think">thinking: ${esc(it.thinking.slice(-400))}</div>` : ''}${esc(it.text)}</div>`;
-        }).join('')}
-        ${state.pendingPerm ? `<div class="perm-card ${state.pendingPerm.risk === 'destructive' ? 'destructive' : ''}">
-          <div style="display:flex;justify-content:space-between">
-            <strong>PERMISSION REQUIRED [${esc(state.pendingPerm.risk.toUpperCase())} · ${esc(state.pendingPerm.category)}]</strong>
-          </div>
-          <div>${esc(state.pendingPerm.reason)}</div>
-          <pre>${esc(state.pendingPerm.preview)}</pre>
-          <div style="display:flex;gap:8px">
-            <button class="ok" id="allowOnce">Allow Once</button>
-            ${state.pendingPerm.risk !== 'destructive' ? `<button id="allowSess">Allow Category This Session</button>` : ''}
-            <button class="danger" id="denyPerm">Deny</button>
-          </div>
-        </div>` : ''}
-      </div>
-      <div class="composer">
-        <textarea id="prompt" rows="2" placeholder="${state.running ? 'Type a steering note mid-turn...' : 'Ask about buckets, 403s, Iceberg/Delta, costs, Terraform...'}"></textarea>
-        ${state.running
-          ? `<button class="primary" id="sendBtn">Steer</button><button class="danger" id="stopBtn">Stop</button>`
-          : `<button class="primary" id="sendBtn">Send</button>`}
-      </div>
-    </main>`;
-
-  $('#newBtn').onclick = () => newSession();
-  root.querySelectorAll('[data-sid]').forEach((el) => { el.onclick = () => openSession(el.dataset.sid); });
-  $('#modeSel').onchange = async (e) => { await api('/api/config', { method: 'POST', body: JSON.stringify({ mode: e.target.value }) }); refresh(); };
-  if ($('#compactBtn')) $('#compactBtn').onclick = async () => { const r = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/compact`, { method: 'POST' }); state.items.push({ kind: 'system', text: `Compacted: ${r.before} -> ${r.after} msgs` }); render(); };
-  if ($('#learnBtn')) $('#learnBtn').onclick = async () => { const r = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/learn`, { method: 'POST' }); state.items.push({ kind: 'system', text: `Saved Skill "${r.skill.name}" -> ${r.skill.path}` }); render(); };
-  if ($('#allowOnce')) $('#allowOnce').onclick = () => decidePerm(state.pendingPerm.id, 'allow-once');
-  if ($('#allowSess')) $('#allowSess').onclick = () => decidePerm(state.pendingPerm.id, 'allow-session');
-  if ($('#denyPerm')) $('#denyPerm').onclick = () => decidePerm(state.pendingPerm.id, 'deny');
-  if ($('#stopBtn')) $('#stopBtn').onclick = () => api(`/api/sessions/${encodeURIComponent(state.sessionId)}/abort`, { method: 'POST' });
-  $('#sendBtn').onclick = () => sendPrompt();
-  $('#prompt').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); } };
-  const s = $('#stream'); if (s) s.scrollTop = s.scrollHeight;
 }
 
 refresh();

@@ -20,7 +20,7 @@ duckdb -c "SELECT count(*) AS files, round(avg(size)/1048576.0, 2) AS avg_mb, su
 ## Step 2 — Run Bundled Fail-Closed Table Inspector
 If you mirrored table layout/metadata locally into `/tmp/tbl`:
 ```bash
-node <path-to-this-skill>/scripts/inspect-table.mjs --format delta --dir /tmp/tbl --retention-days 7
+sagent inspect-table --format delta --dir /tmp/tbl --retention-days 7
 ```
 - **Delta Lake**: Protects `remove.path` tombstones whose `deletionTimestamp` is inside `delta.deletedFileRetentionDuration` (default 7d). Fails closed if `.checkpoint.parquet` or Delta 3.0 `_sidecars/` exist (query `.checkpoint.parquet` with DuckDB `read_parquet` for `add.path` + `remove.path`!).
 - **Apache Iceberg**: Decodes `metadata/*.metadata.json` -> Avro OCF `manifest-list` -> Avro OCF `manifest` (supports `deflate`). Fails closed if any manifest file is missing or truncated.

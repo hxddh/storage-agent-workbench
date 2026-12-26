@@ -25,6 +25,6 @@
     }
   },
   "files": {
-    "includes": ["src/**", "test/**"]
+    "includes": ["src/**/*.ts", "src/**/*.tsx", "test/**/*.ts", "!src/generated/**"]
   }
 }

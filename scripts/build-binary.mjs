@@ -1,0 +1,84 @@
+#!/usr/bin/env bun
+/**
+ * Compiles `sagent` into a single, zero-dependency standalone native executable.
+ *
+ * Usage:
+ *   bun scripts/build-binary.mjs [--target host|darwin-arm64|linux-x64|linux-arm64|windows-x64] [--outfile dist-bin/sagent]
+ */
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, rmSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const args = process.argv.slice(2)
+const getArg = (flag) => {
+  const i = args.indexOf(flag)
+  return i >= 0 ? args[i + 1] : undefined
+}
+
+const targetArg = getArg('--target') || 'host'
+const TARGET_MAP = {
+  host: undefined,
+  'darwin-arm64': 'bun-darwin-arm64',
+  'linux-x64': 'bun-linux-x64',
+  'linux-arm64': 'bun-linux-arm64',
+  'windows-x64': 'bun-windows-x64',
+}
+if (!(targetArg in TARGET_MAP)) {
+  console.error(`Unknown --target "${targetArg}". Expected: ${Object.keys(TARGET_MAP).join(', ')}`)
+  process.exit(1)
+}
+
+const isWin = targetArg === 'windows-x64' || (targetArg === 'host' && process.platform === 'win32')
+const outfile = resolve(
+  root,
+  getArg('--outfile') || join('dist-bin', isWin ? 'sagent.exe' : 'sagent'),
+)
+mkdirSync(dirname(outfile), { recursive: true })
+
+// 1. Refresh embedded assets (version, ui.html, built-in skills)
+execFileSync('node', [join(root, 'scripts', 'embed-assets.mjs')], { stdio: 'inherit', cwd: root })
+
+// 2. Bundle TS/TSX with Ink optional react-devtools-core cleanly stubbed out
+const stageDir = join(root, '.tmp-bun-stage')
+rmSync(stageDir, { recursive: true, force: true })
+const built = await Bun.build({
+  entrypoints: [join(root, 'src', 'index.ts')],
+  outdir: stageDir,
+  target: 'bun',
+  minify: true,
+  plugins: [
+    {
+      name: 'stub-react-devtools',
+      setup(build) {
+        build.onResolve({ filter: /^react-devtools-core$/ }, () => ({
+          path: 'react-devtools-core',
+          namespace: 'stub',
+        }))
+        build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+          contents: 'export default {};',
+          loader: 'js',
+        }))
+      },
+    },
+  ],
+})
+
+if (!built.success) {
+  for (const log of built.logs) console.error(log)
+  process.exit(1)
+}
+
+// 3. Compile standalone single-file native executable
+const compileArgs = ['build', join(stageDir, 'index.js'), '--compile', '--outfile', outfile]
+const bunTarget = TARGET_MAP[targetArg]
+if (bunTarget) compileArgs.push(`--target=${bunTarget}`)
+
+try {
+  execFileSync('bun', compileArgs, { stdio: 'inherit', cwd: root })
+} finally {
+  rmSync(stageDir, { recursive: true, force: true })
+}
+
+console.log(`Built standalone binary: ${outfile}`)

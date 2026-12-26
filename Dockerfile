@@ -1,4 +1,4 @@
-# Ultra-slim production image for Storage Agent v53 (`sagent`)
+# Ultra-slim production image for Storage Agent v54 (`sagent`)
 FROM node:22-slim AS builder
 WORKDIR /app
 
@@ -8,6 +8,7 @@ RUN pnpm install --frozen-lockfile
 
 COPY src ./src
 COPY skills ./skills
+COPY scripts ./scripts
 RUN pnpm build && pnpm prune --prod
 
 FROM node:22-slim AS runtime
@@ -32,4 +33,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:7420/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 ENTRYPOINT ["node", "/app/dist/index.js"]
-CMD ["web", "--host", "0.0.0.0", "--port", "7420"]
+CMD ["web", "--host", "0.0.0.0", "--port", "7420", "--no-open"]

@@ -9,8 +9,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { jsonSchema, type ToolSet, tool } from 'ai'
+import { APP_VERSION } from '../generated/assets.js'
 import type { PermissionGate, RiskLevel } from '../safety/policy.js'
-import { redactSecrets } from '../safety/redact.js'
+import { buildSanitizedChildEnv, redactSecrets } from '../safety/redact.js'
 import { getHomeDir } from '../state/files.js'
 
 interface McpServerEntry {
@@ -53,7 +54,11 @@ function classifyMcpTool(name: string): RiskLevel {
   return 'read'
 }
 
-export async function connectMcpServers(cwd: string, gate: PermissionGate): Promise<ConnectedMcp> {
+export async function connectMcpServers(
+  cwd: string,
+  gateOrGetter: PermissionGate | (() => PermissionGate),
+): Promise<ConnectedMcp> {
+  const resolveGate = typeof gateOrGetter === 'function' ? gateOrGetter : () => gateOrGetter
   const entries = Object.entries(loadMcpConfig(cwd))
   const tools: ToolSet = {}
   const clients: Client[] = []
@@ -61,17 +66,22 @@ export async function connectMcpServers(cwd: string, gate: PermissionGate): Prom
 
   for (const [serverName, cfg] of entries) {
     try {
-      const client = new Client({ name: 'storage-agent', version: '53.0.0' })
+      const client = new Client({ name: 'storage-agent', version: APP_VERSION })
       if (cfg.url) {
         const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
           requestInit: cfg.headers ? { headers: cfg.headers } : undefined,
         })
         await client.connect(transport)
       } else if (cfg.command) {
+        const sanitized = buildSanitizedChildEnv(cfg.env)
+        const envStrings: Record<string, string> = {}
+        for (const [k, v] of Object.entries(sanitized)) {
+          if (typeof v === 'string') envStrings[k] = v
+        }
         const transport = new StdioClientTransport({
           command: cfg.command,
           args: cfg.args ?? [],
-          env: { ...(process.env as Record<string, string>), ...(cfg.env ?? {}) },
+          env: envStrings,
           cwd,
         })
         await client.connect(transport)
@@ -93,7 +103,7 @@ export async function connectMcpServers(cwd: string, gate: PermissionGate): Prom
           inputSchema: jsonSchema<Record<string, unknown>>(schema),
           execute: async (args) => {
             const risk = classifyMcpTool(t.name)
-            await gate.check({
+            await resolveGate().check({
               tool: safeName,
               risk,
               category: `mcp:${serverName}`,

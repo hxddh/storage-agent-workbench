@@ -17,9 +17,20 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.14
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
-      - run: SAGENT_HOME=/tmp/sagent-ci node dist/index.js env
+      - run: sh -n scripts/install.sh
+      - name: Build & smoke-test standalone binary
+        env:
+          SAGENT_HOME: /tmp/sagent-ci
+        run: |
+          pnpm build:binary
+          ./dist-bin/sagent --version
+          ./dist-bin/sagent doctor
+          ./dist-bin/sagent skills | grep -q "s3-403-triage"
