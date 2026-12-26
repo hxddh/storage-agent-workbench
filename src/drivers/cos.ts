@@ -83,6 +83,10 @@ export class CosStorageDriver implements StorageDriver {
     }))
   }
 
+  async createBucket(name: string): Promise<void> {
+    await this.cos.putBucket({ Bucket: name, Region: this.region })
+  }
+
   async listObjects(
     bucket: string,
     opts?: { prefix?: string; delimiter?: string; cursor?: string; maxKeys?: number },

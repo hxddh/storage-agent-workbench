@@ -196,6 +196,21 @@ export function App() {
             if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
           }}
           onRefreshConn={(id) => void loadBuckets(id)}
+          onCreateBucket={async (connId, name) => {
+            try {
+              const res = await apiJson<{ bucket: string; bucketDetails: BucketInfo[] }>(
+                '/api/buckets',
+                { method: 'POST', body: JSON.stringify({ conn: connId, name }) },
+              )
+              setBucketsByConn((m) => ({ ...m, [connId]: res.bucketDetails || [] }))
+              setActiveConn(connId)
+              setActiveBucket(res.bucket)
+              setPrefix('')
+              notify(`Created bucket "${res.bucket}"`)
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err), 'err')
+            }
+          }}
           onSelectBucket={(connId, bucket) => {
             setActiveConn(connId)
             setActiveBucket(bucket)
@@ -381,6 +396,18 @@ export function App() {
           queuedPrompt={queuedPrompt}
           onConsumeQueuedPrompt={() => setQueuedPrompt(null)}
           onOpenModelSetup={() => setModelModalOpen(true)}
+          onJumpUri={(uri) => {
+            const clean = uri.replace(/^(s3|oss|cos):\/\//i, '')
+            const slash = clean.indexOf('/')
+            const b = slash >= 0 ? clean.slice(0, slash) : clean
+            const rest = slash >= 0 ? clean.slice(slash + 1) : ''
+            const lastSlash = rest.lastIndexOf('/')
+            if (b) {
+              setActiveBucket(b)
+              setPrefix(lastSlash >= 0 ? rest.slice(0, lastSlash + 1) : '')
+              setActiveTab('objects')
+            }
+          }}
           onClose={() => setCopilotOpen(false)}
         />
       </div>

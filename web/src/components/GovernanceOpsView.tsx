@@ -5,7 +5,9 @@ import {
   Link2,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldAlert,
+  SlidersHorizontal,
   Wrench,
   XCircle,
 } from 'lucide-react'
@@ -34,12 +36,19 @@ export function GovernanceOpsView(props: {
   onOpenFixModal: (snap: OpsSnapshot, onApplied: () => void) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
-  const [subTab, setSubTab] = useState<'audit' | 'undelete' | 'cors' | 'xray'>('audit')
+  const [subTab, setSubTab] = useState<'audit' | 'config' | 'undelete' | 'cors' | 'xray'>('audit')
 
   // Audit state
   const [audit, setAudit] = useState<DriverAuditReport | null>(null)
   const [auditLoading, setAuditLoading] = useState(false)
   const [sevFilter, setSevFilter] = useState<'all' | 'critical' | 'high' | 'medium'>('all')
+
+  // Bucket Config Editor state
+  const [gov, setGov] = useState<Record<string, any> | null>(null)
+  const [govLoading, setGovLoading] = useState(false)
+  const [policyDraft, setPolicyDraft] = useState('')
+  const [corsDraft, setCorsDraft] = useState('[]')
+  const [savingKind, setSavingKind] = useState<string | null>(null)
 
   // Undelete state
   const [deleted, setDeleted] = useState<DeletedObjectCandidate[]>([])
@@ -72,6 +81,23 @@ export function GovernanceOpsView(props: {
     }
   }, [props.conn, props.bucket, props.onNotify])
 
+  const loadGovernance = useCallback(async () => {
+    if (!props.bucket) return
+    setGovLoading(true)
+    try {
+      const data = await apiJson<Record<string, any>>(
+        `/api/governance${qs({ conn: props.conn, bucket: props.bucket })}`,
+      )
+      setGov(data)
+      setPolicyDraft(data.policy ? JSON.stringify(data.policy, null, 2) : '')
+      setCorsDraft(JSON.stringify(data.corsRules || [], null, 2))
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setGovLoading(false)
+    }
+  }, [props.conn, props.bucket, props.onNotify])
+
   const loadDeleted = useCallback(async () => {
     if (!props.bucket) return
     setDelLoading(true)
@@ -92,7 +118,25 @@ export function GovernanceOpsView(props: {
 
   useEffect(() => {
     if (subTab === 'undelete') void loadDeleted()
-  }, [subTab, loadDeleted])
+    if (subTab === 'config') void loadGovernance()
+  }, [subTab, loadDeleted, loadGovernance])
+
+  const saveGov = async (kind: string, payload: Record<string, unknown>) => {
+    setSavingKind(kind)
+    try {
+      const res = await apiJson<{ governance: Record<string, any> }>('/api/governance/save', {
+        method: 'POST',
+        body: JSON.stringify({ conn: props.conn, bucket: props.bucket, kind, ...payload }),
+      })
+      setGov(res.governance)
+      props.onNotify(`Saved ${kind} on ${props.bucket}`)
+      void runAudit()
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setSavingKind(null)
+    }
+  }
 
   const handlePreviewFix = async (bucket: string, actionId: string, corsRule?: unknown) => {
     try {
@@ -175,6 +219,11 @@ export function GovernanceOpsView(props: {
         <div className="flex items-center gap-1">
           {[
             { id: 'audit', label: t(props.lang, 'runAudit'), icon: ShieldAlert },
+            {
+              id: 'config',
+              label: props.lang === 'zh' ? '桶配置编辑' : 'Bucket Config',
+              icon: SlidersHorizontal,
+            },
             { id: 'undelete', label: t(props.lang, 'undelete'), icon: RotateCcw },
             { id: 'cors', label: t(props.lang, 'corsProbe'), icon: Globe },
             { id: 'xray', label: t(props.lang, 'urlXray'), icon: Link2 },
@@ -602,6 +651,184 @@ export function GovernanceOpsView(props: {
                 {JSON.stringify(xrayResult, null, 2)}
               </pre>
             )}
+          </div>
+        )}
+
+        {/* Live Bucket Config Editor */}
+        {subTab === 'config' && (
+          <div className="max-w-4xl space-y-4">
+            {govLoading && !gov ? (
+              <div className="flex h-36 items-center justify-center gap-2 text-xs opacity-60">
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                Loading live bucket configuration...
+              </div>
+            ) : gov ? (
+              <>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  {[
+                    ['Versioning', String(gov.versioning || 'Disabled')],
+                    ['Encryption', String(gov.encryption || 'None')],
+                    ['Ownership / ACL', String(gov.ownership || gov.acl || 'Standard')],
+                    ['Lifecycle Rules', `${(gov.lifecycleRules || []).length} rule(s)`],
+                  ].map(([k, v]) => (
+                    <div
+                      key={k}
+                      className="rounded-xl border p-3"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: 'var(--bg-panel)',
+                      }}
+                    >
+                      <div className="text-[10.5px] opacity-60">{k}</div>
+                      <div className="mt-1 font-mono-num text-xs font-semibold">{v}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {gov.publicAccessBlock && (
+                  <div
+                    className="space-y-3 rounded-xl border p-4"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-panel)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-[13px] font-semibold">Block Public Access</h3>
+                      <button
+                        type="button"
+                        disabled={savingKind === 'bpa'}
+                        onClick={() =>
+                          void saveGov('bpa', { publicAccessBlock: gov.publicAccessBlock })
+                        }
+                        className="flex items-center gap-1 rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {savingKind === 'bpa' ? 'Saving...' : 'Save BPA'}
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      {(
+                        [
+                          'blockPublicAcls',
+                          'ignorePublicAcls',
+                          'blockPublicPolicy',
+                          'restrictPublicBuckets',
+                        ] as const
+                      ).map((flag) => (
+                        <label
+                          key={flag}
+                          className="flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2"
+                          style={{
+                            borderColor: 'var(--border-subtle)',
+                            backgroundColor: 'var(--bg-canvas)',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(gov.publicAccessBlock[flag])}
+                            onChange={(e) =>
+                              setGov({
+                                ...gov,
+                                publicAccessBlock: {
+                                  ...gov.publicAccessBlock,
+                                  [flag]: e.target.checked,
+                                },
+                              })
+                            }
+                            className="accent-sky-500"
+                          />
+                          <span className="font-mono-num">{flag}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div
+                  className="space-y-2.5 rounded-xl border p-4"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-panel)',
+                  }}
+                >
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[13px] font-semibold">Bucket Policy JSON</h3>
+                    <button
+                      type="button"
+                      disabled={savingKind === 'policy'}
+                      onClick={() => {
+                        try {
+                          const parsed = policyDraft.trim() ? JSON.parse(policyDraft) : null
+                          void saveGov('policy', { policy: parsed })
+                        } catch (err) {
+                          props.onNotify(
+                            `Invalid Policy JSON: ${err instanceof Error ? err.message : String(err)}`,
+                            'err',
+                          )
+                        }
+                      }}
+                      className="flex items-center gap-1 rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {savingKind === 'policy' ? 'Saving...' : 'Save Policy'}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={8}
+                    value={policyDraft}
+                    onChange={(e) => setPolicyDraft(e.target.value)}
+                    placeholder="(Empty — no bucket policy attached)"
+                    className="w-full rounded-lg border p-2.5 font-mono-num text-[11.5px] outline-none focus:border-sky-500"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  />
+                </div>
+
+                <div
+                  className="space-y-2.5 rounded-xl border p-4"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-panel)',
+                  }}
+                >
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[13px] font-semibold">CORS Rules JSON</h3>
+                    <button
+                      type="button"
+                      disabled={savingKind === 'cors'}
+                      onClick={() => {
+                        try {
+                          const parsed = JSON.parse(corsDraft || '[]')
+                          void saveGov('cors', { corsRules: parsed })
+                        } catch (err) {
+                          props.onNotify(
+                            `Invalid CORS JSON: ${err instanceof Error ? err.message : String(err)}`,
+                            'err',
+                          )
+                        }
+                      }}
+                      className="flex items-center gap-1 rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {savingKind === 'cors' ? 'Saving...' : 'Save CORS'}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={6}
+                    value={corsDraft}
+                    onChange={(e) => setCorsDraft(e.target.value)}
+                    className="w-full rounded-lg border p-2.5 font-mono-num text-[11.5px] outline-none focus:border-sky-500"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  />
+                </div>
+              </>
+            ) : null}
           </div>
         )}
       </div>

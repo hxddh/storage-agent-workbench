@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import {
   AbortMultipartUploadCommand,
   CopyObjectCommand,
+  CreateBucketCommand,
   DeleteBucketPolicyCommand,
   DeleteObjectsCommand,
   GetBucketCorsCommand,
@@ -174,6 +175,17 @@ export class S3StorageDriver implements StorageDriver {
         region: b.BucketRegion || this.region,
         creationDate: b.CreationDate?.toISOString(),
       }))
+  }
+
+  async createBucket(name: string): Promise<void> {
+    await this.client.send(
+      new CreateBucketCommand({
+        Bucket: name,
+        ...(this.provider === 'aws' && this.region !== 'us-east-1'
+          ? { CreateBucketConfiguration: { LocationConstraint: this.region as never } }
+          : {}),
+      }),
+    )
   }
 
   async listObjects(

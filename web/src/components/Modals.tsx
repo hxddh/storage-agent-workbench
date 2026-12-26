@@ -13,7 +13,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { apiJson } from '../api'
 import { formatBytes } from '../i18n'
 import type {
@@ -806,17 +806,17 @@ export function SnapshotsModal(props: {
   const [snaps, setSnaps] = useState<OpsSnapshot[]>([])
   const [confirmId, setConfirmId] = useState<string | null>(null)
 
-  const load = async () => {
+  const load = useCallback(async () => {
     const res = await apiJson<{ opsSnapshots: OpsSnapshot[] }>('/api/ops/snapshots')
     setSnaps(res.opsSnapshots || [])
-  }
+  }, [])
 
   useEffect(() => {
     if (props.open) {
       setConfirmId(null)
       void load()
     }
-  }, [props.open])
+  }, [props.open, load])
 
   if (!props.open) return null
 

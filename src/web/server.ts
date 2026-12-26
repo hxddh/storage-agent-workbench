@@ -27,7 +27,7 @@ import {
   importDiscoveredConnection,
   PROVIDER_CATALOG,
 } from '../drivers/registry.js'
-import type { CorsRule } from '../drivers/types.js'
+import type { CorsRule, PublicAccessBlockConfig, RefererConfig } from '../drivers/types.js'
 import { analyzeBucketSpace } from '../engine/analytics.js'
 import { inspectCloudLakehouseTables } from '../engine/lakehouse.js'
 import {
@@ -42,6 +42,7 @@ import {
   scanDeletedObjects,
 } from '../engine/ops.js'
 import { previewObject } from '../engine/preview.js'
+import { queryCloudObjectSql } from '../engine/sql.js'
 import { type TransferJob, transferManager } from '../engine/transfers.js'
 import { APP_VERSION, EMBEDDED_WEB_ASSETS } from '../generated/assets.js'
 import {
@@ -465,6 +466,149 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             error: formatFriendlyError(err),
           })
         }
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/buckets') {
+        const body = await readJsonBody(req)
+        const name = String(body.name || '').trim()
+        if (!name) {
+          sendJson(res, 400, { error: 'Bucket name is required.' })
+          return
+        }
+        const driver = getDriver(body.conn)
+        if (!driver.createBucket) {
+          sendJson(res, 400, {
+            error: `Driver "${driver.provider}" does not support creating buckets.`,
+          })
+          return
+        }
+        await driver.createBucket(name)
+        const buckets = await driver.listBuckets()
+        sendJson(res, 201, { ok: true, bucket: name, bucketDetails: buckets })
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/objects/search') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const prefix = url.searchParams.get('prefix') || ''
+        const q = (url.searchParams.get('q') || '').trim().toLowerCase()
+        const maxScan = Math.min(
+          5000,
+          Math.max(100, Number(url.searchParams.get('maxScan') || '3000')),
+        )
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket is required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const matches: Array<{
+          key: string
+          name: string
+          isFolder: boolean
+          size: number
+          lastModified?: string
+          storageClass?: string
+          etag?: string
+        }> = []
+        let scanned = 0
+        let cursor: string | undefined
+        let truncated = false
+        while (scanned < maxScan && matches.length < 500) {
+          const page = await driver.listObjects(bucket, {
+            prefix,
+            delimiter: '',
+            cursor,
+            maxKeys: Math.min(1000, maxScan - scanned),
+          })
+          for (const o of page.objects) {
+            scanned++
+            if (o.isFolder) continue
+            if (!q || o.key.toLowerCase().includes(q)) {
+              matches.push({ ...o, name: o.key.slice(prefix.length) || o.key })
+              if (matches.length >= 500) break
+            }
+          }
+          if (!page.truncated || !page.nextCursor) break
+          cursor = page.nextCursor
+          if (scanned >= maxScan) truncated = true
+        }
+        sendJson(res, 200, { bucket, prefix, q, scanned, truncated, objects: matches })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/objects/query') {
+        const body = await readJsonBody(req)
+        const bucket = String(body.bucket || '')
+        const key = String(body.key || '')
+        const sql = String(body.sql || '').trim()
+        if (!bucket || !key || !sql) {
+          sendJson(res, 400, { error: 'bucket, key, and sql are required.' })
+          return
+        }
+        const driver = getDriver(body.conn)
+        const resSql = await queryCloudObjectSql(
+          driver,
+          bucket,
+          key,
+          sql,
+          Number(body.maxScanRows || 5000),
+        )
+        sendJson(res, 200, resSql)
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/governance') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket is required' })
+          return
+        }
+        const driver = getDriver(conn)
+        sendJson(res, 200, await driver.getBucketGovernance(bucket))
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/governance/save') {
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        const bucket = String(body.bucket || '')
+        const kind = String(body.kind || '')
+        if (!bucket || !kind) {
+          sendJson(res, 400, { error: 'bucket and kind are required.' })
+          return
+        }
+        if (kind === 'policy') {
+          if (!driver.putBucketPolicy)
+            throw new Error('Driver does not support Bucket Policy editing.')
+          await driver.putBucketPolicy(bucket, body.policy ?? null)
+        } else if (kind === 'cors') {
+          if (!driver.putBucketCors) throw new Error('Driver does not support CORS editing.')
+          await driver.putBucketCors(bucket, (body.corsRules || []) as CorsRule[])
+        } else if (kind === 'bpa') {
+          if (!driver.putBucketPublicAccessBlock)
+            throw new Error('Driver does not support PublicAccessBlock.')
+          await driver.putBucketPublicAccessBlock(
+            bucket,
+            body.publicAccessBlock as PublicAccessBlockConfig,
+          )
+        } else if (kind === 'referer') {
+          if (!driver.putBucketReferer) throw new Error('Driver does not support Referer editing.')
+          await driver.putBucketReferer(bucket, body.referer as RefererConfig)
+        } else if (kind === 'encryption') {
+          if (!driver.putBucketEncryption)
+            throw new Error('Driver does not support Encryption editing.')
+          await driver.putBucketEncryption(
+            bucket,
+            body.algorithm === 'aws:kms' ? 'aws:kms' : 'AES256',
+          )
+        } else {
+          sendJson(res, 400, { error: `Unsupported governance kind "${kind}"` })
+          return
+        }
+        sendJson(res, 200, { ok: true, governance: await driver.getBucketGovernance(bucket) })
         return
       }
 

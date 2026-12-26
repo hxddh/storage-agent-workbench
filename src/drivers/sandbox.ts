@@ -592,6 +592,50 @@ export class SandboxStorageDriver implements StorageDriver {
     return [...this.buckets.values()].map((b) => b.info)
   }
 
+  async createBucket(name: string): Promise<void> {
+    const clean = name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9.-]/g, '-')
+    if (!clean) throw new Error('Bucket name is required.')
+    if (this.buckets.has(clean)) throw new Error(`Bucket "${clean}" already exists.`)
+    this.buckets.set(clean, {
+      info: {
+        name: clean,
+        region: this.region,
+        creationDate: new Date().toISOString(),
+        storageClass: 'STANDARD',
+      },
+      objects: new Map(),
+      governance: {
+        bucket: clean,
+        provider: 'sandbox',
+        region: this.region,
+        versioning: 'Enabled',
+        encryption: 'AES256',
+        ownership: 'BucketOwnerEnforced',
+        publicAccessBlock: {
+          blockPublicAcls: true,
+          ignorePublicAcls: true,
+          blockPublicPolicy: true,
+          restrictPublicBuckets: true,
+        },
+        policy: null,
+        lifecycleRules: [
+          {
+            id: 'abort-mpu-7d',
+            status: 'Enabled',
+            prefix: '',
+            abortIncompleteMultipartDays: 7,
+          },
+        ],
+        corsRules: [],
+        loggingEnabled: false,
+        incompleteMultiparts: [],
+      },
+    })
+  }
+
   async listObjects(
     bucketName: string,
     opts?: { prefix?: string; delimiter?: string; cursor?: string; maxKeys?: number },
@@ -793,7 +837,7 @@ export class SandboxStorageDriver implements StorageDriver {
   }
 
   async getPresignedUrl(bucket: string, key: string, expiresInSec = 3600): Promise<string> {
-    const ts = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z'
+    const ts = `${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}Z`
     return `https://${bucket}.s3.us-east-1.amazonaws.com/${key.split('/').map(encodeURIComponent).join('/')}?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SANDBOX%2F${ts.slice(0, 8)}%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=${ts}&X-Amz-Expires=${expiresInSec}&X-Amz-SignedHeaders=host&X-Amz-Signature=sandbox0000demo`
   }
 

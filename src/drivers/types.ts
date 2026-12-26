@@ -145,6 +145,7 @@ export interface StorageDriver {
 
   testConnection(): Promise<ConnectionTestResult>
   listBuckets(): Promise<BucketInfo[]>
+  createBucket?(name: string): Promise<void>
   listObjects(
     bucket: string,
     opts?: { prefix?: string; delimiter?: string; cursor?: string; maxKeys?: number },

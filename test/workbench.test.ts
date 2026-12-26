@@ -193,6 +193,68 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
         await fetch(`${srv.url}/api/analytics/space?conn=sandbox&bucket=prod-datalake`, { headers })
       ).json()) as { treemap: unknown[] }
       expect(sp.treemap.length).toBeGreaterThan(0)
+
+      // SQL analytical query over real Parquet file
+      const sqlRes = (await (
+        await fetch(`${srv.url}/api/objects/query`, {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            conn: 'sandbox',
+            bucket: 'prod-datalake',
+            key: 'events/dt=2026-12-25/part-00000.parquet',
+            sql: 'SELECT bucket, COUNT(*) AS reqs, AVG(latency_ms) AS avg_ms FROM data WHERE http_status >= 400 GROUP BY bucket ORDER BY reqs DESC',
+          }),
+        })
+      ).json()) as { columns: string[]; rows: Array<Record<string, unknown>>; scannedRows: number }
+      expect(sqlRes.scannedRows).toBe(120)
+      expect(sqlRes.columns).toEqual(['bucket', 'reqs', 'avg_ms'])
+      expect(sqlRes.rows.length).toBeGreaterThan(0)
+      expect(Number(sqlRes.rows[0]!.reqs)).toBeGreaterThan(0)
+
+      // Recursive bucket search
+      const searchRes = (await (
+        await fetch(`${srv.url}/api/objects/search?conn=sandbox&bucket=prod-datalake&q=.parquet`, {
+          headers,
+        })
+      ).json()) as { objects: Array<{ key: string }> }
+      expect(searchRes.objects.length).toBeGreaterThanOrEqual(4)
+      expect(searchRes.objects.every((o) => o.key.endsWith('.parquet'))).toBe(true)
+
+      // Create Bucket
+      const createRes = await fetch(`${srv.url}/api/buckets`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ conn: 'sandbox', name: 'staging-analytics' }),
+      })
+      expect(createRes.status).toBe(201)
+
+      // Live Governance Config Editor read + save
+      const govRes = (await (
+        await fetch(`${srv.url}/api/governance?conn=sandbox&bucket=prod-datalake`, { headers })
+      ).json()) as { publicAccessBlock: { blockPublicPolicy: boolean } }
+      expect(govRes.publicAccessBlock.blockPublicPolicy).toBe(false)
+
+      const saveGov = await fetch(`${srv.url}/api/governance/save`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          conn: 'sandbox',
+          bucket: 'prod-datalake',
+          kind: 'bpa',
+          publicAccessBlock: {
+            blockPublicAcls: true,
+            ignorePublicAcls: true,
+            blockPublicPolicy: true,
+            restrictPublicBuckets: true,
+          },
+        }),
+      })
+      expect(saveGov.status).toBe(200)
+      const saveJson = (await saveGov.json()) as {
+        governance: { publicAccessBlock: { blockPublicPolicy: boolean } }
+      }
+      expect(saveJson.governance.publicAccessBlock.blockPublicPolicy).toBe(true)
     } finally {
       await srv.close()
       if (prevHome === undefined) delete process.env.SAGENT_HOME

@@ -110,6 +110,11 @@ export class OssStorageDriver implements StorageDriver {
     }))
   }
 
+  async createBucket(name: string): Promise<void> {
+    const c = this.clientFor()
+    await (c as any).putBucket(name)
+  }
+
   async listObjects(
     bucket: string,
     opts?: { prefix?: string; delimiter?: string; cursor?: string; maxKeys?: number },

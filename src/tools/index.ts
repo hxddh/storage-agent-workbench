@@ -16,6 +16,7 @@ import { analyzeBucketSpace } from '../engine/analytics.js'
 import { inspectCloudLakehouseTables } from '../engine/lakehouse.js'
 import { probeCors, runDriverAudit, scanDeletedObjects } from '../engine/ops.js'
 import { previewObject } from '../engine/preview.js'
+import { queryCloudObjectSql } from '../engine/sql.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import type { PermissionGate } from '../safety/policy.js'
@@ -45,7 +46,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   const tools: ToolSet = {
     inspect_storage: tool({
       description:
-        'Fast, zero-subprocess multi-cloud Object Storage engine backed by official AWS S3, Aliyun OSS, Tencent COS, and Sandbox SDKs. Supports: audit, ls, stat, preview (zero-download Range Parquet/CSV/JSONL/text), space_analytics (prefix treemap & 128KiB trap), lakehouse (cloud Delta/Iceberg), deleted (Delete Markers for undelete), cors_probe, explain_url, cost, eval_access, inspect_table, snapshots.',
+        'Fast, zero-subprocess multi-cloud Object Storage engine backed by official AWS S3, Aliyun OSS, Tencent COS, and Sandbox SDKs. Supports: audit, ls, stat, preview (zero-download Range Parquet/CSV/JSONL/text), sql_query (run SELECT/WHERE/GROUP BY SQL on cloud Parquet/CSV/JSONL), space_analytics (prefix treemap & 128KiB trap), lakehouse (cloud Delta/Iceberg), deleted (Delete Markers for undelete), cors_probe, explain_url, cost, eval_access, inspect_table, snapshots.',
       inputSchema: z.object({
         operation: z.enum([
           'audit',
@@ -53,6 +54,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           'stat',
           'head',
           'preview',
+          'sql_query',
           'inspect_bucket',
           'space_analytics',
           'lakehouse',
@@ -77,7 +79,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           .record(z.string(), z.unknown())
           .optional()
           .describe(
-            'Structured params: {bucket, key, prefix, origin, method, objectCount, avgObjectBytes, fromTier, toTier, request, state, format}',
+            'Structured params: {bucket, key, prefix, sql, origin, method, objectCount, avgObjectBytes, fromTier, toTier, request, state, format}',
           ),
       }),
       execute: async ({ operation, target, profile, limit, params }) => {
@@ -112,6 +114,11 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           out = await previewObject(driver, bucket, keyOrPrefix, {
             maxRows: Math.min(50, limit ?? 50),
           })
+        } else if (operation === 'sql_query') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          const sql = String(p.sql || 'SELECT * FROM data LIMIT 50')
+          out = await queryCloudObjectSql(driver, bucket, keyOrPrefix, sql, limit ?? 5000)
         } else if (operation === 'inspect_bucket') {
           const driver = getDriver(profile)
           const { bucket } = parseTarget()

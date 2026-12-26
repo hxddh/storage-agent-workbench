@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react'
+import { useState } from 'react'
 import { type Lang, t } from '../i18n'
 import type { BucketInfo, ConnectionSummary } from '../types'
 
@@ -32,10 +33,14 @@ export function Sidebar(props: {
   activeBucket: string
   onToggleConn: (connId: string) => void
   onRefreshConn: (connId: string) => void
+  onCreateBucket: (connId: string, name: string) => Promise<void>
   onSelectBucket: (connId: string, bucket: string) => void
   onDeleteConn: (connId: string) => void
   onOpenConnect: (tab?: 'new' | 'discover') => void
 }) {
+  const [creatingFor, setCreatingFor] = useState<string | null>(null)
+  const [newBucketName, setNewBucketName] = useState('')
+
   return (
     <aside
       className="flex h-full w-60 shrink-0 flex-col border-r select-none"
@@ -131,7 +136,19 @@ export function Sidebar(props: {
                     <span className="truncate font-medium">{conn.name}</span>
                   </button>
 
-                  <div className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                  <div className="hidden items-center gap-0.5 group-hover:flex">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreatingFor((cur) => (cur === conn.id ? null : conn.id))
+                        setNewBucketName('')
+                      }}
+                      title={props.lang === 'zh' ? '新建存储桶' : 'New Bucket'}
+                      className="rounded p-1 hover:text-sky-400"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <Plus className="h-3 w-3" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => props.onRefreshConn(conn.id)}
@@ -154,6 +171,40 @@ export function Sidebar(props: {
                     )}
                   </div>
                 </div>
+
+                {creatingFor === conn.id && (
+                  <div className="mt-1 ml-3 flex gap-1 pl-2">
+                    <input
+                      value={newBucketName}
+                      onChange={(e) => setNewBucketName(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === 'Enter' && newBucketName.trim()) {
+                          await props.onCreateBucket(conn.id, newBucketName.trim())
+                          setCreatingFor(null)
+                          setNewBucketName('')
+                        }
+                      }}
+                      placeholder="new-bucket-name"
+                      className="min-w-0 flex-1 rounded border px-2 py-0.5 font-mono-num text-[11px] outline-none focus:border-sky-500"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!newBucketName.trim()) return
+                        await props.onCreateBucket(conn.id, newBucketName.trim())
+                        setCreatingFor(null)
+                        setNewBucketName('')
+                      }}
+                      className="rounded bg-sky-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950"
+                    >
+                      OK
+                    </button>
+                  </div>
+                )}
 
                 {expanded && (
                   <div

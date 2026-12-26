@@ -134,8 +134,8 @@ export async function previewObject(
   key: string,
   opts?: { maxRows?: number; maxBytes?: number },
 ): Promise<ObjectPreviewResult> {
-  const maxRows = Math.min(500, Math.max(10, opts?.maxRows ?? 100))
-  const maxBytes = Math.min(2 * 1024 * 1024, Math.max(16 * 1024, opts?.maxBytes ?? 256 * 1024))
+  const maxRows = Math.min(10_000, Math.max(10, opts?.maxRows ?? 100))
+  const maxBytes = Math.min(4 * 1024 * 1024, Math.max(16 * 1024, opts?.maxBytes ?? 256 * 1024))
   const stat = await driver.statObject(bucket, key)
   const lower = key.toLowerCase()
 
