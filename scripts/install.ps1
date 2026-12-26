@@ -79,12 +79,11 @@ try {
   Write-Host ""
   Write-Host "Installed $Ver -> $TargetExe (SHA256 verified)" -ForegroundColor Green
   Write-Host ""
-  Write-Host "Get started in 5 seconds (no AI API key needed for audit or URL X-Ray):"
-  Write-Host "  sagent audit --demo     # Preview full security & cost scorecard offline (zero creds)"
-  Write-Host "  sagent audit            # 5-second zero-key audit on your real buckets"
-  Write-Host "  sagent                  # Launch interactive TUI (built-in AI & S3/R2/OSS/COS/MinIO setup)"
-  Write-Host "  sagent web              # Launch local Web Chat UI in your browser"
-  Write-Host "  sagent mcp config       # Print Claude Code / Cursor / Codex MCP integration"
+  Write-Host "Get started in 3 seconds (zero AI API key or cloud account required):"
+  Write-Host "  sagent                  # Launch Modern Storage Workbench (auto-opens browser)"
+  Write-Host "  sagent audit --demo     # Terminal security & cost audit scorecard"
+  Write-Host "  sagent explain-url URL  # Offline Presigned URL 403 X-Ray"
+  Write-Host "  sagent mcp config       # 1-line MCP setup for Claude Code / Cursor / Codex"
 } finally {
   Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

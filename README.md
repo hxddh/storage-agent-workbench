@@ -1,25 +1,29 @@
 # Storage Agent (`sagent`)
 
-**The Frontier AI Agent for Object Storage** — AWS S3, Cloudflare R2, Alibaba Cloud OSS, Tencent Cloud COS, Google Cloud Storage, Azure Blob, MinIO, and Lakehouse tables (Iceberg, Delta Lake, Hudi).
+**Cursor / TablePlus for Object Storage** — A modern, zero-dependency Object Storage Workbench + Context-Aware AI Copilot backed by **official multi-cloud SDKs** (AWS S3, 阿里云 OSS, 腾讯云 COS, Cloudflare R2, MinIO / Ceph, and generic S3-compatible stores).
 
-Single standalone binary. **Zero runtime dependencies** (no Node.js, Python, Docker, or `aws` CLI required). Starts delivering verified security & cost findings in **5 seconds with zero AI API key**.
+> **Zero setup wall**: Works 100% out of the box with **zero AI API key** (includes a real interactive Sandbox with live Parquet, Delta Lake & Iceberg tables, plus 1-click Auto-Import of local `~/.aws`, `~/.ossutilconfig`, `~/.cos.yaml`, `rclone.conf`, and `~/.mc/config.json`).
 
 ---
 
-## Install (10 seconds, zero dependencies)
+## Install & Open in 10 Seconds
 
 ### macOS (Apple Silicon) & Linux (x64 / arm64)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
+sagent
 ```
 
 ### Windows (PowerShell)
 ```powershell
 irm https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.ps1 | iex
+sagent
 ```
 
+Running `sagent` immediately opens the **Modern Storage Workbench** in your browser (with HttpOnly cookie auth, `⌘K` Command Palette, Dark/Light themes, and 中文/English toggle).
+
 <details>
-<summary>Mirror / Proxy (China or Corporate Networks) & Docker</summary>
+<summary>China / Proxy Mirror, Docker, and Tauri v2 Desktop App Build</summary>
 
 **With GitHub Mirror (macOS / Linux)**
 ```bash
@@ -33,108 +37,64 @@ $env:SAGENT_MIRROR="https://gh-proxy.com"; irm https://gh-proxy.com/https://raw.
 
 **Docker (GHCR)**
 ```bash
-docker run -it --rm \
-  -e ANTHROPIC_API_KEY \
-  -v "$HOME/.aws:/root/.aws:ro" \
+docker run -it --rm -p 7420:7420 \
+  -v "$HOME/.aws:/home/sagent/.aws:ro" \
   ghcr.io/hxddh/storage-agent-workbench:latest
+```
+
+**Native Desktop App (Tauri v2)**
+```bash
+pnpm install && pnpm build:binary
+# Place compiled sagent sidecar in apps/desktop/src-tauri/binaries/ and run:
+cd apps/desktop/src-tauri && cargo tauri build
 ```
 
 </details>
 
 ---
 
-## 3 Instant Ways to Use Storage Agent
+## What Makes Storage Agent Different
 
-### 1. 5-Second Zero-Key Audit & Offline Presigned URL X-Ray (No LLM API Key Required)
-```bash
-# Try right now with ZERO cloud credentials or AI key (offline demo scorecard + printable HTML/PDF report)
-sagent audit --demo --report demo-audit.html
+### 1. Official Multi-Cloud SDK Engine (Zero Hand-Rolled XML Hacks)
+- **AWS S3 / Cloudflare R2 / MinIO / Ceph / S3-Compatible**: `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` + `@aws-sdk/s3-request-presigner`
+- **阿里云 OSS**: Official `ali-oss` SDK (native regions, STS, Referer 防盗链, ACL, Lifecycle, CORS, Range reads)
+- **腾讯云 COS**: Official `cos-nodejs-sdk-v5` SDK (native AppID/Region, ACL, Policy, CORS, Versioning, Range reads)
+- **1-Click Local Credential Auto-Import**: Automatically detects `~/.aws/credentials`, `~/.ossutilconfig`, `~/.cos.yaml`, `~/.config/rclone/rclone.conf`, and `~/.mc/config.json`.
 
-# Instant deterministic security & cost scorecard on your real buckets
-sagent audit --report audit.html
+### 2. High-Density Object Explorer & Zero-Download Parquet Preview
+- Virtualized table (`@tanstack/react-virtual`) with drag-and-drop upload, batch StorageClass updates, multi-select copy/delete, tag editing, and 1-click Presigned Share URLs.
+- **Zero-Download Parquet Preview (`hyparquet`)**: Inspects Schema, Row Groups, and live data tables via HTTP `Range` requests — preview a 5 GB Parquet file by fetching only kilobytes!
+- Built-in previews for **CSV / TSV / JSON / JSONL / Gzip / SVG / Images / Logs / Hex**.
 
-# CI/CD gate (fails with exit code 2 if critical exposure is found)
-sagent audit --fail-on critical --json
+### 3. Space & Cost Lens (Interactive Treemap + Small-File Trap Detector)
+- Click-to-drill-down **Prefix Space Treemap** to find which directory consumes 80% of storage & spend.
+- **Object Size Distribution Histogram** exposing `<128 KiB` (AWS) / `<64 KiB` (OSS/COS) Infrequent Access minimum-size billing traps.
+- **Hidden Waste Breakdown**: Noncurrent Versions, Delete Markers, and Incomplete Multipart Uploads with provider-specific pricing.
 
-# Offline Presigned URL 403 X-Ray (or paste directly into TUI / Web UI)
-sagent explain-url "https://my-bucket.s3.us-east-1.amazonaws.com/file.parquet?X-Amz-Algorithm=..."
+### 4. Streaming Cross-Cloud Transfers, Cloud Lakehouse & High-Frequency Ops
+- **Cross-Cloud Streaming Copy & Prefix Sync**: Stream directly between OSS ↔ S3 ↔ R2 ↔ MinIO in the background Transfer Queue with live MB/s speed and cancellation.
+- **Direct Cloud Lakehouse Inspector**: Reads `_delta_log/*.json` and Iceberg `metadata/*.metadata.json` directly from cloud buckets (zero local download) — detects orphan Parquet files and generates safe `OPTIMIZE` / `VACUUM` / `expire_snapshots` SQL.
+- **1-Click Safe Fixes (Zero AI Key Needed)**: Governance Audit with Health Score, printable HTML/PDF report, LCS Unified Diff + Terraform HCL preview, pre-flight snapshots, and 1-click Rollback.
+- **Time-Travel Undelete**: Scans Delete Markers on versioned buckets and restores accidentally deleted objects in 1 click.
+- **Live CORS Preflight Probe & Offline Presigned URL 403 X-Ray**.
 
-# Deterministic 128 KiB IA / Glacier transition math (human-readable scorecard, or --json)
-sagent cost --objects 1000000 --avg-kb 20 --to STANDARD_IA
-```
-
-```text
-Storage Agent Audit Scorecard  v54.0.0   Health: 44/100 (F) → 100/100 after Critical/High fixes
-  Profile: demo-sandbox (aws / us-east-1) · Buckets scanned: 2
-  Summary: 2 critical · 2 high · 0 medium · 1 info · Est. waste: $471.1/mo
-
-s3://demo-prod-datalake  (2000+ [sampled] objs, 184.0 MiB sampled, enc:AES256, ver:Enabled, mpu:37)
-  [CRITICAL] Public Access Block disabled (BlockPublicPolicy, RestrictPublicBuckets)
-  [CRITICAL] Public Allow statement (LegacyPartnerRead)
-  [HIGH]     Lifecycle rule "archive-events" transitions to STANDARD_IA without 128 KiB size filter
-  [HIGH]     37 incomplete multipart upload(s) accumulating cost
-  [INFO]     Lakehouse metadata detected (Delta Lake, Apache Iceberg)
-
-s3://demo-encrypted-backups  (412 objs, 860.0 MiB sampled, enc:aws:kms, ver:Enabled, mpu:0)
-  ✓ No security or cost issues detected.
-```
-
-### 2. Interactive Terminal Agent (`sagent`) & Local Web UI (`sagent web`)
-```bash
-sagent       # Flagship Ink TUI (/audit, /explain-url, /storage, /connect, /snapshots)
-sagent web   # Local Web UI (Live Bucket Explorer, Health Scorecards, Diff Approvals, 1-Click PDF)
-```
-- **Zero-CLI Object Storage**: Connect AWS S3, Cloudflare R2, Alibaba Cloud OSS, Tencent Cloud COS, or MinIO with a live SigV4 test (`/storage` or `sagent connect-storage`) — AND automatically reuses existing `~/.aws`, AWS SSO, `gcloud`, `az`, `rclone`, `mc`, and `duckdb`.
-- **Verified AI Setup**: Connect Anthropic Claude, OpenAI, Google Gemini, DeepSeek / OpenRouter, or **Local Ollama** (auto-discovers installed models) with live verification (`/connect` or `sagent setup`).
-
-### 3. Safe Mutation Protocol (Auto-Snapshot · Structural Diff · Terraform Export · 1-Command Rollback)
-Unlike generic coding agents that blindly overwrite live bucket configurations:
-- Every `Bucket Policy`, `Lifecycle`, `PublicAccessBlock`, or `Encryption` change automatically fetches live state and saves an immutable snapshot in `~/.sagent/snapshots/`.
-- Lifecycle rules **merge by Rule ID** (never wiping existing rules) and run **deterministic guardrails** (catching 128 KiB IA cost traps, public `Principal: "*"` leaks, and self-lockout `Deny` policies before anything touches production).
-- Review a colorized structural Diff + ready-to-PR **Terraform HCL** before approving, verify live convergence, and revert anytime in one command:
-  ```bash
-  sagent snapshots
-  sagent rollback <snapshot-id>
-  ```
-
-### 4. Plug Into Claude Code, Cursor, or Codex via MCP (10 Seconds)
-```bash
-sagent mcp config   # Prints ready-to-paste JSON & CLI commands for Claude Code / Cursor / Codex
-```
+### 5. Context-Aware AI Copilot (`⌘L`) & Domain MCP
+- Automatically sees your active Connection, Bucket, Prefix, and Selected Objects (`@prod-oss/events/`).
+- **1-Click Model Presets**: DeepSeek, 通义千问 Qwen, 智谱 GLM, 硅基流动 SiliconFlow, Anthropic Claude, OpenAI, Google Gemini, OpenRouter, **Local Ollama (zero key)**, or any OpenAI-compatible gateway.
+- **Plug Into Claude Code / Cursor / Codex**: Run `sagent mcp config` for instant 1-line MCP setup.
 
 ---
 
-## Enterprise Trust & Security Boundary
-
-- **Physical Credential Isolation**: Secrets live exclusively in `~/.sagent/secrets.json` (`chmod 600`), physically blocked from `read_file`, `write_file`, `edit_file`, and `bash` (alongside `~/.aws/credentials`, `~/.ssh/*`, `~/.netrc`, `rclone.conf`) — immune to Prompt Injection even in `--yolo` mode.
-- **Dynamic Literal Secret Scrubber**: Every loaded API key and storage secret is literally scrubbed from all tool outputs, logs, and session files.
-- **Semantic Permission Gate**: Parses compound shell chains across AWS, GCS, Azure, R2, `rclone`, `mc`, DuckDB, Terraform, and MCP — read-only auto-runs; mutations pause for approval; destructive actions are never auto-approved by session grants.
+## Enterprise Security Boundary
+- **Physical Secret Isolation**: All cloud & model keys live exclusively in `~/.sagent/secrets.json` (`chmod 600`), blocked from agent file/shell tools alongside `~/.aws/credentials`, `~/.ssh/*`, and `rclone.conf`.
+- **Literal Secret Redaction**: Every loaded secret is dynamically scrubbed from tool outputs, logs, and session JSONL files.
 
 ---
 
-## Commands
-
-| Command | What it does |
-| :--- | :--- |
-| `sagent` | Interactive Ink TUI (`/audit`, `/explain-url`, `/storage`, `/connect`, `/snapshots`, `/learn`, `/compact`) |
-| `sagent web` | Local Web UI (Live Bucket Explorer, 5s zero-key audit, HTML/PDF report, URL X-Ray, Diff approvals) |
-| `sagent audit` | Zero-key deterministic bucket security & cost audit (`--demo`, `--report out.html`, `--fail-on critical`) |
-| `sagent explain-url <url>` | Offline Presigned URL 403 X-Ray |
-| `sagent cost` | Deterministic storage tier & 128 KiB trap calculator |
-| `sagent s3 <action>` | Zero-CLI paginated S3-compatible reader (`profiles`, `test`, `ls`, `stat`, `head`, `inspect-bucket`) |
-| `sagent snapshots` / `rollback` | View pre-flight snapshots and revert bucket mutations in 1 command |
-| `sagent setup` / `connect-storage` | Interactive AI & Object Storage setup with live verification |
-| `sagent doctor [--live]` | Check AI model, storage profiles, cloud CLIs & run live connectivity probes (`--live`) |
-| `sagent update` / `uninstall` | Self-update (SHA256 verified, supports `SAGENT_MIRROR`) or cleanly remove binary |
-| `sagent mcp [config]` | Domain Object Storage MCP server (`mcp config` prints Claude Code / Cursor / Codex setup) |
-
----
-
-## Development (Build from Source)
-
+## Development
 ```bash
 pnpm install
 pnpm lint && pnpm typecheck && pnpm test
-pnpm build          # Node.js dist/
-pnpm build:binary   # Standalone native binary -> dist-bin/sagent
+pnpm build          # Builds React Workbench (dist-web/) + Node backend (dist/)
+pnpm build:binary   # Builds standalone native binary -> dist-bin/sagent
 ```

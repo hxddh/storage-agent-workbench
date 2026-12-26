@@ -1,0 +1,308 @@
+export type CloudProvider = 'aws' | 'oss' | 'cos' | 'r2' | 'minio' | 's3-compatible' | 'sandbox'
+
+export interface ConnectionSummary {
+  id: string
+  name: string
+  provider: CloudProvider
+  region: string
+  endpoint?: string
+  defaultBucket?: string
+  isDefault: boolean
+  builtIn: boolean
+}
+
+export interface ProviderCatalogItem {
+  id: Exclude<CloudProvider, 'sandbox'>
+  label: string
+  badge: string
+  defaultRegion: string
+  regions: string[]
+  endpointPlaceholder: string
+  requiresEndpoint: boolean
+}
+
+export interface ModelPreset {
+  id: string
+  provider: 'anthropic' | 'openai' | 'gemini' | 'compatible'
+  label: string
+  group: 'global' | 'china' | 'local'
+  defaultModel: string
+  models: string[]
+  baseUrl?: string
+  needsKey: boolean
+  hint: string
+}
+
+export interface BucketInfo {
+  name: string
+  region?: string
+  creationDate?: string
+  storageClass?: string
+}
+
+export interface ObjectEntry {
+  key: string
+  name: string
+  isFolder: boolean
+  size: number
+  lastModified?: string
+  storageClass?: string
+  etag?: string
+  versionId?: string
+}
+
+export interface ListPage {
+  bucket: string
+  prefix: string
+  folders: ObjectEntry[]
+  objects: ObjectEntry[]
+  nextCursor?: string
+  truncated: boolean
+}
+
+export interface ObjectStat {
+  key: string
+  size: number
+  etag?: string
+  contentType?: string
+  lastModified?: string
+  storageClass?: string
+  cacheControl?: string
+  contentEncoding?: string
+  versionId?: string
+  metadata: Record<string, string>
+  tags: Record<string, string>
+}
+
+export interface ObjectVersion {
+  key: string
+  versionId: string
+  isLatest: boolean
+  isDeleteMarker: boolean
+  size: number
+  lastModified: string
+  etag?: string
+  storageClass?: string
+}
+
+export type ObjectPreviewResult =
+  | {
+      kind: 'parquet'
+      key: string
+      size: number
+      rangeBytesFetched: number
+      rowCount: number
+      rowGroupCount: number
+      schema: Array<{ name: string; type: string; repetition?: string; convertedType?: string }>
+      columns: string[]
+      rows: Array<Record<string, unknown>>
+      truncated: boolean
+    }
+  | {
+      kind: 'table'
+      format: 'csv' | 'tsv' | 'jsonl'
+      key: string
+      size: number
+      columns: string[]
+      rows: Array<Record<string, unknown>>
+      truncated: boolean
+    }
+  | { kind: 'json'; key: string; size: number; text: string; truncated: boolean }
+  | { kind: 'image'; key: string; size: number; contentType: string; dataUrl: string }
+  | { kind: 'text'; key: string; size: number; language: string; text: string; truncated: boolean }
+  | { kind: 'binary'; key: string; size: number; contentType: string; hexPreview: string }
+
+export interface SpaceAnalyticsReport {
+  bucket: string
+  prefix: string
+  provider: CloudProvider
+  pricing: {
+    currency: string
+    symbol: string
+    standardPerGbMonth: number
+    iaPerGbMonth: number
+    archivePerGbMonth: number
+    iaMinBillableBytes: number
+  }
+  scannedObjects: number
+  truncated: boolean
+  totalBytes: number
+  totalBillableBytes: number
+  estimatedMonthlyUsd: number
+  smallObjectCount: number
+  smallFileIaPenaltyBytes: number
+  smallFileIaWasteUsd: number
+  treemap: Array<{
+    prefix: string
+    name: string
+    isFolder: boolean
+    bytes: number
+    billableBytes: number
+    objectCount: number
+    smallUnder128KiB: number
+    estimatedMonthlyUsd: number
+    sharePct: number
+  }>
+  sizeHistogram: Array<{
+    label: string
+    minBytes: number
+    maxBytes: number | null
+    count: number
+    bytes: number
+  }>
+  storageClasses: Array<{
+    storageClass: string
+    count: number
+    bytes: number
+    billableBytes: number
+    estimatedMonthlyUsd: number
+  }>
+  hiddenWaste: {
+    noncurrentVersionCount: number
+    noncurrentVersionBytes: number
+    deleteMarkerCount: number
+    incompleteMultipartCount: number
+    estimatedMonthlyWasteUsd: number
+  }
+  topLargestObjects: Array<{
+    key: string
+    size: number
+    storageClass: string
+    lastModified?: string
+  }>
+}
+
+export interface LakehouseTableReport {
+  format: 'delta' | 'iceberg'
+  bucket: string
+  tablePath: string
+  tableName: string
+  formatVersion?: string
+  schema: Array<{ name: string; type: string; nullable: boolean }>
+  partitions: string[]
+  snapshots: Array<{ id: string; timestamp: string; operation: string; summary: string }>
+  activeDataFiles: number
+  activeBytes: number
+  smallFilesUnder32MiB: number
+  orphanCandidates: Array<{ key: string; size: number }>
+  healthStatus: 'healthy' | 'needs-compaction' | 'orphan-risk'
+  recommendations: string[]
+  safeSqlCommands: string[]
+}
+
+export interface ActionableAuditFinding {
+  bucket: string
+  severity: 'critical' | 'high' | 'medium' | 'info'
+  category: 'security' | 'cost' | 'lakehouse' | 'reliability'
+  code: string
+  title: string
+  detail: string
+  estimatedMonthlyWasteUsd?: number
+  remediation: string
+  fixActionId?: string
+  fixLabel?: string
+}
+
+export interface DriverAuditReport {
+  generatedAt: string
+  version: string
+  profile: string
+  provider: string
+  region: string
+  bucketsScanned: number
+  summary: {
+    critical: number
+    high: number
+    medium: number
+    info: number
+    estimatedMonthlyWasteUsd: number
+  }
+  healthScore: { score: number; grade: 'A' | 'B' | 'C' | 'D' | 'F'; projectedScore: number }
+  actionableFindings?: ActionableAuditFinding[]
+  buckets: Array<{
+    bucket: string
+    sampledObjects: number
+    truncated: boolean
+    sampledBytes: number
+    smallUnder128KiB: number
+    versioning: string
+    encryption: string
+    ownership: string
+    incompleteMultiparts: number
+    lifecycleRulesCount: number
+    findings: ActionableAuditFinding[]
+  }>
+}
+
+export interface OpsSnapshot {
+  id: string
+  createdAt: string
+  connectionId: string
+  bucket: string
+  actionId: string
+  title: string
+  diff: string
+  terraformHcl: string
+  applied: boolean
+  rolledBackAt?: string
+}
+
+export interface DeletedObjectCandidate {
+  key: string
+  deleteMarkerVersionId: string
+  deletedAt: string
+  previousVersionId?: string
+  previousSize: number
+}
+
+export interface CorsProbeResult {
+  url: string
+  origin: string
+  method: string
+  mode: 'live-http' | 'rule-simulation'
+  status?: number
+  allowed: boolean
+  responseHeaders: Record<string, string>
+  diagnosis: string
+  suggestedRule: {
+    id?: string
+    allowedOrigins: string[]
+    allowedMethods: string[]
+    allowedHeaders?: string[]
+    exposeHeaders?: string[]
+    maxAgeSeconds?: number
+  }
+}
+
+export interface TransferJob {
+  id: string
+  kind: 'upload' | 'copy' | 'sync' | 'storage-class' | 'delete'
+  title: string
+  source?: string
+  destination?: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  itemsTotal: number
+  itemsDone: number
+  bytesTotal: number
+  bytesDone: number
+  speedBytesPerSec: number
+  createdAt: string
+  updatedAt: string
+  error?: string
+  skipped?: number
+}
+
+export interface WorkbenchState {
+  version: string
+  cwd: string
+  mode: 'default' | 'plan' | 'auto-edit' | 'yolo'
+  model: string | null
+  configured: boolean
+  connections: ConnectionSummary[]
+  providerCatalog: ProviderCatalogItem[]
+  modelPresets: ModelPreset[]
+  snapshotsCount: number
+  transfers: TransferJob[]
+}
+
+export type ActiveTab = 'objects' | 'analytics' | 'lakehouse' | 'governance'

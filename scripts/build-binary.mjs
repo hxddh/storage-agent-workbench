@@ -50,14 +50,14 @@ const built = await Bun.build({
   minify: true,
   plugins: [
     {
-      name: 'stub-react-devtools',
+      name: 'stub-optional-deps',
       setup(build) {
-        build.onResolve({ filter: /^react-devtools-core$/ }, () => ({
-          path: 'react-devtools-core',
+        build.onResolve({ filter: /^(react-devtools-core|proxy-agent)$/ }, (args) => ({
+          path: args.path,
           namespace: 'stub',
         }))
         build.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
-          contents: 'export default {};',
+          contents: 'export default function Stub() { return {}; }',
           loader: 'js',
         }))
       },

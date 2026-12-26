@@ -74,19 +74,17 @@ import {
   testStorageProfile,
 } from './storage/s3.js'
 import { connectMcpServers } from './tools/mcp.js'
-import { startInkTui } from './tui/app.js'
 import { startWebServer } from './web/server.js'
 
 function printHelp(): void {
-  console.log(`Storage Agent v${APP_VERSION} (sagent) — Frontier Object Storage Agent
+  console.log(`Storage Agent v${APP_VERSION} (sagent) — Cursor / TablePlus for Object Storage
 
 Daily Essentials:
-  sagent                                    Launch interactive terminal agent (TUI)
-  sagent web [--port 7420] [--no-open]      Launch local Web UI and open browser
+  sagent [--port 7420] [--no-open]          Launch Modern Storage Workbench (auto-opens browser)
   sagent audit [--demo] [--bucket b] [--report out.html] [--fail-on critical|high]
-                                            5-second zero-key security & cost audit (--demo needs zero creds)
+                                            Zero-key multi-cloud security & cost audit
   sagent explain-url "<presigned-url>"      Offline Presigned URL 403 X-Ray
-  sagent "<question>"                       One-shot AI investigation (supports interactive TTY approval)
+  sagent "<question>"                       One-shot AI investigation (with interactive TTY approval)
 
 Storage & Safe Mutation Tools:
   sagent cost --objects N --avg-kb K --to STANDARD_IA [--from STANDARD] [--days 30]
@@ -508,7 +506,7 @@ async function main(): Promise<void> {
     return
   }
 
-  if (cmd === 'web') {
+  if (!cmd || cmd === 'web' || cmd === 'ui') {
     const explicitPort = values.port !== undefined
     const requestedPort = Number(values.port ?? '7420')
     if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
@@ -535,7 +533,7 @@ async function main(): Promise<void> {
         throw err
       }
     }
-    if (!srv) throw new Error('Failed to bind local Web UI port.')
+    if (!srv) throw new Error('Failed to bind local Workbench port.')
 
     const shutdown = async () => {
       await srv.close()
@@ -544,22 +542,12 @@ async function main(): Promise<void> {
     process.once('SIGINT', () => void shutdown())
     process.once('SIGTERM', () => void shutdown())
     const openUrl = `${srv.url}/?token=${srv.token}`
-    console.log(`Storage Agent v${APP_VERSION} Web Chat listening on ${srv.url}`)
+    console.log(`Storage Agent v${APP_VERSION} Workbench listening on ${srv.url}`)
     console.log(`Open (auto-authenticates browser): ${openUrl}`)
     if (!values['no-open'] && process.stdout.isTTY && !process.env.CI) {
       openBrowserUrl(openUrl)
     }
     await new Promise(() => {})
-  }
-
-  // Interactive Ink TUI
-  if (!cmd) {
-    if (!process.stdin.isTTY) {
-      printHelp()
-      return
-    }
-    await startInkTui({ cwd, mode, model: modelSpec, resumeId })
-    return
   }
 
   // Zero-friction auto-detect: pasting a Presigned URL directly runs instant offline X-Ray (zero AI key!)

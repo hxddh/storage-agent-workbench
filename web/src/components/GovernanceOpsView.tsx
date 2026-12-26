@@ -1,0 +1,610 @@
+import {
+  CheckCircle2,
+  ExternalLink,
+  Globe,
+  Link2,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Wrench,
+  XCircle,
+} from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { apiJson, qs } from '../api'
+import { formatBytes, type Lang, t } from '../i18n'
+import type {
+  CorsProbeResult,
+  DeletedObjectCandidate,
+  DriverAuditReport,
+  OpsSnapshot,
+} from '../types'
+
+const SEV_CLS: Record<string, string> = {
+  critical: 'bg-rose-500/15 text-rose-400 border-rose-500/35',
+  high: 'bg-amber-500/15 text-amber-400 border-amber-500/35',
+  medium: 'bg-sky-500/15 text-sky-400 border-sky-500/35',
+  info: 'bg-slate-500/15 text-slate-400 border-slate-500/30',
+}
+
+export function GovernanceOpsView(props: {
+  lang: Lang
+  conn: string
+  bucket: string
+  prefix: string
+  onOpenFixModal: (snap: OpsSnapshot, onApplied: () => void) => void
+  onNotify: (msg: string, tone?: 'ok' | 'err') => void
+}) {
+  const [subTab, setSubTab] = useState<'audit' | 'undelete' | 'cors' | 'xray'>('audit')
+
+  // Audit state
+  const [audit, setAudit] = useState<DriverAuditReport | null>(null)
+  const [auditLoading, setAuditLoading] = useState(false)
+  const [sevFilter, setSevFilter] = useState<'all' | 'critical' | 'high' | 'medium'>('all')
+
+  // Undelete state
+  const [deleted, setDeleted] = useState<DeletedObjectCandidate[]>([])
+  const [delLoading, setDelLoading] = useState(false)
+  const [delSelected, setDelSelected] = useState<Set<string>>(new Set())
+
+  // CORS Probe state
+  const [corsOrigin, setCorsOrigin] = useState('https://app.example.com')
+  const [corsMethod, setCorsMethod] = useState('GET')
+  const [corsUrl, setCorsUrl] = useState('')
+  const [corsResult, setCorsResult] = useState<CorsProbeResult | null>(null)
+  const [corsLoading, setCorsLoading] = useState(false)
+
+  // Presigned URL X-Ray state
+  const [xrayInput, setXrayInput] = useState('')
+  const [xrayResult, setXrayResult] = useState<Record<string, any> | null>(null)
+
+  const runAudit = useCallback(async () => {
+    setAuditLoading(true)
+    try {
+      const data = await apiJson<DriverAuditReport>('/api/audit', {
+        method: 'POST',
+        body: JSON.stringify({ conn: props.conn, bucket: props.bucket }),
+      })
+      setAudit(data)
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setAuditLoading(false)
+    }
+  }, [props.conn, props.bucket, props.onNotify])
+
+  const loadDeleted = useCallback(async () => {
+    if (!props.bucket) return
+    setDelLoading(true)
+    try {
+      const res = await apiJson<{ deleted: DeletedObjectCandidate[] }>(
+        `/api/ops/deleted${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })}`,
+      )
+      setDeleted(res.deleted || [])
+      setDelSelected(new Set())
+    } finally {
+      setDelLoading(false)
+    }
+  }, [props.conn, props.bucket, props.prefix])
+
+  useEffect(() => {
+    void runAudit()
+  }, [runAudit])
+
+  useEffect(() => {
+    if (subTab === 'undelete') void loadDeleted()
+  }, [subTab, loadDeleted])
+
+  const handlePreviewFix = async (bucket: string, actionId: string, corsRule?: unknown) => {
+    try {
+      const snap = await apiJson<OpsSnapshot>('/api/ops/fix/preview', {
+        method: 'POST',
+        body: JSON.stringify({ conn: props.conn, bucket, actionId, corsRule }),
+      })
+      props.onOpenFixModal(snap, () => {
+        void runAudit()
+      })
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    }
+  }
+
+  const handleRestoreSelected = async () => {
+    const items = deleted
+      .filter((d) => delSelected.has(d.deleteMarkerVersionId))
+      .map((d) => ({ key: d.key, deleteMarkerVersionId: d.deleteMarkerVersionId }))
+    if (items.length === 0) return
+    try {
+      const res = await apiJson<{ restored: number }>('/api/ops/undelete', {
+        method: 'POST',
+        body: JSON.stringify({ conn: props.conn, bucket: props.bucket, items }),
+      })
+      props.onNotify(`Restored ${res.restored} deleted object(s)`)
+      void loadDeleted()
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    }
+  }
+
+  const handleCorsProbe = async () => {
+    setCorsLoading(true)
+    try {
+      const res = await apiJson<CorsProbeResult>('/api/ops/cors-probe', {
+        method: 'POST',
+        body: JSON.stringify({
+          conn: props.conn,
+          bucket: props.bucket,
+          origin: corsOrigin,
+          method: corsMethod,
+          url: corsUrl.trim() || undefined,
+        }),
+      })
+      setCorsResult(res)
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setCorsLoading(false)
+    }
+  }
+
+  const handleXray = async () => {
+    if (!xrayInput.trim()) return
+    try {
+      const res = await apiJson<Record<string, any>>('/api/explain-url', {
+        method: 'POST',
+        body: JSON.stringify({ url: xrayInput.trim() }),
+      })
+      setXrayResult(res)
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    }
+  }
+
+  const findings = (
+    audit?.actionableFindings ||
+    audit?.buckets.flatMap((b) => b.findings) ||
+    []
+  ).filter((f) => sevFilter === 'all' || f.severity === sevFilter)
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden">
+      {/* Sub-tab bar */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2"
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+      >
+        <div className="flex items-center gap-1">
+          {[
+            { id: 'audit', label: t(props.lang, 'runAudit'), icon: ShieldAlert },
+            { id: 'undelete', label: t(props.lang, 'undelete'), icon: RotateCcw },
+            { id: 'cors', label: t(props.lang, 'corsProbe'), icon: Globe },
+            { id: 'xray', label: t(props.lang, 'urlXray'), icon: Link2 },
+          ].map((item) => {
+            const Icon = item.icon
+            const active = subTab === item.id
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSubTab(item.id as any)}
+                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[12px] font-medium transition ${
+                  active ? 'text-sky-400' : 'opacity-70 hover:opacity-100'
+                }`}
+                style={{ backgroundColor: active ? 'var(--accent-soft)' : 'transparent' }}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {item.label}
+              </button>
+            )
+          })}
+        </div>
+
+        {subTab === 'audit' && (
+          <div className="flex items-center gap-2">
+            {audit && (
+              <a
+                href="/api/audit/report.html"
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center gap-1 rounded-md border px-2.5 py-1 text-[12px] hover:border-sky-500/50"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-elevated)',
+                }}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {t(props.lang, 'printPdf')}
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => void runAudit()}
+              className="flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1 text-[12px] font-medium text-slate-950 hover:bg-sky-400"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
+              Rescan {props.bucket}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Sub-tab body */}
+      <div className="flex-1 overflow-y-auto p-4">
+        {subTab === 'audit' && audit && (
+          <div className="space-y-4">
+            {/* Health Score Banner */}
+            <div
+              className="flex flex-wrap items-center justify-between gap-4 rounded-xl border p-4"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            >
+              <div className="flex items-center gap-4">
+                <div
+                  className={`flex h-14 w-14 flex-col items-center justify-center rounded-xl border-2 font-mono-num ${
+                    audit.healthScore.score >= 85
+                      ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-400'
+                      : audit.healthScore.score >= 65
+                        ? 'border-amber-500/60 bg-amber-500/10 text-amber-400'
+                        : 'border-rose-500/60 bg-rose-500/10 text-rose-400'
+                  }`}
+                >
+                  <span className="text-xl font-extrabold leading-none">
+                    {audit.healthScore.grade}
+                  </span>
+                  <span className="text-[10.5px] font-semibold">{audit.healthScore.score}/100</span>
+                </div>
+                <div>
+                  <div className="text-[14px] font-bold">
+                    Storage Health Score: {audit.healthScore.score}/100
+                    {audit.healthScore.projectedScore > audit.healthScore.score && (
+                      <span className="ml-2 text-xs font-normal text-emerald-400">
+                        → {audit.healthScore.projectedScore}/100 after Critical/High fixes
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-3 font-mono-num text-[12px]">
+                    <span className="text-rose-400">{audit.summary.critical} critical</span>
+                    <span className="text-amber-400">{audit.summary.high} high</span>
+                    <span className="text-sky-400">{audit.summary.medium} medium</span>
+                    {audit.summary.estimatedMonthlyWasteUsd > 0 && (
+                      <span className="text-emerald-400">
+                        Est. waste: ${audit.summary.estimatedMonthlyWasteUsd}/mo
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                className="flex items-center gap-1 rounded-lg border p-1 text-[11.5px]"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                {(['all', 'critical', 'high', 'medium'] as const).map((sev) => (
+                  <button
+                    key={sev}
+                    type="button"
+                    onClick={() => setSevFilter(sev)}
+                    className={`rounded-md px-2.5 py-1 capitalize ${
+                      sevFilter === sev ? 'bg-sky-500/20 font-semibold text-sky-400' : 'opacity-70'
+                    }`}
+                  >
+                    {sev}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Findings List with 1-Click Safe Fix (Zero AI Key!) */}
+            {findings.length === 0 ? (
+              <div
+                className="flex flex-col items-center justify-center gap-2 rounded-xl border py-12 text-center"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              >
+                <CheckCircle2 className="h-9 w-9 text-emerald-400" />
+                <div className="text-sm font-semibold">Zero issues detected on {props.bucket}!</div>
+                <div className="text-xs opacity-60">
+                  All security and cost hygiene checks passed.
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {findings.map((f, idx) => (
+                  <div
+                    key={`${f.bucket}-${f.code}-${idx}`}
+                    className="flex flex-wrap items-start justify-between gap-3 rounded-xl border p-3.5"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-panel)',
+                    }}
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono-num text-[10px] font-bold uppercase ${
+                            SEV_CLS[f.severity] || SEV_CLS.info
+                          }`}
+                        >
+                          {f.severity}
+                        </span>
+                        <span className="font-mono-num text-[11px] opacity-60">{f.category}</span>
+                        <span className="font-semibold text-[13px]">{f.title}</span>
+                      </div>
+                      <p className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                        {f.detail}
+                      </p>
+                      <div className="text-[11.5px] text-emerald-400">→ {f.remediation}</div>
+                    </div>
+
+                    {f.fixActionId && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePreviewFix(f.bucket, f.fixActionId!)}
+                        className="flex shrink-0 items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-[12px] font-semibold text-slate-950 transition hover:bg-sky-400"
+                      >
+                        <Wrench className="h-3.5 w-3.5" />
+                        {f.fixLabel || 'Preview Safe Fix'}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Time-Travel Undelete */}
+        {subTab === 'undelete' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-[13.5px] font-semibold">
+                  Time-Travel Undelete (Delete Marker Scanner)
+                </h3>
+                <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                  Recovers accidentally deleted objects on versioned buckets by removing Delete
+                  Markers
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {delSelected.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreSelected()}
+                    className="flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-[12px] font-semibold text-slate-950 hover:bg-emerald-400"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Restore {delSelected.size} Object(s)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void loadDeleted()}
+                  className="flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12px]"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-panel)',
+                  }}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${delLoading ? 'animate-spin' : ''}`} />
+                  Scan
+                </button>
+              </div>
+            </div>
+
+            {deleted.length === 0 ? (
+              <div
+                className="rounded-xl border py-12 text-center text-xs opacity-60"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              >
+                No Delete Markers found in {props.bucket}/{props.prefix || ''}.
+              </div>
+            ) : (
+              <div
+                className="overflow-hidden rounded-xl border"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              >
+                <table className="w-full text-left text-[12px]">
+                  <thead>
+                    <tr
+                      className="border-b text-[11px] uppercase"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                    >
+                      <th className="w-8 p-2.5" />
+                      <th className="p-2.5">Deleted Object Key</th>
+                      <th className="p-2.5">Recoverable Size</th>
+                      <th className="p-2.5">Deleted At</th>
+                      <th className="p-2.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {deleted.map((d) => {
+                      const checked = delSelected.has(d.deleteMarkerVersionId)
+                      return (
+                        <tr
+                          key={d.deleteMarkerVersionId}
+                          className="border-b"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          <td className="p-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                const next = new Set(delSelected)
+                                if (checked) next.delete(d.deleteMarkerVersionId)
+                                else next.add(d.deleteMarkerVersionId)
+                                setDelSelected(next)
+                              }}
+                              className="accent-emerald-500"
+                            />
+                          </td>
+                          <td className="p-2.5 font-mono-num font-medium">{d.key}</td>
+                          <td className="p-2.5 font-mono-num">{formatBytes(d.previousSize)}</td>
+                          <td className="p-2.5 font-mono-num opacity-70">
+                            {d.deletedAt.slice(0, 19)}
+                          </td>
+                          <td className="p-2.5 text-right">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiJson('/api/ops/undelete', {
+                                  method: 'POST',
+                                  body: JSON.stringify({
+                                    conn: props.conn,
+                                    bucket: props.bucket,
+                                    items: [
+                                      {
+                                        key: d.key,
+                                        deleteMarkerVersionId: d.deleteMarkerVersionId,
+                                      },
+                                    ],
+                                  }),
+                                })
+                                props.onNotify(`Restored ${d.key}`)
+                                void loadDeleted()
+                              }}
+                              className="rounded bg-emerald-500/15 px-2.5 py-1 text-[11.5px] font-medium text-emerald-400 hover:bg-emerald-500/25"
+                            >
+                              Restore Now
+                            </button>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* CORS Live Preflight Probe */}
+        {subTab === 'cors' && (
+          <div className="max-w-3xl space-y-4">
+            <div
+              className="rounded-xl border p-4 space-y-3"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            >
+              <h3 className="text-[13.5px] font-semibold">
+                Live CORS Preflight Probe (HTTP OPTIONS)
+              </h3>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                <input
+                  value={corsOrigin}
+                  onChange={(e) => setCorsOrigin(e.target.value)}
+                  placeholder="https://your-frontend.com"
+                  className="sm:col-span-2 rounded-md border px-3 py-1.5 text-[12.5px] outline-none focus:border-sky-500"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                />
+                <select
+                  value={corsMethod}
+                  onChange={(e) => setCorsMethod(e.target.value)}
+                  className="rounded-md border px-3 py-1.5 text-[12.5px]"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                >
+                  <option value="GET">GET</option>
+                  <option value="PUT">PUT</option>
+                  <option value="POST">POST</option>
+                  <option value="DELETE">DELETE</option>
+                  <option value="HEAD">HEAD</option>
+                </select>
+              </div>
+              <input
+                value={corsUrl}
+                onChange={(e) => setCorsUrl(e.target.value)}
+                placeholder="Optional live object URL (leave empty to evaluate bucket CORS rules directly)"
+                className="w-full rounded-md border px-3 py-1.5 text-[12.5px] outline-none focus:border-sky-500"
+                style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+              />
+              <button
+                type="button"
+                onClick={() => void handleCorsProbe()}
+                disabled={corsLoading}
+                className="rounded-md bg-sky-500 px-4 py-1.5 text-[12px] font-semibold text-slate-950 hover:bg-sky-400"
+              >
+                {corsLoading ? 'Probing...' : 'Run CORS Preflight Test'}
+              </button>
+            </div>
+
+            {corsResult && (
+              <div
+                className="rounded-xl border p-4 space-y-3"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 font-semibold">
+                    {corsResult.allowed ? (
+                      <CheckCircle2 className="h-5 w-5 text-emerald-400" />
+                    ) : (
+                      <XCircle className="h-5 w-5 text-rose-400" />
+                    )}
+                    <span>{corsResult.allowed ? 'CORS Allowed' : 'CORS Blocked'}</span>
+                    <span className="font-mono-num text-[11px] opacity-60">
+                      ({corsResult.mode})
+                    </span>
+                  </div>
+                  {!corsResult.allowed && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handlePreviewFix(
+                          props.bucket,
+                          'apply_cors_rule',
+                          corsResult.suggestedRule,
+                        )
+                      }
+                      className="flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1.5 text-[12px] font-semibold text-slate-950"
+                    >
+                      <Wrench className="h-3.5 w-3.5" />
+                      Preview & Apply Suggested CORS Rule
+                    </button>
+                  )}
+                </div>
+                <div className="text-[12.5px]">{corsResult.diagnosis}</div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Presigned URL 403 X-Ray */}
+        {subTab === 'xray' && (
+          <div className="max-w-3xl space-y-4">
+            <div
+              className="rounded-xl border p-4 space-y-3"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            >
+              <h3 className="text-[13.5px] font-semibold">Offline Presigned URL 403 X-Ray</h3>
+              <textarea
+                rows={3}
+                value={xrayInput}
+                onChange={(e) => setXrayInput(e.target.value)}
+                placeholder="Paste any AWS S3 / R2 / OSS / MinIO Presigned URL (X-Amz-Algorithm=AWS4-HMAC-SHA256...)"
+                className="w-full rounded-md border p-2.5 font-mono-num text-[12px] outline-none focus:border-sky-500"
+                style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+              />
+              <button
+                type="button"
+                onClick={() => void handleXray()}
+                className="rounded-md bg-sky-500 px-4 py-1.5 text-[12px] font-semibold text-slate-950 hover:bg-sky-400"
+              >
+                Decode & Diagnose
+              </button>
+            </div>
+            {xrayResult && (
+              <pre
+                className="overflow-auto rounded-xl border p-4 font-mono-num text-[11.5px]"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              >
+                {JSON.stringify(xrayResult, null, 2)}
+              </pre>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

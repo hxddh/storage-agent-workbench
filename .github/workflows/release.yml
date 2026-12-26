@@ -80,6 +80,7 @@ jobs:
       - name: Build, sign & smoke-test darwin-arm64 binary
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
+          pnpm build:web
           bun scripts/build-binary.mjs --target host --outfile dist-bin/darwin-arm64/sagent
           codesign --force --sign - dist-bin/darwin-arm64/sagent
           SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/darwin-arm64/sagent --version

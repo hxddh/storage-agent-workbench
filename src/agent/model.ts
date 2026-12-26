@@ -66,6 +66,128 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   },
 ]
 
+export interface WorkbenchModelPreset {
+  id: string
+  provider: ProviderName
+  label: string
+  group: 'global' | 'china' | 'local'
+  defaultModel: string
+  models: string[]
+  baseUrl?: string
+  needsKey: boolean
+  hint: string
+}
+
+export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
+  {
+    id: 'deepseek',
+    provider: 'compatible',
+    label: 'DeepSeek',
+    group: 'china',
+    defaultModel: 'deepseek-chat',
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+    baseUrl: 'https://api.deepseek.com/v1',
+    needsKey: true,
+    hint: '高性价比主力推理，填入 DeepSeek API Key 即用',
+  },
+  {
+    id: 'qwen',
+    provider: 'compatible',
+    label: '通义千问 Qwen (阿里云百炼)',
+    group: 'china',
+    defaultModel: 'qwen-plus',
+    models: ['qwen-plus', 'qwen-max', 'qwen3-coder-plus'],
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    needsKey: true,
+    hint: '阿里云 DashScope 兼容接口',
+  },
+  {
+    id: 'glm',
+    provider: 'compatible',
+    label: '智谱 GLM',
+    group: 'china',
+    defaultModel: 'glm-4-plus',
+    models: ['glm-4-plus', 'glm-4-air'],
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    needsKey: true,
+    hint: '智谱开放平台 API Key',
+  },
+  {
+    id: 'siliconflow',
+    provider: 'compatible',
+    label: '硅基流动 SiliconFlow',
+    group: 'china',
+    defaultModel: 'deepseek-ai/DeepSeek-V3',
+    models: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-Coder-32B-Instruct'],
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    needsKey: true,
+    hint: '国内高速聚合 DeepSeek / Qwen 模型',
+  },
+  {
+    id: 'anthropic',
+    provider: 'anthropic',
+    label: 'Anthropic Claude',
+    group: 'global',
+    defaultModel: 'claude-sonnet-4-5',
+    models: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'],
+    needsKey: true,
+    hint: 'Top-tier IAM / S3 / Lakehouse reasoning',
+  },
+  {
+    id: 'openai',
+    provider: 'openai',
+    label: 'OpenAI',
+    group: 'global',
+    defaultModel: 'gpt-4.1',
+    models: ['gpt-4.1', 'gpt-4.1-mini', 'o3'],
+    needsKey: true,
+    hint: 'GPT-4.1 / o3 models',
+  },
+  {
+    id: 'gemini',
+    provider: 'gemini',
+    label: 'Google Gemini',
+    group: 'global',
+    defaultModel: 'gemini-2.5-pro',
+    models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    needsKey: true,
+    hint: 'Gemini 2.5 Pro / Flash',
+  },
+  {
+    id: 'openrouter',
+    provider: 'compatible',
+    label: 'OpenRouter',
+    group: 'global',
+    defaultModel: 'anthropic/claude-sonnet-4-5',
+    models: ['anthropic/claude-sonnet-4-5', 'openai/gpt-4.1', 'deepseek/deepseek-chat'],
+    baseUrl: 'https://openrouter.ai/api/v1',
+    needsKey: true,
+    hint: 'Single key for all global models',
+  },
+  {
+    id: 'ollama',
+    provider: 'compatible',
+    label: '本地 Ollama (免 Key)',
+    group: 'local',
+    defaultModel: 'qwen2.5-coder:14b',
+    models: ['qwen2.5-coder:14b', 'deepseek-r1:14b', 'llama3.3'],
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    needsKey: false,
+    hint: '100% 本地离线，数据不出内网',
+  },
+  {
+    id: 'custom',
+    provider: 'compatible',
+    label: '自定义 OpenAI 兼容网关',
+    group: 'local',
+    defaultModel: 'gpt-4.1',
+    models: [],
+    baseUrl: 'https://your-gateway/v1',
+    needsKey: true,
+    hint: '支持 LiteLLM / OneAPI / NewAPI / 企业内网代理',
+  },
+]
+
 const DEFAULT_MODELS: Record<ProviderName, string> = {
   anthropic: 'claude-sonnet-4-5',
   openai: 'gpt-4.1',

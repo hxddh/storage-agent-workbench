@@ -1,27 +1,49 @@
 /**
- * Loopback HTTP + SSE Bridge for `sagent web`.
+ * Storage Agent Workbench Server (`src/web/server.ts`).
  *
- * Productized local web experience:
- * - Stable per-user loopback secret (~/.sagent/web.secret, chmod 600) + HttpOnly SameSite=Strict
- *   cookie exchange so browser tabs stay connected seamlessly across restarts (Bearer header still supported)
- * - Live AI model verification (`POST /api/test-model`)
- * - Built-in S3-compatible storage profile manager & live SigV4 tester (`/api/storage*`)
- * - Live SSE streaming + interactive Permission Gate approvals
+ * Serves the Vite-built React 19 + Tailwind v4 Workbench UI (`EMBEDDED_WEB_ASSETS` or `dist-web/`)
+ * and exposes the complete Multi-Cloud Object Storage + Analytics + Lakehouse + Transfer + Ops
+ * + Context-Aware AI Copilot REST & SSE API.
  */
-import { timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { dirname, join } from 'node:path'
+import { extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { compactSession, learnSkillFromSession, runAgentTurn } from '../agent/loop.js'
+import { runAgentTurn } from '../agent/loop.js'
 import {
   formatFriendlyError,
   hasConfiguredModel,
   type ProviderName,
   parseModelSpec,
   verifyModelConnection,
+  WORKBENCH_MODEL_PRESETS,
 } from '../agent/model.js'
-import { APP_VERSION, EMBEDDED_UI_HTML } from '../generated/assets.js'
+import {
+  clearDriverCache,
+  createDriverFromProfile,
+  discoverAmbientConnections,
+  getDriver,
+  importDiscoveredConnection,
+  PROVIDER_CATALOG,
+} from '../drivers/registry.js'
+import type { CorsRule } from '../drivers/types.js'
+import { analyzeBucketSpace } from '../engine/analytics.js'
+import { inspectCloudLakehouseTables } from '../engine/lakehouse.js'
+import {
+  applySafeFix,
+  listOpsSnapshots,
+  previewSafeFix,
+  probeCors,
+  restoreDeletedObjects,
+  rollbackSafeFix,
+  runDriverAudit,
+  type SafeFixActionId,
+  scanDeletedObjects,
+} from '../engine/ops.js'
+import { previewObject } from '../engine/preview.js'
+import { type TransferJob, transferManager } from '../engine/transfers.js'
+import { APP_VERSION, EMBEDDED_WEB_ASSETS } from '../generated/assets.js'
 import {
   type ApprovalDecision,
   type ApprovalRequest,
@@ -31,7 +53,6 @@ import {
 import {
   createSession,
   deleteSession,
-  getOrCreateWebSecret,
   listSessions,
   loadSession,
   probeEnvironment,
@@ -46,63 +67,93 @@ import {
   computeHealthScore,
   renderAuditHtml,
   runDemoStorageAudit,
-  runStorageAudit,
 } from '../storage/audit.js'
 import { listSnapshots, rollbackBucketSnapshot } from '../storage/mutate.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
-import {
-  listSafeStorageProfiles,
-  resolveStorageProfile,
-  STORAGE_PRESETS,
-  s3List,
-  testStorageProfile,
-} from '../storage/s3.js'
+import { listSafeStorageProfiles } from '../storage/s3.js'
 import { connectMcpServers } from '../tools/mcp.js'
 
-export interface WebServerHandle {
-  url: string
-  token: string
-  close: () => Promise<void>
+const MIME_BY_EXT: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
 }
 
-function isAllowedHost(hostHeader: string | undefined, port: number): boolean {
-  if (!hostHeader) return true
-  const raw = hostHeader.trim().toLowerCase()
-  const allowed = new Set([
-    `127.0.0.1:${port}`,
-    `localhost:${port}`,
-    `[::1]:${port}`,
-    '127.0.0.1',
-    'localhost',
-    '[::1]',
-  ])
-  return allowed.has(raw)
+function resolveDiskWebAsset(pathname: string): { contentType: string; buf: Buffer } | null {
+  try {
+    const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
+    const distWeb = join(root, 'dist-web')
+    if (!existsSync(distWeb)) return null
+    const rel = pathname === '/' ? '/index.html' : pathname
+    const safe = resolve(distWeb, `.${rel}`)
+    if (!safe.startsWith(distWeb) || !existsSync(safe)) return null
+    const buf = readFileSync(safe)
+    const ct = MIME_BY_EXT[extname(safe).toLowerCase()] || 'application/octet-stream'
+    return { contentType: ct, buf }
+  } catch {
+    return null
+  }
 }
 
-function readBody(req: IncomingMessage, maxBytes = 512_000): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    let total = 0
-    req.on('data', (c: Buffer) => {
-      total += c.length
-      if (total > maxBytes) {
-        req.resume()
-        reject(new Error('Payload too large'))
-        return
-      }
-      chunks.push(c)
+function serveWebAsset(pathname: string, res: ServerResponse): boolean {
+  const key = pathname === '/' ? '/index.html' : pathname
+  const disk = resolveDiskWebAsset(key)
+  if (disk) {
+    res.writeHead(200, {
+      'content-type': disk.contentType,
+      'cache-control': key.startsWith('/assets/')
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache',
     })
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8').trim()
-      if (!raw) return resolve({})
-      try {
-        resolve(JSON.parse(raw) as Record<string, unknown>)
-      } catch {
-        reject(new Error('Invalid JSON body'))
-      }
+    res.end(disk.buf)
+    return true
+  }
+  const emb = EMBEDDED_WEB_ASSETS[key]
+  if (emb) {
+    const body = emb.encoding === 'base64' ? Buffer.from(emb.data, 'base64') : emb.data
+    res.writeHead(200, {
+      'content-type': emb.contentType,
+      'cache-control': key.startsWith('/assets/')
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache',
     })
-    req.on('error', reject)
-  })
+    res.end(body)
+    return true
+  }
+  return false
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = 2 * 1024 * 1024,
+): Promise<Record<string, any>> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of req) {
+    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+    total += b.length
+    if (total > maxBytes) throw new Error('Request body too large')
+    chunks.push(b)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (!raw) return {}
+  return JSON.parse(raw) as Record<string, any>
+}
+
+async function readRawBuffer(req: IncomingMessage, maxBytes = 100 * 1024 * 1024): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of req) {
+    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+    total += b.length
+    if (total > maxBytes) throw new Error('Upload exceeds 100 MiB single-request limit')
+    chunks.push(b)
+  }
+  return Buffer.concat(chunks)
 }
 
 function sendJson(
@@ -111,98 +162,138 @@ function sendJson(
   data: unknown,
   extraHeaders?: Record<string, string>,
 ): void {
-  if (res.headersSent) return
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
     ...(extraHeaders || {}),
   })
   res.end(JSON.stringify(data))
 }
 
-function parseCookie(header: string | undefined, name: string): string | undefined {
-  if (!header) return undefined
+function parseCookies(header?: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!header) return out
   for (const part of header.split(';')) {
     const eq = part.indexOf('=')
-    if (eq < 0) continue
-    if (part.slice(0, eq).trim() === name) return decodeURIComponent(part.slice(eq + 1).trim())
+    if (eq <= 0) continue
+    out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim())
   }
-  return undefined
+  return out
 }
 
-export async function startWebServer(opts: {
+export interface WebServerOptions {
   cwd: string
   mode: SafetyMode
   modelSpec?: string
   host?: string
   port?: number
   token?: string
-}): Promise<WebServerHandle> {
-  const host = opts.host || '127.0.0.1'
-  const token = opts.token || getOrCreateWebSecret()
+}
+
+export async function startWebServer(opts: WebServerOptions): Promise<{
+  url: string
+  token: string
+  close: () => Promise<void>
+}> {
+  const host = opts.host ?? '127.0.0.1'
+  const token = opts.token || randomBytes(24).toString('hex')
   const tokenBuf = Buffer.from(token)
-  const here = dirname(fileURLToPath(import.meta.url))
-  const uiPath = join(here, 'ui.html')
-  const html = existsSync(uiPath) ? readFileSync(uiPath, 'utf8') : EMBEDDED_UI_HTML
+  const cookieName = 'sagent_auth'
+  let actualPort = opts.port ?? 7420
 
-  let currentMode: SafetyMode = opts.mode
-  let currentModel = opts.modelSpec
-  let lastAuditReport: AuditReport | null = null
-  const activeTurns = new Map<string, { ac: AbortController; steerQueue: string[] }>()
-  const pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>()
+  const safeMatch = (candidate: string): boolean => {
+    const candBuf = Buffer.from(candidate)
+    return candBuf.length === tokenBuf.length && timingSafeEqual(candBuf, tokenBuf)
+  }
 
-  // Persistent MCP servers shared cleanly across Web UI turns (parity with TUI)
-  let activeMcpGate = new PermissionGate('plan', opts.cwd)
-  const mcp = await connectMcpServers(opts.cwd, () => activeMcpGate).catch(() => ({
-    tools: {},
-    names: [],
-    close: async () => {},
-  }))
-
-  const safeMatch = (candidate: string | undefined): boolean => {
-    if (!candidate) return false
-    const buf = Buffer.from(candidate.trim())
-    return buf.length === tokenBuf.length && timingSafeEqual(buf, tokenBuf)
+  const checkOrigin = (req: IncomingMessage): boolean => {
+    const origin = req.headers.origin
+    if (!origin) return true
+    try {
+      const u = new URL(origin)
+      const allowedHost =
+        u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === host
+      return (
+        allowedHost &&
+        (u.port === String(actualPort) ||
+          u.port === '5173' ||
+          u.port === '1420' ||
+          u.protocol === 'tauri:')
+      )
+    } catch {
+      return false
+    }
   }
 
   const checkAuth = (req: IncomingMessage): boolean => {
-    const h = req.headers.authorization || ''
-    const m = /^Bearer\s+(.+)$/i.exec(h)
-    if (m && safeMatch(m[1])) return true
-    const cookieTok = parseCookie(req.headers.cookie, 'sagent_auth')
-    return safeMatch(cookieTok)
+    const auth = req.headers.authorization || ''
+    if (auth.startsWith('Bearer ') && safeMatch(auth.slice(7).trim())) return true
+    const cookieTok = parseCookies(req.headers.cookie)[cookieName]
+    if (cookieTok && safeMatch(cookieTok)) {
+      if (req.method !== 'GET' && req.method !== 'HEAD' && !checkOrigin(req)) return false
+      return true
+    }
+    return false
   }
 
   const makeCookieHeader = () =>
-    `sagent_auth=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`
+    `${cookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`
 
-  let actualPort = opts.port ?? 7420
+  let currentMode: SafetyMode = opts.mode
+  let currentModel: string | undefined = opts.modelSpec
+  let lastAuditReport: AuditReport | null = null
+
+  const pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>()
+  const activeTurns = new Map<string, { ac: AbortController; steerQueue: string[] }>()
+  const mcp = await connectMcpServers(opts.cwd, new PermissionGate('plan', opts.cwd))
+
+  const buildConnectionsList = () => {
+    const saved = listSafeStorageProfiles().map((p) => ({
+      id: p.name,
+      name: p.name,
+      provider: p.provider,
+      region: p.region,
+      endpoint: p.endpoint,
+      defaultBucket: p.defaultBucket,
+      isDefault: p.isDefault,
+      builtIn: false,
+    }))
+    return [
+      ...saved,
+      {
+        id: 'sandbox',
+        name: 'Sandbox (Demo)',
+        provider: 'sandbox',
+        region: 'us-east-1',
+        endpoint: 'sandbox://local',
+        defaultBucket: undefined,
+        isDefault: saved.length === 0,
+        builtIn: true,
+      },
+    ]
+  }
 
   const server = createServer(async (req, res) => {
     try {
-      if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
-        if (!isAllowedHost(req.headers.host, actualPort)) {
-          sendJson(res, 403, { error: 'Forbidden Host header' })
-          return
-        }
-      }
-
-      const url = new URL(req.url || '/', `http://127.0.0.1:${actualPort}`)
+      const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`)
       const path = url.pathname
 
-      // Auto-bootstrap HttpOnly cookie when opened via `http://127.0.0.1:7420/?token=...`
+      // Auto-authenticate browser on `/?token=...`
       if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
         const qTok = url.searchParams.get('token')
         if (qTok && safeMatch(qTok)) {
-          res.writeHead(302, {
-            location: '/',
-            'set-cookie': makeCookieHeader(),
-          })
+          res.writeHead(302, { location: '/', 'set-cookie': makeCookieHeader() })
           res.end()
           return
         }
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-        res.end(html)
-        return
+        if (serveWebAsset('/index.html', res)) return
+      }
+
+      // Serve static built React/Vite assets (JS/CSS/SVG/favicon)
+      if (req.method === 'GET' && !path.startsWith('/api/')) {
+        if (serveWebAsset(path, res)) return
+        // SPA fallback
+        if (serveWebAsset('/index.html', res)) return
       }
 
       if (req.method === 'GET' && path === '/api/health') {
@@ -218,7 +309,7 @@ export async function startWebServer(opts: {
       }
 
       if (req.method === 'POST' && path === '/api/auth') {
-        const body = await readBody(req)
+        const body = await readJsonBody(req)
         const provided = typeof body.token === 'string' ? body.token : ''
         if (!safeMatch(provided)) {
           sendJson(res, 401, { error: 'Invalid access token' })
@@ -233,6 +324,7 @@ export async function startWebServer(opts: {
         return
       }
 
+      // ── Workbench State & Discovery ───────────────────────────────────────────────────────
       if (req.method === 'GET' && path === '/api/state') {
         const parsed = parseModelSpec(currentModel)
         sendJson(res, 200, {
@@ -241,24 +333,515 @@ export async function startWebServer(opts: {
           mode: currentMode,
           model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
           configured: hasConfiguredModel(currentModel),
+          connections: buildConnectionsList(),
+          providerCatalog: PROVIDER_CATALOG,
+          modelPresets: WORKBENCH_MODEL_PRESETS,
           env: probeEnvironment(opts.cwd),
-          storageProfiles: listSafeStorageProfiles(),
-          storagePresets: STORAGE_PRESETS,
           skills: listSkillSummaries(opts.cwd),
           sessions: listSessions(30),
-          snapshotsCount: listSnapshots(50).length,
+          snapshotsCount: listOpsSnapshots(50).length + listSnapshots(50).length,
+          transfers: transferManager.listJobs(30),
           mcpServers: mcp.names,
         })
         return
       }
 
-      if (req.method === 'POST' && path === '/api/test-model') {
-        const body = await readBody(req)
-        const provider = String(body.provider || 'anthropic') as ProviderName
-        if (!['anthropic', 'openai', 'gemini', 'compatible'].includes(provider)) {
-          sendJson(res, 400, { error: 'Invalid provider' })
+      if (req.method === 'GET' && path === '/api/connections/discover') {
+        const discovered = discoverAmbientConnections().map((d) => ({
+          source: d.source,
+          suggestedName: d.suggestedName,
+          provider: d.provider,
+          region: d.region,
+          endpoint: d.endpoint,
+          detail: d.detail,
+        }))
+        sendJson(res, 200, { discovered })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/connections/import') {
+        const body = await readJsonBody(req)
+        const targetName = String(body.suggestedName || '')
+        const all = discoverAmbientConnections()
+        const match = all.find((d) => d.suggestedName === targetName)
+        if (!match) {
+          sendJson(res, 404, { error: `Discovered connection "${targetName}" not found.` })
           return
         }
+        importDiscoveredConnection(match)
+        sendJson(res, 200, { ok: true, connections: buildConnectionsList() })
+        return
+      }
+
+      if (
+        req.method === 'POST' &&
+        (path === '/api/connections/test' ||
+          path === '/api/connections' ||
+          path === '/api/storage/test' ||
+          path === '/api/storage')
+      ) {
+        const body = await readJsonBody(req)
+        const provider = String(body.provider || 'aws') as StorageProfile['provider']
+        const profile: StorageProfile = {
+          name: String(body.name || `${provider}-default`)
+            .trim()
+            .replace(/[^a-zA-Z0-9._-]/g, '-'),
+          provider,
+          region: String(
+            body.region ||
+              (provider === 'r2'
+                ? 'auto'
+                : provider === 'oss'
+                  ? 'oss-cn-hangzhou'
+                  : provider === 'cos'
+                    ? 'ap-guangzhou'
+                    : 'us-east-1'),
+          ).trim(),
+          endpoint:
+            typeof body.endpoint === 'string' ? body.endpoint.trim() || undefined : undefined,
+          accessKeyId: String(body.accessKeyId || '').trim(),
+          secretAccessKey: String(body.secretAccessKey || '').trim(),
+          sessionToken:
+            typeof body.sessionToken === 'string'
+              ? body.sessionToken.trim() || undefined
+              : undefined,
+          defaultBucket:
+            typeof body.defaultBucket === 'string'
+              ? body.defaultBucket.trim() || undefined
+              : undefined,
+          forcePathStyle:
+            typeof body.forcePathStyle === 'boolean' ? body.forcePathStyle : undefined,
+        }
+        if (!profile.accessKeyId || !profile.secretAccessKey) {
+          sendJson(res, 400, { error: 'Access Key ID and Secret Access Key are required.' })
+          return
+        }
+        if (path.endsWith('/test')) {
+          const drv = createDriverFromProfile(profile)
+          sendJson(res, 200, await drv.testConnection())
+          return
+        }
+        upsertStorageProfile(profile, true)
+        clearDriverCache()
+        sendJson(res, 200, {
+          ok: true,
+          connections: buildConnectionsList(),
+          profiles: listSafeStorageProfiles(),
+        })
+        return
+      }
+
+      const connDel = /^\/api\/(?:connections|storage)\/([^/]+)$/.exec(path)
+      if (req.method === 'DELETE' && connDel) {
+        const id = decodeURIComponent(connDel[1]!)
+        const deleted = removeStorageProfile(id)
+        clearDriverCache()
+        sendJson(res, 200, {
+          deleted,
+          connections: buildConnectionsList(),
+          profiles: listSafeStorageProfiles(),
+        })
+        return
+      }
+
+      // ── Buckets & Objects Data Plane ──────────────────────────────────────────────────────
+      if (req.method === 'GET' && (path === '/api/buckets' || path === '/api/storage/buckets')) {
+        const conn = url.searchParams.get('conn') || url.searchParams.get('profile') || undefined
+        try {
+          const driver = getDriver(conn)
+          const buckets = await driver.listBuckets()
+          sendJson(res, 200, {
+            ok: true,
+            connectionId: driver.id,
+            provider: driver.provider,
+            buckets: path === '/api/storage/buckets' ? buckets.map((b) => b.name) : buckets,
+            bucketDetails: buckets,
+          })
+        } catch (err) {
+          sendJson(res, 200, {
+            ok: false,
+            buckets: [],
+            bucketDetails: [],
+            error: formatFriendlyError(err),
+          })
+        }
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/objects') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket query param is required' })
+          return
+        }
+        const prefix = url.searchParams.get('prefix') || ''
+        const cursor = url.searchParams.get('cursor') || undefined
+        const maxKeys = Number(url.searchParams.get('maxKeys') || '500')
+        const driver = getDriver(conn)
+        const page = await driver.listObjects(bucket, { prefix, delimiter: '/', cursor, maxKeys })
+        sendJson(res, 200, page)
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/objects/stat') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const key = url.searchParams.get('key') || ''
+        if (!bucket || !key) {
+          sendJson(res, 400, { error: 'bucket and key are required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const [stat, versions] = await Promise.all([
+          driver.statObject(bucket, key),
+          driver.listObjectVersions(bucket, { prefix: key, maxKeys: 50 }).catch(() => []),
+        ])
+        sendJson(res, 200, { stat, versions: versions.filter((v) => v.key === key) })
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/objects/preview') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const key = url.searchParams.get('key') || ''
+        const maxRows = Number(url.searchParams.get('maxRows') || '100')
+        if (!bucket || !key) {
+          sendJson(res, 400, { error: 'bucket and key are required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const preview = await previewObject(driver, bucket, key, { maxRows })
+        sendJson(res, 200, preview)
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/objects/download') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const key = url.searchParams.get('key') || ''
+        if (!bucket || !key) {
+          sendJson(res, 400, { error: 'bucket and key are required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const { stream, size, contentType } = await driver.getObjectStream(bucket, key)
+        const fileName = encodeURIComponent(key.split('/').pop() || 'download')
+        res.writeHead(200, {
+          'content-type': contentType || 'application/octet-stream',
+          ...(size > 0 ? { 'content-length': String(size) } : {}),
+          'content-disposition': `attachment; filename*=UTF-8''${fileName}`,
+        })
+        stream.pipe(res)
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/objects/presign') {
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        const shareUrl = await driver.getPresignedUrl(
+          String(body.bucket || ''),
+          String(body.key || ''),
+          Number(body.expiresInSec || 3600),
+          body.method === 'PUT' ? 'PUT' : 'GET',
+        )
+        sendJson(res, 200, { url: shareUrl, expiresInSec: Number(body.expiresInSec || 3600) })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/objects/upload') {
+        const conn = String(req.headers['x-sagent-conn'] || 'sandbox')
+        const bucket = decodeURIComponent(String(req.headers['x-sagent-bucket'] || ''))
+        const key = decodeURIComponent(String(req.headers['x-sagent-key'] || ''))
+        const storageClass = String(req.headers['x-sagent-storage-class'] || '') || undefined
+        const contentType = String(req.headers['content-type'] || 'application/octet-stream')
+        if (!bucket || !key) {
+          sendJson(res, 400, { error: 'x-sagent-bucket and x-sagent-key headers are required' })
+          return
+        }
+        const data = await readRawBuffer(req)
+        const job = await transferManager.enqueueUpload({
+          connectionId: conn,
+          bucket,
+          key,
+          data,
+          contentType,
+          storageClass,
+        })
+        sendJson(res, job.status === 'completed' ? 200 : 500, {
+          ok: job.status === 'completed',
+          job,
+        })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/objects/tags') {
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        await driver.setObjectTags(
+          String(body.bucket),
+          String(body.key),
+          (body.tags || {}) as Record<string, string>,
+        )
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/objects/delete') {
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        const items = Array.isArray(body.items) ? body.items : []
+        const result = await driver.deleteObjects(String(body.bucket), items)
+        sendJson(res, 200, result)
+        return
+      }
+
+      // ── Space & Cost Analytics + Cloud Lakehouse ──────────────────────────────────────────
+      if (req.method === 'GET' && path === '/api/analytics/space') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const prefix = url.searchParams.get('prefix') || ''
+        const maxObjects = Number(url.searchParams.get('maxObjects') || '5000')
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket is required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const report = await analyzeBucketSpace(driver, bucket, { prefix, maxObjects })
+        sendJson(res, 200, report)
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/lakehouse/inspect') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const prefix = url.searchParams.get('prefix') || ''
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket is required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const tables = await inspectCloudLakehouseTables(driver, bucket, prefix)
+        sendJson(res, 200, { bucket, prefix, tables })
+        return
+      }
+
+      // ── Audit, 1-Click Safe Fixes, Snapshots, Time-Travel Undelete & CORS Probe ───────────
+      if (req.method === 'POST' && path === '/api/audit') {
+        const body = await readJsonBody(req)
+        if (body.demo === true) {
+          const demo = runDemoStorageAudit()
+          lastAuditReport = demo
+          sendJson(res, 200, { ...demo, healthScore: computeHealthScore(demo) })
+          return
+        }
+        const driver = getDriver(body.conn || body.profile)
+        const report = await runDriverAudit(driver, body.bucket || undefined)
+        lastAuditReport = report
+        sendJson(res, 200, report)
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/audit/report.html') {
+        if (!lastAuditReport) {
+          sendJson(res, 404, { error: 'No audit report generated yet.' })
+          return
+        }
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-disposition': `inline; filename="storage-audit-${new Date().toISOString().slice(0, 10)}.html"`,
+        })
+        res.end(renderAuditHtml(lastAuditReport))
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/ops/fix/preview') {
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        const snap = await previewSafeFix(
+          driver,
+          String(body.bucket),
+          String(body.actionId) as SafeFixActionId,
+          body.corsRule ? { corsRule: body.corsRule as CorsRule } : undefined,
+        )
+        sendJson(res, 200, snap)
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/ops/fix/apply') {
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        const snap = await applySafeFix(driver, String(body.snapshotId))
+        sendJson(res, 200, { ok: true, snapshot: snap })
+        return
+      }
+
+      if (req.method === 'GET' && (path === '/api/ops/snapshots' || path === '/api/snapshots')) {
+        sendJson(res, 200, {
+          opsSnapshots: listOpsSnapshots(50),
+          snapshots: listSnapshots(50),
+        })
+        return
+      }
+
+      const opsRb = /^\/api\/ops\/snapshots\/([^/]+)\/rollback$/.exec(path)
+      if (req.method === 'POST' && opsRb) {
+        const snapId = decodeURIComponent(opsRb[1]!)
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        const snap = await rollbackSafeFix(driver, snapId)
+        sendJson(res, 200, { ok: true, snapshot: snap })
+        return
+      }
+
+      const legacyRb = /^\/api\/snapshots\/([^/]+)\/rollback$/.exec(path)
+      if (req.method === 'POST' && legacyRb) {
+        const snapId = decodeURIComponent(legacyRb[1]!)
+        sendJson(res, 200, await rollbackBucketSnapshot(snapId))
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/ops/deleted') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const prefix = url.searchParams.get('prefix') || ''
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket is required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const deleted = await scanDeletedObjects(driver, bucket, prefix)
+        sendJson(res, 200, { bucket, prefix, deleted })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/ops/undelete') {
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        const items = Array.isArray(body.items) ? body.items : []
+        const result = await restoreDeletedObjects(driver, String(body.bucket), items)
+        sendJson(res, 200, result)
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/ops/cors-probe') {
+        const body = await readJsonBody(req)
+        const driver = getDriver(body.conn)
+        const result = await probeCors(driver, String(body.bucket), {
+          url: typeof body.url === 'string' ? body.url : undefined,
+          key: typeof body.key === 'string' ? body.key : undefined,
+          origin: String(body.origin || 'https://app.example.com'),
+          method: String(body.method || 'GET'),
+          requestHeaders: Array.isArray(body.requestHeaders)
+            ? body.requestHeaders.map(String)
+            : undefined,
+        })
+        sendJson(res, 200, result)
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/explain-url') {
+        const body = await readJsonBody(req)
+        sendJson(res, 200, explainPresignedUrl(String(body.url || '').trim()))
+        return
+      }
+
+      // ── Transfers Queue & SSE Stream ──────────────────────────────────────────────────────
+      if (req.method === 'GET' && path === '/api/transfers') {
+        sendJson(res, 200, { jobs: transferManager.listJobs(50) })
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/transfers/stream') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+        })
+        const send = (ev: string, data: unknown) => {
+          if (!res.writableEnded) res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`)
+        }
+        send('init', { jobs: transferManager.listJobs(50) })
+        const onUpdate = (job: TransferJob) => send('update', job)
+        const onCleared = () => send('init', { jobs: transferManager.listJobs(50) })
+        transferManager.on('update', onUpdate)
+        transferManager.on('cleared', onCleared)
+        const ping = setInterval(() => {
+          if (!res.writableEnded) res.write(': ping\n\n')
+        }, 20_000)
+        req.on('close', () => {
+          clearInterval(ping)
+          transferManager.off('update', onUpdate)
+          transferManager.off('cleared', onCleared)
+        })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/transfers/copy') {
+        const body = await readJsonBody(req)
+        const job = transferManager.startCrossCloudCopy({
+          sourceConnectionId: String(body.sourceConn || 'sandbox'),
+          sourceBucket: String(body.sourceBucket),
+          sourceKeys: Array.isArray(body.sourceKeys) ? body.sourceKeys.map(String) : [],
+          destConnectionId: String(body.destConn || body.sourceConn || 'sandbox'),
+          destBucket: String(body.destBucket),
+          destPrefix: typeof body.destPrefix === 'string' ? body.destPrefix : '',
+          storageClass:
+            typeof body.storageClass === 'string' && body.storageClass
+              ? body.storageClass
+              : undefined,
+        })
+        sendJson(res, 200, { ok: true, job })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/transfers/sync') {
+        const body = await readJsonBody(req)
+        const job = transferManager.startPrefixSync({
+          sourceConnectionId: String(body.sourceConn || 'sandbox'),
+          sourceBucket: String(body.sourceBucket),
+          sourcePrefix: String(body.sourcePrefix || ''),
+          destConnectionId: String(body.destConn || body.sourceConn || 'sandbox'),
+          destBucket: String(body.destBucket),
+          destPrefix: String(body.destPrefix || ''),
+          storageClass:
+            typeof body.storageClass === 'string' && body.storageClass
+              ? body.storageClass
+              : undefined,
+        })
+        sendJson(res, 200, { ok: true, job })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/transfers/storage-class') {
+        const body = await readJsonBody(req)
+        const job = transferManager.startBatchStorageClass({
+          connectionId: String(body.conn || 'sandbox'),
+          bucket: String(body.bucket),
+          keys: Array.isArray(body.keys) ? body.keys.map(String) : [],
+          storageClass: String(body.storageClass || 'STANDARD_IA'),
+        })
+        sendJson(res, 200, { ok: true, job })
+        return
+      }
+
+      const txCancel = /^\/api\/transfers\/([^/]+)\/cancel$/.exec(path)
+      if (req.method === 'POST' && txCancel) {
+        sendJson(res, 200, {
+          cancelled: transferManager.cancelJob(decodeURIComponent(txCancel[1]!)),
+        })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/transfers/clear') {
+        sendJson(res, 200, { cleared: transferManager.clearFinished() })
+        return
+      }
+
+      // ── AI Model Config & Context-Aware AI Copilot ────────────────────────────────────────
+      if (req.method === 'POST' && path === '/api/test-model') {
+        const body = await readJsonBody(req)
+        const provider = String(body.provider || 'compatible') as ProviderName
         const check = await verifyModelConnection({
           provider,
           apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
@@ -269,7 +852,7 @@ export async function startWebServer(opts: {
       }
 
       if (req.method === 'POST' && path === '/api/config') {
-        const body = await readBody(req)
+        const body = await readJsonBody(req)
         if (
           typeof body.mode === 'string' &&
           ['default', 'plan', 'auto-edit', 'yolo'].includes(body.mode)
@@ -283,27 +866,26 @@ export async function startWebServer(opts: {
             : undefined
         const model =
           typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined
-        const baseUrl =
-          typeof body.baseUrl === 'string' ? body.baseUrl.trim() || undefined : undefined
         const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : undefined
+        const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined
 
-        if (provider || model || baseUrl !== undefined || apiKey) {
-          const fullModel = model
-            ? model.includes('/') || !provider
-              ? model
-              : `${provider}/${model}`
-            : undefined
-          updateUserConfig({
-            ...(provider ? { provider } : {}),
-            ...(fullModel ? { model: fullModel } : {}),
-            ...(body.baseUrl !== undefined ? { baseUrl } : {}),
-            ...(apiKey && provider ? { apiKeys: { [provider]: apiKey } } : {}),
-          })
-          if (fullModel) currentModel = fullModel
+        if (provider || model || apiKey !== undefined || baseUrl !== undefined) {
+          const patch: Parameters<typeof updateUserConfig>[0] = {}
+          if (provider) patch.provider = provider
+          if (model) {
+            patch.model = model
+            currentModel = provider && !model.includes('/') ? `${provider}/${model}` : model
+          }
+          if (provider && apiKey) patch.apiKeys = { [provider]: apiKey }
+          if (provider && baseUrl !== undefined) {
+            patch.baseUrl = baseUrl || undefined
+            patch.baseUrls = { [provider]: baseUrl || undefined }
+          }
+          updateUserConfig(patch)
         }
-
         const parsed = parseModelSpec(currentModel)
         sendJson(res, 200, {
+          ok: true,
           mode: currentMode,
           model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
           configured: hasConfiguredModel(currentModel),
@@ -311,256 +893,143 @@ export async function startWebServer(opts: {
         return
       }
 
-      // Built-in S3-compatible storage profile endpoints (zero secret echo)
-      if (req.method === 'GET' && path === '/api/storage') {
-        sendJson(res, 200, {
-          profiles: listSafeStorageProfiles(),
-          presets: STORAGE_PRESETS,
-        })
-        return
-      }
-
-      if (req.method === 'POST' && (path === '/api/storage/test' || path === '/api/storage')) {
-        const body = await readBody(req)
-        const provider = String(body.provider || 'aws') as StorageProfile['provider']
-        const profile: StorageProfile = {
-          name: String(body.name || provider).trim() || provider,
-          provider,
-          region: String(body.region || 'us-east-1').trim() || 'us-east-1',
-          endpoint:
-            typeof body.endpoint === 'string' ? body.endpoint.trim() || undefined : undefined,
-          accessKeyId: String(body.accessKeyId || '').trim(),
-          secretAccessKey: String(body.secretAccessKey || '').trim(),
-          defaultBucket:
-            typeof body.defaultBucket === 'string'
-              ? body.defaultBucket.trim() || undefined
-              : undefined,
-          forcePathStyle:
-            typeof body.forcePathStyle === 'boolean' ? body.forcePathStyle : undefined,
-        }
-        if (!profile.accessKeyId || !profile.secretAccessKey) {
-          sendJson(res, 400, { error: 'accessKeyId and secretAccessKey are required' })
-          return
-        }
-        if (path === '/api/storage/test') {
-          sendJson(res, 200, await testStorageProfile(profile))
-          return
-        }
-        upsertStorageProfile(profile, true)
-        sendJson(res, 200, { ok: true, profiles: listSafeStorageProfiles() })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/storage/buckets') {
-        const profileName = url.searchParams.get('profile') || undefined
-        try {
-          const prof = resolveStorageProfile(profileName)
-          if (prof.defaultBucket) {
-            sendJson(res, 200, {
-              ok: true,
-              profile: prof.name,
-              provider: prof.provider,
-              buckets: [prof.defaultBucket],
-            })
-            return
-          }
-          const listed = await s3List(prof)
-          const buckets = ('buckets' in listed && listed.buckets ? listed.buckets : [])
-            .map((b) => b.name)
-            .filter(Boolean)
-            .slice(0, 40)
-          sendJson(res, 200, { ok: true, profile: prof.name, provider: prof.provider, buckets })
-        } catch (err) {
-          sendJson(res, 200, {
-            ok: false,
-            buckets: [],
-            error: formatFriendlyError(err),
-          })
-        }
-        return
-      }
-
-      const storageDelMatch = /^\/api\/storage\/([^/]+)$/.exec(path)
-      if (req.method === 'DELETE' && storageDelMatch) {
-        const name = decodeURIComponent(storageDelMatch[1]!)
-        sendJson(res, 200, {
-          deleted: removeStorageProfile(name),
-          profiles: listSafeStorageProfiles(),
-        })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/audit') {
-        const body = await readBody(req)
-        const report =
-          body.demo === true
-            ? runDemoStorageAudit()
-            : await runStorageAudit({
-                profileName:
-                  typeof body.profile === 'string' && body.profile ? body.profile : undefined,
-                bucket: typeof body.bucket === 'string' && body.bucket ? body.bucket : undefined,
-                maxObjects: typeof body.maxObjects === 'number' ? body.maxObjects : 2000,
-              })
-        lastAuditReport = report
-        sendJson(res, 200, { ...report, healthScore: computeHealthScore(report) })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/audit/report.html') {
-        if (!lastAuditReport) {
-          sendJson(res, 404, { error: 'No audit report generated yet. Run an audit first.' })
-          return
-        }
-        res.writeHead(200, {
-          'content-type': 'text/html; charset=utf-8',
-          'content-disposition': `attachment; filename="sagent-audit-${lastAuditReport.profile}.html"`,
-        })
-        res.end(renderAuditHtml(lastAuditReport))
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/explain-url') {
-        const body = await readBody(req)
-        const rawUrl = String(body.url || '').trim()
-        if (!rawUrl) return sendJson(res, 400, { error: 'url is required' })
-        sendJson(res, 200, explainPresignedUrl(rawUrl))
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/snapshots') {
-        sendJson(res, 200, { snapshots: listSnapshots(25) })
-        return
-      }
-
-      const rbMatch = /^\/api\/snapshots\/([^/]+)\/rollback$/.exec(path)
-      if (req.method === 'POST' && rbMatch) {
-        const sid = decodeURIComponent(rbMatch[1]!)
-        sendJson(res, 200, await rollbackBucketSnapshot(sid))
+      if (req.method === 'GET' && path === '/api/sessions') {
+        sendJson(res, 200, { sessions: listSessions(30) })
         return
       }
 
       if (req.method === 'POST' && path === '/api/sessions') {
-        const body = await readBody(req)
-        const s = createSession(opts.cwd, String(body.title || 'New Session'), currentModel)
-        sendJson(res, 201, { session: s.meta })
+        const body = await readJsonBody(req)
+        const title =
+          typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'New Session'
+        const sess = createSession(opts.cwd, title, currentModel)
+        sendJson(res, 201, sess.meta)
         return
       }
 
       const sessMatch = /^\/api\/sessions\/([^/]+)$/.exec(path)
       if (sessMatch) {
-        const sid = decodeURIComponent(sessMatch[1]!)
+        const id = decodeURIComponent(sessMatch[1]!)
         if (req.method === 'GET') {
-          const s = loadSession(sid)
-          if (!s) return sendJson(res, 404, { error: 'Session not found' })
-          sendJson(res, 200, { session: s.meta, messages: s.messages })
+          const data = loadSession(id)
+          if (!data) {
+            sendJson(res, 404, { error: 'Session not found' })
+            return
+          }
+          sendJson(res, 200, data)
           return
         }
         if (req.method === 'DELETE') {
-          sendJson(res, 200, { deleted: deleteSession(sid) })
+          sendJson(res, 200, { deleted: deleteSession(id) })
           return
         }
       }
 
-      const approveMatch = /^\/api\/approve\/([^/]+)$/.exec(path)
-      if (req.method === 'POST' && approveMatch) {
-        const aid = decodeURIComponent(approveMatch[1]!)
-        const resolver = pendingApprovals.get(aid)
-        if (!resolver) return sendJson(res, 404, { error: 'Approval request not found or expired' })
-        const body = await readBody(req)
-        const dec = String(body.decision || 'deny') as ApprovalDecision
-        pendingApprovals.delete(aid)
-        resolver(['allow-once', 'allow-session', 'deny'].includes(dec) ? dec : 'deny')
-        sendJson(res, 200, { ok: true, decision: dec })
+      if (req.method === 'POST' && path === '/api/approve') {
+        const body = await readJsonBody(req)
+        const id = String(body.id || '')
+        const decision = String(body.decision || 'deny') as ApprovalDecision
+        const resolver = pendingApprovals.get(id)
+        if (!resolver) {
+          sendJson(res, 404, { error: 'Approval request not found or already resolved' })
+          return
+        }
+        pendingApprovals.delete(id)
+        resolver(decision)
+        sendJson(res, 200, { ok: true })
         return
       }
 
-      const actionMatch = /^\/api\/sessions\/([^/]+)\/(turn|abort|steer|compact|learn)$/.exec(path)
-      if (req.method === 'POST' && actionMatch) {
-        const sid = decodeURIComponent(actionMatch[1]!)
-        const action = actionMatch[2]!
-        const body = await readBody(req)
+      if (req.method === 'POST' && path === '/api/cancel') {
+        const body = await readJsonBody(req)
+        const entry = activeTurns.get(String(body.sessionId || ''))
+        if (entry) entry.ac.abort('Cancelled by user')
+        sendJson(res, 200, { ok: true })
+        return
+      }
 
-        if (action === 'abort') {
-          const active = activeTurns.get(sid)
-          active?.ac.abort('user-stop')
-          sendJson(res, 200, { aborted: Boolean(active) })
-          return
-        }
-        if (action === 'steer') {
-          const active = activeTurns.get(sid)
-          const note = String(body.note || '').trim()
-          if (active && note) active.steerQueue.push(note)
-          sendJson(res, 200, { queued: Boolean(active && note) })
+      if (req.method === 'POST' && path === '/api/chat') {
+        const body = await readJsonBody(req)
+        const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+        if (!rawPrompt) {
+          sendJson(res, 400, { error: 'prompt is required' })
           return
         }
 
-        const session = loadSession(sid)
-        if (!session) return sendJson(res, 404, { error: 'Session not found' })
+        // Inject active Workbench context so Copilot knows exact connection/bucket/prefix/selected objects
+        const wb = body.workbenchContext as
+          | {
+              conn?: string
+              bucket?: string
+              prefix?: string
+              selectedKeys?: string[]
+              activeTab?: string
+            }
+          | undefined
+        const ctxNote = wb?.bucket
+          ? `[Active Workbench Context: connection="${wb.conn || 'sandbox'}", bucket="${wb.bucket}", prefix="${wb.prefix || ''}", tab="${wb.activeTab || 'objects'}"${wb.selectedKeys?.length ? `, selectedKeys=${JSON.stringify(wb.selectedKeys.slice(0, 10))}` : ''}]\n\n`
+          : ''
+        const prompt = `${ctxNote}${rawPrompt}`
 
-        if (action === 'compact') {
-          sendJson(res, 200, await compactSession(session, currentModel))
-          return
-        }
-        if (action === 'learn') {
-          const name =
-            typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined
-          sendJson(res, 200, { skill: await learnSkillFromSession(session, name, currentModel) })
-          return
-        }
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+        const session =
+          (sessionId ? loadSession(sessionId) : null) ??
+          createSession(opts.cwd, rawPrompt.slice(0, 60), currentModel)
 
-        if (activeTurns.has(sid)) {
-          sendJson(res, 409, { error: 'A turn is already active on this session.' })
+        if (activeTurns.has(session.meta.id)) {
+          activeTurns.get(session.meta.id)!.steerQueue.push(prompt)
+          sendJson(res, 202, { steered: true, sessionId: session.meta.id })
           return
         }
-        const prompt = String(body.prompt || '').trim()
-        if (!prompt) return sendJson(res, 400, { error: 'prompt is required' })
 
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache',
+          'cache-control': 'no-cache, no-transform',
           connection: 'keep-alive',
         })
-        const emitSse = (payload: Record<string, unknown>) => {
-          if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
+        const sendEvent = (event: string, data: unknown) => {
+          if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
         }
+        sendEvent('session', { sessionId: session.meta.id, title: session.meta.title })
 
         const ac = new AbortController()
         const steerQueue: string[] = []
-        activeTurns.set(sid, { ac, steerQueue })
-        req.on('close', () => ac.abort('client-disconnected'))
-
-        const turnPrompter = (permReq: ApprovalRequest) =>
-          new Promise<ApprovalDecision>((resolve) => {
-            pendingApprovals.set(permReq.id, resolve)
-            emitSse({ type: 'approval_request', request: permReq })
-            ac.signal.addEventListener(
-              'abort',
-              () => {
-                if (pendingApprovals.delete(permReq.id)) resolve('deny')
-              },
-              { once: true },
-            )
-          })
-        activeMcpGate = new PermissionGate(currentMode, opts.cwd, turnPrompter)
+        activeTurns.set(session.meta.id, { ac, steerQueue })
+        req.on('close', () => {
+          if (!res.writableEnded) ac.abort('Client disconnected')
+        })
 
         try {
-          await runAgentTurn({
+          const result = await runAgentTurn({
             session,
             prompt,
             cwd: opts.cwd,
             mode: currentMode,
             modelSpec: currentModel,
             signal: ac.signal,
-            steerQueue,
             extraTools: mcp.tools,
-            prompter: turnPrompter,
-            onEvent: (ev) => emitSse(ev as Record<string, unknown>),
+            steerQueue,
+            onEvent: (ev) => sendEvent(ev.type, ev),
+            prompter: async (approvalReq: ApprovalRequest) => {
+              const id = `ap_${randomUUID().slice(0, 8)}`
+              sendEvent('approval_request', { ...approvalReq, id })
+              return new Promise<ApprovalDecision>((resolveDecision) => {
+                pendingApprovals.set(id, resolveDecision)
+                ac.signal.addEventListener(
+                  'abort',
+                  () => {
+                    if (pendingApprovals.delete(id)) resolveDecision('deny')
+                  },
+                  { once: true },
+                )
+              })
+            },
           })
+          sendEvent('done', { sessionId: session.meta.id, ...result })
         } catch (err) {
-          emitSse({ type: 'error', message: formatFriendlyError(err) })
+          sendEvent('error', { message: formatFriendlyError(err) })
         } finally {
-          activeMcpGate = new PermissionGate('plan', opts.cwd)
-          activeTurns.delete(sid)
+          activeTurns.delete(session.meta.id)
           if (!res.writableEnded) res.end()
         }
         return
@@ -572,9 +1041,9 @@ export async function startWebServer(opts: {
     }
   })
 
-  await new Promise<void>((resolve, reject) => {
+  await new Promise<void>((resolveListen, reject) => {
     server.once('error', reject)
-    server.listen(opts.port ?? 7420, host, () => resolve())
+    server.listen(opts.port ?? 7420, host, () => resolveListen())
   })
   const addr = server.address() as { port: number }
   actualPort = addr.port
@@ -590,8 +1059,8 @@ export async function startWebServer(opts: {
         fn('deny')
       }
       await mcp.close().catch(() => {})
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve())
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose())
       })
     },
   }

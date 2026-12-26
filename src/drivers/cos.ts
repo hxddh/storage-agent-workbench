@@ -1,0 +1,453 @@
+/**
+ * Official Tencent Cloud COS StorageDriver (`cos-nodejs-sdk-v5`).
+ * Supports native COS regions/AppIDs, ACL, Policy, CORS, Lifecycle, Versioning,
+ * Multipart uploads, Range reads, and Presigned URLs.
+ */
+import { PassThrough, Readable } from 'node:stream'
+import COS from 'cos-nodejs-sdk-v5'
+import type { StorageProfile } from '../state/files.js'
+import type {
+  BucketGovernance,
+  BucketInfo,
+  CloudProvider,
+  ConnectionTestResult,
+  CorsRule,
+  LifecycleRuleView,
+  ListPage,
+  MultipartUploadInfo,
+  ObjectEntry,
+  ObjectStat,
+  ObjectVersion,
+  PutObjectOptions,
+  StorageDriver,
+} from './types.js'
+
+function cleanEtag(etag?: string): string | undefined {
+  return etag ? etag.replace(/^"+|"+$/g, '') : undefined
+}
+
+export class CosStorageDriver implements StorageDriver {
+  readonly id: string
+  readonly provider: CloudProvider = 'cos'
+  readonly region: string
+  readonly endpoint?: string
+  readonly defaultBucket?: string
+  private readonly cos: COS
+
+  constructor(profile: StorageProfile) {
+    this.id = profile.name
+    this.region = profile.region || 'ap-guangzhou'
+    this.endpoint = profile.endpoint?.trim() || undefined
+    this.defaultBucket = profile.defaultBucket?.trim() || undefined
+    this.cos = new COS({
+      SecretId: profile.accessKeyId,
+      SecretKey: profile.secretAccessKey,
+      ...(profile.sessionToken ? { SecurityToken: profile.sessionToken } : {}),
+    })
+  }
+
+  async testConnection(): Promise<ConnectionTestResult> {
+    const start = Date.now()
+    try {
+      if (this.defaultBucket) {
+        await this.cos.headBucket({ Bucket: this.defaultBucket, Region: this.region })
+        return {
+          ok: true,
+          latencyMs: Date.now() - start,
+          checkedBucket: this.defaultBucket,
+          buckets: [{ name: this.defaultBucket, region: this.region }],
+        }
+      }
+      const buckets = await this.listBuckets()
+      return { ok: true, latencyMs: Date.now() - start, buckets }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      let hint: string | undefined
+      if (/AccessDenied|403/i.test(msg)) {
+        hint =
+          '腾讯云 SecretId/SecretKey 无 GetService 权限，请填写完整 Bucket 名称（含 -AppID，如 mybucket-1250000000）。'
+      }
+      return { ok: false, latencyMs: Date.now() - start, error: msg, hint }
+    }
+  }
+
+  async listBuckets(): Promise<BucketInfo[]> {
+    if (this.defaultBucket) {
+      return [{ name: this.defaultBucket, region: this.region }]
+    }
+    const res = await this.cos.getService({})
+    return (res.Buckets || []).map((b) => ({
+      name: b.Name,
+      region: b.Location || this.region,
+      creationDate: b.CreationDate,
+    }))
+  }
+
+  async listObjects(
+    bucket: string,
+    opts?: { prefix?: string; delimiter?: string; cursor?: string; maxKeys?: number },
+  ): Promise<ListPage> {
+    const prefix = opts?.prefix ?? ''
+    const delimiter = opts?.delimiter === undefined ? '/' : opts.delimiter || undefined
+    const res = await this.cos.getBucket({
+      Bucket: bucket,
+      Region: this.region,
+      Prefix: prefix || undefined,
+      Delimiter: delimiter,
+      Marker: opts?.cursor || undefined,
+      MaxKeys: Math.min(1000, Math.max(1, opts?.maxKeys ?? 500)),
+    })
+
+    const folders: ObjectEntry[] = (res.CommonPrefixes || []).map((p) => {
+      const trimmed = p.Prefix.slice(prefix.length).replace(/\/$/, '')
+      return { key: p.Prefix, name: trimmed || p.Prefix, isFolder: true, size: 0 }
+    })
+
+    const objects: ObjectEntry[] = (res.Contents || [])
+      .filter((o) => o.Key !== prefix)
+      .map((o) => ({
+        key: o.Key,
+        name: o.Key.slice(prefix.length) || o.Key.split('/').pop() || o.Key,
+        isFolder: o.Key.endsWith('/') && Number(o.Size) === 0,
+        size: Number(o.Size || 0),
+        lastModified: o.LastModified,
+        storageClass: o.StorageClass || 'STANDARD',
+        etag: cleanEtag(o.ETag),
+      }))
+
+    const truncated = String(res.IsTruncated) === 'true'
+    return {
+      bucket,
+      prefix,
+      folders,
+      objects,
+      nextCursor: truncated ? res.NextMarker : undefined,
+      truncated,
+    }
+  }
+
+  async statObject(bucket: string, key: string): Promise<ObjectStat> {
+    const [head, tagRes] = await Promise.all([
+      this.cos.headObject({ Bucket: bucket, Region: this.region, Key: key }),
+      this.cos
+        .getObjectTagging({ Bucket: bucket, Region: this.region, Key: key })
+        .catch(() => ({ Tags: [] })),
+    ])
+    const h = (head.headers || {}) as Record<string, string>
+    const metadata: Record<string, string> = {}
+    for (const [k, v] of Object.entries(h)) {
+      if (k.toLowerCase().startsWith('x-cos-meta-')) {
+        metadata[k.slice(11)] = String(v)
+      }
+    }
+    const tags: Record<string, string> = {}
+    for (const t of tagRes.Tags || []) {
+      if (t.Key) tags[t.Key] = t.Value ?? ''
+    }
+    return {
+      key,
+      size: Number(h['content-length'] || 0),
+      etag: cleanEtag(h.etag),
+      contentType: h['content-type'],
+      lastModified: h['last-modified'] ? new Date(h['last-modified']).toISOString() : undefined,
+      storageClass: h['x-cos-storage-class'] || 'STANDARD',
+      cacheControl: h['cache-control'],
+      contentEncoding: h['content-encoding'],
+      versionId: h['x-cos-version-id'],
+      metadata,
+      tags,
+    }
+  }
+
+  async getObjectRange(
+    bucket: string,
+    key: string,
+    start: number,
+    endInclusive: number,
+  ): Promise<Uint8Array> {
+    const res = await this.cos.getObject({
+      Bucket: bucket,
+      Region: this.region,
+      Key: key,
+      Range: `bytes=${Math.max(0, start)}-${Math.max(start, endInclusive)}`,
+    })
+    const buf = Buffer.isBuffer(res.Body) ? res.Body : Buffer.from(String(res.Body || ''))
+    return new Uint8Array(buf)
+  }
+
+  async getObjectStream(
+    bucket: string,
+    key: string,
+  ): Promise<{ stream: Readable; size: number; contentType?: string }> {
+    const head = await this.statObject(bucket, key)
+    const pt = new PassThrough()
+    this.cos.getObject({ Bucket: bucket, Region: this.region, Key: key, Output: pt }, (err) => {
+      if (err) pt.destroy(err instanceof Error ? err : new Error(String(err)))
+    })
+    return { stream: pt, size: head.size, contentType: head.contentType }
+  }
+
+  async putObject(
+    bucket: string,
+    key: string,
+    body: Buffer | Uint8Array | Readable,
+    opts?: PutObjectOptions,
+  ): Promise<{ etag?: string }> {
+    const res = await this.cos.putObject({
+      Bucket: bucket,
+      Region: this.region,
+      Key: key,
+      Body: body instanceof Readable ? body : Buffer.from(body),
+      ContentType: opts?.contentType,
+      StorageClass: opts?.storageClass as never,
+      CacheControl: opts?.cacheControl,
+      onProgress: (p) => opts?.onProgress?.(p.loaded, p.total),
+    })
+    return { etag: cleanEtag(res.ETag) }
+  }
+
+  async copyObject(
+    sourceBucket: string,
+    sourceKey: string,
+    destBucket: string,
+    destKey: string,
+    opts?: { storageClass?: string },
+  ): Promise<{ etag?: string }> {
+    const copySource = `${sourceBucket}.cos.${this.region}.myqcloud.com/${sourceKey
+      .split('/')
+      .map(encodeURIComponent)
+      .join('/')}`
+    const res = await this.cos.putObjectCopy({
+      Bucket: destBucket,
+      Region: this.region,
+      Key: destKey,
+      CopySource: copySource,
+      StorageClass: opts?.storageClass as never,
+    })
+    return { etag: cleanEtag(res.ETag) }
+  }
+
+  async deleteObjects(
+    bucket: string,
+    items: Array<{ key: string; versionId?: string }>,
+  ): Promise<{ deleted: number; errors: Array<{ key: string; message: string }> }> {
+    let deleted = 0
+    const errors: Array<{ key: string; message: string }> = []
+    for (let i = 0; i < items.length; i += 1000) {
+      const batch = items.slice(i, i + 1000)
+      const res = await this.cos.deleteMultipleObject({
+        Bucket: bucket,
+        Region: this.region,
+        Objects: batch.map((b) => ({
+          Key: b.key,
+          ...(b.versionId ? { VersionId: b.versionId } : {}),
+        })),
+      })
+      deleted += res.Deleted?.length ?? 0
+      for (const e of res.Error || []) {
+        errors.push({ key: e.Key || 'unknown', message: e.Message || e.Code || 'Delete failed' })
+      }
+    }
+    return { deleted, errors }
+  }
+
+  async getPresignedUrl(
+    bucket: string,
+    key: string,
+    expiresInSec = 3600,
+    method: 'GET' | 'PUT' = 'GET',
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      this.cos.getObjectUrl(
+        {
+          Bucket: bucket,
+          Region: this.region,
+          Key: key,
+          Method: method,
+          Expires: Math.max(60, Math.min(7 * 86400, expiresInSec)),
+          Sign: true,
+        },
+        (err, data) => {
+          if (err) reject(err)
+          else resolve(data.Url)
+        },
+      )
+    })
+  }
+
+  async listObjectVersions(
+    bucket: string,
+    opts?: { prefix?: string; maxKeys?: number },
+  ): Promise<ObjectVersion[]> {
+    try {
+      const res = (await (this.cos as any).listObjectVersions({
+        Bucket: bucket,
+        Region: this.region,
+        Prefix: opts?.prefix || undefined,
+        MaxKeys: String(Math.min(1000, opts?.maxKeys ?? 500)),
+      })) as {
+        Versions?: Array<{
+          Key: string
+          VersionId: string
+          IsLatest: string | boolean
+          Size?: string | number
+          LastModified: string
+          ETag?: string
+          StorageClass?: string
+        }>
+        DeleteMarkers?: Array<{
+          Key: string
+          VersionId: string
+          IsLatest: string | boolean
+          LastModified: string
+        }>
+      }
+      const out: ObjectVersion[] = []
+      for (const v of res.Versions || []) {
+        out.push({
+          key: v.Key,
+          versionId: v.VersionId,
+          isLatest: String(v.IsLatest) === 'true',
+          isDeleteMarker: false,
+          size: Number(v.Size || 0),
+          lastModified: v.LastModified,
+          etag: cleanEtag(v.ETag),
+          storageClass: v.StorageClass,
+        })
+      }
+      for (const d of res.DeleteMarkers || []) {
+        out.push({
+          key: d.Key,
+          versionId: d.VersionId,
+          isLatest: String(d.IsLatest) === 'true',
+          isDeleteMarker: true,
+          size: 0,
+          lastModified: d.LastModified,
+        })
+      }
+      return out
+    } catch {
+      return []
+    }
+  }
+
+  async listMultipartUploads(bucket: string, maxUploads = 200): Promise<MultipartUploadInfo[]> {
+    try {
+      const res = (await (this.cos as any).multipartList({
+        Bucket: bucket,
+        Region: this.region,
+        Prefix: '',
+        Delimiter: '',
+        MaxUploads: maxUploads,
+      })) as { Upload?: Array<{ Key: string; UploadId: string; Initiated?: string }> }
+      return (res.Upload || []).map((u) => ({
+        key: u.Key,
+        uploadId: u.UploadId,
+        initiated: u.Initiated,
+      }))
+    } catch {
+      return []
+    }
+  }
+
+  async abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void> {
+    await this.cos.multipartAbort({
+      Bucket: bucket,
+      Region: this.region,
+      Key: key,
+      UploadId: uploadId,
+    })
+  }
+
+  async setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void> {
+    await this.cos.putObjectTagging({
+      Bucket: bucket,
+      Region: this.region,
+      Key: key,
+      Tags: Object.entries(tags).map(([Key, Value]) => ({ Key, Value })),
+    })
+  }
+
+  async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
+    const p = { Bucket: bucket, Region: this.region }
+    const cosAny = this.cos as any
+    const [acl, pol, cors, lc, ver, enc, mpu] = await Promise.all([
+      cosAny.getBucketAcl(p).catch(() => null),
+      cosAny.getBucketPolicy(p).catch(() => null),
+      cosAny.getBucketCors(p).catch(() => null),
+      cosAny.getBucketLifecycle(p).catch(() => null),
+      cosAny.getBucketVersioning(p).catch(() => null),
+      cosAny.getBucketEncryption(p).catch(() => null),
+      this.listMultipartUploads(bucket, 200),
+    ])
+
+    let parsedPolicy: Record<string, unknown> | null = null
+    if (pol?.Policy) {
+      try {
+        parsedPolicy =
+          typeof pol.Policy === 'string'
+            ? (JSON.parse(pol.Policy) as Record<string, unknown>)
+            : (pol.Policy as Record<string, unknown>)
+      } catch {
+        parsedPolicy = null
+      }
+    }
+
+    const corsRules: CorsRule[] = ((cors?.CORSRules || []) as Array<Record<string, any>>).map(
+      (c) => ({
+        id: c.ID,
+        allowedOrigins: c.AllowedOrigin || [],
+        allowedMethods: c.AllowedMethod || [],
+        allowedHeaders: c.AllowedHeader,
+        exposeHeaders: c.ExposeHeader,
+        maxAgeSeconds: c.MaxAgeSeconds,
+      }),
+    )
+
+    const lifecycleRules: LifecycleRuleView[] = (
+      (lc?.Rules || []) as Array<Record<string, any>>
+    ).map((r, idx) => ({
+      id: r.ID || `rule-${idx + 1}`,
+      status: r.Status === 'Enabled' ? 'Enabled' : 'Disabled',
+      prefix: r.Filter?.Prefix || '',
+      expirationDays: r.Expiration?.Days,
+      abortIncompleteMultipartDays: r.AbortIncompleteMultipartUpload?.DaysAfterInitiation,
+      raw: r,
+    }))
+
+    const encAlgo = enc?.Rule?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm || 'None'
+
+    return {
+      bucket,
+      provider: 'cos',
+      region: this.region,
+      versioning:
+        ver?.Status === 'Enabled'
+          ? 'Enabled'
+          : ver?.Status === 'Suspended'
+            ? 'Suspended'
+            : 'Disabled',
+      encryption: encAlgo,
+      acl: acl?.ACL || 'private',
+      policy: parsedPolicy,
+      lifecycleRules,
+      corsRules,
+      incompleteMultiparts: mpu,
+    }
+  }
+
+  async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
+    await this.cos.putBucketCors({
+      Bucket: bucket,
+      Region: this.region,
+      CORSRules: rules.map((r) => ({
+        ID: r.id,
+        AllowedOrigin: r.allowedOrigins,
+        AllowedMethod: r.allowedMethods,
+        AllowedHeader: r.allowedHeaders,
+        ExposeHeader: r.exposeHeaders,
+        MaxAgeSeconds: r.maxAgeSeconds,
+      })),
+    })
+  }
+}

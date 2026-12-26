@@ -11,22 +11,19 @@
  */
 import { type ToolSet, tool } from 'ai'
 import { z } from 'zod'
+import { getDriver } from '../drivers/registry.js'
+import { analyzeBucketSpace } from '../engine/analytics.js'
+import { inspectCloudLakehouseTables } from '../engine/lakehouse.js'
+import { probeCors, runDriverAudit, scanDeletedObjects } from '../engine/ops.js'
+import { previewObject } from '../engine/preview.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import type { PermissionGate } from '../safety/policy.js'
 import { redactSecrets } from '../safety/redact.js'
 import { listSkillSummaries, loadSkill } from '../state/skills.js'
-import { runStorageAudit } from '../storage/audit.js'
 import { type StorageTier, simulateStorageTransition } from '../storage/cost.js'
 import { applyBucketMutation, listSnapshots, proposeBucketMutation } from '../storage/mutate.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
-import {
-  resolveStorageProfile,
-  s3HeadBytes,
-  s3InspectBucket,
-  s3List,
-  s3Stat,
-} from '../storage/s3.js'
 import { runBashCommand } from './bash.js'
 import { execEditFile, execReadFile, execWriteFile } from './files.js'
 
@@ -48,14 +45,19 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   const tools: ToolSet = {
     inspect_storage: tool({
       description:
-        'Fast, zero-subprocess in-process read-only Object Storage engine (shares cross-region cache; zero shell quoting bugs). Supports: audit, ls, stat, head, inspect_bucket, explain_url, cost, eval_access, inspect_table, snapshots.',
+        'Fast, zero-subprocess multi-cloud Object Storage engine backed by official AWS S3, Aliyun OSS, Tencent COS, and Sandbox SDKs. Supports: audit, ls, stat, preview (zero-download Range Parquet/CSV/JSONL/text), space_analytics (prefix treemap & 128KiB trap), lakehouse (cloud Delta/Iceberg), deleted (Delete Markers for undelete), cors_probe, explain_url, cost, eval_access, inspect_table, snapshots.',
       inputSchema: z.object({
         operation: z.enum([
           'audit',
           'ls',
           'stat',
           'head',
+          'preview',
           'inspect_bucket',
+          'space_analytics',
+          'lakehouse',
+          'deleted',
+          'cors_probe',
           'explain_url',
           'cost',
           'eval_access',
@@ -65,40 +67,82 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         target: z
           .string()
           .optional()
-          .describe('Bucket name, s3://bucket/prefix, URL, or local dir'),
-        profile: z.string().optional().describe('Optional saved storage profile name'),
+          .describe('Bucket name, s3://bucket/key, bucket/prefix, URL, or local dir'),
+        profile: z
+          .string()
+          .optional()
+          .describe('Connection ID (e.g. sandbox, prod-oss, aws-default)'),
         limit: z.number().int().min(1).max(20000).optional(),
         params: z
           .record(z.string(), z.unknown())
           .optional()
           .describe(
-            'Structured params for cost ({objectCount,avgObjectBytes,fromTier,toTier,expectedRetentionDays}), eval_access ({request,state}), or inspect_table ({format,retentionDays})',
+            'Structured params: {bucket, key, prefix, origin, method, objectCount, avgObjectBytes, fromTier, toTier, request, state, format}',
           ),
       }),
       execute: async ({ operation, target, profile, limit, params }) => {
+        const p = params || {}
+        const parseTarget = () => {
+          const clean = (target || '').replace(/^(s3|oss|cos):\/\//i, '')
+          const slash = clean.indexOf('/')
+          const bucket = String(p.bucket || (slash >= 0 ? clean.slice(0, slash) : clean) || '')
+          const keyOrPrefix = String(
+            p.key ?? p.prefix ?? (slash >= 0 ? clean.slice(slash + 1) : ''),
+          )
+          return { bucket, keyOrPrefix }
+        }
         let out: unknown
         if (operation === 'audit') {
-          out = await runStorageAudit({
-            profileName: profile,
-            bucket: target || undefined,
-            maxObjects: limit ?? 2000,
-          })
+          const driver = getDriver(profile)
+          const { bucket } = parseTarget()
+          out = await runDriverAudit(driver, bucket || undefined)
         } else if (operation === 'ls') {
-          const prof = resolveStorageProfile(profile)
-          out = await s3List(prof, target, limit ?? 500)
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          if (!bucket) out = await driver.listBuckets()
+          else
+            out = await driver.listObjects(bucket, { prefix: keyOrPrefix, maxKeys: limit ?? 200 })
         } else if (operation === 'stat') {
-          const prof = resolveStorageProfile(profile)
-          out = await s3Stat(prof, target || '')
-        } else if (operation === 'head') {
-          const prof = resolveStorageProfile(profile)
-          out = await s3HeadBytes(prof, target || '', limit ?? 4096)
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          out = await driver.statObject(bucket, keyOrPrefix)
+        } else if (operation === 'head' || operation === 'preview') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          out = await previewObject(driver, bucket, keyOrPrefix, {
+            maxRows: Math.min(50, limit ?? 50),
+          })
         } else if (operation === 'inspect_bucket') {
-          const prof = resolveStorageProfile(profile)
-          out = await s3InspectBucket(prof, target || prof.defaultBucket || '')
+          const driver = getDriver(profile)
+          const { bucket } = parseTarget()
+          out = await driver.getBucketGovernance(bucket || driver.defaultBucket || '')
+        } else if (operation === 'space_analytics') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          out = await analyzeBucketSpace(driver, bucket, {
+            prefix: keyOrPrefix,
+            maxObjects: limit ?? 3000,
+          })
+        } else if (operation === 'lakehouse') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          out = await inspectCloudLakehouseTables(driver, bucket, keyOrPrefix)
+        } else if (operation === 'deleted') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          out = await scanDeletedObjects(driver, bucket, keyOrPrefix)
+        } else if (operation === 'cors_probe') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          out = await probeCors(driver, bucket, {
+            url: typeof p.url === 'string' ? p.url : undefined,
+            key: keyOrPrefix,
+            origin: String(p.origin || 'https://app.example.com'),
+            method: String(p.method || 'GET'),
+          })
         } else if (operation === 'explain_url') {
           out = explainPresignedUrl(target || '')
         } else if (operation === 'cost') {
-          const p = params || {}
           out = simulateStorageTransition({
             objectCount: Number(p.objectCount ?? 1),
             avgObjectBytes: Number(p.avgObjectBytes ?? 1024),
@@ -108,13 +152,11 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
               p.expectedRetentionDays !== undefined ? Number(p.expectedRetentionDays) : undefined,
           })
         } else if (operation === 'eval_access') {
-          const p = params || {}
           out = evaluateAccess(
             (p.request as Record<string, unknown>) || {},
             (p.state as Record<string, unknown>) || {},
           )
         } else if (operation === 'inspect_table') {
-          const p = params || {}
           const fmt = String(p.format || 'delta') as 'delta' | 'iceberg' | 'hudi'
           out = inspectLocalTable(fmt, target || ctx.cwd, {
             retentionMs: Number(p.retentionDays ?? 7) * 864e5,

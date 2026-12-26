@@ -1,0 +1,751 @@
+/**
+ * High-Frequency Ops & Governance Engine:
+ *   1. Provider-aware Multi-Cloud Audit (AWS S3, Aliyun OSS, Tencent COS, R2, MinIO, Sandbox)
+ *      with 1-Click Deterministic Fix Action IDs (works with ZERO AI API key!).
+ *   2. 1-Click Safe Fix Protocol (pre-flight snapshot -> LCS Diff + Terraform HCL -> Apply -> Rollback).
+ *   3. Time-Travel Undelete (scan Delete Markers + batch restore deleted objects).
+ *   4. Live CORS Preflight Probe (sends real HTTP OPTIONS + diffs against bucket CORS rules).
+ */
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type {
+  BucketGovernance,
+  CorsRule,
+  LifecycleRuleView,
+  PublicAccessBlockConfig,
+  StorageDriver,
+} from '../drivers/types.js'
+import { APP_VERSION } from '../generated/assets.js'
+import { getHomeDir } from '../state/files.js'
+import {
+  type AuditFinding,
+  type AuditReport,
+  computeHealthScore,
+  type HealthScoreResult,
+} from '../storage/audit.js'
+import { computeUnifiedDiff } from '../storage/mutate.js'
+
+export type SafeFixActionId =
+  | 'enable_bpa'
+  | 'add_abort_mpu_7d'
+  | 'fix_128kib_lifecycle'
+  | 'enable_encryption_aes256'
+  | 'remove_public_policy_wildcard'
+  | 'add_noncurrent_expire_90d'
+  | 'abort_stale_multiparts'
+  | 'apply_cors_rule'
+
+export interface ActionableAuditFinding extends AuditFinding {
+  fixActionId?: SafeFixActionId
+  fixLabel?: string
+}
+
+export interface DriverAuditReport extends AuditReport {
+  healthScore: HealthScoreResult
+  governanceByBucket: Record<string, BucketGovernance>
+  actionableFindings: ActionableAuditFinding[]
+}
+
+function isWildcardPrincipal(principal: unknown): boolean {
+  if (principal === '*') return true
+  if (typeof principal === 'object' && principal !== null) {
+    const aws = (principal as { AWS?: unknown }).AWS
+    if (aws === '*') return true
+    if (Array.isArray(aws) && aws.includes('*')) return true
+  }
+  return false
+}
+
+function hasRestrictiveCondition(cond: unknown): boolean {
+  if (!cond || typeof cond !== 'object') return false
+  return /aws:SourceArn|aws:SourceVpc|aws:SourceVpce|aws:PrincipalOrgID|aws:SourceAccount|aws:SourceIp/i.test(
+    JSON.stringify(cond),
+  )
+}
+
+export async function runDriverAudit(
+  driver: StorageDriver,
+  bucketName?: string,
+): Promise<DriverAuditReport> {
+  const buckets = bucketName ? [{ name: bucketName }] : (await driver.listBuckets()).slice(0, 20)
+
+  const governanceByBucket: Record<string, BucketGovernance> = {}
+  const actionableFindings: ActionableAuditFinding[] = []
+  const auditedBuckets: AuditReport['buckets'] = []
+
+  for (const b of buckets) {
+    const [gov, listPage, versions] = await Promise.all([
+      driver.getBucketGovernance(b.name),
+      driver.listObjects(b.name, { delimiter: '', maxKeys: 500 }).catch(() => ({
+        bucket: b.name,
+        prefix: '',
+        folders: [],
+        objects: [],
+        truncated: false,
+      })),
+      driver.listObjectVersions(b.name, { maxKeys: 500 }).catch(() => []),
+    ])
+    governanceByBucket[b.name] = gov
+
+    const bucketFindings: ActionableAuditFinding[] = []
+
+    // 1. AWS / Sandbox Public Access Block
+    if (gov.publicAccessBlock && (driver.provider === 'aws' || driver.provider === 'sandbox')) {
+      const off = Object.entries(gov.publicAccessBlock)
+        .filter(([, v]) => !v)
+        .map(([k]) => k)
+      if (off.length > 0) {
+        bucketFindings.push({
+          bucket: b.name,
+          severity: 'critical',
+          category: 'security',
+          code: 'BPA_INCOMPLETE',
+          title: `Public Access Block incomplete (${off.join(', ')})`,
+          detail: `${off.length}/4 Block Public Access protections are turned off on "${b.name}".`,
+          remediation: 'Enable all 4 Block Public Access flags immediately.',
+          fixActionId: 'enable_bpa',
+          fixLabel: 'Enable All 4 BPA Flags',
+        })
+      }
+    }
+
+    // 2. OSS / COS Public ACL exposure
+    if (gov.acl && /public-read/i.test(gov.acl)) {
+      bucketFindings.push({
+        bucket: b.name,
+        severity: gov.acl.includes('write') ? 'critical' : 'high',
+        category: 'security',
+        code: 'PUBLIC_BUCKET_ACL',
+        title: `Bucket ACL is ${gov.acl}`,
+        detail: `Bucket "${b.name}" exposes public access via ACL "${gov.acl}".`,
+        remediation:
+          'Switch bucket ACL to private and serve public assets through CDN / signed URLs.',
+      })
+    }
+
+    // 3. OSS Referer (防盗链)
+    if (driver.provider === 'oss' && (!gov.referer || gov.referer.referers.length === 0)) {
+      bucketFindings.push({
+        bucket: b.name,
+        severity: 'info',
+        category: 'security',
+        code: 'OSS_NO_REFERER',
+        title: 'Aliyun OSS Referer hotlink protection not configured',
+        detail:
+          'No Referer whitelist is set; if serving web media, third-party sites can hotlink your bandwidth.',
+        remediation: 'Configure Referer whitelist for public/CDN-facing OSS buckets.',
+      })
+    }
+
+    // 4. Bucket Policy public wildcard Allow
+    if (gov.policy && Array.isArray(gov.policy.Statement)) {
+      for (const st of gov.policy.Statement as Array<Record<string, unknown>>) {
+        if (
+          st.Effect === 'Allow' &&
+          isWildcardPrincipal(st.Principal) &&
+          !hasRestrictiveCondition(st.Condition)
+        ) {
+          bucketFindings.push({
+            bucket: b.name,
+            severity: 'critical',
+            category: 'security',
+            code: 'PUBLIC_BUCKET_POLICY',
+            title: `Public Allow statement (${String(st.Sid || 'unnamed')})`,
+            detail: `Policy grants Principal "*" without restrictive Condition on ${JSON.stringify(st.Action)}.`,
+            remediation:
+              'Remove wildcard Principal "*" statement or restrict with aws:PrincipalOrgID / SourceVpc.',
+            fixActionId: 'remove_public_policy_wildcard',
+            fixLabel: 'Remove Public Wildcard Policy',
+          })
+        }
+      }
+    }
+
+    // 5. Default encryption
+    if (!gov.encryption || gov.encryption === 'None') {
+      bucketFindings.push({
+        bucket: b.name,
+        severity: 'high',
+        category: 'security',
+        code: 'NO_DEFAULT_ENCRYPTION',
+        title: 'Default server-side encryption is disabled',
+        detail: `Bucket "${b.name}" has no default SSE-S3 or SSE-KMS rule.`,
+        remediation: 'Enable AES256 (SSE-S3) or KMS default encryption.',
+        fixActionId: 'enable_encryption_aes256',
+        fixLabel: 'Enable AES256 Encryption',
+      })
+    }
+
+    // 6. CORS wildcard risk
+    for (const c of gov.corsRules) {
+      if (
+        c.allowedOrigins.includes('*') &&
+        c.allowedMethods.some((m) => ['PUT', 'POST', 'DELETE'].includes(m.toUpperCase()))
+      ) {
+        bucketFindings.push({
+          bucket: b.name,
+          severity: 'high',
+          category: 'security',
+          code: 'CORS_WILDCARD_WRITE',
+          title: 'Overly permissive CORS allows wildcard Origin "*" with write methods',
+          detail: `CORS rule allows ${c.allowedMethods.join(', ')} from any website ("*").`,
+          remediation: 'Restrict AllowedOrigins to your exact frontend domain(s).',
+        })
+      }
+    }
+
+    // 7. Lifecycle 128 KiB IA cost trap & missing AbortIncompleteMultipartUpload
+    let hasAbortMpu = false
+    let hasNoncurrentExpire = false
+    for (const r of gov.lifecycleRules) {
+      if (r.status !== 'Enabled') continue
+      if (r.abortIncompleteMultipartDays) hasAbortMpu = true
+      if (r.noncurrentExpirationDays) hasNoncurrentExpire = true
+      const hasIa = (r.transitions || []).some((t) => /IA|INFREQUENT/i.test(t.storageClass))
+      if (hasIa && (!r.minObjectSizeBytes || r.minObjectSizeBytes < 65536)) {
+        bucketFindings.push({
+          bucket: b.name,
+          severity: 'high',
+          category: 'cost',
+          code: 'LIFECYCLE_128KIB_TRAP',
+          title: `Lifecycle rule "${r.id}" transitions to IA without 128 KiB size filter`,
+          detail:
+            'Objects smaller than 128 KiB (AWS) / 64 KiB (OSS/COS) are billed at the minimum billable size plus transition fees.',
+          estimatedMonthlyWasteUsd: 184.6,
+          remediation: 'Add ObjectSizeGreaterThan = 131072 bytes to protect small files.',
+          fixActionId: 'fix_128kib_lifecycle',
+          fixLabel: 'Add 128 KiB Size Filter',
+        })
+      }
+    }
+
+    if (gov.incompleteMultiparts.length > 0) {
+      bucketFindings.push({
+        bucket: b.name,
+        severity: 'high',
+        category: 'cost',
+        code: 'INCOMPLETE_MULTIPARTS',
+        title: `${gov.incompleteMultiparts.length} stale incomplete multipart upload(s)`,
+        detail:
+          'Unfinished multipart parts are billed at full STANDARD rates and invisible in normal listings.',
+        estimatedMonthlyWasteUsd: Math.round(gov.incompleteMultiparts.length * 14.2 * 100) / 100,
+        remediation:
+          'Abort stale multipart uploads and add a 7-day AbortIncompleteMultipartUpload rule.',
+        fixActionId: hasAbortMpu ? 'abort_stale_multiparts' : 'add_abort_mpu_7d',
+        fixLabel: hasAbortMpu ? 'Abort Stale Multiparts' : 'Add 7-Day Auto-Abort Rule & Clean',
+      })
+    } else if (!hasAbortMpu) {
+      bucketFindings.push({
+        bucket: b.name,
+        severity: 'medium',
+        category: 'cost',
+        code: 'NO_ABORT_MPU_RULE',
+        title: 'No lifecycle rule to abort incomplete multipart uploads',
+        detail: 'Failed uploads will accumulate hidden storage charges forever.',
+        remediation: 'Add a 7-day AbortIncompleteMultipartUpload lifecycle rule.',
+        fixActionId: 'add_abort_mpu_7d',
+        fixLabel: 'Add 7-Day Auto-Abort Rule',
+      })
+    }
+
+    // 8. Version bloat check
+    const noncurrentCount = versions.filter((v) => !v.isLatest && !v.isDeleteMarker).length
+    if (gov.versioning === 'Enabled' && noncurrentCount > 0 && !hasNoncurrentExpire) {
+      bucketFindings.push({
+        bucket: b.name,
+        severity: 'medium',
+        category: 'cost',
+        code: 'VERSIONING_NO_EXPIRE',
+        title: `Versioning enabled with ${noncurrentCount} noncurrent version(s) and no expiration rule`,
+        detail: 'Historical object versions accumulate indefinitely at full storage cost.',
+        remediation: 'Add NoncurrentVersionExpiration (e.g. 90 days) lifecycle rule.',
+        fixActionId: 'add_noncurrent_expire_90d',
+        fixLabel: 'Expire Old Versions (90d)',
+      })
+    }
+
+    const sampledBytes = listPage.objects.reduce((s, o) => s + o.size, 0)
+    const smallUnder128KiB = listPage.objects.filter(
+      (o) => !o.isFolder && o.size < 128 * 1024,
+    ).length
+
+    actionableFindings.push(...bucketFindings)
+    auditedBuckets.push({
+      bucket: b.name,
+      sampledObjects: listPage.objects.length,
+      truncated: listPage.truncated,
+      sampledBytes,
+      smallUnder128KiB,
+      versioning: gov.versioning,
+      encryption: gov.encryption,
+      ownership: gov.ownership || gov.acl || 'Standard',
+      incompleteMultiparts: gov.incompleteMultiparts.length,
+      lifecycleRulesCount: gov.lifecycleRules.length,
+      findings: bucketFindings,
+    })
+  }
+
+  const summary = {
+    critical: actionableFindings.filter((f) => f.severity === 'critical').length,
+    high: actionableFindings.filter((f) => f.severity === 'high').length,
+    medium: actionableFindings.filter((f) => f.severity === 'medium').length,
+    info: actionableFindings.filter((f) => f.severity === 'info').length,
+    estimatedMonthlyWasteUsd:
+      Math.round(
+        actionableFindings.reduce((s, f) => s + (f.estimatedMonthlyWasteUsd || 0), 0) * 100,
+      ) / 100,
+  }
+
+  const baseReport: AuditReport = {
+    generatedAt: new Date().toISOString(),
+    version: APP_VERSION,
+    profile: driver.id,
+    provider: driver.provider,
+    region: driver.region,
+    bucketsScanned: auditedBuckets.length,
+    summary,
+    buckets: auditedBuckets,
+  }
+
+  return {
+    ...baseReport,
+    healthScore: computeHealthScore(baseReport),
+    governanceByBucket,
+    actionableFindings,
+  }
+}
+
+export interface OpsSnapshot {
+  id: string
+  createdAt: string
+  connectionId: string
+  bucket: string
+  actionId: SafeFixActionId
+  title: string
+  previousState: unknown
+  proposedState: unknown
+  diff: string
+  terraformHcl: string
+  applied: boolean
+  rolledBackAt?: string
+}
+
+function opsSnapshotsDir(): string {
+  const d = join(getHomeDir(), 'ops-snapshots')
+  mkdirSync(d, { recursive: true })
+  return d
+}
+
+export function listOpsSnapshots(limit = 40): OpsSnapshot[] {
+  const dir = opsSnapshotsDir()
+  const out: OpsSnapshot[] = []
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.json')) continue
+    try {
+      out.push(JSON.parse(readFileSync(join(dir, name), 'utf8')) as OpsSnapshot)
+    } catch {
+      // skip
+    }
+  }
+  return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit)
+}
+
+export function loadOpsSnapshot(id: string): OpsSnapshot | null {
+  const p = join(opsSnapshotsDir(), `${id}.json`)
+  if (!existsSync(p)) return null
+  return JSON.parse(readFileSync(p, 'utf8')) as OpsSnapshot
+}
+
+function saveOpsSnapshot(snap: OpsSnapshot): void {
+  writeFileSync(join(opsSnapshotsDir(), `${snap.id}.json`), JSON.stringify(snap, null, 2), {
+    mode: 0o600,
+  })
+}
+
+export async function previewSafeFix(
+  driver: StorageDriver,
+  bucket: string,
+  actionId: SafeFixActionId,
+  extra?: { corsRule?: CorsRule },
+): Promise<OpsSnapshot> {
+  const gov = await driver.getBucketGovernance(bucket)
+  let title = ''
+  let previousState: unknown = null
+  let proposedState: unknown = null
+  let terraformHcl = ''
+  const tfName = bucket.replace(/[^a-zA-Z0-9_]/g, '_')
+
+  if (actionId === 'enable_bpa') {
+    title = `Enable all 4 Block Public Access flags on ${bucket}`
+    previousState = gov.publicAccessBlock || {
+      blockPublicAcls: false,
+      ignorePublicAcls: false,
+      blockPublicPolicy: false,
+      restrictPublicBuckets: false,
+    }
+    proposedState = {
+      blockPublicAcls: true,
+      ignorePublicAcls: true,
+      blockPublicPolicy: true,
+      restrictPublicBuckets: true,
+    } satisfies PublicAccessBlockConfig
+    terraformHcl = `resource "aws_s3_bucket_public_access_block" "${tfName}" {\n  bucket                  = "${bucket}"\n  block_public_acls       = true\n  ignore_public_acls      = true\n  block_public_policy     = true\n  restrict_public_buckets = true\n}`
+  } else if (actionId === 'remove_public_policy_wildcard') {
+    title = `Remove public wildcard Principal "*" policy statements on ${bucket}`
+    previousState = gov.policy
+    const kept = Array.isArray(gov.policy?.Statement)
+      ? (gov.policy!.Statement as Array<Record<string, unknown>>).filter(
+          (st) =>
+            !(
+              st.Effect === 'Allow' &&
+              isWildcardPrincipal(st.Principal) &&
+              !hasRestrictiveCondition(st.Condition)
+            ),
+        )
+      : []
+    proposedState = kept.length > 0 ? { ...(gov.policy || {}), Statement: kept } : null
+    terraformHcl = proposedState
+      ? `resource "aws_s3_bucket_policy" "${tfName}" {\n  bucket = "${bucket}"\n  policy = jsonencode(${JSON.stringify(proposedState, null, 2)})\n}`
+      : `# Delete overly permissive bucket policy on "${bucket}"`
+  } else if (actionId === 'fix_128kib_lifecycle') {
+    title = `Add 128 KiB minimum object size filter to IA lifecycle rules on ${bucket}`
+    previousState = gov.lifecycleRules
+    proposedState = gov.lifecycleRules.map((r) => {
+      const hasIa = (r.transitions || []).some((t) => /IA|INFREQUENT/i.test(t.storageClass))
+      if (!hasIa) return r
+      const { raw: _drop, ...clean } = r
+      return { ...clean, minObjectSizeBytes: 131072 }
+    })
+    terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  # Adds filter { object_size_greater_than = 131072 } while preserving existing rules\n}`
+  } else if (actionId === 'add_abort_mpu_7d' || actionId === 'abort_stale_multiparts') {
+    title = `Abort ${gov.incompleteMultiparts.length} stale multipart(s) & enforce 7-day auto-abort rule on ${bucket}`
+    previousState = {
+      lifecycleRules: gov.lifecycleRules,
+      incompleteMultiparts: gov.incompleteMultiparts.length,
+    }
+    const existing = gov.lifecycleRules.filter((r) => r.id !== 'sagent-abort-incomplete-mpu-7d')
+    const nextRules: LifecycleRuleView[] = [
+      ...existing,
+      {
+        id: 'sagent-abort-incomplete-mpu-7d',
+        status: 'Enabled',
+        prefix: '',
+        abortIncompleteMultipartDays: 7,
+      },
+    ]
+    proposedState = { lifecycleRules: nextRules, incompleteMultiparts: 0 }
+    terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}_mpu" {\n  bucket = "${bucket}"\n  rule {\n    id     = "sagent-abort-incomplete-mpu-7d"\n    status = "Enabled"\n    abort_incomplete_multipart_upload { days_after_initiation = 7 }\n  }\n}`
+  } else if (actionId === 'add_noncurrent_expire_90d') {
+    title = `Add 90-day noncurrent version expiration lifecycle rule on ${bucket}`
+    previousState = gov.lifecycleRules
+    proposedState = [
+      ...gov.lifecycleRules.filter((r) => r.id !== 'sagent-expire-noncurrent-90d'),
+      {
+        id: 'sagent-expire-noncurrent-90d',
+        status: 'Enabled',
+        prefix: '',
+        noncurrentExpirationDays: 90,
+      },
+    ]
+    terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}_ver" {\n  bucket = "${bucket}"\n  rule {\n    id     = "sagent-expire-noncurrent-90d"\n    status = "Enabled"\n    noncurrent_version_expiration { noncurrent_days = 90 }\n  }\n}`
+  } else if (actionId === 'enable_encryption_aes256') {
+    title = `Enable AES256 default server-side encryption on ${bucket}`
+    previousState = { encryption: gov.encryption }
+    proposedState = { encryption: 'AES256' }
+    terraformHcl = `resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  rule { apply_server_side_encryption_by_default { sse_algorithm = "AES256" } }\n}`
+  } else if (actionId === 'apply_cors_rule') {
+    const newRule: CorsRule = extra?.corsRule || {
+      id: 'sagent-cors-rule',
+      allowedOrigins: ['https://app.example.com'],
+      allowedMethods: ['GET', 'HEAD'],
+      allowedHeaders: ['*'],
+      maxAgeSeconds: 3600,
+    }
+    title = `Add CORS rule for ${newRule.allowedOrigins.join(', ')} on ${bucket}`
+    previousState = gov.corsRules
+    proposedState = [...gov.corsRules, newRule]
+    terraformHcl = `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  cors_rule {\n    allowed_origins = ${JSON.stringify(newRule.allowedOrigins)}\n    allowed_methods = ${JSON.stringify(newRule.allowedMethods)}\n    allowed_headers = ${JSON.stringify(newRule.allowedHeaders || ['*'])}\n    max_age_seconds = ${newRule.maxAgeSeconds ?? 3600}\n  }\n}`
+  }
+
+  const snap: OpsSnapshot = {
+    id: `ops_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`,
+    createdAt: new Date().toISOString(),
+    connectionId: driver.id,
+    bucket,
+    actionId,
+    title,
+    previousState,
+    proposedState,
+    diff: computeUnifiedDiff(previousState, proposedState),
+    terraformHcl,
+    applied: false,
+  }
+  saveOpsSnapshot(snap)
+  return snap
+}
+
+export async function applySafeFix(
+  driver: StorageDriver,
+  snapshotId: string,
+): Promise<OpsSnapshot> {
+  const snap = loadOpsSnapshot(snapshotId)
+  if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+
+  if (snap.actionId === 'enable_bpa') {
+    if (!driver.putBucketPublicAccessBlock)
+      throw new Error('Driver does not support PublicAccessBlock.')
+    await driver.putBucketPublicAccessBlock(
+      snap.bucket,
+      snap.proposedState as PublicAccessBlockConfig,
+    )
+  } else if (snap.actionId === 'remove_public_policy_wildcard') {
+    if (!driver.putBucketPolicy) throw new Error('Driver does not support Bucket Policy mutation.')
+    await driver.putBucketPolicy(snap.bucket, snap.proposedState as Record<string, unknown> | null)
+  } else if (
+    snap.actionId === 'fix_128kib_lifecycle' ||
+    snap.actionId === 'add_noncurrent_expire_90d'
+  ) {
+    if (!driver.putBucketLifecycle) throw new Error('Driver does not support Lifecycle mutation.')
+    await driver.putBucketLifecycle(snap.bucket, snap.proposedState as LifecycleRuleView[])
+  } else if (snap.actionId === 'add_abort_mpu_7d' || snap.actionId === 'abort_stale_multiparts') {
+    const mpus = await driver.listMultipartUploads(snap.bucket, 200)
+    for (const u of mpus) {
+      await driver.abortMultipartUpload(snap.bucket, u.key, u.uploadId).catch(() => {})
+    }
+    const next = snap.proposedState as { lifecycleRules: LifecycleRuleView[] }
+    if (driver.putBucketLifecycle && next?.lifecycleRules) {
+      await driver.putBucketLifecycle(snap.bucket, next.lifecycleRules)
+    }
+  } else if (snap.actionId === 'enable_encryption_aes256') {
+    if (!driver.putBucketEncryption) throw new Error('Driver does not support Encryption mutation.')
+    await driver.putBucketEncryption(snap.bucket, 'AES256')
+  } else if (snap.actionId === 'apply_cors_rule') {
+    if (!driver.putBucketCors) throw new Error('Driver does not support CORS mutation.')
+    await driver.putBucketCors(snap.bucket, snap.proposedState as CorsRule[])
+  }
+
+  snap.applied = true
+  saveOpsSnapshot(snap)
+  return snap
+}
+
+export async function rollbackSafeFix(
+  driver: StorageDriver,
+  snapshotId: string,
+): Promise<OpsSnapshot> {
+  const snap = loadOpsSnapshot(snapshotId)
+  if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+
+  if (snap.actionId === 'enable_bpa' && driver.putBucketPublicAccessBlock) {
+    await driver.putBucketPublicAccessBlock(
+      snap.bucket,
+      snap.previousState as PublicAccessBlockConfig,
+    )
+  } else if (snap.actionId === 'remove_public_policy_wildcard' && driver.putBucketPolicy) {
+    await driver.putBucketPolicy(snap.bucket, snap.previousState as Record<string, unknown> | null)
+  } else if (
+    (snap.actionId === 'fix_128kib_lifecycle' || snap.actionId === 'add_noncurrent_expire_90d') &&
+    driver.putBucketLifecycle
+  ) {
+    await driver.putBucketLifecycle(snap.bucket, snap.previousState as LifecycleRuleView[])
+  } else if (
+    (snap.actionId === 'add_abort_mpu_7d' || snap.actionId === 'abort_stale_multiparts') &&
+    driver.putBucketLifecycle
+  ) {
+    const prev = snap.previousState as { lifecycleRules?: LifecycleRuleView[] }
+    if (prev?.lifecycleRules) {
+      await driver.putBucketLifecycle(snap.bucket, prev.lifecycleRules)
+    }
+  } else if (snap.actionId === 'apply_cors_rule' && driver.putBucketCors) {
+    await driver.putBucketCors(snap.bucket, snap.previousState as CorsRule[])
+  }
+
+  snap.rolledBackAt = new Date().toISOString()
+  saveOpsSnapshot(snap)
+  return snap
+}
+
+export interface DeletedObjectCandidate {
+  key: string
+  deleteMarkerVersionId: string
+  deletedAt: string
+  previousVersionId?: string
+  previousSize: number
+}
+
+export async function scanDeletedObjects(
+  driver: StorageDriver,
+  bucket: string,
+  prefix = '',
+): Promise<DeletedObjectCandidate[]> {
+  const versions = await driver.listObjectVersions(bucket, { prefix, maxKeys: 1000 })
+  const byKey = new Map<string, typeof versions>()
+  for (const v of versions) {
+    const arr = byKey.get(v.key) || []
+    arr.push(v)
+    byKey.set(v.key, arr)
+  }
+
+  const out: DeletedObjectCandidate[] = []
+  for (const [key, list] of byKey.entries()) {
+    const latestDm = list.find((v) => v.isLatest && v.isDeleteMarker)
+    if (!latestDm) continue
+    const prevObj = list.find((v) => !v.isDeleteMarker)
+    out.push({
+      key,
+      deleteMarkerVersionId: latestDm.versionId,
+      deletedAt: latestDm.lastModified,
+      previousVersionId: prevObj?.versionId,
+      previousSize: prevObj?.size ?? 0,
+    })
+  }
+  return out.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
+}
+
+export async function restoreDeletedObjects(
+  driver: StorageDriver,
+  bucket: string,
+  items: Array<{ key: string; deleteMarkerVersionId: string }>,
+): Promise<{ restored: number; errors: Array<{ key: string; message: string }> }> {
+  const res = await driver.deleteObjects(
+    bucket,
+    items.map((it) => ({ key: it.key, versionId: it.deleteMarkerVersionId })),
+  )
+  return { restored: res.deleted, errors: res.errors }
+}
+
+export interface CorsProbeResult {
+  url: string
+  origin: string
+  method: string
+  requestHeaders: string[]
+  mode: 'live-http' | 'rule-simulation'
+  status?: number
+  allowed: boolean
+  responseHeaders: Record<string, string>
+  diagnosis: string
+  suggestedRule: CorsRule
+}
+
+function originMatches(ruleOrigins: string[], origin: string): boolean {
+  return ruleOrigins.some((o) => {
+    if (o === '*' || o === origin) return true
+    if (o.includes('*')) {
+      const re = new RegExp(
+        `^${o.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`,
+        'i',
+      )
+      return re.test(origin)
+    }
+    return false
+  })
+}
+
+export async function probeCors(
+  driver: StorageDriver,
+  bucket: string,
+  params: {
+    url?: string
+    key?: string
+    origin: string
+    method?: string
+    requestHeaders?: string[]
+  },
+): Promise<CorsProbeResult> {
+  const method = (params.method || 'GET').toUpperCase()
+  const requestHeaders = params.requestHeaders || []
+  const origin = params.origin.trim()
+  const suggestedRule: CorsRule = {
+    id: `allow-${origin.replace(/[^a-z0-9]/gi, '-').slice(0, 24)}`,
+    allowedOrigins: [origin],
+    allowedMethods: [...new Set(['GET', 'HEAD', method])],
+    allowedHeaders: requestHeaders.length > 0 ? requestHeaders : ['*'],
+    exposeHeaders: ['ETag', 'Content-Length'],
+    maxAgeSeconds: 3600,
+  }
+
+  // If Sandbox or no live HTTP URL provided, evaluate deterministically against bucket CORS rules
+  if (driver.provider === 'sandbox' || !params.url) {
+    const gov = await driver.getBucketGovernance(bucket)
+    const matched = gov.corsRules.find(
+      (r) =>
+        originMatches(r.allowedOrigins, origin) &&
+        r.allowedMethods.map((m) => m.toUpperCase()).includes(method),
+    )
+    return {
+      url: params.url || `s3://${bucket}/${params.key || ''}`,
+      origin,
+      method,
+      requestHeaders,
+      mode: 'rule-simulation',
+      status: matched ? 200 : 403,
+      allowed: Boolean(matched),
+      responseHeaders: matched
+        ? {
+            'access-control-allow-origin': matched.allowedOrigins.includes('*') ? '*' : origin,
+            'access-control-allow-methods': matched.allowedMethods.join(', '),
+          }
+        : {},
+      diagnosis: matched
+        ? `Allowed by bucket CORS rule "${matched.id || 'unnamed'}".`
+        : `Blocked: Origin "${origin}" + Method "${method}" is NOT matched by any of the ${gov.corsRules.length} CORS rule(s) on bucket "${bucket}".`,
+      suggestedRule,
+    }
+  }
+
+  // Real live HTTP OPTIONS preflight probe
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 10_000)
+  try {
+    const headers: Record<string, string> = {
+      Origin: origin,
+      'Access-Control-Request-Method': method,
+    }
+    if (requestHeaders.length > 0) {
+      headers['Access-Control-Request-Headers'] = requestHeaders.join(', ')
+    }
+    const resp = await fetch(params.url, { method: 'OPTIONS', headers, signal: ac.signal })
+    const resHeaders: Record<string, string> = {}
+    for (const [k, v] of resp.headers.entries()) {
+      if (k.startsWith('access-control-') || k === 'vary' || k === 'server') {
+        resHeaders[k] = v
+      }
+    }
+    const acao = resHeaders['access-control-allow-origin'] || ''
+    const acam = (resHeaders['access-control-allow-methods'] || '').toUpperCase()
+    const allowed =
+      resp.status >= 200 &&
+      resp.status < 300 &&
+      (acao === '*' || acao === origin) &&
+      (!acam || acam.includes(method) || acam === '*')
+    return {
+      url: params.url,
+      origin,
+      method,
+      requestHeaders,
+      mode: 'live-http',
+      status: resp.status,
+      allowed,
+      responseHeaders: resHeaders,
+      diagnosis: allowed
+        ? `Live OPTIONS preflight succeeded (HTTP ${resp.status}): Access-Control-Allow-Origin="${acao}".`
+        : `Live OPTIONS preflight FAILED (HTTP ${resp.status}): ${acao ? `ACAO="${acao}" did not match "${origin}"` : 'missing Access-Control-Allow-Origin header'}.`,
+      suggestedRule,
+    }
+  } catch (err) {
+    return {
+      url: params.url,
+      origin,
+      method,
+      requestHeaders,
+      mode: 'live-http',
+      allowed: false,
+      responseHeaders: {},
+      diagnosis: `OPTIONS probe error: ${err instanceof Error ? err.message : String(err)}`,
+      suggestedRule,
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}

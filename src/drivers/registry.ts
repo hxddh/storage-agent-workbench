@@ -1,0 +1,386 @@
+/**
+ * Unified Multi-Cloud Driver Registry & Zero-Friction Ambient Connection Discovery.
+ *
+ * - Instantiates the right official SDK driver (AWS SDK v3 / ali-oss / cos-nodejs-sdk-v5 / Sandbox)
+ * - Auto-discovers existing local cloud credentials from:
+ *     ~/.aws/credentials, AWS_* env vars, ~/.ossutilconfig, ~/.cos.yaml,
+ *     ~/.config/rclone/rclone.conf, ~/.mc/config.json
+ */
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { readUserConfig, type StorageProfile, upsertStorageProfile } from '../state/files.js'
+import { CosStorageDriver } from './cos.js'
+import { OssStorageDriver } from './oss.js'
+import { S3StorageDriver } from './s3.js'
+import { SandboxStorageDriver } from './sandbox.js'
+import type { DiscoveredConnection, StorageDriver } from './types.js'
+
+const driverCache = new Map<string, { fingerprint: string; driver: StorageDriver }>()
+let singletonSandbox: SandboxStorageDriver | null = null
+
+export function getSandboxDriver(): SandboxStorageDriver {
+  if (!singletonSandbox) singletonSandbox = new SandboxStorageDriver()
+  return singletonSandbox
+}
+
+export function resetSandboxDriver(): void {
+  singletonSandbox = new SandboxStorageDriver()
+}
+
+export function clearDriverCache(): void {
+  driverCache.clear()
+}
+
+export function createDriverFromProfile(profile: StorageProfile): StorageDriver {
+  if (profile.provider === 'oss') return new OssStorageDriver(profile)
+  if (profile.provider === 'cos') return new CosStorageDriver(profile)
+  return new S3StorageDriver(profile)
+}
+
+export function getDriver(connectionId?: string): StorageDriver {
+  const id = (connectionId || '').trim()
+  if (id === 'sandbox') return getSandboxDriver()
+
+  const cfg = readUserConfig()
+  const profiles = cfg.storageProfiles || []
+  let chosen: StorageProfile | undefined
+  if (id) {
+    chosen = profiles.find((p) => p.name === id)
+    if (!chosen) {
+      throw new Error(`Storage connection "${id}" not found.`)
+    }
+  } else if (cfg.defaultStorageProfile) {
+    chosen = profiles.find((p) => p.name === cfg.defaultStorageProfile) || profiles[0]
+  } else {
+    chosen = profiles[0]
+  }
+
+  if (!chosen) {
+    // Check live AWS env vars before falling back to Sandbox
+    if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
+      chosen = {
+        name: 'aws-env',
+        provider: 'aws',
+        region: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1',
+        endpoint: process.env.AWS_ENDPOINT_URL,
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+        sessionToken: process.env.AWS_SESSION_TOKEN,
+      }
+    } else {
+      return getSandboxDriver()
+    }
+  }
+
+  const fp = JSON.stringify([
+    chosen.name,
+    chosen.provider,
+    chosen.region,
+    chosen.endpoint,
+    chosen.accessKeyId,
+    chosen.secretAccessKey.slice(-6),
+    chosen.defaultBucket,
+    chosen.forcePathStyle,
+  ])
+  const cached = driverCache.get(chosen.name)
+  if (cached && cached.fingerprint === fp) return cached.driver
+
+  const driver = createDriverFromProfile(chosen)
+  driverCache.set(chosen.name, { fingerprint: fp, driver })
+  return driver
+}
+
+function parseIniSections(text: string): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {}
+  let cur = ''
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue
+    const sec = /^\[(.+)\]$/.exec(line)
+    if (sec) {
+      cur = sec[1]!.trim()
+      if (!out[cur]) out[cur] = {}
+      continue
+    }
+    const eq = line.indexOf('=')
+    if (eq > 0 && cur) {
+      const k = line.slice(0, eq).trim()
+      const v = line
+        .slice(eq + 1)
+        .trim()
+        .replace(/^["']|["']$/g, '')
+      out[cur]![k] = v
+    }
+  }
+  return out
+}
+
+/**
+ * Discovers real cloud credentials already present on the user's machine so they can
+ * import AWS / Aliyun OSS / Tencent COS / MinIO / R2 in 1 click without re-typing keys.
+ */
+export function discoverAmbientConnections(): DiscoveredConnection[] {
+  const home = homedir()
+  const found: DiscoveredConnection[] = []
+
+  // 1. Environment variables (AWS)
+  if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
+    found.push({
+      source: 'aws-env',
+      suggestedName: 'aws-env',
+      provider: 'aws',
+      region: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1',
+      endpoint: process.env.AWS_ENDPOINT_URL || undefined,
+      accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+      secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+      sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
+      detail: 'Active AWS_ACCESS_KEY_ID environment variables',
+    })
+  }
+
+  // 2. ~/.aws/credentials (+ region from ~/.aws/config)
+  const awsCredPath = process.env.AWS_SHARED_CREDENTIALS_FILE || join(home, '.aws', 'credentials')
+  const awsCfgPath = process.env.AWS_CONFIG_FILE || join(home, '.aws', 'config')
+  if (existsSync(awsCredPath)) {
+    try {
+      const creds = parseIniSections(readFileSync(awsCredPath, 'utf8'))
+      const cfgMap = existsSync(awsCfgPath)
+        ? parseIniSections(readFileSync(awsCfgPath, 'utf8'))
+        : {}
+      for (const [sec, kv] of Object.entries(creds)) {
+        if (!kv.aws_access_key_id || !kv.aws_secret_access_key) continue
+        const cfgSec = cfgMap[sec] || cfgMap[`profile ${sec}`] || {}
+        found.push({
+          source: 'aws-config',
+          suggestedName: sec === 'default' ? 'aws-default' : `aws-${sec}`,
+          provider: 'aws',
+          region: cfgSec.region || kv.region || 'us-east-1',
+          endpoint: cfgSec.endpoint_url || undefined,
+          accessKeyId: kv.aws_access_key_id,
+          secretAccessKey: kv.aws_secret_access_key,
+          sessionToken: kv.aws_session_token || undefined,
+          detail: `~/.aws/credentials [${sec}]`,
+        })
+      }
+    } catch {
+      // ignore unreadable file
+    }
+  }
+
+  // 3. ~/.ossutilconfig (Aliyun OSS official CLI)
+  const ossPath = join(home, '.ossutilconfig')
+  if (existsSync(ossPath)) {
+    try {
+      const secs = parseIniSections(readFileSync(ossPath, 'utf8'))
+      const c = secs.Credentials || secs.default || Object.values(secs)[0]
+      if (c?.accessKeyID && c?.accessKeySecret) {
+        const ep = c.endpoint || ''
+        const regionMatch = /(oss-[a-z0-9-]+)/i.exec(ep)
+        found.push({
+          source: 'ossutil',
+          suggestedName: 'aliyun-oss',
+          provider: 'oss',
+          region: regionMatch?.[1] || 'oss-cn-hangzhou',
+          endpoint: ep ? (ep.startsWith('http') ? ep : `https://${ep}`) : undefined,
+          accessKeyId: c.accessKeyID,
+          secretAccessKey: c.accessKeySecret,
+          sessionToken: c.stsToken || undefined,
+          detail: '~/.ossutilconfig',
+        })
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 4. ~/.cos.yaml (Tencent COS CLI)
+  const cosPath = join(home, '.cos.yaml')
+  if (existsSync(cosPath)) {
+    try {
+      const text = readFileSync(cosPath, 'utf8')
+      const secretId = /secretid:\s*["']?([^\s"']+)["']?/i.exec(text)?.[1]
+      const secretKey = /secretkey:\s*["']?([^\s"']+)["']?/i.exec(text)?.[1]
+      const region = /region:\s*["']?([^\s"']+)["']?/i.exec(text)?.[1] || 'ap-guangzhou'
+      if (secretId && secretKey) {
+        found.push({
+          source: 'cos-cli',
+          suggestedName: 'tencent-cos',
+          provider: 'cos',
+          region,
+          accessKeyId: secretId,
+          secretAccessKey: secretKey,
+          detail: '~/.cos.yaml',
+        })
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 5. ~/.mc/config.json (MinIO Client)
+  const mcPath = join(home, '.mc', 'config.json')
+  if (existsSync(mcPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(mcPath, 'utf8')) as {
+        aliases?: Record<string, { url?: string; accessKey?: string; secretKey?: string }>
+      }
+      for (const [alias, info] of Object.entries(parsed.aliases || {})) {
+        if (!info.url || !info.accessKey || !info.secretKey) continue
+        if (alias === 'play' || alias === 'gcs' || alias === 's3') continue
+        found.push({
+          source: 'minio-mc',
+          suggestedName: `mc-${alias}`,
+          provider: 'minio',
+          region: 'us-east-1',
+          endpoint: info.url,
+          accessKeyId: info.accessKey,
+          secretAccessKey: info.secretKey,
+          forcePathStyle: true,
+          detail: `~/.mc/config.json [${alias}]`,
+        })
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 6. ~/.config/rclone/rclone.conf (S3 / R2 / OSS / MinIO remotes)
+  const rclonePath = join(home, '.config', 'rclone', 'rclone.conf')
+  if (existsSync(rclonePath)) {
+    try {
+      const secs = parseIniSections(readFileSync(rclonePath, 'utf8'))
+      for (const [remote, kv] of Object.entries(secs)) {
+        if (kv.type !== 's3' || !kv.access_key_id || !kv.secret_access_key) continue
+        const pLower = (kv.provider || '').toLowerCase()
+        const provider: DiscoveredConnection['provider'] = pLower.includes('cloudflare')
+          ? 'r2'
+          : pLower.includes('alibaba')
+            ? 'oss'
+            : pLower.includes('tencent')
+              ? 'cos'
+              : pLower.includes('minio')
+                ? 'minio'
+                : kv.endpoint
+                  ? 's3-compatible'
+                  : 'aws'
+        found.push({
+          source: 'rclone',
+          suggestedName: `rclone-${remote}`,
+          provider,
+          region: kv.region || (provider === 'r2' ? 'auto' : 'us-east-1'),
+          endpoint: kv.endpoint
+            ? kv.endpoint.startsWith('http')
+              ? kv.endpoint
+              : `https://${kv.endpoint}`
+            : undefined,
+          accessKeyId: kv.access_key_id,
+          secretAccessKey: kv.secret_access_key,
+          detail: `rclone.conf [${remote}]`,
+        })
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return found
+}
+
+export function importDiscoveredConnection(conn: DiscoveredConnection): StorageProfile {
+  const profile: StorageProfile = {
+    name: conn.suggestedName,
+    provider: conn.provider,
+    region: conn.region,
+    endpoint: conn.endpoint,
+    accessKeyId: conn.accessKeyId,
+    secretAccessKey: conn.secretAccessKey,
+    sessionToken: conn.sessionToken,
+    forcePathStyle: conn.forcePathStyle,
+    defaultBucket: conn.defaultBucket,
+  }
+  upsertStorageProfile(profile, true)
+  clearDriverCache()
+  return profile
+}
+
+export const PROVIDER_CATALOG = [
+  {
+    id: 'aws',
+    label: 'AWS S3',
+    badge: 'AWS',
+    defaultRegion: 'us-east-1',
+    regions: [
+      'us-east-1',
+      'us-west-2',
+      'ap-southeast-1',
+      'ap-northeast-1',
+      'eu-west-1',
+      'eu-central-1',
+      'cn-north-1',
+      'cn-northwest-1',
+    ],
+    endpointPlaceholder: '(留空即使用 AWS 标准区域端点)',
+    requiresEndpoint: false,
+  },
+  {
+    id: 'oss',
+    label: '阿里云 OSS',
+    badge: 'OSS',
+    defaultRegion: 'oss-cn-hangzhou',
+    regions: [
+      'oss-cn-hangzhou',
+      'oss-cn-shanghai',
+      'oss-cn-beijing',
+      'oss-cn-shenzhen',
+      'oss-cn-hongkong',
+      'oss-ap-southeast-1',
+    ],
+    endpointPlaceholder: '可选，如 https://oss-cn-hangzhou.aliyuncs.com',
+    requiresEndpoint: false,
+  },
+  {
+    id: 'cos',
+    label: '腾讯云 COS',
+    badge: 'COS',
+    defaultRegion: 'ap-guangzhou',
+    regions: [
+      'ap-guangzhou',
+      'ap-shanghai',
+      'ap-beijing',
+      'ap-nanjing',
+      'ap-chengdu',
+      'ap-hongkong',
+      'ap-singapore',
+    ],
+    endpointPlaceholder: '可选（自动按 Region 路由，桶名含 -AppID）',
+    requiresEndpoint: false,
+  },
+  {
+    id: 'r2',
+    label: 'Cloudflare R2',
+    badge: 'R2',
+    defaultRegion: 'auto',
+    regions: ['auto'],
+    endpointPlaceholder: 'https://<account-id>.r2.cloudflarestorage.com',
+    requiresEndpoint: true,
+  },
+  {
+    id: 'minio',
+    label: 'MinIO / Ceph',
+    badge: 'MINIO',
+    defaultRegion: 'us-east-1',
+    regions: ['us-east-1'],
+    endpointPlaceholder: 'http://127.0.0.1:9000',
+    requiresEndpoint: true,
+  },
+  {
+    id: 's3-compatible',
+    label: '通用 S3 兼容',
+    badge: 'S3',
+    defaultRegion: 'us-east-1',
+    regions: ['us-east-1'],
+    endpointPlaceholder: 'https://s3.your-provider.com',
+    requiresEndpoint: true,
+  },
+] as const

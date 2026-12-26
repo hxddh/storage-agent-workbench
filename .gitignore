@@ -11,5 +11,6 @@ coverage/
 .nsh/
 target/
 dist-bin/
+dist-web/
 .tmp-bun-stage/
 src/generated/
