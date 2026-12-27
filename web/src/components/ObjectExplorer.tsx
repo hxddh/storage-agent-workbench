@@ -229,6 +229,7 @@ export function ObjectExplorer(props: {
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; entry: ObjectEntry } | null>(null)
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false)
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false)
+  const [pendingClassJobIds, setPendingClassJobIds] = useState<string[]>([])
 
   const [inspectedKey, setInspectedKey] = useState<string | null>(null)
   const [inspectorInitTab, setInspectorInitTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
@@ -243,7 +244,6 @@ export function ObjectExplorer(props: {
   const mobileSearchInputRef = useRef<HTMLInputElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const draggingRef = useRef(false)
-  const pendingClassJobsRef = useRef<Set<string>>(new Set())
 
   const startResize = useCallback(
     (e: React.MouseEvent) => {
@@ -356,15 +356,19 @@ export function ObjectExplorer(props: {
   }, [loadList])
 
   // Refresh object list reactively as soon as tracked async storage-class transfer jobs settle
+  // (also reconciles terminal SSE updates that arrived before the POST response returned)
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
   useEffect(() => {
-    if (!props.transfers || pendingClassJobsRef.current.size === 0) return
+    if (!props.transfers || pendingClassJobIds.length === 0) return
+    const pendingSet = new Set(pendingClassJobIds)
+    const settledIds = new Set<string>()
+    const currentDest = `${props.conn}/${props.bucket}`
     let shouldReload = false
     for (const job of props.transfers) {
-      if (!pendingClassJobsRef.current.has(job.id)) continue
+      if (!pendingSet.has(job.id)) continue
       if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
-        pendingClassJobsRef.current.delete(job.id)
+        settledIds.add(job.id)
         if (job.status === 'failed') {
           onNotifyRef.current(
             job.error ||
@@ -372,13 +376,16 @@ export function ObjectExplorer(props: {
             'err',
           )
         }
-        if (job.status === 'completed' || job.itemsDone > 0) {
+        if (job.destination === currentDest && (job.status === 'completed' || job.itemsDone > 0)) {
           shouldReload = true
         }
       }
     }
+    if (settledIds.size > 0) {
+      setPendingClassJobIds((prev) => prev.filter((id) => !settledIds.has(id)))
+    }
     if (shouldReload) void loadList()
-  }, [props.transfers, loadList, props.lang])
+  }, [props.transfers, pendingClassJobIds, props.conn, props.bucket, loadList, props.lang])
 
   useEffect(() => {
     const closeMenus = () => {
@@ -665,7 +672,8 @@ export function ObjectExplorer(props: {
           'err',
         )
       } else if (res.job?.id) {
-        pendingClassJobsRef.current.add(res.job.id)
+        const jobId = res.job.id
+        setPendingClassJobIds((prev) => (prev.includes(jobId) ? prev : [...prev, jobId]))
       }
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')

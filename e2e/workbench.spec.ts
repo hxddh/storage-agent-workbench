@@ -60,6 +60,7 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await firstCheckbox.check()
     await page.getByRole('button', { name: /存储类型|Storage Class/i }).last().click()
     await expect(page.getByText(/存储类型变更|storage class update/i)).toBeVisible()
+    await expect(page.locator('span', { hasText: /^STANDARD_IA$/ }).first()).toBeVisible()
 
     // Delete a single object in raw-iot-tiny and verify count really decreases
     await page.getByRole('button', { name: 'prod-datalake' }).first().click()
