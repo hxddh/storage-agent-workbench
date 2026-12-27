@@ -13,6 +13,7 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { getSandboxDriver, resetSandboxDriver } from '../src/drivers/registry.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
@@ -27,6 +28,7 @@ import {
   scanDeletedObjects,
 } from '../src/engine/ops.js'
 import { previewObject } from '../src/engine/preview.js'
+import { transferManager } from '../src/engine/transfers.js'
 import { isNewerSemver, startWebServer } from '../src/web/server.js'
 
 describe('Storage Agent Workbench v55 Engines & API', () => {
@@ -375,6 +377,19 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
           body: Buffer.alloc(0),
         })
         expect(zeroUp.status).toBe(200)
+
+        // Early driver rejection before stream consumption + subsequent client abort must NOT throw uncaught error
+        const danglingSrc = new Readable({ read() {} })
+        const failedJob = await transferManager.enqueueUpload({
+          connectionId: 'sandbox',
+          bucket: 'nonexistent-bucket-xyz',
+          key: 'uploads/abort-test.bin',
+          data: danglingSrc,
+          contentLength: 1024,
+        })
+        expect(failedJob.status).toBe('failed')
+        danglingSrc.emit('aborted')
+        danglingSrc.destroy()
 
         // Quiet update check endpoint + semver comparator
         const upd = (await (await fetch(`${srv.url}/api/update-check`, { headers })).json()) as {

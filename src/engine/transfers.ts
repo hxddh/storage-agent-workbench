@@ -140,6 +140,7 @@ export class TransferManager extends EventEmitter {
       this.emit('update', job)
     }
 
+    let cleanupStream: (() => void) | null = null
     try {
       const driver = getDriver(params.connectionId)
       let body: Buffer | Readable = params.data
@@ -152,14 +153,30 @@ export class TransferManager extends EventEmitter {
             cb(null, chunk)
           },
         })
+        // Guard against unhandled 'error' events if driver rejects before consuming `counter`
+        counter.on('error', () => {})
         const onAbort = () => {
+          src.unpipe(counter)
           src.destroy()
           counter.destroy(new Error('Cancelled by user'))
         }
+        const onSrcError = (err: Error) => {
+          counter.destroy(err)
+        }
+        const onSrcAborted = () => {
+          counter.destroy(new Error('Upload aborted by client'))
+        }
         ac.signal.addEventListener('abort', onAbort, { once: true })
-        src.on('error', (err) => counter.destroy(err))
-        src.on('aborted', () => counter.destroy(new Error('Upload aborted by client')))
+        src.on('error', onSrcError)
+        src.on('aborted', onSrcAborted)
         src.pipe(counter)
+        cleanupStream = () => {
+          ac.signal.removeEventListener('abort', onAbort)
+          src.off('error', onSrcError)
+          src.off('aborted', onSrcAborted)
+          src.unpipe(counter)
+          if (!counter.destroyed) counter.destroy()
+        }
         body = counter
       }
 
@@ -181,6 +198,8 @@ export class TransferManager extends EventEmitter {
       if (!ac.signal.aborted) {
         this.finishJob(job, 'failed', err instanceof Error ? err.message : String(err))
       }
+    } finally {
+      cleanupStream?.()
     }
     return job
   }
