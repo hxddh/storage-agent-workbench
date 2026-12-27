@@ -26,6 +26,42 @@ function cleanEtag(etag?: string): string | undefined {
   return etag ? etag.replace(/^"+|"+$/g, '') : undefined
 }
 
+const COS_REGIONAL_SERVICE_HOST_RE =
+  /^(?:(?:cos|cos-internal|cos-dualstack)\.[a-z0-9.-]+\.(?:myqcloud\.com|tencentcos\.cn)|(?:cn-south|cn-south-2|cn-north|cn-east|cn-southwest|sg)\.myqcloud\.com)(?::\d+)?$/i
+
+const COS_GLOBAL_SERVICE_HOST_RE = /^service\.cos\.(?:myqcloud\.com|tencentcos\.cn)(?::\d+)?$/i
+
+export function resolveCosDomainOptions(endpoint: string): {
+  Domain?: string
+  Protocol?: 'http:' | 'https:'
+} {
+  const trimmed = endpoint.trim()
+  if (!trimmed) return {}
+  const protoMatch = /^(https?):\/\//i.exec(trimmed)
+  const protocol: 'http:' | 'https:' =
+    protoMatch?.[1]?.toLowerCase() === 'http' ? 'http:' : 'https:'
+  const hostCandidate = trimmed.replace(/^https?:\/\//i, '').split('/')[0] || ''
+
+  // Preserve explicit COS SDK host templates such as {Bucket}.cos.custom.internal
+  if (/\{\{?(?:Bucket|Region|AppId)\}\}?/i.test(hostCandidate)) {
+    return { Domain: hostCandidate, Protocol: protocol }
+  }
+
+  try {
+    const u = new URL(protoMatch ? trimmed : `https://${trimmed}`)
+    if (COS_GLOBAL_SERVICE_HOST_RE.test(u.host)) {
+      return { Protocol: u.protocol === 'http:' ? 'http:' : 'https:' }
+    }
+    const domain = COS_REGIONAL_SERVICE_HOST_RE.test(u.host) ? `{Bucket}.${u.host}` : u.host
+    return {
+      Domain: domain,
+      Protocol: u.protocol === 'http:' ? 'http:' : 'https:',
+    }
+  } catch {
+    return { Domain: hostCandidate || trimmed, Protocol: protocol }
+  }
+}
+
 export class CosStorageDriver implements StorageDriver {
   readonly id: string
   readonly provider: CloudProvider = 'cos'
@@ -39,20 +75,7 @@ export class CosStorageDriver implements StorageDriver {
     this.region = profile.region || 'ap-guangzhou'
     this.endpoint = profile.endpoint?.trim() || undefined
     this.defaultBucket = profile.defaultBucket?.trim() || undefined
-    let domainOpts: { Domain?: string; Protocol?: 'http:' | 'https:' } = {}
-    if (this.endpoint) {
-      try {
-        const u = new URL(
-          this.endpoint.includes('://') ? this.endpoint : `https://${this.endpoint}`,
-        )
-        domainOpts = {
-          Domain: u.host,
-          Protocol: u.protocol === 'http:' ? 'http:' : 'https:',
-        }
-      } catch {
-        domainOpts = { Domain: this.endpoint }
-      }
-    }
+    const domainOpts = this.endpoint ? resolveCosDomainOptions(this.endpoint) : {}
     this.cos = new COS({
       SecretId: profile.accessKeyId,
       SecretKey: profile.secretAccessKey,

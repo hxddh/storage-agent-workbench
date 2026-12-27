@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
+import { CosStorageDriver } from '../src/drivers/cos.js'
 import {
   clearDriverCache,
   getDriver,
@@ -640,6 +641,51 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       expect(destroyedCount).toBe(0)
       expect(getDriver('conn-a')).not.toBe(drvA)
       origDestroy()
+
+      // COS regional service endpoints keep bucket qualification, while custom domains stay literal
+      const cosRegional = new CosStorageDriver({
+        name: 'cos-reg',
+        provider: 'cos',
+        region: 'ap-guangzhou',
+        endpoint: 'https://cos.ap-guangzhou.myqcloud.com',
+        accessKeyId: 'AKID_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      })
+      const regUrl = await cosRegional.getPresignedUrl('example-1250000000', 'file.csv', 60)
+      expect(new URL(regUrl).host).toBe('example-1250000000.cos.ap-guangzhou.myqcloud.com')
+
+      const cosAccel = new CosStorageDriver({
+        name: 'cos-accel',
+        provider: 'cos',
+        region: 'ap-guangzhou',
+        endpoint: 'https://cos.accelerate.myqcloud.com',
+        accessKeyId: 'AKID_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      })
+      const accelUrl = await cosAccel.getPresignedUrl('example-1250000000', 'file.csv', 60)
+      expect(new URL(accelUrl).host).toBe('example-1250000000.cos.accelerate.myqcloud.com')
+
+      const cosCustom = new CosStorageDriver({
+        name: 'cos-cdn',
+        provider: 'cos',
+        region: 'ap-guangzhou',
+        endpoint: 'https://cdn.example.com',
+        accessKeyId: 'AKID_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      })
+      const customUrl = await cosCustom.getPresignedUrl('example-1250000000', 'file.csv', 60)
+      expect(new URL(customUrl).host).toBe('cdn.example.com')
+
+      const cosTemplate = new CosStorageDriver({
+        name: 'cos-tpl',
+        provider: 'cos',
+        region: 'ap-guangzhou',
+        endpoint: 'http://{Bucket}.cos.internal.example.com',
+        accessKeyId: 'AKID_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      })
+      const tplUrl = await cosTemplate.getPresignedUrl('example-1250000000', 'file.csv', 60)
+      expect(new URL(tplUrl).origin).toBe('http://example-1250000000.cos.internal.example.com')
     } finally {
       clearDriverCache()
       await srv.close()
