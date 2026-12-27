@@ -17,7 +17,7 @@ import {
   Tag,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   apiJson,
   copyToClipboard,
@@ -197,6 +197,7 @@ export function ObjectInspector(props: {
   presignTtlRef.current = presignTtl
   const handledPresignNonceRef = useRef<number>(0)
   const loadSeqRef = useRef(0)
+  const sqlSeqRef = useRef(0)
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
 
@@ -222,8 +223,10 @@ export function ObjectInspector(props: {
     async (key: string, sqlOverride?: string) => {
       const q = (sqlOverride ?? sqlTextRef.current).trim()
       if (!q) return
+      const seq = ++sqlSeqRef.current
       setSqlRunning(true)
       setSqlError('')
+      setSqlResult(null)
       try {
         const res = await queryObjectSql({
           conn: props.conn,
@@ -231,11 +234,13 @@ export function ObjectInspector(props: {
           key,
           sql: q,
         })
+        if (seq !== sqlSeqRef.current) return
         setSqlResult(res)
       } catch (err) {
+        if (seq !== sqlSeqRef.current) return
         setSqlError(err instanceof Error ? err.message : String(err))
       } finally {
-        setSqlRunning(false)
+        if (seq === sqlSeqRef.current) setSqlRunning(false)
       }
     },
     [props.conn, props.bucket],
@@ -450,11 +455,13 @@ export function ObjectInspector(props: {
 
   return (
     <div
-      style={{
-        width: props.expanded ? '100%' : `min(${props.width}px, 60%)`,
-        backgroundColor: 'var(--bg-panel)',
-      }}
-      className="animate-drawer flex min-w-0 max-w-full shrink-0 flex-col overflow-hidden"
+      style={
+        {
+          '--inspector-w': props.expanded ? '100%' : `min(${props.width}px, 60%)`,
+          backgroundColor: 'var(--bg-panel)',
+        } as CSSProperties
+      }
+      className="animate-drawer absolute inset-0 z-20 flex w-full min-w-0 max-w-full shrink-0 flex-col overflow-hidden sm:static sm:z-auto sm:w-[var(--inspector-w)]"
     >
       {/* Layer 1: Calm Inspector Titlebar with Compact Grouped Action Pill */}
       <div className="flex items-center justify-between gap-2 px-5 pt-3.5 pb-2">

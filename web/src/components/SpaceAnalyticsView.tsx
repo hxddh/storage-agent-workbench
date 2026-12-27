@@ -27,7 +27,7 @@ export function SpaceAnalyticsView(props: {
   onDrillPrefix: (prefix: string) => void
   onJumpToObject: (key: string) => void
   onAskCopilot?: (prompt: string) => void
-  onNotify?: (msg: string) => void
+  onNotify?: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [mode, setMode] = useState<'space' | 'lakehouse'>('space')
   const [lakehouseCount, setLakehouseCount] = useState<number | null>(null)
@@ -186,7 +186,7 @@ export function SpaceAnalyticsView(props: {
             prefix={props.prefix}
             onCountChange={setLakehouseCount}
             onScanWholeBucket={props.prefix ? () => props.onDrillPrefix('') : undefined}
-            onNotify={(m) => props.onNotify?.(m)}
+            onNotify={props.onNotify}
           />
         ) : loading && !report ? (
           <div className="space-y-5">

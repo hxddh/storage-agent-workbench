@@ -485,7 +485,7 @@ export function ModelSetupModal(props: {
     setTesting(true)
     setTestRes(null)
     try {
-      const r = await apiJson<{ ok: boolean; message?: string; error?: string }>(
+      const r = await apiJson<{ ok: boolean; message?: string; error?: string; hint?: string }>(
         '/api/test-model',
         {
           method: 'POST',
@@ -496,7 +496,12 @@ export function ModelSetupModal(props: {
           }),
         },
       )
-      setTestRes({ ok: r.ok, msg: r.message || r.error || (r.ok ? 'Verified' : 'Failed') })
+      setTestRes({
+        ok: r.ok,
+        msg: r.ok
+          ? r.message || 'Verified'
+          : `${r.error || r.message || 'Failed'}${r.hint ? ` — ${r.hint}` : ''}`,
+      })
     } catch (err) {
       setTestRes({ ok: false, msg: err instanceof Error ? err.message : String(err) })
     } finally {

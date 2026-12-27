@@ -75,8 +75,10 @@ export function CopilotSidebar(props: {
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({})
   const [approval, setApproval] = useState<PendingApproval | null>(null)
   const [tokenUsage, setTokenUsage] = useState<{ inTok: number; outTok: number } | null>(null)
+  const [resuming, setResuming] = useState(false)
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const streamingRef = useRef(false)
+  const resumingRef = useRef(false)
 
   const loadSessions = useCallback(async () => {
     try {
@@ -94,12 +96,13 @@ export function CopilotSidebar(props: {
   const sendPrompt = useCallback(
     async (text: string) => {
       const clean = text.trim()
-      if (!clean || streamingRef.current) return
+      if (!clean || streamingRef.current || resumingRef.current) return
       if (!props.configured) {
         props.onOpenModelSetup()
         return
       }
       streamingRef.current = true
+      setSessionsOpen(false)
       setInput('')
       setMessages((m) => [...m, { id: `u_${Date.now()}`, role: 'user', text: clean }])
       setStreaming(true)
@@ -255,6 +258,9 @@ export function CopilotSidebar(props: {
   }, [props.queuedPrompt, props.open, sendPrompt])
 
   const resumeSession = async (id: string) => {
+    if (streamingRef.current || resumingRef.current) return
+    resumingRef.current = true
+    setResuming(true)
     try {
       const data = await apiJson<{
         meta: { id: string }
@@ -282,9 +288,22 @@ export function CopilotSidebar(props: {
         }
       })
       setMessages(parsed)
+      setTokenUsage(null)
+      setApproval(null)
+      setExpandedThinking({})
       setSessionsOpen(false)
-    } catch {
-      // ignore
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `e_${Date.now()}`,
+          role: 'error',
+          text: err instanceof Error ? err.message : String(err),
+        },
+      ])
+    } finally {
+      resumingRef.current = false
+      setResuming(false)
     }
   }
 
@@ -376,385 +395,409 @@ export function CopilotSidebar(props: {
         ]
   })()
 
+  const busy = streaming || resuming
+
   return (
-    <aside
-      className={`workspace-sheet animate-drawer flex h-full shrink-0 flex-col overflow-hidden transition-[width] duration-200 ${
-        wide ? 'w-[520px]' : 'w-[372px]'
-      }`}
-    >
-      {/* Header */}
+    <>
       <div
-        className="flex h-[52px] shrink-0 items-center justify-between border-b px-4"
-        style={{ borderColor: 'var(--border-subtle)' }}
+        className="fixed inset-0 z-30 bg-black/40 backdrop-blur-xs md:hidden"
+        onClick={props.onClose}
+      />
+      <aside
+        className={`workspace-sheet animate-drawer fixed inset-y-2 right-2 left-2 z-40 flex shrink-0 flex-col overflow-hidden transition-[width] duration-200 sm:left-auto sm:w-[372px] md:static md:inset-auto md:z-auto md:h-full ${
+          wide ? 'md:w-[520px]' : 'md:w-[372px]'
+        }`}
       >
-        <div className="flex items-center gap-2 font-semibold tracking-tight">
-          <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
-            <Sparkles className="h-3.5 w-3.5" />
-          </span>
-          <span className="text-[13px]">{t(props.lang, 'copilot')}</span>
+        {/* Header */}
+        <div
+          className="flex h-[52px] shrink-0 items-center justify-between border-b px-4"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center gap-2 font-semibold tracking-tight">
+            <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
+              <Sparkles className="h-3.5 w-3.5" />
+            </span>
+            <span className="text-[13px]">{t(props.lang, 'copilot')}</span>
+          </div>
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              disabled={busy}
+              title={t(props.lang, 'newChat')}
+              onClick={() => {
+                if (streamingRef.current || resumingRef.current) return
+                setSessionId('')
+                setMessages([])
+                setTokenUsage(null)
+                setApproval(null)
+                setExpandedThinking({})
+                setSessionsOpen(false)
+              }}
+              className="btn-ghost rounded-lg p-1.5 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              title={t(props.lang, 'sessionHistory')}
+              onClick={() => {
+                if (streamingRef.current || resumingRef.current) return
+                const next = !sessionsOpen
+                setSessionsOpen(next)
+                if (next) void loadSessions()
+              }}
+              className={`btn-ghost rounded-lg p-1.5 disabled:cursor-not-allowed disabled:opacity-40 ${sessionsOpen ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
+            >
+              <History className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title={wide ? 'Compact width' : 'Wide mode'}
+              onClick={() => setWide((w) => !w)}
+              className="btn-ghost hidden rounded-lg p-1.5 md:inline-flex"
+            >
+              {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={props.onOpenModelSetup}
+              className="btn-ghost ml-1 flex items-center gap-1 rounded-lg border px-2 py-1 font-mono-num text-[11px]"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            >
+              <Cpu className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+              <span className="max-w-[88px] truncate">
+                {props.model || t(props.lang, 'connectModel')}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={props.onClose}
+              className="btn-ghost ml-0.5 rounded-lg p-1.5"
+              aria-label="Close Copilot"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            title={t(props.lang, 'newChat')}
-            onClick={() => {
-              setSessionId('')
-              setMessages([])
-              setTokenUsage(null)
-              setSessionsOpen(false)
-            }}
-            className="btn-ghost rounded-lg p-1.5"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            title={t(props.lang, 'sessionHistory')}
-            onClick={() => {
-              const next = !sessionsOpen
-              setSessionsOpen(next)
-              if (next) void loadSessions()
-            }}
-            className={`btn-ghost rounded-lg p-1.5 ${sessionsOpen ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
-          >
-            <History className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            title={wide ? 'Compact width' : 'Wide mode'}
-            onClick={() => setWide((w) => !w)}
-            className="btn-ghost rounded-lg p-1.5"
-          >
-            {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-          </button>
-          <button
-            type="button"
-            onClick={props.onOpenModelSetup}
-            className="btn-ghost ml-1 flex items-center gap-1 rounded-lg border px-2 py-1 font-mono-num text-[11px]"
+
+        {/* Session History Drawer */}
+        {sessionsOpen && (
+          <div
+            className="max-h-56 overflow-y-auto border-b p-2.5 text-xs"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
           >
-            <Cpu className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
-            <span className="max-w-[88px] truncate">
-              {props.model || t(props.lang, 'connectModel')}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={props.onClose}
-            className="btn-ghost ml-0.5 rounded-lg p-1.5"
-            aria-label="Close Copilot"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Session History Drawer */}
-      {sessionsOpen && (
-        <div
-          className="max-h-56 overflow-y-auto border-b p-2.5 text-xs"
-          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-        >
-          <div
-            className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            {t(props.lang, 'recentSessions')} ({sessions.length})
-          </div>
-          {sessions.length === 0 ? (
-            <div className="px-2 py-4 text-center" style={{ color: 'var(--text-muted)' }}>
-              {t(props.lang, 'noSessions')}
-            </div>
-          ) : (
-            <div className="space-y-0.5">
-              {sessions.map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => void resumeSession(s.id)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-indigo-500/10 ${
-                    s.id === sessionId
-                      ? 'bg-indigo-500/12 font-semibold text-indigo-700 dark:text-indigo-300'
-                      : ''
-                  }`}
-                >
-                  <span className="truncate">{s.title}</span>
-                  <span
-                    className="shrink-0 font-mono-num text-[10px]"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    {s.updatedAt.slice(5, 16)}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Quiet Live Context Pill */}
-      <div
-        className="flex flex-wrap items-center justify-between gap-1.5 border-b px-3.5 py-2 text-[11px]"
-        style={{ borderColor: 'var(--border-subtle)' }}
-      >
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <span className="max-w-full truncate rounded-md bg-indigo-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
-            @{props.conn}/{props.bucket || '*'}/{props.prefix}
-          </span>
-          {props.inspectedKey && (
-            <span
-              title={props.inspectedKey}
-              className="max-w-[180px] truncate rounded-md bg-sky-500/10 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-sky-700 dark:text-sky-300"
-            >
-              {t(props.lang, 'inspectingFile')}: {props.inspectedKey.split('/').pop()}
-            </span>
-          )}
-          {props.selectedKeys.length > 0 && (
-            <span className="rounded-md bg-violet-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-violet-700 dark:text-violet-300">
-              {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
-            </span>
-          )}
-        </div>
-        {tokenUsage && (
-          <span className="font-mono-num text-[10px]" style={{ color: 'var(--text-muted)' }}>
-            {tokenUsage.inTok + tokenUsage.outTok} tok
-          </span>
-        )}
-      </div>
-
-      {/* Messages Feed */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-4">
-        {messages.length === 0 && (
-          <div className="flex flex-col items-center pt-5 pb-2 text-center">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/18 to-sky-500/12 text-indigo-600 shadow-xs dark:text-indigo-400">
-              <Sparkles className="h-5 w-5" />
-            </div>
-            <div className="mt-3 text-[14px] font-semibold tracking-[-0.015em]">
-              {props.lang === 'zh' ? '云存储智能助手' : 'Storage Copilot'}
-            </div>
-            <p
-              className="mt-1 max-w-[280px] text-[11.5px] leading-relaxed"
+            <div
+              className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider"
               style={{ color: 'var(--text-muted)' }}
             >
-              {props.configured
-                ? props.lang === 'zh'
-                  ? '已自动感知当前桶、前缀与正在预览的文件，直接提问即可分析与排障。'
-                  : 'Aware of your active bucket, prefix, and currently inspected file.'
-                : t(props.lang, 'noModelBanner')}
-            </p>
-            {!props.configured && (
-              <button
-                type="button"
-                onClick={props.onOpenModelSetup}
-                className="btn-primary mt-3 rounded-xl px-4 py-1.5 text-[11.5px] font-medium"
-              >
-                DeepSeek / Qwen / Claude / Ollama →
-              </button>
+              {t(props.lang, 'recentSessions')} ({sessions.length})
+            </div>
+            {sessions.length === 0 ? (
+              <div className="px-2 py-4 text-center" style={{ color: 'var(--text-muted)' }}>
+                {t(props.lang, 'noSessions')}
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {sessions.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void resumeSession(s.id)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-indigo-500/10 disabled:cursor-not-allowed disabled:opacity-45 ${
+                      s.id === sessionId
+                        ? 'bg-indigo-500/12 font-semibold text-indigo-700 dark:text-indigo-300'
+                        : ''
+                    }`}
+                  >
+                    <span className="truncate">{s.title}</span>
+                    <span
+                      className="shrink-0 font-mono-num text-[10px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {s.updatedAt.slice(5, 16)}
+                    </span>
+                  </button>
+                ))}
+              </div>
             )}
           </div>
         )}
 
-        {messages.length === 0 && (
-          <div className="space-y-2 pt-2">
-            <div
-              className="px-0.5 text-[10.5px] font-semibold uppercase tracking-wider"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              {t(props.lang, 'quickActions')}
-            </div>
-            {quickPrompts.map((qp) => (
-              <button
-                key={qp}
-                type="button"
-                onClick={() => void sendPrompt(qp)}
-                className="surface-card group flex w-full items-start justify-between gap-2 rounded-xl p-3 text-left text-[12px] leading-relaxed transition hover:border-indigo-500/40"
+        {/* Quiet Live Context Pill */}
+        <div
+          className="flex flex-wrap items-center justify-between gap-1.5 border-b px-3.5 py-2 text-[11px]"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="max-w-full truncate rounded-md bg-indigo-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+              @{props.conn}/{props.bucket || '*'}/{props.prefix}
+            </span>
+            {props.inspectedKey && (
+              <span
+                title={props.inspectedKey}
+                className="max-w-[180px] truncate rounded-md bg-sky-500/10 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-sky-700 dark:text-sky-300"
               >
-                <span>{qp}</span>
-                <ArrowUpRight className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-30 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-indigo-500 group-hover:opacity-100" />
-              </button>
-            ))}
+                {t(props.lang, 'inspectingFile')}: {props.inspectedKey.split('/').pop()}
+              </span>
+            )}
+            {props.selectedKeys.length > 0 && (
+              <span className="rounded-md bg-violet-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-violet-700 dark:text-violet-300">
+                {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
+              </span>
+            )}
           </div>
-        )}
+          {tokenUsage && (
+            <span className="font-mono-num text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              {tokenUsage.inTok + tokenUsage.outTok} tok
+            </span>
+          )}
+        </div>
 
-        {messages.map((m) =>
-          m.role === 'user' ? (
-            <div
-              key={m.id}
-              className="ml-8 rounded-2xl bg-indigo-500/12 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-900 dark:text-slate-100"
-            >
-              {m.text}
-            </div>
-          ) : m.role === 'tool' ? (
-            <div
-              key={m.id}
-              className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 font-mono-num text-[11px]"
-              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
-            >
-              <span className="shrink-0">
-                {m.ok === true ? (
-                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                ) : m.ok === false ? (
-                  <XCircle className="h-3 w-3 text-rose-600 dark:text-rose-400" />
-                ) : (
-                  <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />
-                )}
-              </span>
-              <Terminal className="h-3 w-3 shrink-0 opacity-55" />
-              <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                {m.toolName}
-              </span>
-              <span className="truncate opacity-80">{m.text}</span>
-            </div>
-          ) : m.role === 'error' ? (
-            <div
-              key={m.id}
-              className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-[12px] text-rose-700 dark:text-rose-300"
-            >
-              {m.text}
-            </div>
-          ) : (
-            <div key={m.id} className="surface-card space-y-2.5 rounded-2xl p-3.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
-                <Bot className="h-3.5 w-3.5" /> Storage Agent
+        {/* Messages Feed */}
+        <div className="flex-1 space-y-3 overflow-y-auto p-4">
+          {messages.length === 0 && (
+            <div className="flex flex-col items-center pt-5 pb-2 text-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/18 to-sky-500/12 text-indigo-600 shadow-xs dark:text-indigo-400">
+                <Sparkles className="h-5 w-5" />
               </div>
-              {m.thinking && (
-                <div
-                  className="rounded-xl border p-2.5 text-[11px]"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    backgroundColor: 'var(--bg-canvas)',
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedThinking((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
-                    }
-                    className="flex w-full items-center gap-1.5 font-medium opacity-80 hover:opacity-100"
-                  >
-                    <Brain className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
-                    <span>{t(props.lang, 'reasoning')}</span>
-                    {expandedThinking[m.id] ? (
-                      <ChevronDown className="ml-auto h-3 w-3" />
-                    ) : (
-                      <ChevronRight className="ml-auto h-3 w-3" />
-                    )}
-                  </button>
-                  {expandedThinking[m.id] && (
-                    <div
-                      className="mt-2 whitespace-pre-wrap leading-relaxed"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      {m.thinking}
-                    </div>
-                  )}
-                </div>
-              )}
-              {m.text ? (
-                <MarkdownView text={m.text} onJumpUri={props.onJumpUri} />
-              ) : streaming ? (
-                <div
-                  className="flex items-center gap-1.5 text-xs"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-                  {t(props.lang, 'thinking')}
-                </div>
-              ) : null}
-            </div>
-          ),
-        )}
-
-        {/* Inline Approval Card */}
-        {approval && (
-          <div className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-[12px]">
-            <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
-              <ShieldAlert className="h-4 w-4" />
-              {t(props.lang, 'approvalRequired')} ({approval.risk})
-            </div>
-            <div className="text-[11.5px] leading-relaxed">{approval.reason}</div>
-            <pre
-              className="max-h-36 overflow-auto rounded-xl border p-2.5 font-mono-num text-[10.5px]"
-              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-            >
-              {approval.preview}
-            </pre>
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  { id: 'allow-once', label: t(props.lang, 'allowOnce') },
-                  { id: 'allow-session', label: t(props.lang, 'allowSession') },
-                  { id: 'deny', label: t(props.lang, 'deny') },
-                ] as const
-              ).map((dec) => (
+              <div className="mt-3 text-[14px] font-semibold tracking-[-0.015em]">
+                {props.lang === 'zh' ? '云存储智能助手' : 'Storage Copilot'}
+              </div>
+              <p
+                className="mt-1 max-w-[280px] text-[11.5px] leading-relaxed"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {props.configured
+                  ? props.lang === 'zh'
+                    ? '已自动感知当前桶、前缀与正在预览的文件，直接提问即可分析与排障。'
+                    : 'Aware of your active bucket, prefix, and currently inspected file.'
+                  : t(props.lang, 'noModelBanner')}
+              </p>
+              {!props.configured && (
                 <button
-                  key={dec.id}
                   type="button"
-                  onClick={async () => {
-                    await apiJson('/api/approve', {
-                      method: 'POST',
-                      body: JSON.stringify({ id: approval.id, decision: dec.id }),
-                    })
-                    setApproval(null)
-                  }}
-                  className={`rounded-lg px-3 py-1 text-[11px] font-medium transition ${
-                    dec.id === 'deny'
-                      ? 'border border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
-                      : 'btn-primary'
-                  }`}
+                  onClick={props.onOpenModelSetup}
+                  className="btn-primary mt-3 rounded-xl px-4 py-1.5 text-[11.5px] font-medium"
                 >
-                  {dec.label}
+                  DeepSeek / Qwen / Claude / Ollama →
+                </button>
+              )}
+            </div>
+          )}
+
+          {messages.length === 0 && (
+            <div className="space-y-2 pt-2">
+              <div
+                className="px-0.5 text-[10.5px] font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {t(props.lang, 'quickActions')}
+              </div>
+              {quickPrompts.map((qp) => (
+                <button
+                  key={qp}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void sendPrompt(qp)}
+                  className="surface-card group flex w-full items-start justify-between gap-2 rounded-xl p-3 text-left text-[12px] leading-relaxed transition hover:border-indigo-500/40 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <span>{qp}</span>
+                  <ArrowUpRight className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-30 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-indigo-500 group-hover:opacity-100" />
                 </button>
               ))}
             </div>
-          </div>
-        )}
-        <div ref={bottomRef} />
-      </div>
-
-      {/* Floating Input Composer */}
-      <div className="p-3">
-        <div className="surface-card flex items-end gap-2 rounded-2xl p-2.5 transition focus-within:border-indigo-500/60 focus-within:ring-2 focus-within:ring-indigo-500/15">
-          <textarea
-            rows={2}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault()
-                void sendPrompt(input)
-              }
-            }}
-            placeholder={t(props.lang, 'askPlaceholder')}
-            className="flex-1 resize-none bg-transparent px-1 text-[12.5px] leading-relaxed outline-none"
-          />
-          {streaming ? (
-            <button
-              type="button"
-              onClick={() =>
-                sessionId &&
-                void apiJson('/api/cancel', {
-                  method: 'POST',
-                  body: JSON.stringify({ sessionId }),
-                })
-              }
-              className="rounded-xl bg-rose-600 p-2 text-white transition hover:bg-rose-500"
-              aria-label="Stop"
-            >
-              <Square className="h-3.5 w-3.5" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void sendPrompt(input)}
-              className="btn-primary rounded-xl p-2"
-              aria-label="Send"
-            >
-              <Send className="h-3.5 w-3.5" />
-            </button>
           )}
+
+          {messages.map((m) =>
+            m.role === 'user' ? (
+              <div
+                key={m.id}
+                className="ml-8 rounded-2xl bg-indigo-500/12 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-900 dark:text-slate-100"
+              >
+                {m.text}
+              </div>
+            ) : m.role === 'tool' ? (
+              <div
+                key={m.id}
+                className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 font-mono-num text-[11px]"
+                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+              >
+                <span className="shrink-0">
+                  {m.ok === true ? (
+                    <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                  ) : m.ok === false ? (
+                    <XCircle className="h-3 w-3 text-rose-600 dark:text-rose-400" />
+                  ) : (
+                    <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />
+                  )}
+                </span>
+                <Terminal className="h-3 w-3 shrink-0 opacity-55" />
+                <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {m.toolName}
+                </span>
+                <span className="truncate opacity-80">{m.text}</span>
+              </div>
+            ) : m.role === 'error' ? (
+              <div
+                key={m.id}
+                className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-[12px] text-rose-700 dark:text-rose-300"
+              >
+                {m.text}
+              </div>
+            ) : (
+              <div key={m.id} className="surface-card space-y-2.5 rounded-2xl p-3.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                  <Bot className="h-3.5 w-3.5" /> Storage Agent
+                </div>
+                {m.thinking && (
+                  <div
+                    className="rounded-xl border p-2.5 text-[11px]"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-canvas)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedThinking((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                      }
+                      className="flex w-full items-center gap-1.5 font-medium opacity-80 hover:opacity-100"
+                    >
+                      <Brain className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
+                      <span>{t(props.lang, 'reasoning')}</span>
+                      {expandedThinking[m.id] ? (
+                        <ChevronDown className="ml-auto h-3 w-3" />
+                      ) : (
+                        <ChevronRight className="ml-auto h-3 w-3" />
+                      )}
+                    </button>
+                    {expandedThinking[m.id] && (
+                      <div
+                        className="mt-2 whitespace-pre-wrap leading-relaxed"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {m.thinking}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {m.text ? (
+                  <MarkdownView text={m.text} onJumpUri={props.onJumpUri} />
+                ) : streaming ? (
+                  <div
+                    className="flex items-center gap-1.5 text-xs"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                    {t(props.lang, 'thinking')}
+                  </div>
+                ) : null}
+              </div>
+            ),
+          )}
+
+          {/* Inline Approval Card */}
+          {approval && (
+            <div className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-[12px]">
+              <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                <ShieldAlert className="h-4 w-4" />
+                {t(props.lang, 'approvalRequired')} ({approval.risk})
+              </div>
+              <div className="text-[11.5px] leading-relaxed">{approval.reason}</div>
+              <pre
+                className="max-h-36 overflow-auto rounded-xl border p-2.5 font-mono-num text-[10.5px]"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+              >
+                {approval.preview}
+              </pre>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: 'allow-once', label: t(props.lang, 'allowOnce') },
+                    { id: 'allow-session', label: t(props.lang, 'allowSession') },
+                    { id: 'deny', label: t(props.lang, 'deny') },
+                  ] as const
+                ).map((dec) => (
+                  <button
+                    key={dec.id}
+                    type="button"
+                    onClick={async () => {
+                      await apiJson('/api/approve', {
+                        method: 'POST',
+                        body: JSON.stringify({ id: approval.id, decision: dec.id }),
+                      })
+                      setApproval(null)
+                    }}
+                    className={`rounded-lg px-3 py-1 text-[11px] font-medium transition ${
+                      dec.id === 'deny'
+                        ? 'border border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                        : 'btn-primary'
+                    }`}
+                  >
+                    {dec.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <div ref={bottomRef} />
         </div>
-      </div>
-    </aside>
+
+        {/* Floating Input Composer */}
+        <div className="p-3">
+          <div className="surface-card flex items-end gap-2 rounded-2xl p-2.5 transition focus-within:border-indigo-500/60 focus-within:ring-2 focus-within:ring-indigo-500/15">
+            <textarea
+              rows={2}
+              disabled={busy}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  void sendPrompt(input)
+                }
+              }}
+              placeholder={
+                streaming
+                  ? zh
+                    ? '正在流式回复，点击右侧按钮可中止...'
+                    : 'Streaming reply... click stop to cancel'
+                  : t(props.lang, 'askPlaceholder')
+              }
+              className="flex-1 resize-none bg-transparent px-1 text-[12.5px] leading-relaxed outline-none disabled:cursor-not-allowed disabled:opacity-50"
+            />
+            {streaming ? (
+              <button
+                type="button"
+                onClick={() =>
+                  sessionId &&
+                  void apiJson('/api/cancel', {
+                    method: 'POST',
+                    body: JSON.stringify({ sessionId }),
+                  })
+                }
+                className="rounded-xl bg-rose-600 p-2 text-white transition hover:bg-rose-500"
+                aria-label="Stop"
+              >
+                <Square className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void sendPrompt(input)}
+                className="btn-primary rounded-xl p-2 disabled:cursor-not-allowed disabled:opacity-45"
+                aria-label="Send"
+              >
+                <Send className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </aside>
+    </>
   )
 }

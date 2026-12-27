@@ -8,7 +8,7 @@ import {
   RefreshCw,
   Table2,
 } from 'lucide-react'
-import { type ReactNode, useCallback, useEffect, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, copyToClipboard, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { LakehouseTableReport } from '../types'
@@ -23,27 +23,36 @@ export function LakehouseView(props: {
   headerTrailing?: ReactNode
   onCountChange?: (count: number) => void
   onScanWholeBucket?: () => void
-  onNotify: (msg: string) => void
+  onNotify?: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [tables, setTables] = useState<LakehouseTableReport[]>([])
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
   const [copiedSql, setCopiedSql] = useState<string | null>(null)
-  const onCountRef = props.onCountChange
+  const onCountRef = useRef(props.onCountChange)
+  onCountRef.current = props.onCountChange
+  const onNotifyRef = useRef(props.onNotify)
+  onNotifyRef.current = props.onNotify
 
   const load = useCallback(async () => {
     if (!props.bucket) return
     setLoading(true)
+    setError('')
     try {
       const res = await apiJson<{ tables: LakehouseTableReport[] }>(
         `/api/lakehouse/inspect${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })}`,
       )
       const list = res.tables || []
       setTables(list)
-      onCountRef?.(list.length)
+      onCountRef.current?.(list.length)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setError(msg)
+      onNotifyRef.current?.(msg, 'err')
     } finally {
       setLoading(false)
     }
-  }, [props.conn, props.bucket, props.prefix, onCountRef])
+  }, [props.conn, props.bucket, props.prefix])
 
   useEffect(() => {
     void load()
@@ -95,6 +104,25 @@ export function LakehouseView(props: {
           >
             <RefreshCw className="h-4 w-4 animate-spin text-indigo-500" />
             {t(props.lang, 'scanningLakehouse')}
+          </div>
+        ) : error ? (
+          <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
+            <AlertTriangle className="h-6 w-6 text-rose-500" />
+            <div className="text-[13.5px] font-semibold text-rose-700 dark:text-rose-300">
+              {props.lang === 'zh' ? '数据湖扫描失败' : 'Lakehouse inspection failed'}
+            </div>
+            <div className="max-w-md text-xs" style={{ color: 'var(--text-secondary)' }}>
+              {error}
+            </div>
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {props.lang === 'zh' ? '重试扫描' : 'Retry scan'}
+            </button>
           </div>
         ) : tables.length === 0 ? (
           <div className="surface-card flex flex-col items-center justify-center gap-2.5 rounded-2xl py-16 text-center">
@@ -299,7 +327,7 @@ export function LakehouseView(props: {
                             void copyToClipboard(sql).then((ok) => {
                               if (ok) {
                                 setCopiedSql(sql)
-                                props.onNotify(t(props.lang, 'copied'))
+                                onNotifyRef.current?.(t(props.lang, 'copied'))
                                 setTimeout(() => setCopiedSql(null), 1500)
                               }
                             })

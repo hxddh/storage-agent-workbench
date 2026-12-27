@@ -12,7 +12,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react'
-import { type ReactNode, useCallback, useEffect, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
@@ -284,16 +284,23 @@ export function GovernanceOpsView(props: {
     }
   }, [props.conn, props.bucket, props.prefix])
 
+  const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
+  const subTabRef = useRef(subTab)
+  subTabRef.current = subTab
+
   useEffect(() => {
     void runAudit()
   }, [runAudit])
 
   useEffect(() => {
-    if (props.refreshNonce && props.refreshNonce > 0) {
+    const nextNonce = props.refreshNonce ?? 0
+    if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = nextNonce
       void runAudit()
-      if (subTab === 'config') void loadGovernance()
+      if (subTabRef.current === 'config') void loadGovernance()
+      else if (subTabRef.current === 'undelete') void loadDeleted()
     }
-  }, [props.refreshNonce, runAudit, loadGovernance, subTab])
+  }, [props.refreshNonce, runAudit, loadGovernance, loadDeleted])
 
   useEffect(() => {
     if (subTab === 'undelete') void loadDeleted()
