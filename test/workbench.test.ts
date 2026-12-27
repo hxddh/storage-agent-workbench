@@ -17,12 +17,14 @@ import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { CosStorageDriver } from '../src/drivers/cos.js'
+import { serializeOssLifecycleRules } from '../src/drivers/oss.js'
 import {
   clearDriverCache,
   getDriver,
   getSandboxDriver,
   resetSandboxDriver,
 } from '../src/drivers/registry.js'
+import { serializeS3LifecycleRule } from '../src/drivers/s3.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
 import { inspectCloudLakehouseTables } from '../src/engine/lakehouse.js'
 import {
@@ -703,6 +705,51 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       })
       const tplUrl = await cosTemplate.getPresignedUrl('example-1250000000', 'file.csv', 60)
       expect(new URL(tplUrl).origin).toBe('http://example-1250000000.cos.internal.example.com')
+
+      // OSS & S3 128 KiB Safe Fix preserves tag restrictions and existing filter predicates
+      const ossSerialized = serializeOssLifecycleRules([
+        {
+          id: 'ia-tagged',
+          status: 'Enabled',
+          prefix: 'logs/',
+          minObjectSizeBytes: 131072,
+          transitions: [{ days: 30, storageClass: 'IA' }],
+          raw: {
+            id: 'ia-tagged',
+            status: 'Enabled',
+            prefix: 'logs/',
+            tag: [{ key: 'tier', value: 'cold' }],
+            filter: { not: { prefix: 'logs/hot/' } },
+            transition: { days: '30', storageClass: 'IA' },
+          },
+        },
+      ])
+      expect(ossSerialized).toHaveLength(1)
+      expect(ossSerialized[0]!.tag).toEqual([{ key: 'tier', value: 'cold' }])
+      expect(ossSerialized[0]!.filter).toEqual({
+        not: { prefix: 'logs/hot/' },
+        objectSizeGreaterThan: 131072,
+      })
+
+      const s3Serialized = serializeS3LifecycleRule({
+        id: 's3-ia-tagged',
+        status: 'Enabled',
+        prefix: 'logs/',
+        minObjectSizeBytes: 131072,
+        transitions: [{ days: 30, storageClass: 'STANDARD_IA' }],
+        raw: {
+          ID: 's3-ia-tagged',
+          Status: 'Enabled',
+          Filter: { Tag: { Key: 'tier', Value: 'cold' } },
+          Transitions: [{ Days: 30, StorageClass: 'STANDARD_IA' }],
+        },
+      })
+      expect(s3Serialized.Filter).toEqual({
+        And: {
+          Tags: [{ Key: 'tier', Value: 'cold' }],
+          ObjectSizeGreaterThan: 131072,
+        },
+      })
     } finally {
       clearDriverCache()
       await srv.close()

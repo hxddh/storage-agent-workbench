@@ -665,46 +665,7 @@ export class S3StorageDriver implements StorageDriver {
       new PutBucketLifecycleConfigurationCommand({
         Bucket: bucket,
         LifecycleConfiguration: {
-          Rules: rules.map((r) => {
-            if (r.raw && typeof r.raw === 'object') {
-              return r.raw as never
-            }
-            const filter: Record<string, unknown> = {}
-            if (r.prefix && r.minObjectSizeBytes) {
-              filter.And = {
-                Prefix: r.prefix,
-                ObjectSizeGreaterThan: r.minObjectSizeBytes,
-              }
-            } else if (r.minObjectSizeBytes) {
-              filter.ObjectSizeGreaterThan = r.minObjectSizeBytes
-            } else {
-              filter.Prefix = r.prefix ?? ''
-            }
-            return {
-              ID: r.id,
-              Status: r.status,
-              Filter: filter,
-              ...(r.transitions?.length
-                ? {
-                    Transitions: r.transitions.map((t) => ({
-                      Days: t.days,
-                      StorageClass: t.storageClass as TransitionStorageClass,
-                    })),
-                  }
-                : {}),
-              ...(r.expirationDays ? { Expiration: { Days: r.expirationDays } } : {}),
-              ...(r.noncurrentExpirationDays
-                ? { NoncurrentVersionExpiration: { NoncurrentDays: r.noncurrentExpirationDays } }
-                : {}),
-              ...(r.abortIncompleteMultipartDays
-                ? {
-                    AbortIncompleteMultipartUpload: {
-                      DaysAfterInitiation: r.abortIncompleteMultipartDays,
-                    },
-                  }
-                : {}),
-            }
-          }),
+          Rules: rules.map((r) => serializeS3LifecycleRule(r) as never),
         },
       }),
     )
@@ -731,5 +692,86 @@ export class S3StorageDriver implements StorageDriver {
         },
       }),
     )
+  }
+}
+
+export function serializeS3LifecycleRule(r: LifecycleRuleView): Record<string, unknown> {
+  if (r.raw && typeof r.raw === 'object') {
+    const base = structuredClone(r.raw) as Record<string, unknown>
+    if (r.minObjectSizeBytes !== undefined) {
+      const existingFilter =
+        base.Filter && typeof base.Filter === 'object'
+          ? (base.Filter as Record<string, unknown>)
+          : {}
+      const existingPrefix =
+        typeof existingFilter.Prefix === 'string'
+          ? existingFilter.Prefix
+          : typeof base.Prefix === 'string'
+            ? base.Prefix
+            : undefined
+      delete base.Prefix
+      if (existingFilter.And && typeof existingFilter.And === 'object') {
+        base.Filter = {
+          And: {
+            ...(existingFilter.And as Record<string, unknown>),
+            ObjectSizeGreaterThan: r.minObjectSizeBytes,
+          },
+        }
+      } else if (
+        existingFilter.Tag ||
+        existingPrefix ||
+        existingFilter.ObjectSizeLessThan !== undefined
+      ) {
+        base.Filter = {
+          And: {
+            ...(existingPrefix ? { Prefix: existingPrefix } : {}),
+            ...(existingFilter.Tag ? { Tags: [existingFilter.Tag] } : {}),
+            ...(existingFilter.ObjectSizeLessThan !== undefined
+              ? { ObjectSizeLessThan: existingFilter.ObjectSizeLessThan }
+              : {}),
+            ObjectSizeGreaterThan: r.minObjectSizeBytes,
+          },
+        }
+      } else {
+        base.Filter = { ObjectSizeGreaterThan: r.minObjectSizeBytes }
+      }
+    }
+    return base
+  }
+
+  const filter: Record<string, unknown> = {}
+  if (r.prefix && r.minObjectSizeBytes) {
+    filter.And = {
+      Prefix: r.prefix,
+      ObjectSizeGreaterThan: r.minObjectSizeBytes,
+    }
+  } else if (r.minObjectSizeBytes) {
+    filter.ObjectSizeGreaterThan = r.minObjectSizeBytes
+  } else {
+    filter.Prefix = r.prefix ?? ''
+  }
+  return {
+    ID: r.id,
+    Status: r.status,
+    Filter: filter,
+    ...(r.transitions?.length
+      ? {
+          Transitions: r.transitions.map((t) => ({
+            Days: t.days,
+            StorageClass: t.storageClass as TransitionStorageClass,
+          })),
+        }
+      : {}),
+    ...(r.expirationDays ? { Expiration: { Days: r.expirationDays } } : {}),
+    ...(r.noncurrentExpirationDays
+      ? { NoncurrentVersionExpiration: { NoncurrentDays: r.noncurrentExpirationDays } }
+      : {}),
+    ...(r.abortIncompleteMultipartDays
+      ? {
+          AbortIncompleteMultipartUpload: {
+            DaysAfterInitiation: r.abortIncompleteMultipartDays,
+          },
+        }
+      : {}),
   }
 }

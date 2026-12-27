@@ -454,9 +454,8 @@ export async function previewSafeFix(
     previousState = gov.lifecycleRules
     proposedState = gov.lifecycleRules.map((r) => {
       const hasIa = (r.transitions || []).some((t) => /IA|INFREQUENT/i.test(t.storageClass))
-      if (!hasIa) return r
-      const { raw: _drop, ...clean } = r
-      return { ...clean, minObjectSizeBytes: 131072 }
+      if (!hasIa || (r.minObjectSizeBytes ?? 0) >= 131072) return r
+      return { ...r, minObjectSizeBytes: 131072 }
     })
     terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  # Adds filter { object_size_greater_than = 131072 } while preserving existing rules\n}`
   } else if (actionId === 'add_abort_mpu_7d' || actionId === 'abort_stale_multiparts') {

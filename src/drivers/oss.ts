@@ -476,60 +476,99 @@ export class OssStorageDriver implements StorageDriver {
       await c.deleteBucketLifecycle(bucket)
       return
     }
-    const normalizeOssStorageClass = (sc: string): string => {
-      const upper = sc.toUpperCase()
-      if (upper === 'IA' || upper === 'STANDARD_IA') return 'IA'
-      if (upper === 'ARCHIVE' || upper === 'GLACIER' || upper === 'GLACIER_IR') return 'Archive'
-      if (upper === 'COLDARCHIVE' || upper === 'COLD_ARCHIVE') return 'ColdArchive'
-      if (upper === 'DEEPCOLDARCHIVE' || upper === 'DEEP_ARCHIVE') return 'DeepColdArchive'
-      return sc
-    }
-    const serialized: Array<Record<string, unknown>> = []
-    for (const r of rules) {
-      if (r.raw && typeof r.raw === 'object') {
-        serialized.push(structuredClone(r.raw) as Record<string, unknown>)
-        continue
+    const serialized = serializeOssLifecycleRules(rules)
+    await c.putBucketLifecycle(bucket, serialized as never)
+  }
+}
+
+export function serializeOssLifecycleRules(
+  rules: LifecycleRuleView[],
+): Array<Record<string, unknown>> {
+  const normalizeOssStorageClass = (sc: string): string => {
+    const upper = sc.toUpperCase()
+    if (upper === 'IA' || upper === 'STANDARD_IA') return 'IA'
+    if (upper === 'ARCHIVE' || upper === 'GLACIER' || upper === 'GLACIER_IR') return 'Archive'
+    if (upper === 'COLDARCHIVE' || upper === 'COLD_ARCHIVE') return 'ColdArchive'
+    if (upper === 'DEEPCOLDARCHIVE' || upper === 'DEEP_ARCHIVE') return 'DeepColdArchive'
+    return sc
+  }
+  const serialized: Array<Record<string, unknown>> = []
+  for (const r of rules) {
+    if (r.raw && typeof r.raw === 'object') {
+      const base = structuredClone(r.raw) as Record<string, unknown>
+      if (r.minObjectSizeBytes !== undefined) {
+        const prevFilter =
+          base.filter && typeof base.filter === 'object'
+            ? (base.filter as Record<string, unknown>)
+            : {}
+        base.filter = {
+          ...prevFilter,
+          objectSizeGreaterThan: r.minObjectSizeBytes,
+        }
       }
-      const transitions = (r.transitions || []).filter((t) => t.storageClass)
-      const firstTransition = transitions[0]
-      const sizeFilter = r.minObjectSizeBytes
-        ? { filter: { objectSizeGreaterThan: r.minObjectSizeBytes } }
-        : {}
+      if (Array.isArray(base.transition)) {
+        const list = base.transition as Array<Record<string, unknown>>
+        if (list.length > 0) {
+          const first = { ...base, transition: list[0] }
+          serialized.push(first)
+          for (let i = 1; i < list.length; i++) {
+            serialized.push({
+              id: `${String(base.id || r.id)}-t${i + 1}`,
+              status: base.status ?? r.status,
+              prefix: base.prefix ?? r.prefix ?? '',
+              ...(base.tag ? { tag: structuredClone(base.tag) } : {}),
+              ...(base.filter ? { filter: structuredClone(base.filter) } : {}),
+              transition: list[i],
+            })
+          }
+        } else {
+          const { transition: _empty, ...rest } = base
+          serialized.push(rest)
+        }
+      } else {
+        serialized.push(base)
+      }
+      continue
+    }
+    const transitions = (r.transitions || []).filter((t) => t.storageClass)
+    const firstTransition = transitions[0]
+    const sizeFilter = r.minObjectSizeBytes
+      ? { filter: { objectSizeGreaterThan: r.minObjectSizeBytes } }
+      : {}
+    serialized.push({
+      id: r.id,
+      status: r.status,
+      prefix: r.prefix ?? '',
+      ...sizeFilter,
+      ...(r.expirationDays ? { expiration: { days: r.expirationDays } } : {}),
+      ...(firstTransition
+        ? {
+            transition: {
+              ...(firstTransition.days !== undefined ? { days: firstTransition.days } : {}),
+              storageClass: normalizeOssStorageClass(firstTransition.storageClass),
+            },
+          }
+        : {}),
+      ...(r.noncurrentExpirationDays
+        ? { noncurrentVersionExpiration: { noncurrentDays: r.noncurrentExpirationDays } }
+        : {}),
+      ...(r.abortIncompleteMultipartDays
+        ? { abortMultipartUpload: { days: r.abortIncompleteMultipartDays } }
+        : {}),
+    })
+    for (let i = 1; i < transitions.length; i++) {
+      const extra = transitions[i]!
       serialized.push({
-        id: r.id,
+        id: `${r.id}-t${i + 1}`,
         status: r.status,
         prefix: r.prefix ?? '',
         ...sizeFilter,
-        ...(r.expirationDays ? { expiration: { days: r.expirationDays } } : {}),
-        ...(firstTransition
-          ? {
-              transition: {
-                ...(firstTransition.days !== undefined ? { days: firstTransition.days } : {}),
-                storageClass: normalizeOssStorageClass(firstTransition.storageClass),
-              },
-            }
-          : {}),
-        ...(r.noncurrentExpirationDays
-          ? { noncurrentVersionExpiration: { noncurrentDays: r.noncurrentExpirationDays } }
-          : {}),
-        ...(r.abortIncompleteMultipartDays
-          ? { abortMultipartUpload: { days: r.abortIncompleteMultipartDays } }
-          : {}),
+        transition: {
+          ...(extra.days !== undefined ? { days: extra.days } : {}),
+          storageClass: normalizeOssStorageClass(extra.storageClass),
+        },
       })
-      for (let i = 1; i < transitions.length; i++) {
-        const extra = transitions[i]!
-        serialized.push({
-          id: `${r.id}-t${i + 1}`,
-          status: r.status,
-          prefix: r.prefix ?? '',
-          ...sizeFilter,
-          transition: {
-            ...(extra.days !== undefined ? { days: extra.days } : {}),
-            storageClass: normalizeOssStorageClass(extra.storageClass),
-          },
-        })
-      }
     }
-    await c.putBucketLifecycle(bucket, serialized as never)
   }
+  return serialized
 }
