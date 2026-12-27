@@ -1,14 +1,17 @@
 # Storage Agent (`sagent`)
 
-**Cursor / TablePlus for Object Storage** — A modern, zero-dependency Object Storage Workbench + Context-Aware AI Copilot backed by **official multi-cloud SDKs** (AWS S3, 阿里云 OSS, 腾讯云 COS, Cloudflare R2, MinIO / Ceph, and generic S3-compatible stores).
+**Cursor / TablePlus for Object Storage** — A serene, modern Object Storage Desktop App & Workbench + Context-Aware AI Copilot backed by **official multi-cloud SDKs** (AWS S3, 阿里云 OSS, 腾讯云 COS, Cloudflare R2, MinIO / Ceph, and generic S3-compatible stores).
 
-> **Zero setup wall**: Works 100% out of the box with **zero AI API key** (includes a real interactive Sandbox with live Parquet, Delta Lake & Iceberg tables, plus 1-click Auto-Import of local `~/.aws`, `~/.ossutilconfig`, `~/.cos.yaml`, `rclone.conf`, and `~/.mc/config.json`).
+> **Zero setup wall**: Works 100% out of the box with **zero AI API key** — includes a live interactive Sandbox with real Parquet, Delta Lake & Iceberg tables, plus 1-click Auto-Import of local `~/.aws`, `~/.ossutilconfig`, `~/.cos.yaml`, `rclone.conf`, and `~/.mc/config.json`.
 
 ---
 
 ## Install & Open in 10 Seconds
 
-### macOS (Apple Silicon) & Linux (x64 / arm64)
+### macOS Native Desktop App (Apple Silicon `.dmg`)
+Download **`Storage-Agent-darwin-arm64.dmg`** directly from the [Latest GitHub Release](https://github.com/hxddh/storage-agent-workbench/releases/latest), drag **Storage Agent** into Applications, and launch.
+
+### CLI + Instant Local Workbench (macOS / Linux)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
 sagent
@@ -20,10 +23,10 @@ irm https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts
 sagent
 ```
 
-Running `sagent` immediately opens the **Modern Storage Workbench** in your browser (with HttpOnly cookie auth, `⌘K` Command Palette, Dark/Light themes, and 中文/English toggle).
+Running `sagent` immediately opens the **Spatial Dual-Theme Workbench** in your browser (with HttpOnly cookie auth, `⌘K` Command Palette, `⌘B` collapsible sidebar, `⌘L` floating Copilot, Dark/Light themes, and full 中文/English UI).
 
 <details>
-<summary>China / Proxy Mirror, Docker, and Tauri v2 Desktop App Build</summary>
+<summary>China / Proxy Mirror, Docker, and Local Tauri Desktop Build</summary>
 
 **With GitHub Mirror (macOS / Linux)**
 ```bash
@@ -42,11 +45,12 @@ docker run -it --rm -p 7420:7420 \
   ghcr.io/hxddh/storage-agent-workbench:latest
 ```
 
-**Native Desktop App (Tauri v2)**
+**Build Native Desktop App Locally (Tauri v2)**
 ```bash
 pnpm install && pnpm build:binary
-# Place compiled sagent sidecar in apps/desktop/src-tauri/binaries/ and run:
-cd apps/desktop/src-tauri && cargo tauri build
+mkdir -p apps/desktop/src-tauri/binaries
+cp dist-bin/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
+pnpm dlx @tauri-apps/cli@2 build --config apps/desktop/src-tauri/tauri.conf.json
 ```
 
 </details>
@@ -61,25 +65,25 @@ cd apps/desktop/src-tauri && cargo tauri build
 - **腾讯云 COS**: Official `cos-nodejs-sdk-v5` SDK (native AppID/Region, ACL, Policy, CORS, Versioning, Range reads)
 - **1-Click Local Credential Auto-Import**: Automatically detects `~/.aws/credentials`, `~/.ossutilconfig`, `~/.cos.yaml`, `~/.config/rclone/rclone.conf`, and `~/.mc/config.json`.
 
-### 2. High-Density Object Explorer & Zero-Download Parquet Preview
-- Virtualized table (`@tanstack/react-virtual`) with drag-and-drop upload, batch StorageClass updates, multi-select copy/delete, tag editing, and 1-click Presigned Share URLs.
-- **Zero-Download Parquet Preview (`hyparquet`)**: Inspects Schema, Row Groups, and live data tables via HTTP `Range` requests — preview a 5 GB Parquet file by fetching only kilobytes!
-- Built-in previews for **CSV / TSV / JSON / JSONL / Gzip / SVG / Images / Logs / Hex**.
+### 2. Effortless Object Explorer, Inline Editor & Cloud SQL Studio
+- **Spatial Floating-Sheet UI**: Borderless floating pill rows, hover micro-actions, full keyboard navigation (`↑`/`↓`/`↵`/`Backspace`/`/`/`⌘K`), draggable resizable Inspector splitter, and 1-click fullscreen focus mode.
+- **Zero-Download Parquet Preview & Cloud SQL (`hyparquet`)**: Inspect Schema, filter rows live, click any cell to copy, and run `SELECT ... WHERE ... GROUP BY ... ORDER BY` SQL directly against cloud Parquet/CSV/JSONL objects — exporting results to CSV/JSON.
+- **Live Inline Cloud Object Editor**: Syntax-highlighted JSON & text viewer with 1-click inline editing (`⌘S` to save directly back to S3/OSS/COS with JSON syntax validation).
+- **Recursive Folder Drag-Drop Upload** with live floating progress indicator, recursive bucket search, batch StorageClass updates, tag editing, and 1-click Presigned Share URLs.
 
 ### 3. Space & Cost Lens (Interactive Treemap + Small-File Trap Detector)
-- Click-to-drill-down **Prefix Space Treemap** to find which directory consumes 80% of storage & spend.
+- Click-to-drill-down **Prefix Space Treemap** to pinpoint which directory consumes 80% of storage & spend.
 - **Object Size Distribution Histogram** exposing `<128 KiB` (AWS) / `<64 KiB` (OSS/COS) Infrequent Access minimum-size billing traps.
 - **Hidden Waste Breakdown**: Noncurrent Versions, Delete Markers, and Incomplete Multipart Uploads with provider-specific pricing.
 
-### 4. Streaming Cross-Cloud Transfers, Cloud Lakehouse & High-Frequency Ops
+### 4. Streaming Cross-Cloud Transfers, Cloud Lakehouse & 1-Click Safe Ops
 - **Cross-Cloud Streaming Copy & Prefix Sync**: Stream directly between OSS ↔ S3 ↔ R2 ↔ MinIO in the background Transfer Queue with live MB/s speed and cancellation.
-- **Direct Cloud Lakehouse Inspector**: Reads `_delta_log/*.json` and Iceberg `metadata/*.metadata.json` directly from cloud buckets (zero local download) — detects orphan Parquet files and generates safe `OPTIMIZE` / `VACUUM` / `expire_snapshots` SQL.
-- **1-Click Safe Fixes (Zero AI Key Needed)**: Governance Audit with Health Score, printable HTML/PDF report, LCS Unified Diff + Terraform HCL preview, pre-flight snapshots, and 1-click Rollback.
-- **Time-Travel Undelete**: Scans Delete Markers on versioned buckets and restores accidentally deleted objects in 1 click.
-- **Live CORS Preflight Probe & Offline Presigned URL 403 X-Ray**.
+- **Direct Cloud Lakehouse Inspector**: Reads `_delta_log/*.json` and Iceberg `metadata/*.metadata.json` directly from cloud buckets — detects orphan Parquet files and generates safe `OPTIMIZE` / `VACUUM` / `expire_snapshots` SQL.
+- **1-Click Safe Fixes (Zero AI Key Needed)**: Circular SVG Health Score audit, printable HTML/PDF report, Live Bucket Config Editor (BPA / Policy / CORS), LCS Unified Diff + Terraform HCL preview, pre-flight snapshots, and 1-click Rollback.
+- **Time-Travel Undelete**, **Live CORS Preflight Probe**, and **Offline Presigned URL 403 X-Ray**.
 
-### 5. Context-Aware AI Copilot (`⌘L`) & Domain MCP
-- Automatically sees your active Connection, Bucket, Prefix, and Selected Objects (`@prod-oss/events/`).
+### 5. Floating Context-Aware AI Copilot (`⌘L`) & Domain MCP
+- Glides open on demand and automatically knows your active Connection, Bucket, Prefix, and Selected Objects (`@prod-oss/events/`).
 - **1-Click Model Presets**: DeepSeek, 通义千问 Qwen, 智谱 GLM, 硅基流动 SiliconFlow, Anthropic Claude, OpenAI, Google Gemini, OpenRouter, **Local Ollama (zero key)**, or any OpenAI-compatible gateway.
 - **Plug Into Claude Code / Cursor / Codex**: Run `sagent mcp config` for instant 1-line MCP setup.
 

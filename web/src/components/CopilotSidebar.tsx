@@ -431,24 +431,39 @@ export function CopilotSidebar(props: {
       </div>
 
       {/* Messages Feed */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
-        {!props.configured && (
-          <div className="surface-card space-y-2.5 rounded-2xl p-4 text-[12px]">
-            <p className="text-[11.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              {t(props.lang, 'noModelBanner')}
-            </p>
-            <button
-              type="button"
-              onClick={props.onOpenModelSetup}
-              className="btn-primary rounded-lg px-3.5 py-1.5 text-[11.5px] font-medium"
+      <div className="flex-1 space-y-3 overflow-y-auto p-4">
+        {messages.length === 0 && (
+          <div className="flex flex-col items-center pt-5 pb-2 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/18 to-sky-500/12 text-indigo-600 shadow-xs dark:text-indigo-400">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div className="mt-3 text-[14px] font-semibold tracking-[-0.015em]">
+              {props.lang === 'zh' ? '云存储智能助手' : 'Storage Copilot'}
+            </div>
+            <p
+              className="mt-1 max-w-[280px] text-[11.5px] leading-relaxed"
+              style={{ color: 'var(--text-muted)' }}
             >
-              DeepSeek / Qwen / Claude / Ollama →
-            </button>
+              {props.configured
+                ? props.lang === 'zh'
+                  ? '已自动感知当前桶、前缀与选中文件，直接提问即可分析与排障。'
+                  : 'Aware of your active bucket, prefix, and selected files.'
+                : t(props.lang, 'noModelBanner')}
+            </p>
+            {!props.configured && (
+              <button
+                type="button"
+                onClick={props.onOpenModelSetup}
+                className="btn-primary mt-3 rounded-xl px-4 py-1.5 text-[11.5px] font-medium"
+              >
+                DeepSeek / Qwen / Claude / Ollama →
+              </button>
+            )}
           </div>
         )}
 
         {messages.length === 0 && (
-          <div className="space-y-2 pt-1">
+          <div className="space-y-2 pt-2">
             <div
               className="px-0.5 text-[10.5px] font-semibold uppercase tracking-wider"
               style={{ color: 'var(--text-muted)' }}

@@ -144,12 +144,17 @@ export function SpaceAnalyticsView(props: {
       {/* Body */}
       <div className="flex-1 overflow-y-auto px-6 py-5">
         {loading && !report ? (
-          <div
-            className="flex h-full items-center justify-center gap-2.5 text-xs"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            <RefreshCw className="h-4 w-4 animate-spin text-indigo-500" />
-            {t(props.lang, 'scanningSpace')}
+          <div className="space-y-5">
+            <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+              {[0, 1, 2, 3].map((k) => (
+                <div key={k} className="surface-card space-y-3 rounded-2xl p-4">
+                  <div className="h-3 w-24 animate-pulse rounded bg-current opacity-10" />
+                  <div className="h-6 w-28 animate-pulse rounded bg-current opacity-15" />
+                  <div className="h-2.5 w-32 animate-pulse rounded bg-current opacity-8" />
+                </div>
+              ))}
+            </div>
+            <div className="surface-card h-56 animate-pulse rounded-2xl opacity-60" />
           </div>
         ) : error ? (
           <div className="text-xs text-rose-600 dark:text-rose-400">{error}</div>

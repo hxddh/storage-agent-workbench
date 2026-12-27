@@ -4,7 +4,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{Manager, RunEvent};
+use tauri::{menu::Menu, Manager, RunEvent};
 
 struct SidecarState(Mutex<Option<Child>>);
 
@@ -40,18 +40,34 @@ fn resolve_sidecar_path(app: &tauri::App) -> std::path::PathBuf {
     .ok()
     .and_then(|p| p.parent().map(|d| d.to_path_buf()))
     .unwrap_or_else(|| std::path::PathBuf::from("."));
-  let bin_name = if cfg!(target_os = "windows") { "sagent.exe" } else { "sagent" };
-  let direct = exe_dir.join(bin_name);
-  if direct.exists() {
-    return direct;
-  }
-  if let Ok(res_dir) = app.path().resource_dir() {
-    let cand = res_dir.join("binaries").join(bin_name);
-    if cand.exists() {
-      return cand;
+
+  let candidates: &[&str] = if cfg!(target_os = "windows") {
+    &["sagent.exe", "sagent-x86_64-pc-windows-msvc.exe"]
+  } else if cfg!(target_os = "macos") {
+    &[
+      "sagent",
+      "sagent-aarch64-apple-darwin",
+      "sagent-x86_64-apple-darwin",
+    ]
+  } else {
+    &["sagent", "sagent-x86_64-unknown-linux-gnu", "sagent-aarch64-unknown-linux-gnu"]
+  };
+
+  for name in candidates {
+    let direct = exe_dir.join(name);
+    if direct.exists() {
+      return direct;
     }
   }
-  std::path::PathBuf::from(bin_name)
+  if let Ok(res_dir) = app.path().resource_dir() {
+    for name in candidates {
+      let cand = res_dir.join("binaries").join(name);
+      if cand.exists() {
+        return cand;
+      }
+    }
+  }
+  std::path::PathBuf::from(candidates[0])
 }
 
 fn main() {
@@ -59,6 +75,11 @@ fn main() {
     .plugin(tauri_plugin_shell::init())
     .manage(SidecarState(Mutex::new(None)))
     .setup(|app| {
+      // Enable standard macOS/Windows native app menu so ⌘C / ⌘V / ⌘A / ⌘Z / ⌘Q work natively
+      if let Ok(menu) = Menu::default(app.handle()) {
+        let _ = app.set_menu(menu);
+      }
+
       let port = pick_free_port();
       let token = generate_token();
       let sidecar = resolve_sidecar_path(app);

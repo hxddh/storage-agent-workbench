@@ -384,7 +384,9 @@ export function Sidebar(props: {
             />
             {props.activeTransferCount > 0 ? (
               <span className="text-indigo-600 dark:text-indigo-400">
-                {formatBytes(props.totalTransferSpeed)}/s
+                {props.totalTransferSpeed > 0
+                  ? `${formatBytes(props.totalTransferSpeed)}/s`
+                  : props.activeTransferCount}
               </span>
             ) : props.totalTransfers > 0 ? (
               <span>{props.totalTransfers}</span>

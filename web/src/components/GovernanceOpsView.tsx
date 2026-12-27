@@ -469,6 +469,20 @@ export function GovernanceOpsView(props: {
 
       {/* Sub-tab body */}
       <div className="flex-1 overflow-y-auto px-6 py-5">
+        {subTab === 'audit' && auditLoading && !audit && (
+          <div className="space-y-4">
+            <div className="surface-card flex items-center gap-4 rounded-2xl p-5">
+              <div className="h-[76px] w-[76px] animate-pulse rounded-full bg-current opacity-10" />
+              <div className="space-y-2.5">
+                <div className="h-4 w-48 animate-pulse rounded bg-current opacity-15" />
+                <div className="h-3 w-64 animate-pulse rounded bg-current opacity-8" />
+              </div>
+            </div>
+            {[0, 1, 2].map((k) => (
+              <div key={k} className="surface-card h-24 animate-pulse rounded-2xl opacity-60" />
+            ))}
+          </div>
+        )}
         {subTab === 'audit' && audit && (
           <div className="space-y-4">
             {/* Health Score Banner with Circular SVG Ring */}

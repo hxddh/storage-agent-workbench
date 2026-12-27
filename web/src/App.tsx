@@ -232,6 +232,27 @@ export function App() {
     </>
   )
 
+  const activeConnInfo = state?.connections.find((c) => c.id === activeConn)
+  const providerMeta: Record<string, { label: string; cls: string }> = {
+    aws: { label: 'AWS', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+    oss: { label: 'OSS', cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300' },
+    cos: { label: 'COS', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
+    r2: { label: 'R2', cls: 'bg-yellow-500/12 text-yellow-700 dark:text-yellow-300' },
+    minio: { label: 'MINIO', cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300' },
+    's3-compatible': { label: 'S3', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300' },
+    sandbox: { label: 'DEMO', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
+  }
+  const pInfo = activeConnInfo
+    ? providerMeta[activeConnInfo.provider] || providerMeta['s3-compatible']
+    : null
+  const providerBadge = pInfo ? (
+    <span
+      className={`mr-0.5 shrink-0 rounded-md px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${pInfo.cls}`}
+    >
+      {pInfo.label}
+    </span>
+  ) : null
+
   return (
     <div className="ambient-mesh flex h-screen w-screen overflow-hidden">
       {/* Recessed macOS Left Rail */}
@@ -251,7 +272,7 @@ export function App() {
           totalTransferSpeed={totalSpeed}
           totalTransfers={transfers.length}
           snapshotsCount={state?.snapshotsCount ?? 0}
-          version={state?.version || '55.4.0'}
+          version={state?.version || '55.5.0'}
           onSelectTab={setActiveTab}
           onCollapse={() => setSidebarOpen(false)}
           onOpenPalette={() => setPaletteOpen(true)}
@@ -342,6 +363,7 @@ export function App() {
               bucket={activeBucket}
               prefix={prefix}
               selectedKeys={selectedKeys}
+              providerBadge={providerBadge}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
               onPrefixChange={setPrefix}

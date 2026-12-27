@@ -24,9 +24,11 @@ import {
   Maximize2,
   Minimize2,
   MoreHorizontal,
+  Pencil,
   Play,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Sparkles,
   Table2,
@@ -176,12 +178,132 @@ function exportRowsFile(
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-function renderCellValue(val: unknown) {
+function rawCellString(val: unknown): string {
+  if (val === null || val === undefined) return ''
+  if (typeof val === 'object') return JSON.stringify(val)
+  return String(val)
+}
+
+function renderCellValue(col: string, val: unknown) {
   if (val === null || val === undefined) {
     return <span className="italic opacity-35">null</span>
   }
+  const lowerCol = col.toLowerCase()
+  if (
+    (lowerCol === 'http_status' || lowerCol === 'status_code') &&
+    typeof val === 'number' &&
+    val >= 100 &&
+    val < 600
+  ) {
+    const cls =
+      val >= 400
+        ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+        : val >= 300
+          ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+          : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+    return (
+      <span className={`inline-block rounded-md px-1.5 py-0.2 font-semibold ${cls}`}>{val}</span>
+    )
+  }
+  if (typeof val === 'boolean') {
+    return <span className="text-violet-600 dark:text-violet-400">{val ? 'true' : 'false'}</span>
+  }
   if (typeof val === 'object') return JSON.stringify(val)
   return String(val)
+}
+
+// Zero-dependency crisp JSON syntax highlighter
+const JSON_TOKEN_RE =
+  /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(?:\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g
+
+function JsonSyntaxView(props: { text: string }) {
+  const parts = useMemo(() => {
+    const out: Array<{ text: string; cls?: string }> = []
+    let last = 0
+    for (const match of props.text.matchAll(JSON_TOKEN_RE)) {
+      const idx = match.index ?? 0
+      if (idx > last) out.push({ text: props.text.slice(last, idx) })
+      const tok = match[0]
+      let cls = 'text-amber-700 dark:text-amber-300'
+      if (tok.startsWith('"')) {
+        cls = tok.endsWith(':')
+          ? 'text-indigo-700 dark:text-indigo-300 font-medium'
+          : 'text-emerald-700 dark:text-emerald-300'
+      } else if (tok === 'true' || tok === 'false') {
+        cls = 'text-violet-700 dark:text-violet-300'
+      } else if (tok === 'null') {
+        cls = 'opacity-45 italic'
+      }
+      out.push({ text: tok, cls })
+      last = idx + tok.length
+    }
+    if (last < props.text.length) out.push({ text: props.text.slice(last) })
+    return out
+  }, [props.text])
+
+  return (
+    <pre
+      className="max-h-[600px] overflow-auto rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed"
+      style={{
+        backgroundColor: 'var(--bg-canvas)',
+        borderColor: 'var(--border-subtle)',
+      }}
+    >
+      {parts.map((p, i) =>
+        p.cls ? (
+          <span key={i} className={p.cls}>
+            {p.text}
+          </span>
+        ) : (
+          <span key={i}>{p.text}</span>
+        ),
+      )}
+    </pre>
+  )
+}
+
+// Recursively read dropped folders/files via FileSystemEntry API
+async function collectDroppedFiles(
+  dt: DataTransfer,
+): Promise<Array<{ file: File; relPath: string }>> {
+  const items = Array.from(dt.items || [])
+  const hasEntries = items.some((it) => typeof (it as any).webkitGetAsEntry === 'function')
+  if (!hasEntries) {
+    return Array.from(dt.files || []).map((file) => ({ file, relPath: file.name }))
+  }
+
+  const out: Array<{ file: File; relPath: string }> = []
+  const walk = async (entry: any, basePath: string): Promise<void> => {
+    if (!entry) return
+    if (entry.isFile) {
+      const file = await new Promise<File | null>((resolve) =>
+        entry.file(
+          (f: File) => resolve(f),
+          () => resolve(null),
+        ),
+      )
+      if (file) out.push({ file, relPath: basePath ? `${basePath}/${file.name}` : file.name })
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader()
+      const nextBase = basePath ? `${basePath}/${entry.name}` : entry.name
+      while (true) {
+        const batch = await new Promise<any[]>((resolve) =>
+          reader.readEntries(
+            (res: any[]) => resolve(res || []),
+            () => resolve([]),
+          ),
+        )
+        if (batch.length === 0) break
+        for (const child of batch) await walk(child, nextBase)
+      }
+    }
+  }
+
+  for (const it of items) {
+    const entry = (it as any).webkitGetAsEntry?.()
+    if (entry) await walk(entry, '')
+  }
+  return out
 }
 
 export function ObjectExplorer(props: {
@@ -190,6 +312,7 @@ export function ObjectExplorer(props: {
   bucket: string
   prefix: string
   selectedKeys: string[]
+  providerBadge?: ReactNode
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onPrefixChange: (prefix: string) => void
@@ -211,6 +334,11 @@ export function ObjectExplorer(props: {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [focusedIndex, setFocusedIndex] = useState<number>(-1)
   const [dragOver, setDragOver] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<{
+    done: number
+    total: number
+    current: string
+  } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [newFolderOpen, setNewFolderOpen] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
@@ -219,11 +347,12 @@ export function ObjectExplorer(props: {
 
   const [inspectedKey, setInspectedKey] = useState<string | null>(null)
   const [inspectorExpanded, setInspectorExpanded] = useState(false)
-  const [inspectorWidth, setInspectorWidth] = useState(640)
+  const [inspectorWidth, setInspectorWidth] = useState(680)
   const [inspectorTab, setInspectorTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
     'preview',
   )
   const [parquetSubTab, setParquetSubTab] = useState<'data' | 'schema'>('data')
+  const [previewFilter, setPreviewFilter] = useState('')
   const [preview, setPreview] = useState<ObjectPreviewResult | null>(null)
   const [stat, setStat] = useState<ObjectStat | null>(null)
   const [versions, setVersions] = useState<ObjectVersion[]>([])
@@ -233,6 +362,11 @@ export function ObjectExplorer(props: {
   const [copiedKey, setCopiedKey] = useState(false)
   const [tagDraftKey, setTagDraftKey] = useState('')
   const [tagDraftVal, setTagDraftVal] = useState('')
+
+  // Inline cloud object editor state
+  const [editing, setEditing] = useState(false)
+  const [editDraft, setEditDraft] = useState('')
+  const [editSaving, setEditSaving] = useState(false)
 
   const [sqlText, setSqlText] = useState('SELECT * FROM data LIMIT 50')
   const [sqlResult, setSqlResult] = useState<SqlResult | null>(null)
@@ -291,6 +425,7 @@ export function ObjectExplorer(props: {
     void loadList()
     setInspectedKey(null)
     setInspectorExpanded(false)
+    setEditing(false)
     clearSelRef.current([])
   }, [loadList])
 
@@ -363,6 +498,8 @@ export function ObjectExplorer(props: {
       setInspectLoading(true)
       setPresignedUrl(null)
       setPreview(null)
+      setPreviewFilter('')
+      setEditing(false)
       setStat(null)
       setVersions([])
       setSqlResult(null)
@@ -392,6 +529,54 @@ export function ObjectExplorer(props: {
     },
     [props.conn, props.bucket, props.onNotify, runSql],
   )
+
+  const handleSaveInlineEdit = async () => {
+    if (!inspectedKey || !preview || (preview.kind !== 'json' && preview.kind !== 'text')) return
+    const isJson = preview.kind === 'json' || inspectedKey.toLowerCase().endsWith('.json')
+    if (isJson) {
+      try {
+        JSON.parse(editDraft)
+      } catch (err) {
+        props.onNotify(
+          props.lang === 'zh'
+            ? `JSON 格式错误：${err instanceof Error ? err.message : String(err)}`
+            : `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+          'err',
+        )
+        return
+      }
+    }
+    setEditSaving(true)
+    try {
+      const contentType =
+        stat?.contentType ||
+        (isJson ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8')
+      const res = await fetch('/api/objects/upload', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'x-sagent-conn': props.conn,
+          'x-sagent-bucket': encodeURIComponent(props.bucket),
+          'x-sagent-key': encodeURIComponent(inspectedKey),
+          'content-type': contentType,
+        },
+        body: new TextEncoder().encode(editDraft),
+      })
+      if (!res.ok) throw new Error(`Save failed (${res.status})`)
+      setEditing(false)
+      props.onNotify(
+        props.lang === 'zh'
+          ? `已保存 ${inspectedKey.split('/').pop()} 到云端`
+          : `Saved ${inspectedKey.split('/').pop()} to cloud`,
+      )
+      await loadInspector(inspectedKey, 'preview')
+      void loadList()
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setEditSaving(false)
+    }
+  }
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
@@ -427,6 +612,15 @@ export function ObjectExplorer(props: {
     return [...sortedFolders, ...sortedObjects]
   }, [page, filter, recursiveMode, searchResults, sortKey, sortDir])
 
+  const filteredPreviewRows = useMemo(() => {
+    if (!preview || (preview.kind !== 'parquet' && preview.kind !== 'table')) return []
+    const q = previewFilter.trim().toLowerCase()
+    if (!q) return preview.rows
+    return preview.rows.filter((r) =>
+      preview.columns.some((c) => rawCellString(r[c]).toLowerCase().includes(q)),
+    )
+  }, [preview, previewFilter])
+
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
@@ -450,7 +644,8 @@ export function ObjectExplorer(props: {
         e.preventDefault()
         searchInputRef.current?.focus()
       } else if (e.key === 'Escape' && inspectedKey) {
-        if (inspectorExpanded) setInspectorExpanded(false)
+        if (editing) setEditing(false)
+        else if (inspectorExpanded) setInspectorExpanded(false)
         else setInspectedKey(null)
       } else if (e.key === 'ArrowDown' && rows.length > 0) {
         e.preventDefault()
@@ -484,17 +679,20 @@ export function ObjectExplorer(props: {
     focusedIndex,
     inspectedKey,
     inspectorExpanded,
+    editing,
     props.prefix,
     props.onPrefixChange,
     loadInspector,
     rowVirtualizer,
   ])
 
-  const uploadFiles = async (files: FileList | File[]) => {
-    const arr = Array.from(files)
-    if (arr.length === 0 || !props.bucket) return
-    for (const file of arr) {
-      const key = `${props.prefix}${file.name}`
+  const uploadEntries = async (entries: Array<{ file: File; relPath: string }>) => {
+    if (entries.length === 0 || !props.bucket) return
+    let okCount = 0
+    for (let i = 0; i < entries.length; i++) {
+      const { file, relPath } = entries[i]!
+      const key = `${props.prefix}${relPath.replace(/^\/+/, '')}`
+      setUploadProgress({ done: i, total: entries.length, current: relPath })
       try {
         const res = await fetch('/api/objects/upload', {
           method: 'POST',
@@ -508,10 +706,22 @@ export function ObjectExplorer(props: {
           body: await file.arrayBuffer(),
         })
         if (!res.ok) throw new Error(`Upload failed (${res.status})`)
-        props.onNotify(props.lang === 'zh' ? `已上传 ${file.name}` : `Uploaded ${file.name}`)
+        okCount++
       } catch (err) {
         props.onNotify(err instanceof Error ? err.message : String(err), 'err')
       }
+    }
+    setUploadProgress(null)
+    if (okCount > 0) {
+      props.onNotify(
+        props.lang === 'zh'
+          ? okCount === 1
+            ? `已上传 ${entries[0]!.relPath}`
+            : `已上传 ${okCount} 个文件`
+          : okCount === 1
+            ? `Uploaded ${entries[0]!.relPath}`
+            : `Uploaded ${okCount} files`,
+      )
     }
     void loadList()
   }
@@ -628,6 +838,13 @@ export function ObjectExplorer(props: {
     void loadList()
   }
 
+  const copyCell = (val: unknown) => {
+    const s = rawCellString(val)
+    if (!s) return
+    void navigator.clipboard.writeText(s)
+    props.onNotify(props.lang === 'zh' ? `已复制：${s.slice(0, 36)}` : `Copied: ${s.slice(0, 36)}`)
+  }
+
   const segments = props.prefix.split('/').filter(Boolean)
   const selectedSet = useMemo(() => new Set(props.selectedKeys), [props.selectedKeys])
   const zh = props.lang === 'zh'
@@ -681,11 +898,16 @@ export function ObjectExplorer(props: {
         e.preventDefault()
         setDragOver(true)
       }}
-      onDragLeave={() => setDragOver(false)}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+        setDragOver(false)
+      }}
       onDrop={(e) => {
         e.preventDefault()
         setDragOver(false)
-        if (e.dataTransfer.files?.length) void uploadFiles(e.dataTransfer.files)
+        void collectDroppedFiles(e.dataTransfer).then((entries) => {
+          if (entries.length > 0) void uploadEntries(entries)
+        })
       }}
     >
       {/* Frosted Drag Overlay */}
@@ -694,6 +916,9 @@ export function ObjectExplorer(props: {
           <Upload className="mb-2 h-8 w-8 text-indigo-400" />
           <div className="text-sm font-medium">
             {t(props.lang, 'dropToUpload')} {props.bucket}/{props.prefix}
+          </div>
+          <div className="mt-1 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+            {zh ? '支持单文件、多文件与整个文件夹直接拖入' : 'Supports files and entire folders'}
           </div>
         </div>
       )}
@@ -704,12 +929,13 @@ export function ObjectExplorer(props: {
         className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="group flex min-w-0 items-center gap-0.5 text-[13.5px]">
+        <div className="group flex min-w-0 flex-1 items-center gap-1 overflow-hidden whitespace-nowrap text-[13.5px]">
           {props.headerLeading}
+          {props.providerBadge}
           <button
             type="button"
             onClick={() => props.onPrefixChange('')}
-            className="btn-ghost rounded-lg px-2 py-1 font-semibold tracking-[-0.015em]"
+            className="btn-ghost shrink-0 rounded-lg px-2 py-1 font-semibold tracking-[-0.015em]"
             style={{ color: 'var(--text-primary)' }}
           >
             {props.bucket}
@@ -717,12 +943,12 @@ export function ObjectExplorer(props: {
           {segments.map((seg, i) => {
             const target = `${segments.slice(0, i + 1).join('/')}/`
             return (
-              <span key={target} className="flex items-center gap-0.5">
-                <ChevronRight className="h-3.5 w-3.5 opacity-30" />
+              <span key={target} className="flex min-w-0 items-center gap-0.5">
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-30" />
                 <button
                   type="button"
                   onClick={() => props.onPrefixChange(target)}
-                  className="btn-ghost rounded-lg px-1.5 py-1 font-medium"
+                  className="btn-ghost truncate rounded-lg px-1.5 py-1 font-medium"
                 >
                   {seg}
                 </button>
@@ -731,7 +957,7 @@ export function ObjectExplorer(props: {
           })}
           {page && !searchResults && (
             <span
-              className="ml-2 hidden rounded-full px-2 py-0.5 font-mono-num text-[11px] sm:inline"
+              className="ml-1.5 hidden rounded-full px-2 py-0.5 font-mono-num text-[11px] sm:inline"
               style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
             >
               {page.folders.length + page.objects.length}
@@ -744,7 +970,7 @@ export function ObjectExplorer(props: {
               void navigator.clipboard.writeText(`s3://${props.bucket}/${props.prefix}`)
               props.onNotify(t(props.lang, 'copied'))
             }}
-            className="btn-ghost ml-1 rounded-md p-1 opacity-0 transition group-hover:opacity-100"
+            className="btn-ghost ml-0.5 rounded-md p-1 opacity-0 transition group-hover:opacity-100"
           >
             <Copy className="h-3 w-3" />
           </button>
@@ -806,7 +1032,11 @@ export function ObjectExplorer(props: {
             multiple
             className="hidden"
             onChange={(e) => {
-              if (e.target.files) void uploadFiles(e.target.files)
+              if (e.target.files) {
+                void uploadEntries(
+                  Array.from(e.target.files).map((file) => ({ file, relPath: file.name })),
+                )
+              }
               e.target.value = ''
             }}
           />
@@ -1102,8 +1332,35 @@ export function ObjectExplorer(props: {
               </div>
             )}
 
+            {/* Floating Live Upload Progress Pill */}
+            {uploadProgress && (
+              <div className="pointer-events-none absolute right-0 bottom-5 left-0 z-30 flex justify-center px-4">
+                <div className="surface-glass animate-modal flex w-80 flex-col gap-1.5 rounded-2xl px-4 py-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium">
+                      {zh ? '正在上传' : 'Uploading'} {uploadProgress.current}
+                    </span>
+                    <span className="shrink-0 font-mono-num text-[11px] text-indigo-600 dark:text-indigo-400">
+                      {uploadProgress.done + 1}/{uploadProgress.total}
+                    </span>
+                  </div>
+                  <div
+                    className="h-1.5 w-full overflow-hidden rounded-full"
+                    style={{ backgroundColor: 'var(--bg-elevated)' }}
+                  >
+                    <div
+                      className="h-full rounded-full bg-indigo-500 transition-all duration-200"
+                      style={{
+                        width: `${Math.round(((uploadProgress.done + 0.5) / uploadProgress.total) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Single-Line Linear-Style Floating Glass Multi-Select Dock */}
-            {props.selectedKeys.length > 0 && (
+            {props.selectedKeys.length > 0 && !uploadProgress && (
               <div className="pointer-events-none absolute right-0 bottom-5 left-0 z-20 flex justify-center px-4">
                 <div className="surface-glass animate-modal pointer-events-auto flex max-w-full items-center gap-2 overflow-x-auto rounded-2xl px-3.5 py-2 text-[12px] whitespace-nowrap">
                   <span className="font-mono-num font-semibold text-indigo-600 dark:text-indigo-400">
@@ -1280,6 +1537,7 @@ export function ObjectExplorer(props: {
                   type="button"
                   onClick={() => {
                     setInspectorExpanded(false)
+                    setEditing(false)
                     setInspectedKey(null)
                   }}
                   className="btn-ghost rounded-lg p-1.5"
@@ -1386,9 +1644,9 @@ export function ObjectExplorer(props: {
             {/* Inspector Body */}
             <div className="flex-1 overflow-auto p-5">
               {inspectLoading ? (
-                <div className="space-y-3 py-6">
-                  <div className="h-4 w-48 animate-pulse rounded bg-current opacity-10" />
-                  <div className="h-36 w-full animate-pulse rounded-xl bg-current opacity-5" />
+                <div className="space-y-3 py-4">
+                  <div className="h-5 w-52 animate-pulse rounded-lg bg-current opacity-10" />
+                  <div className="h-44 w-full animate-pulse rounded-xl bg-current opacity-5" />
                 </div>
               ) : inspectorTab === 'sql' ? (
                 <div className="space-y-3.5">
@@ -1512,7 +1770,7 @@ export function ObjectExplorer(props: {
                             {sqlResult.columns.map((c) => (
                               <th
                                 key={c}
-                                className="whitespace-nowrap border-b px-3 py-2 font-semibold"
+                                className="whitespace-nowrap border-b px-2.5 py-2 font-semibold"
                                 style={{
                                   borderColor: 'var(--border-subtle)',
                                   color: 'var(--text-secondary)',
@@ -1533,9 +1791,11 @@ export function ObjectExplorer(props: {
                               {sqlResult.columns.map((c) => (
                                 <td
                                   key={c}
-                                  className="max-w-[200px] truncate whitespace-nowrap px-3 py-1.5"
+                                  onClick={() => copyCell(r[c])}
+                                  title={zh ? '点击复制单元格值' : 'Click to copy cell'}
+                                  className="max-w-[200px] cursor-copy truncate whitespace-nowrap px-2.5 py-1.5"
                                 >
-                                  {renderCellValue(r[c])}
+                                  {renderCellValue(c, r[c])}
                                 </td>
                               ))}
                             </tr>
@@ -1569,13 +1829,30 @@ export function ObjectExplorer(props: {
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5">
+                        {parquetSubTab === 'data' && (
+                          <div
+                            className="flex items-center rounded-lg border px-2 py-0.5 transition focus-within:border-indigo-500/60"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-canvas)',
+                            }}
+                          >
+                            <Search className="h-3 w-3 opacity-45" />
+                            <input
+                              value={previewFilter}
+                              onChange={(e) => setPreviewFilter(e.target.value)}
+                              placeholder={zh ? '筛选预览行...' : 'Filter rows...'}
+                              className="w-24 bg-transparent pl-1.5 text-[11px] outline-none"
+                            />
+                          </div>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
                             exportRowsFile(
                               inspectedKey.split('/').pop() || 'parquet',
                               preview.columns,
-                              preview.rows,
+                              filteredPreviewRows,
                               'csv',
                             )
                           }
@@ -1599,7 +1876,7 @@ export function ObjectExplorer(props: {
                                 parquetSubTab === 'data' ? 'var(--bg-panel)' : 'transparent',
                             }}
                           >
-                            {zh ? '数据' : 'Data'} ({preview.rows.length})
+                            {zh ? '数据' : 'Data'} ({filteredPreviewRows.length})
                           </button>
                           <button
                             type="button"
@@ -1683,7 +1960,7 @@ export function ObjectExplorer(props: {
                               {preview.columns.map((c) => (
                                 <th
                                   key={c}
-                                  className="whitespace-nowrap border-b px-3 py-2 font-semibold"
+                                  className="whitespace-nowrap border-b px-2.5 py-2 font-semibold"
                                   style={{
                                     borderColor: 'var(--border-subtle)',
                                     color: 'var(--text-secondary)',
@@ -1695,7 +1972,7 @@ export function ObjectExplorer(props: {
                             </tr>
                           </thead>
                           <tbody>
-                            {preview.rows.map((row, idx) => (
+                            {filteredPreviewRows.map((row, idx) => (
                               <tr
                                 key={idx}
                                 className="border-b transition-colors last:border-b-0 hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
@@ -1704,9 +1981,11 @@ export function ObjectExplorer(props: {
                                 {preview.columns.map((c) => (
                                   <td
                                     key={c}
-                                    className="max-w-[200px] truncate whitespace-nowrap px-3 py-1.5"
+                                    onClick={() => copyCell(row[c])}
+                                    title={zh ? '点击复制单元格值' : 'Click to copy cell'}
+                                    className="max-w-[200px] cursor-copy truncate whitespace-nowrap px-2.5 py-1.5"
                                   >
-                                    {renderCellValue(row[c])}
+                                    {renderCellValue(c, row[c])}
                                   </td>
                                 ))}
                               </tr>
@@ -1719,28 +1998,45 @@ export function ObjectExplorer(props: {
                 ) : preview.kind === 'table' ? (
                   <div className="space-y-2.5">
                     <div
-                      className="flex items-center justify-between font-mono-num text-[11px]"
+                      className="flex flex-wrap items-center justify-between gap-2 font-mono-num text-[11px]"
                       style={{ color: 'var(--text-muted)' }}
                     >
                       <span>
-                        {preview.format.toUpperCase()} · {preview.rows.length} {zh ? '行' : 'rows'}{' '}
-                        · {preview.columns.length} {zh ? '列' : 'cols'}
+                        {preview.format.toUpperCase()} · {filteredPreviewRows.length}{' '}
+                        {zh ? '行' : 'rows'} · {preview.columns.length} {zh ? '列' : 'cols'}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          exportRowsFile(
-                            inspectedKey.split('/').pop() || 'table',
-                            preview.columns,
-                            preview.rows,
-                            'csv',
-                          )
-                        }
-                        className="btn-ghost rounded-md border px-2 py-0.5 font-medium"
-                        style={{ borderColor: 'var(--border-subtle)' }}
-                      >
-                        {t(props.lang, 'exportCsv')}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <div
+                          className="flex items-center rounded-lg border px-2 py-0.5 transition focus-within:border-indigo-500/60"
+                          style={{
+                            borderColor: 'var(--border-subtle)',
+                            backgroundColor: 'var(--bg-canvas)',
+                          }}
+                        >
+                          <Search className="h-3 w-3 opacity-45" />
+                          <input
+                            value={previewFilter}
+                            onChange={(e) => setPreviewFilter(e.target.value)}
+                            placeholder={zh ? '筛选预览行...' : 'Filter rows...'}
+                            className="w-24 bg-transparent pl-1.5 text-[11px] outline-none"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            exportRowsFile(
+                              inspectedKey.split('/').pop() || 'table',
+                              preview.columns,
+                              filteredPreviewRows,
+                              'csv',
+                            )
+                          }
+                          className="btn-ghost rounded-md border px-2 py-0.5 font-medium"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          {t(props.lang, 'exportCsv')}
+                        </button>
+                      </div>
                     </div>
                     <div
                       className="max-h-[580px] overflow-auto rounded-xl border"
@@ -1752,7 +2048,7 @@ export function ObjectExplorer(props: {
                             {preview.columns.map((c) => (
                               <th
                                 key={c}
-                                className="whitespace-nowrap border-b px-3 py-2"
+                                className="whitespace-nowrap border-b px-2.5 py-2"
                                 style={{ borderColor: 'var(--border-subtle)' }}
                               >
                                 {c}
@@ -1761,18 +2057,20 @@ export function ObjectExplorer(props: {
                           </tr>
                         </thead>
                         <tbody>
-                          {preview.rows.map((r, i) => (
+                          {filteredPreviewRows.map((r, i) => (
                             <tr
                               key={i}
-                              className="border-b last:border-b-0"
+                              className="border-b last:border-b-0 hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
                               style={{ borderColor: 'var(--border-subtle)' }}
                             >
                               {preview.columns.map((c) => (
                                 <td
                                   key={c}
-                                  className="max-w-[220px] truncate whitespace-nowrap px-3 py-1.5"
+                                  onClick={() => copyCell(r[c])}
+                                  title={zh ? '点击复制单元格值' : 'Click to copy cell'}
+                                  className="max-w-[220px] cursor-copy truncate whitespace-nowrap px-2.5 py-1.5"
                                 >
-                                  {renderCellValue(r[c])}
+                                  {renderCellValue(c, r[c])}
                                 </td>
                               ))}
                             </tr>
@@ -1804,33 +2102,112 @@ export function ObjectExplorer(props: {
                     </div>
                   </div>
                 ) : preview.kind === 'json' || preview.kind === 'text' ? (
-                  <div className="space-y-2">
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(preview.text)
-                          props.onNotify(t(props.lang, 'copied'))
-                        }}
-                        className="btn-ghost flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px]"
-                        style={{ borderColor: 'var(--border-subtle)' }}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="font-mono-num text-[11px]"
+                        style={{ color: 'var(--text-muted)' }}
                       >
-                        <Copy className="h-3 w-3" /> {t(props.lang, 'copyContent')}
-                      </button>
+                        {preview.kind === 'json' ? 'JSON' : preview.language.toUpperCase()} ·{' '}
+                        {formatBytes(preview.size)}
+                        {preview.truncated
+                          ? zh
+                            ? ' (已截断，只读)'
+                            : ' (truncated, read-only)'
+                          : ''}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {editing ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setEditing(false)}
+                              className="btn-ghost rounded-lg border px-2.5 py-1 text-[11px] font-medium"
+                              style={{ borderColor: 'var(--border-subtle)' }}
+                            >
+                              {t(props.lang, 'cancel')}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={editSaving}
+                              onClick={() => void handleSaveInlineEdit()}
+                              className="btn-accent flex items-center gap-1 rounded-lg px-3 py-1 text-[11px] font-medium"
+                            >
+                              <Save className="h-3 w-3" />
+                              {editSaving
+                                ? t(props.lang, 'saving')
+                                : zh
+                                  ? '保存到云端 (⌘S)'
+                                  : 'Save to Cloud (⌘S)'}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {!preview.truncated && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditDraft(preview.text)
+                                  setEditing(true)
+                                }}
+                                className="btn-ghost flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium"
+                                style={{ borderColor: 'var(--border-subtle)' }}
+                              >
+                                <Pencil className="h-3 w-3" />
+                                {zh ? '编辑' : 'Edit'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(preview.text)
+                                props.onNotify(t(props.lang, 'copied'))
+                              }}
+                              className="btn-ghost flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px]"
+                              style={{ borderColor: 'var(--border-subtle)' }}
+                            >
+                              <Copy className="h-3 w-3" /> {t(props.lang, 'copyContent')}
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <pre
-                      className="overflow-auto rounded-xl border p-3.5 font-mono-num text-[11.5px] leading-relaxed"
-                      style={{
-                        backgroundColor: 'var(--bg-canvas)',
-                        borderColor: 'var(--border-subtle)',
-                      }}
-                    >
-                      {preview.text}
-                    </pre>
+
+                    {editing ? (
+                      <textarea
+                        autoFocus
+                        rows={22}
+                        value={editDraft}
+                        onChange={(e) => setEditDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                            e.preventDefault()
+                            void handleSaveInlineEdit()
+                          }
+                        }}
+                        className="w-full rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-strong)',
+                        }}
+                      />
+                    ) : preview.kind === 'json' ? (
+                      <JsonSyntaxView text={preview.text} />
+                    ) : (
+                      <pre
+                        className="max-h-[600px] overflow-auto rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        {preview.text}
+                      </pre>
+                    )}
                   </div>
                 ) : (
                   <pre
-                    className="overflow-auto rounded-xl border p-3.5 font-mono-num text-[11px]"
+                    className="overflow-auto rounded-xl border p-4 font-mono-num text-[11px]"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-subtle)',
