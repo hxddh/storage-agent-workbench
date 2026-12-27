@@ -9,7 +9,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { apiJson, qs } from '../api'
-import { formatBytes, type Lang } from '../i18n'
+import { formatBytes, type Lang, t } from '../i18n'
 import type { SpaceAnalyticsReport } from '../types'
 
 const TILE_PALETTE = [
@@ -84,7 +84,7 @@ export function SpaceAnalyticsView(props: {
         style={{ color: 'var(--text-muted)' }}
       >
         <RefreshCw className="h-4 w-4 animate-spin text-indigo-500" />
-        Scanning object sizes, storage classes & hidden version waste...
+        {t(props.lang, 'scanningSpace')}
       </div>
     )
   }
@@ -97,6 +97,7 @@ export function SpaceAnalyticsView(props: {
 
   const maxHistCount = Math.max(1, ...report.sizeHistogram.map((h) => h.count))
   const segments = props.prefix.split('/').filter(Boolean)
+  const objUnit = t(props.lang, 'objectsCount')
 
   return (
     <div className="h-full overflow-y-auto px-6 py-5 space-y-5">
@@ -130,7 +131,8 @@ export function SpaceAnalyticsView(props: {
             className="ml-2 rounded-full px-2 py-0.5 font-mono-num text-[11px]"
             style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
           >
-            {report.scannedObjects.toLocaleString()} objects{report.truncated ? ' · sampled' : ''}
+            {report.scannedObjects.toLocaleString()} {objUnit}
+            {report.truncated ? (props.lang === 'zh' ? ' · 抽样' : ' · sampled') : ''}
           </span>
         </div>
 
@@ -141,7 +143,7 @@ export function SpaceAnalyticsView(props: {
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Rescan
+          {t(props.lang, 'rescan')}
         </button>
       </div>
 
@@ -152,7 +154,7 @@ export function SpaceAnalyticsView(props: {
             className="flex items-center justify-between text-[11.5px] font-medium"
             style={{ color: 'var(--text-muted)' }}
           >
-            <span>Actual / Billable Size</span>
+            <span>{t(props.lang, 'actualBillable')}</span>
             <span className="rounded-lg bg-indigo-500/10 p-1.5 text-indigo-600 dark:text-indigo-400">
               <HardDrive className="h-3.5 w-3.5" />
             </span>
@@ -161,7 +163,7 @@ export function SpaceAnalyticsView(props: {
             {formatBytes(report.totalBytes)}
           </div>
           <div className="mt-0.5 font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            Billable: {formatBytes(report.totalBillableBytes)}
+            {t(props.lang, 'billable')}: {formatBytes(report.totalBillableBytes)}
           </div>
         </div>
 
@@ -170,7 +172,9 @@ export function SpaceAnalyticsView(props: {
             className="flex items-center justify-between text-[11.5px] font-medium"
             style={{ color: 'var(--text-muted)' }}
           >
-            <span>Est. Monthly Cost ({report.provider.toUpperCase()})</span>
+            <span>
+              {t(props.lang, 'estMonthlyCost')} ({report.provider.toUpperCase()})
+            </span>
             <span className="rounded-lg bg-emerald-500/10 p-1.5 text-emerald-600 dark:text-emerald-400">
               <DollarSign className="h-3.5 w-3.5" />
             </span>
@@ -188,7 +192,7 @@ export function SpaceAnalyticsView(props: {
             className="flex items-center justify-between text-[11.5px] font-medium"
             style={{ color: 'var(--text-muted)' }}
           >
-            <span>Small Files (&lt;128 KiB)</span>
+            <span>{t(props.lang, 'smallFiles')}</span>
             <span className="rounded-lg bg-amber-500/10 p-1.5 text-amber-600 dark:text-amber-400">
               <AlertTriangle className="h-3.5 w-3.5" />
             </span>
@@ -197,7 +201,7 @@ export function SpaceAnalyticsView(props: {
             {report.smallObjectCount.toLocaleString()}
           </div>
           <div className="mt-0.5 font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            IA min-size penalty: +{formatBytes(report.smallFileIaPenaltyBytes)}
+            {t(props.lang, 'iaPenalty')}: +{formatBytes(report.smallFileIaPenaltyBytes)}
           </div>
         </div>
 
@@ -206,17 +210,18 @@ export function SpaceAnalyticsView(props: {
             className="flex items-center justify-between text-[11.5px] font-medium"
             style={{ color: 'var(--text-muted)' }}
           >
-            <span>Hidden Waste (Versions & MPU)</span>
+            <span>{t(props.lang, 'hiddenWaste')}</span>
             <span className="rounded-lg bg-rose-500/10 p-1.5 text-rose-600 dark:text-rose-400">
               <Layers className="h-3.5 w-3.5" />
             </span>
           </div>
           <div className="mt-2 font-mono-num text-xl font-semibold tracking-tight text-rose-600 dark:text-rose-400">
-            {report.hiddenWaste.noncurrentVersionCount} old ·{' '}
+            {report.hiddenWaste.noncurrentVersionCount} {props.lang === 'zh' ? '旧版' : 'old'} ·{' '}
             {report.hiddenWaste.incompleteMultipartCount} MPU
           </div>
           <div className="mt-0.5 font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            {report.hiddenWaste.deleteMarkerCount} delete marker(s) ·{' '}
+            {report.hiddenWaste.deleteMarkerCount}{' '}
+            {props.lang === 'zh' ? '删除标记' : 'delete marker(s)'} ·{' '}
             {formatBytes(report.hiddenWaste.noncurrentVersionBytes)}
           </div>
         </div>
@@ -224,20 +229,18 @@ export function SpaceAnalyticsView(props: {
 
       {/* Interactive Prefix Treemap */}
       <div className="surface-card rounded-2xl p-5">
-        <div className="mb-3.5 flex items-center justify-between">
-          <div>
-            <h3 className="text-[13.5px] font-semibold tracking-tight">
-              Interactive Prefix Space Treemap
-            </h3>
-            <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-              Click any folder tile to drill down into sub-prefixes and pinpoint cost hotspots
-            </p>
-          </div>
+        <div className="mb-3.5">
+          <h3 className="text-[13.5px] font-semibold tracking-tight">
+            {t(props.lang, 'treemapTitle')}
+          </h3>
+          <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+            {t(props.lang, 'treemapSubtitle')}
+          </p>
         </div>
 
         {report.treemap.length === 0 ? (
           <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-            No objects under this prefix.
+            {t(props.lang, 'noObjectsInPrefix')}
           </div>
         ) : (
           <div className="flex flex-wrap gap-2.5">
@@ -283,11 +286,11 @@ export function SpaceAnalyticsView(props: {
                     style={{ color: 'var(--text-secondary)' }}
                   >
                     <span>
-                      {formatBytes(node.bytes)} · {node.objectCount} objs
+                      {formatBytes(node.bytes)} · {node.objectCount} {objUnit}
                     </span>
                     {highSmallRatio && (
                       <span className="shrink-0 whitespace-nowrap rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
-                        SMALL FILES
+                        {t(props.lang, 'smallFilesTag')}
                       </span>
                     )}
                   </div>
@@ -302,7 +305,7 @@ export function SpaceAnalyticsView(props: {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="surface-card rounded-2xl p-5">
           <h3 className="mb-3.5 text-[13.5px] font-semibold tracking-tight">
-            Object Size Distribution
+            {t(props.lang, 'sizeDistribution')}
           </h3>
           <div className="space-y-3">
             {report.sizeHistogram.map((bucket) => {
@@ -319,7 +322,7 @@ export function SpaceAnalyticsView(props: {
                       {bucket.label}
                     </span>
                     <span style={{ color: 'var(--text-secondary)' }}>
-                      {bucket.count.toLocaleString()} objs ({formatBytes(bucket.bytes)})
+                      {bucket.count.toLocaleString()} {objUnit} ({formatBytes(bucket.bytes)})
                     </span>
                   </div>
                   <div
@@ -341,7 +344,7 @@ export function SpaceAnalyticsView(props: {
 
         <div className="surface-card rounded-2xl p-5">
           <h3 className="mb-3.5 text-[13.5px] font-semibold tracking-tight">
-            Storage Classes & Largest Objects
+            {t(props.lang, 'storageClassesAndLargest')}
           </h3>
           <div className="mb-5 space-y-2">
             {report.storageClasses.map((sc) => (
@@ -352,7 +355,7 @@ export function SpaceAnalyticsView(props: {
               >
                 <span className="font-semibold">{sc.storageClass}</span>
                 <span style={{ color: 'var(--text-secondary)' }}>
-                  {sc.count} objs · {formatBytes(sc.bytes)} ·{' '}
+                  {sc.count} {objUnit} · {formatBytes(sc.bytes)} ·{' '}
                   <strong className="text-emerald-600 dark:text-emerald-400">
                     ${sc.estimatedMonthlyUsd.toFixed(4)}/mo
                   </strong>
@@ -365,7 +368,7 @@ export function SpaceAnalyticsView(props: {
             className="text-[10.5px] font-semibold uppercase tracking-wider"
             style={{ color: 'var(--text-muted)' }}
           >
-            Top Largest Objects
+            {t(props.lang, 'topLargest')}
           </div>
           <div className="mt-2 space-y-0.5">
             {report.topLargestObjects.slice(0, 6).map((obj) => (

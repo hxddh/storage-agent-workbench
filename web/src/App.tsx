@@ -4,11 +4,11 @@ import {
   BarChart3,
   CheckCircle2,
   Command,
-  Cpu,
   FolderOpen,
   History,
   Languages,
   Moon,
+  PanelLeft,
   ShieldCheck,
   Sparkles,
   Sun,
@@ -34,10 +34,34 @@ import { SpaceAnalyticsView } from './components/SpaceAnalyticsView'
 import { formatBytes, type Lang, t } from './i18n'
 import type { ActiveTab, BucketInfo, OpsSnapshot, TransferJob, WorkbenchState } from './types'
 
+function readPref(key: string, fallback: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+function writePref(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value)
+  } catch {
+    // ignore
+  }
+}
+
+const IS_TAURI_MAC =
+  typeof window !== 'undefined' &&
+  '__TAURI_INTERNALS__' in window &&
+  /Mac/i.test(navigator.platform || navigator.userAgent)
+
 export function App() {
   const [state, setState] = useState<WorkbenchState | null>(null)
-  const [lang, setLang] = useState<Lang>('zh')
-  const [dark, setDark] = useState(true)
+  const [lang, setLang] = useState<Lang>(() =>
+    readPref('sagent.lang', 'zh') === 'en' ? 'en' : 'zh',
+  )
+  const [dark, setDark] = useState(() => readPref('sagent.dark', '1') !== '0')
+  const [sidebarOpen, setSidebarOpen] = useState(() => readPref('sagent.sidebar', '1') !== '0')
 
   const [activeConn, setActiveConn] = useState('sandbox')
   const [activeBucket, setActiveBucket] = useState('')
@@ -49,7 +73,8 @@ export function App() {
   const [loadingConn, setLoadingConn] = useState<Record<string, boolean>>({})
   const [expandedConns, setExpandedConns] = useState<Record<string, boolean>>({})
 
-  const [copilotOpen, setCopilotOpen] = useState(true)
+  // Default closed so the workspace opens serene & uncluttered; glides open on demand (⌘L / Copilot)
+  const [copilotOpen, setCopilotOpen] = useState(false)
   const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null)
   const [connectModal, setConnectModal] = useState<{ open: boolean; tab: 'new' | 'discover' }>({
     open: false,
@@ -75,12 +100,21 @@ export function App() {
     setToasts((prev) => [...prev.slice(-3), { id, msg, tone }])
     setTimeout(() => {
       setToasts((prev) => prev.filter((x) => x.id !== id))
-    }, 3600)
+    }, 3400)
   }, [])
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
+    writePref('sagent.dark', dark ? '1' : '0')
   }, [dark])
+
+  useEffect(() => {
+    writePref('sagent.lang', lang)
+  }, [lang])
+
+  useEffect(() => {
+    writePref('sagent.sidebar', sidebarOpen ? '1' : '0')
+  }, [sidebarOpen])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -90,8 +124,16 @@ export function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'l') {
         e.preventDefault()
         setCopilotOpen((v) => !v)
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault()
+        setSidebarOpen((v) => !v)
       } else if (e.key === 'Escape') {
         setPaletteOpen(false)
+        setConnectModal((m) => (m.open ? { ...m, open: false } : m))
+        setModelModalOpen(false)
+        setCopyModal((m) => (m.open ? { open: false, keys: [] } : m))
+        setSnapshotsOpen(false)
+        setFixModal((m) => (m.snap ? { snap: null, onApplied: () => {} } : m))
       }
     }
     window.addEventListener('keydown', onKey)
@@ -178,100 +220,121 @@ export function App() {
 
   return (
     <div className="ambient-mesh flex h-screen w-screen flex-col overflow-hidden">
-      {/* Main 3-Pane Workbench Body */}
+      {/* Main Serene Workspace */}
       <div className="flex flex-1 overflow-hidden">
-        <Sidebar
-          lang={lang}
-          connections={state?.connections || []}
-          bucketsByConn={bucketsByConn}
-          loadingConn={loadingConn}
-          expandedConns={expandedConns}
-          activeConn={activeConn}
-          activeBucket={activeBucket}
-          onToggleConn={(id) => {
-            const nextOpen = !expandedConns[id]
-            setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
-            if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
-          }}
-          onRefreshConn={(id) => void loadBuckets(id)}
-          onCreateBucket={async (connId, name) => {
-            try {
-              const res = await apiJson<{ bucket: string; bucketDetails: BucketInfo[] }>(
-                '/api/buckets',
-                { method: 'POST', body: JSON.stringify({ conn: connId, name }) },
-              )
-              setBucketsByConn((m) => ({ ...m, [connId]: res.bucketDetails || [] }))
+        {sidebarOpen && (
+          <Sidebar
+            lang={lang}
+            isTauriMac={IS_TAURI_MAC}
+            connections={state?.connections || []}
+            bucketsByConn={bucketsByConn}
+            loadingConn={loadingConn}
+            expandedConns={expandedConns}
+            activeConn={activeConn}
+            activeBucket={activeBucket}
+            onToggleConn={(id) => {
+              const nextOpen = !expandedConns[id]
+              setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
+              if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
+            }}
+            onRefreshConn={(id) => void loadBuckets(id)}
+            onCreateBucket={async (connId, name) => {
+              try {
+                const res = await apiJson<{ bucket: string; bucketDetails: BucketInfo[] }>(
+                  '/api/buckets',
+                  { method: 'POST', body: JSON.stringify({ conn: connId, name }) },
+                )
+                setBucketsByConn((m) => ({ ...m, [connId]: res.bucketDetails || [] }))
+                setActiveConn(connId)
+                setActiveBucket(res.bucket)
+                setPrefix('')
+                notify(
+                  lang === 'zh'
+                    ? `已创建存储桶「${res.bucket}」`
+                    : `Created bucket "${res.bucket}"`,
+                )
+              } catch (err) {
+                notify(err instanceof Error ? err.message : String(err), 'err')
+              }
+            }}
+            onSelectBucket={(connId, bucket) => {
               setActiveConn(connId)
-              setActiveBucket(res.bucket)
+              setActiveBucket(bucket)
               setPrefix('')
-              notify(`Created bucket "${res.bucket}"`)
-            } catch (err) {
-              notify(err instanceof Error ? err.message : String(err), 'err')
-            }
-          }}
-          onSelectBucket={(connId, bucket) => {
-            setActiveConn(connId)
-            setActiveBucket(bucket)
-            setPrefix('')
-            setSelectedKeys([])
-          }}
-          onDeleteConn={async (connId) => {
-            await apiJson(`/api/connections/${encodeURIComponent(connId)}`, { method: 'DELETE' })
-            notify(`Removed connection ${connId}`)
-            void refreshState(false)
-          }}
-          onOpenConnect={(tab = 'new') => setConnectModal({ open: true, tab })}
-        />
+              setSelectedKeys([])
+            }}
+            onDeleteConn={async (connId) => {
+              await apiJson(`/api/connections/${encodeURIComponent(connId)}`, { method: 'DELETE' })
+              notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
+              void refreshState(false)
+            }}
+            onOpenConnect={(tab = 'new') => setConnectModal({ open: true, tab })}
+          />
+        )}
 
         {/* Center Main Workspace */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {/* Airy Linear/Apple Top Header */}
           <header
-            className="flex h-12 shrink-0 items-center justify-between border-b px-4"
+            data-tauri-drag-region
+            className={`flex h-12 shrink-0 items-center justify-between border-b pr-4 ${
+              !sidebarOpen && IS_TAURI_MAC ? 'pl-20' : 'pl-3.5'
+            }`}
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
           >
-            {/* Segmented Pill Navigation */}
-            <nav
-              className="flex items-center gap-0.5 rounded-lg p-0.5"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                boxShadow: 'inset 0 1px 2px rgba(0,0,0,0.06)',
-              }}
-            >
-              {(
-                [
-                  { id: 'objects', label: t(lang, 'objects'), icon: FolderOpen },
-                  { id: 'analytics', label: t(lang, 'analytics'), icon: BarChart3 },
-                  { id: 'lakehouse', label: t(lang, 'lakehouse'), icon: Table2 },
-                  { id: 'governance', label: t(lang, 'governance'), icon: ShieldCheck },
-                ] as const
-              ).map((tab) => {
-                const Icon = tab.icon
-                const active = activeTab === tab.id
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition-all ${
-                      active ? '' : 'opacity-65 hover:opacity-100'
-                    }`}
-                    style={{
-                      backgroundColor: active ? 'var(--bg-panel)' : 'transparent',
-                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      boxShadow: active ? 'var(--shadow-card)' : 'none',
-                    }}
-                  >
-                    <Icon
-                      className={`h-3.5 w-3.5 ${active ? 'text-indigo-500 dark:text-indigo-400' : ''}`}
-                    />
-                    {tab.label}
-                  </button>
-                )
-              })}
-            </nav>
+            {/* Left: Sidebar Toggle + Segmented Pill Navigation */}
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((v) => !v)}
+                title={`${t(lang, 'toggleSidebar')} (⌘B)`}
+                className="btn-ghost flex h-7 w-7 items-center justify-center rounded-lg"
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
 
-            {/* Quiet Utility Controls */}
+              <nav
+                className="flex items-center gap-0.5 rounded-lg p-0.5"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  boxShadow: 'inset 0 1px 2px rgba(0,0,0,0.05)',
+                }}
+              >
+                {(
+                  [
+                    { id: 'objects', label: t(lang, 'objects'), icon: FolderOpen },
+                    { id: 'analytics', label: t(lang, 'analytics'), icon: BarChart3 },
+                    { id: 'lakehouse', label: t(lang, 'lakehouse'), icon: Table2 },
+                    { id: 'governance', label: t(lang, 'governance'), icon: ShieldCheck },
+                  ] as const
+                ).map((tab) => {
+                  const Icon = tab.icon
+                  const active = activeTab === tab.id
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition-all ${
+                        active ? '' : 'opacity-65 hover:opacity-100'
+                      }`}
+                      style={{
+                        backgroundColor: active ? 'var(--bg-panel)' : 'transparent',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                        boxShadow: active ? 'var(--shadow-card)' : 'none',
+                      }}
+                    >
+                      <Icon
+                        className={`h-3.5 w-3.5 ${active ? 'text-indigo-500 dark:text-indigo-400' : ''}`}
+                      />
+                      {tab.label}
+                    </button>
+                  )
+                })}
+              </nav>
+            </div>
+
+            {/* Right: Quiet Utility Controls */}
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -279,10 +342,10 @@ export function App() {
                 className="btn-ghost hidden items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] sm:flex"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
-                <Command className="h-3 w-3 opacity-65" />
+                <Command className="h-3 w-3 opacity-60" />
                 <span>{t(lang, 'commandHint')}</span>
                 <kbd
-                  className="rounded px-1 py-0.2 font-mono-num text-[10px]"
+                  className="rounded px-1 font-mono-num text-[10px]"
                   style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
                 >
                   ⌘K
@@ -292,7 +355,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
-                title="Switch Language"
+                title={t(lang, 'switchLang')}
                 className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium"
               >
                 <Languages className="h-3.5 w-3.5" />
@@ -302,7 +365,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setDark((d) => !d)}
-                title="Toggle Theme"
+                title={t(lang, 'toggleTheme')}
                 className="btn-ghost rounded-lg p-1.5"
               >
                 {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
@@ -320,7 +383,7 @@ export function App() {
                 }`}
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                Copilot
+                {t(lang, 'copilot')}
               </button>
             </div>
           </header>
@@ -339,13 +402,13 @@ export function App() {
                 >
                   <FolderOpen className="h-5 w-5 opacity-45" />
                 </div>
-                <div className="text-sm font-medium">Select a bucket on the left to begin</div>
+                <div className="text-sm font-medium">{t(lang, 'selectBucketHint')}</div>
                 <button
                   type="button"
                   onClick={() => setConnectModal({ open: true, tab: 'new' })}
                   className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
                 >
-                  + Connect Cloud Storage
+                  + {t(lang, 'addConnection')}
                 </button>
               </div>
             ) : activeTab === 'objects' ? (
@@ -427,9 +490,9 @@ export function App() {
         />
       </div>
 
-      {/* Minimalist Precision Status Bar */}
+      {/* Ultra-Quiet Precision Status Bar */}
       <footer
-        className="flex h-7 shrink-0 items-center justify-between border-t px-3.5 font-mono-num text-[11px] select-none"
+        className="flex h-7 shrink-0 items-center justify-between border-t px-4 font-mono-num text-[11px] select-none"
         style={{
           borderColor: 'var(--border-subtle)',
           backgroundColor: 'var(--bg-sidebar)',
@@ -443,12 +506,12 @@ export function App() {
             className="flex items-center gap-1.5 transition hover:text-indigo-500 dark:hover:text-indigo-400"
           >
             <ArrowDownUp
-              className={`h-3 w-3 ${activeJobs.length > 0 ? 'animate-pulse text-indigo-400' : ''}`}
+              className={`h-3 w-3 ${activeJobs.length > 0 ? 'animate-pulse text-indigo-500' : ''}`}
             />
             <span>
-              {t(lang, 'transfers')}:{' '}
+              {t(lang, 'transfers')}{' '}
               {activeJobs.length > 0
-                ? `${activeJobs.length} active (${formatBytes(totalSpeed)}/s)`
+                ? `${activeJobs.length} (${formatBytes(totalSpeed)}/s)`
                 : transfers.length}
             </span>
           </button>
@@ -460,26 +523,28 @@ export function App() {
           >
             <History className="h-3 w-3" />
             <span>
-              {t(lang, 'snapshots')} ({state?.snapshotsCount ?? 0})
+              {t(lang, 'snapshots')} {state?.snapshotsCount ?? 0}
             </span>
           </button>
         </div>
 
-        <div className="flex items-center gap-4">
-          <button
-            type="button"
-            onClick={() => setModelModalOpen(true)}
-            className="flex items-center gap-1.5 transition hover:text-indigo-500 dark:hover:text-indigo-400"
-          >
-            <Cpu className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
-            <span>{state?.model || 'AI: Optional'}</span>
-          </button>
-          <span className="opacity-60">v{state?.version || '55.2.0'}</span>
+        <div className="flex items-center gap-3">
+          {state?.model && (
+            <button
+              type="button"
+              onClick={() => setModelModalOpen(true)}
+              className="transition hover:text-indigo-500 dark:hover:text-indigo-400"
+            >
+              {state.model}
+            </button>
+          )}
+          <span className="opacity-55">v{state?.version || '55.3.0'}</span>
         </div>
       </footer>
 
       {/* Modals & Drawers */}
       <ConnectCloudModal
+        lang={lang}
         open={connectModal.open}
         initialTab={connectModal.tab}
         catalog={state?.providerCatalog || []}
@@ -489,6 +554,7 @@ export function App() {
       />
 
       <ModelSetupModal
+        lang={lang}
         open={modelModalOpen}
         presets={state?.modelPresets || []}
         onClose={() => setModelModalOpen(false)}
@@ -497,6 +563,7 @@ export function App() {
       />
 
       <CopySyncModal
+        lang={lang}
         open={copyModal.open}
         sourceConn={activeConn}
         sourceBucket={activeBucket}
@@ -507,11 +574,12 @@ export function App() {
         onClose={() => setCopyModal({ open: false, keys: [] })}
         onStarted={() => {
           setTransfersOpen(true)
-          notify('Streaming transfer started')
+          notify(lang === 'zh' ? '已启动流式传输任务' : 'Streaming transfer started')
         }}
       />
 
       <SafeFixDiffModal
+        lang={lang}
         snapshot={fixModal.snap}
         conn={activeConn}
         onClose={() => setFixModal({ snap: null, onApplied: () => {} })}
@@ -523,6 +591,7 @@ export function App() {
       />
 
       <SnapshotsModal
+        lang={lang}
         open={snapshotsOpen}
         onClose={() => setSnapshotsOpen(false)}
         onRolledBack={() => void refreshState(false)}
@@ -530,6 +599,7 @@ export function App() {
       />
 
       <CommandPaletteModal
+        lang={lang}
         open={paletteOpen}
         connections={state?.connections || []}
         bucketsByConn={bucketsByConn}
@@ -544,9 +614,11 @@ export function App() {
         onOpenModel={() => setModelModalOpen(true)}
         onToggleTheme={() => setDark((d) => !d)}
         onToggleCopilot={() => setCopilotOpen((v) => !v)}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
       />
 
       <TransfersDrawer
+        lang={lang}
         open={transfersOpen}
         jobs={transfers}
         onClose={() => setTransfersOpen(false)}

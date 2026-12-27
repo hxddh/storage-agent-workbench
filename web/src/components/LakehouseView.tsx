@@ -10,7 +10,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { apiJson, qs } from '../api'
-import { formatBytes, type Lang } from '../i18n'
+import { formatBytes, type Lang, t } from '../i18n'
 import type { LakehouseTableReport } from '../types'
 
 export function LakehouseView(props: {
@@ -46,11 +46,10 @@ export function LakehouseView(props: {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-[14.5px] font-semibold tracking-tight">
-            Cloud Lakehouse Inspector (Delta Lake & Apache Iceberg)
+            {t(props.lang, 'lakehouseTitle')}
           </h2>
           <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-            Reads _delta_log and Iceberg metadata.json directly from cloud storage — zero local
-            download required
+            {t(props.lang, 'lakehouseSubtitle')}
           </p>
         </div>
         <button
@@ -60,7 +59,7 @@ export function LakehouseView(props: {
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Scan Bucket
+          {t(props.lang, 'scanBucket')}
         </button>
       </div>
 
@@ -70,7 +69,7 @@ export function LakehouseView(props: {
           style={{ color: 'var(--text-muted)' }}
         >
           <RefreshCw className="h-4 w-4 animate-spin text-indigo-500" />
-          Discovering Delta Lake & Iceberg metadata on {props.bucket}...
+          {t(props.lang, 'scanningLakehouse')}
         </div>
       ) : tables.length === 0 ? (
         <div className="surface-card flex flex-col items-center justify-center gap-2.5 rounded-2xl py-16 text-center">
@@ -81,23 +80,10 @@ export function LakehouseView(props: {
             <Table2 className="h-5 w-5" />
           </div>
           <div className="text-[13.5px] font-semibold">
-            No Delta Lake or Iceberg tables found in {props.bucket}
+            {t(props.lang, 'noLakehouse')} ({props.bucket})
           </div>
           <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            Select a bucket containing{' '}
-            <code
-              className="rounded px-1.5 py-0.5 font-mono-num text-[11px]"
-              style={{ backgroundColor: 'var(--bg-elevated)' }}
-            >
-              _delta_log/*.json
-            </code>{' '}
-            or{' '}
-            <code
-              className="rounded px-1.5 py-0.5 font-mono-num text-[11px]"
-              style={{ backgroundColor: 'var(--bg-elevated)' }}
-            >
-              metadata/*.metadata.json
-            </code>
+            {t(props.lang, 'noLakehouseHint')}
           </div>
         </div>
       ) : (
@@ -123,14 +109,14 @@ export function LakehouseView(props: {
                     <h3 className="text-[14.5px] font-semibold tracking-tight">{tbl.tableName}</h3>
                     {tbl.healthStatus === 'healthy' ? (
                       <span className="flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                        <CheckCircle2 className="h-3 w-3" /> Healthy
+                        <CheckCircle2 className="h-3 w-3" /> {t(props.lang, 'healthy')}
                       </span>
                     ) : (
                       <span className="flex items-center gap-1 rounded-full bg-amber-500/12 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                         <AlertTriangle className="h-3 w-3" />
                         {tbl.healthStatus === 'orphan-risk'
-                          ? 'Orphan Files Detected'
-                          : 'Needs Compaction'}
+                          ? t(props.lang, 'orphanRisk')
+                          : t(props.lang, 'needsCompaction')}
                       </span>
                     )}
                   </div>
@@ -138,7 +124,8 @@ export function LakehouseView(props: {
                     className="mt-1.5 font-mono-num text-[11.5px]"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    s3://{tbl.bucket}/{tbl.tablePath} · {tbl.activeDataFiles} active file(s) (
+                    s3://{tbl.bucket}/{tbl.tablePath} · {tbl.activeDataFiles}{' '}
+                    {props.lang === 'zh' ? '个活跃文件' : 'active file(s)'} (
                     {formatBytes(tbl.activeBytes)})
                     {tbl.partitions.length > 0 ? ` · Partitions: ${tbl.partitions.join(', ')}` : ''}
                   </div>
@@ -164,7 +151,7 @@ export function LakehouseView(props: {
                 <div>
                   <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold">
                     <Database className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                    Schema ({tbl.schema.length} columns)
+                    Schema ({tbl.schema.length})
                   </div>
                   <div
                     className="max-h-64 overflow-auto rounded-xl border"
@@ -236,7 +223,7 @@ export function LakehouseView(props: {
               {tbl.orphanCandidates.length > 0 && (
                 <div>
                   <div className="mb-1.5 text-[11.5px] font-semibold text-amber-700 dark:text-amber-300">
-                    Unreferenced / Orphan Parquet Files ({tbl.orphanCandidates.length})
+                    {t(props.lang, 'orphanFiles')} ({tbl.orphanCandidates.length})
                   </div>
                   <div className="flex flex-wrap gap-1.5 font-mono-num text-[11px]">
                     {tbl.orphanCandidates.map((o) => (
@@ -254,7 +241,7 @@ export function LakehouseView(props: {
               {/* Safe SQL Commands */}
               <div>
                 <div className="mb-2 text-[12px] font-semibold">
-                  Engine-Native Safe Maintenance SQL
+                  {t(props.lang, 'safeMaintenanceSql')}
                 </div>
                 <div className="space-y-1.5">
                   {tbl.safeSqlCommands.map((sql) => (
@@ -272,7 +259,7 @@ export function LakehouseView(props: {
                         onClick={() => {
                           void navigator.clipboard.writeText(sql)
                           setCopiedSql(sql)
-                          props.onNotify('SQL copied to clipboard')
+                          props.onNotify(t(props.lang, 'copied'))
                           setTimeout(() => setCopiedSql(null), 1500)
                         }}
                         className="btn-ghost shrink-0 rounded-md p-1.5"

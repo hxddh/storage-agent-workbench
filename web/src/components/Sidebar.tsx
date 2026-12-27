@@ -1,13 +1,4 @@
-import {
-  ChevronDown,
-  ChevronRight,
-  Database,
-  DownloadCloud,
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-  Trash2,
-} from 'lucide-react'
+import { ChevronDown, ChevronRight, Database, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { type Lang, t } from '../i18n'
 import type { BucketInfo, ConnectionSummary } from '../types'
@@ -45,7 +36,7 @@ const PROVIDER_BADGE: Record<string, { label: string; cls: string }> = {
 
 function BrandMark() {
   return (
-    <svg viewBox="0 0 24 24" className="h-4.5 w-4.5 shrink-0" aria-hidden="true">
+    <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" aria-hidden="true">
       <defs>
         <linearGradient id="saBrandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
           <stop offset="0%" stopColor="#6366f1" />
@@ -73,6 +64,7 @@ function BrandMark() {
 
 export function Sidebar(props: {
   lang: Lang
+  isTauriMac?: boolean
   connections: ConnectionSummary[]
   bucketsByConn: Record<string, BucketInfo[]>
   loadingConn: Record<string, boolean>
@@ -91,17 +83,20 @@ export function Sidebar(props: {
 
   return (
     <aside
-      className="flex h-full w-64 shrink-0 flex-col border-r select-none"
+      className="flex h-full w-60 shrink-0 flex-col border-r select-none"
       style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
     >
-      {/* Brand Header */}
+      {/* Brand Header (natively draggable on macOS Tauri overlay titlebar) */}
       <div
-        className="flex h-12 items-center justify-between border-b px-3.5"
+        data-tauri-drag-region
+        className={`flex h-12 shrink-0 items-center border-b pr-3.5 ${
+          props.isTauriMac ? 'pl-20' : 'pl-3.5'
+        }`}
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex items-center gap-2.5">
           <div
-            className="flex h-7 w-7 items-center justify-center rounded-lg border"
+            className="flex h-6.5 w-6.5 items-center justify-center rounded-lg border"
             style={{
               backgroundColor: 'var(--bg-panel)',
               borderColor: 'var(--border-subtle)',
@@ -110,25 +105,12 @@ export function Sidebar(props: {
           >
             <BrandMark />
           </div>
-          <div className="leading-tight">
-            <div className="text-[13px] font-semibold tracking-[-0.02em]">Storage Agent</div>
-            <div className="text-[10px] font-medium" style={{ color: 'var(--text-muted)' }}>
-              Object Workbench
-            </div>
-          </div>
+          <span className="text-[13px] font-semibold tracking-[-0.02em]">Storage Agent</span>
         </div>
-        <button
-          type="button"
-          onClick={() => props.onOpenConnect('discover')}
-          title={t(props.lang, 'autoImport')}
-          className="btn-ghost flex h-7 w-7 items-center justify-center rounded-lg"
-        >
-          <DownloadCloud className="h-3.5 w-3.5" />
-        </button>
       </div>
 
       {/* Primary Connect Action */}
-      <div className="p-2.5">
+      <div className="px-3 pt-3 pb-2">
         <button
           type="button"
           onClick={() => props.onOpenConnect('new')}
@@ -140,7 +122,7 @@ export function Sidebar(props: {
       </div>
 
       {/* Connections & Buckets Tree */}
-      <div className="flex-1 overflow-y-auto px-2.5 pb-3">
+      <div className="flex-1 overflow-y-auto px-2.5 py-2">
         <div
           className="mb-1.5 flex items-center justify-between px-2 text-[10.5px] font-semibold uppercase tracking-[0.06em]"
           style={{ color: 'var(--text-muted)' }}
@@ -190,7 +172,7 @@ export function Sidebar(props: {
                         setCreatingFor((cur) => (cur === conn.id ? null : conn.id))
                         setNewBucketName('')
                       }}
-                      title={props.lang === 'zh' ? '新建存储桶' : 'New Bucket'}
+                      title={t(props.lang, 'newBucket')}
                       className="btn-ghost rounded-md p-1"
                     >
                       <Plus className="h-3 w-3" />
@@ -207,7 +189,7 @@ export function Sidebar(props: {
                       <button
                         type="button"
                         onClick={() => props.onDeleteConn(conn.id)}
-                        title="Remove connection"
+                        title={t(props.lang, 'removeConn')}
                         className="rounded-md p-1 text-rose-500/80 hover:bg-rose-500/10 hover:text-rose-500"
                       >
                         <Trash2 className="h-3 w-3" />
@@ -227,6 +209,8 @@ export function Sidebar(props: {
                           await props.onCreateBucket(conn.id, newBucketName.trim())
                           setCreatingFor(null)
                           setNewBucketName('')
+                        } else if (e.key === 'Escape') {
+                          setCreatingFor(null)
                         }
                       }}
                       placeholder="new-bucket-name"
@@ -263,7 +247,7 @@ export function Sidebar(props: {
                       </div>
                     ) : buckets.length === 0 ? (
                       <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        No buckets visible
+                        {t(props.lang, 'noBuckets')}
                       </div>
                     ) : (
                       buckets.map((b) => {
@@ -296,15 +280,6 @@ export function Sidebar(props: {
             )
           })}
         </div>
-      </div>
-
-      {/* Subtle Trust Footer */}
-      <div
-        className="flex items-center gap-2 border-t px-3.5 py-2 text-[11px]"
-        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-      >
-        <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
-        <span className="truncate">Official SDKs · Local Secrets</span>
       </div>
     </aside>
   )

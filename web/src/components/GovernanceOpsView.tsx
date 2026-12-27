@@ -185,7 +185,11 @@ export function GovernanceOpsView(props: {
         body: JSON.stringify({ conn: props.conn, bucket: props.bucket, kind, ...payload }),
       })
       setGov(res.governance)
-      props.onNotify(`Saved ${kind} on ${props.bucket}`)
+      props.onNotify(
+        props.lang === 'zh'
+          ? `已保存 ${props.bucket} 的 ${kind} 配置`
+          : `Saved ${kind} on ${props.bucket}`,
+      )
       void runAudit()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
@@ -218,7 +222,11 @@ export function GovernanceOpsView(props: {
         method: 'POST',
         body: JSON.stringify({ conn: props.conn, bucket: props.bucket, items }),
       })
-      props.onNotify(`Restored ${res.restored} deleted object(s)`)
+      props.onNotify(
+        props.lang === 'zh'
+          ? `已恢复 ${res.restored} 个误删对象`
+          : `Restored ${res.restored} deleted object(s)`,
+      )
       void loadDeleted()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
@@ -265,6 +273,13 @@ export function GovernanceOpsView(props: {
     []
   ).filter((f) => sevFilter === 'all' || f.severity === sevFilter)
 
+  const sevLabels: Record<'all' | 'critical' | 'high' | 'medium', string> = {
+    all: t(props.lang, 'allSev'),
+    critical: t(props.lang, 'criticalSev'),
+    high: t(props.lang, 'highSev'),
+    medium: t(props.lang, 'mediumSev'),
+  }
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Sub-tab bar */}
@@ -278,11 +293,7 @@ export function GovernanceOpsView(props: {
         >
           {[
             { id: 'audit', label: t(props.lang, 'runAudit'), icon: ShieldAlert },
-            {
-              id: 'config',
-              label: props.lang === 'zh' ? '桶配置编辑' : 'Bucket Config',
-              icon: SlidersHorizontal,
-            },
+            { id: 'config', label: t(props.lang, 'bucketConfig'), icon: SlidersHorizontal },
             { id: 'undelete', label: t(props.lang, 'undelete'), icon: RotateCcw },
             { id: 'cors', label: t(props.lang, 'corsProbe'), icon: Globe },
             { id: 'xray', label: t(props.lang, 'urlXray'), icon: Link2 },
@@ -334,7 +345,7 @@ export function GovernanceOpsView(props: {
               className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
-              Rescan {props.bucket}
+              {t(props.lang, 'rescan')}
             </button>
           </div>
         )}
@@ -350,26 +361,28 @@ export function GovernanceOpsView(props: {
                 <HealthScoreRing score={audit.healthScore.score} grade={audit.healthScore.grade} />
                 <div>
                   <div className="flex flex-wrap items-center gap-2 text-[14.5px] font-semibold tracking-tight">
-                    <span>Storage Health Score: {audit.healthScore.score}/100</span>
+                    <span>
+                      {t(props.lang, 'healthScore')}: {audit.healthScore.score}/100
+                    </span>
                     {audit.healthScore.projectedScore > audit.healthScore.score && (
                       <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono-num text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                        → {audit.healthScore.projectedScore}/100 after fixes
+                        → {audit.healthScore.projectedScore}/100 {t(props.lang, 'afterFixes')}
                       </span>
                     )}
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-3 font-mono-num text-[12px]">
                     <span className="font-medium text-rose-600 dark:text-rose-400">
-                      {audit.summary.critical} critical
+                      {audit.summary.critical} {t(props.lang, 'criticalSev')}
                     </span>
                     <span className="font-medium text-amber-700 dark:text-amber-400">
-                      {audit.summary.high} high
+                      {audit.summary.high} {t(props.lang, 'highSev')}
                     </span>
                     <span className="font-medium text-indigo-600 dark:text-indigo-400">
-                      {audit.summary.medium} medium
+                      {audit.summary.medium} {t(props.lang, 'mediumSev')}
                     </span>
                     {audit.summary.estimatedMonthlyWasteUsd > 0 && (
                       <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                        Est. waste: ${audit.summary.estimatedMonthlyWasteUsd}/mo
+                        {t(props.lang, 'estWaste')}: ${audit.summary.estimatedMonthlyWasteUsd}/mo
                       </span>
                     )}
                   </div>
@@ -385,7 +398,7 @@ export function GovernanceOpsView(props: {
                     key={sev}
                     type="button"
                     onClick={() => setSevFilter(sev)}
-                    className={`rounded-lg px-2.5 py-1 capitalize transition-all ${
+                    className={`rounded-lg px-2.5 py-1 transition-all ${
                       sevFilter === sev ? 'font-semibold shadow-xs' : 'opacity-70 hover:opacity-100'
                     }`}
                     style={{
@@ -393,7 +406,7 @@ export function GovernanceOpsView(props: {
                       color: sevFilter === sev ? 'var(--text-primary)' : 'var(--text-secondary)',
                     }}
                   >
-                    {sev}
+                    {sevLabels[sev]}
                   </button>
                 ))}
               </div>
@@ -404,10 +417,10 @@ export function GovernanceOpsView(props: {
               <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
                 <CheckCircle2 className="h-9 w-9 text-emerald-500" />
                 <div className="text-[13.5px] font-semibold">
-                  Zero issues detected on {props.bucket}!
+                  {t(props.lang, 'zeroIssues')} ({props.bucket})
                 </div>
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  All security and cost hygiene checks passed.
+                  {t(props.lang, 'allPassed')}
                 </div>
               </div>
             ) : (
@@ -455,7 +468,7 @@ export function GovernanceOpsView(props: {
                         className="btn-primary flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
                       >
                         <Wrench className="h-3.5 w-3.5" />
-                        {f.fixLabel || 'Preview Safe Fix'}
+                        {f.fixLabel || t(props.lang, 'previewSafeFix')}
                       </button>
                     )}
                   </div>
@@ -471,11 +484,10 @@ export function GovernanceOpsView(props: {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-[14px] font-semibold tracking-tight">
-                  Time-Travel Undelete (Delete Marker Scanner)
+                  {t(props.lang, 'undeleteTitle')}
                 </h3>
                 <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                  Recovers accidentally deleted objects on versioned buckets by removing Delete
-                  Markers
+                  {t(props.lang, 'undeleteSubtitle')}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -486,7 +498,7 @@ export function GovernanceOpsView(props: {
                     className="btn-accent flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
-                    Restore {delSelected.size} Object(s)
+                    {t(props.lang, 'restoreSelected')} ({delSelected.size})
                   </button>
                 )}
                 <button
@@ -499,7 +511,7 @@ export function GovernanceOpsView(props: {
                   }}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${delLoading ? 'animate-spin' : ''}`} />
-                  Scan
+                  {t(props.lang, 'rescan')}
                 </button>
               </div>
             </div>
@@ -509,14 +521,14 @@ export function GovernanceOpsView(props: {
                 className="surface-card rounded-2xl py-14 text-center text-xs"
                 style={{ color: 'var(--text-muted)' }}
               >
-                No Delete Markers found in {props.bucket}/{props.prefix || ''}.
+                {t(props.lang, 'noDeleteMarkers')}
               </div>
             ) : (
               <div className="surface-card overflow-hidden rounded-2xl">
                 <table className="w-full text-left text-[12px]">
                   <thead>
                     <tr
-                      className="border-b text-[10.5px] font-semibold uppercase tracking-wider"
+                      className="border-b text-[11px] font-medium"
                       style={{
                         borderColor: 'var(--border-subtle)',
                         color: 'var(--text-muted)',
@@ -524,10 +536,10 @@ export function GovernanceOpsView(props: {
                       }}
                     >
                       <th className="w-9 px-3 py-2.5" />
-                      <th className="px-3 py-2.5">Deleted Object Key</th>
-                      <th className="px-3 py-2.5">Recoverable Size</th>
-                      <th className="px-3 py-2.5">Deleted At</th>
-                      <th className="px-3 py-2.5 text-right">Action</th>
+                      <th className="px-3 py-2.5">{t(props.lang, 'colName')}</th>
+                      <th className="px-3 py-2.5">{t(props.lang, 'colSize')}</th>
+                      <th className="px-3 py-2.5">{t(props.lang, 'colModified')}</th>
+                      <th className="px-3 py-2.5 text-right">{t(props.lang, 'undeleteAction')}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -582,12 +594,14 @@ export function GovernanceOpsView(props: {
                                     ],
                                   }),
                                 })
-                                props.onNotify(`Restored ${d.key}`)
+                                props.onNotify(
+                                  props.lang === 'zh' ? `已恢复 ${d.key}` : `Restored ${d.key}`,
+                                )
                                 void loadDeleted()
                               }}
                               className="rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-400"
                             >
-                              Restore Now
+                              {t(props.lang, 'restoreNow')}
                             </button>
                           </td>
                         </tr>
@@ -605,7 +619,7 @@ export function GovernanceOpsView(props: {
           <div className="max-w-3xl space-y-4">
             <div className="surface-card rounded-2xl p-5 space-y-3.5">
               <h3 className="text-[14px] font-semibold tracking-tight">
-                Live CORS Preflight Probe (HTTP OPTIONS)
+                {t(props.lang, 'corsTitle')}
               </h3>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 <input
@@ -637,7 +651,11 @@ export function GovernanceOpsView(props: {
               <input
                 value={corsUrl}
                 onChange={(e) => setCorsUrl(e.target.value)}
-                placeholder="Optional live object URL (leave empty to evaluate bucket CORS rules directly)"
+                placeholder={
+                  props.lang === 'zh'
+                    ? '可选：实际对象 URL（留空则直接校验当前存储桶 CORS 规则）'
+                    : 'Optional live object URL (leave empty to evaluate bucket CORS rules directly)'
+                }
                 className="w-full rounded-lg border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
@@ -647,7 +665,7 @@ export function GovernanceOpsView(props: {
                 disabled={corsLoading}
                 className="btn-primary rounded-lg px-4 py-2 text-[12px] font-medium"
               >
-                {corsLoading ? 'Probing...' : 'Run CORS Preflight Test'}
+                {corsLoading ? t(props.lang, 'probing') : t(props.lang, 'runCorsTest')}
               </button>
             </div>
 
@@ -660,7 +678,11 @@ export function GovernanceOpsView(props: {
                     ) : (
                       <XCircle className="h-5 w-5 text-rose-500" />
                     )}
-                    <span>{corsResult.allowed ? 'CORS Allowed' : 'CORS Blocked'}</span>
+                    <span>
+                      {corsResult.allowed
+                        ? t(props.lang, 'corsAllowed')
+                        : t(props.lang, 'corsBlocked')}
+                    </span>
                     <span
                       className="font-mono-num text-[11px]"
                       style={{ color: 'var(--text-muted)' }}
@@ -681,7 +703,7 @@ export function GovernanceOpsView(props: {
                       className="btn-accent flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
                     >
                       <Wrench className="h-3.5 w-3.5" />
-                      Preview & Apply Suggested CORS Rule
+                      {t(props.lang, 'applyCorsFix')}
                     </button>
                   )}
                 </div>
@@ -701,13 +723,17 @@ export function GovernanceOpsView(props: {
           <div className="max-w-3xl space-y-4">
             <div className="surface-card rounded-2xl p-5 space-y-3.5">
               <h3 className="text-[14px] font-semibold tracking-tight">
-                Offline Presigned URL 403 X-Ray
+                {t(props.lang, 'xrayTitle')}
               </h3>
               <textarea
                 rows={3}
                 value={xrayInput}
                 onChange={(e) => setXrayInput(e.target.value)}
-                placeholder="Paste any AWS S3 / R2 / OSS / MinIO Presigned URL (X-Amz-Algorithm=AWS4-HMAC-SHA256...)"
+                placeholder={
+                  props.lang === 'zh'
+                    ? '粘贴任意 AWS S3 / R2 / OSS / MinIO 预签名 URL...'
+                    : 'Paste any AWS S3 / R2 / OSS / MinIO Presigned URL (X-Amz-Algorithm=AWS4-HMAC-SHA256...)'
+                }
                 className="w-full rounded-xl border p-3 font-mono-num text-[12px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
@@ -716,7 +742,7 @@ export function GovernanceOpsView(props: {
                 onClick={() => void handleXray()}
                 className="btn-primary rounded-lg px-4 py-2 text-[12px] font-medium"
               >
-                Decode & Diagnose
+                {t(props.lang, 'decodeDiagnose')}
               </button>
             </div>
             {xrayResult && (
@@ -736,16 +762,25 @@ export function GovernanceOpsView(props: {
                 style={{ color: 'var(--text-muted)' }}
               >
                 <RefreshCw className="h-4 w-4 animate-spin text-indigo-500" />
-                Loading live bucket configuration...
+                {t(props.lang, 'loadingConfig')}
               </div>
             ) : gov ? (
               <>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   {[
-                    ['Versioning', String(gov.versioning || 'Disabled')],
-                    ['Encryption', String(gov.encryption || 'None')],
-                    ['Ownership / ACL', String(gov.ownership || gov.acl || 'Standard')],
-                    ['Lifecycle Rules', `${(gov.lifecycleRules || []).length} rule(s)`],
+                    [
+                      props.lang === 'zh' ? '版本控制' : 'Versioning',
+                      String(gov.versioning || 'Disabled'),
+                    ],
+                    [
+                      props.lang === 'zh' ? '默认加密' : 'Encryption',
+                      String(gov.encryption || 'None'),
+                    ],
+                    ['ACL / Ownership', String(gov.ownership || gov.acl || 'Standard')],
+                    [
+                      props.lang === 'zh' ? '生命周期规则' : 'Lifecycle Rules',
+                      `${(gov.lifecycleRules || []).length}`,
+                    ],
                   ].map(([k, v]) => (
                     <div key={k} className="surface-card rounded-2xl p-3.5">
                       <div
@@ -763,7 +798,7 @@ export function GovernanceOpsView(props: {
                   <div className="surface-card space-y-3.5 rounded-2xl p-5">
                     <div className="flex items-center justify-between">
                       <h3 className="text-[13.5px] font-semibold tracking-tight">
-                        Block Public Access
+                        {t(props.lang, 'blockPublicAccess')}
                       </h3>
                       <button
                         type="button"
@@ -774,7 +809,7 @@ export function GovernanceOpsView(props: {
                         className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
                       >
                         <Save className="h-3.5 w-3.5" />
-                        {savingKind === 'bpa' ? 'Saving...' : 'Save BPA'}
+                        {savingKind === 'bpa' ? t(props.lang, 'saving') : t(props.lang, 'saveBpa')}
                       </button>
                     </div>
                     <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
@@ -818,7 +853,7 @@ export function GovernanceOpsView(props: {
                 <div className="surface-card space-y-3 rounded-2xl p-5">
                   <div className="flex items-center justify-between">
                     <h3 className="text-[13.5px] font-semibold tracking-tight">
-                      Bucket Policy JSON
+                      {t(props.lang, 'bucketPolicyJson')}
                     </h3>
                     <button
                       type="button"
@@ -837,14 +872,20 @@ export function GovernanceOpsView(props: {
                       className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
                     >
                       <Save className="h-3.5 w-3.5" />
-                      {savingKind === 'policy' ? 'Saving...' : 'Save Policy'}
+                      {savingKind === 'policy'
+                        ? t(props.lang, 'saving')
+                        : t(props.lang, 'savePolicy')}
                     </button>
                   </div>
                   <textarea
                     rows={8}
                     value={policyDraft}
                     onChange={(e) => setPolicyDraft(e.target.value)}
-                    placeholder="(Empty — no bucket policy attached)"
+                    placeholder={
+                      props.lang === 'zh'
+                        ? '（空 — 当前未附加存储桶策略）'
+                        : '(Empty — no bucket policy attached)'
+                    }
                     className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
@@ -855,7 +896,9 @@ export function GovernanceOpsView(props: {
 
                 <div className="surface-card space-y-3 rounded-2xl p-5">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-[13.5px] font-semibold tracking-tight">CORS Rules JSON</h3>
+                    <h3 className="text-[13.5px] font-semibold tracking-tight">
+                      {t(props.lang, 'corsRulesJson')}
+                    </h3>
                     <button
                       type="button"
                       disabled={savingKind === 'cors'}
@@ -873,7 +916,7 @@ export function GovernanceOpsView(props: {
                       className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
                     >
                       <Save className="h-3.5 w-3.5" />
-                      {savingKind === 'cors' ? 'Saving...' : 'Save CORS'}
+                      {savingKind === 'cors' ? t(props.lang, 'saving') : t(props.lang, 'saveCors')}
                     </button>
                   </div>
                   <textarea

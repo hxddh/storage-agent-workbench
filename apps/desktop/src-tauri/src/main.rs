@@ -30,7 +30,7 @@ fn wait_for_port(port: u16, timeout: Duration) -> bool {
     if TcpStream::connect(("127.0.0.1", port)).is_ok() {
       return true;
     }
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(40));
   }
   false
 }
@@ -88,6 +88,11 @@ fn main() {
             }
           }
         }
+      }
+
+      if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
       }
       Ok(())
     })

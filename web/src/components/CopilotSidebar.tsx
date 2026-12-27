@@ -294,8 +294,8 @@ export function CopilotSidebar(props: {
 
   return (
     <aside
-      className={`flex h-full shrink-0 flex-col border-l transition-[width] duration-200 ${
-        wide ? 'w-[540px]' : 'w-[380px]'
+      className={`animate-drawer flex h-full shrink-0 flex-col border-l transition-[width] duration-200 ${
+        wide ? 'w-[540px]' : 'w-[376px]'
       }`}
       style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
     >
@@ -309,17 +309,11 @@ export function CopilotSidebar(props: {
             <Sparkles className="h-3.5 w-3.5" />
           </span>
           <span className="text-[13px]">{t(props.lang, 'copilot')}</span>
-          <kbd
-            className="rounded border px-1 py-0.5 font-mono-num text-[10px]"
-            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-          >
-            ⌘L
-          </kbd>
         </div>
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            title={props.lang === 'zh' ? '新建会话' : 'New Chat'}
+            title={t(props.lang, 'newChat')}
             onClick={() => {
               setSessionId('')
               setMessages([])
@@ -332,7 +326,7 @@ export function CopilotSidebar(props: {
           </button>
           <button
             type="button"
-            title={props.lang === 'zh' ? '历史会话' : 'Session History'}
+            title={t(props.lang, 'sessionHistory')}
             onClick={() => {
               const next = !sessionsOpen
               setSessionsOpen(next)
@@ -357,7 +351,7 @@ export function CopilotSidebar(props: {
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
           >
             <Cpu className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
-            <span className="max-w-[92px] truncate">
+            <span className="max-w-[88px] truncate">
               {props.model || t(props.lang, 'connectModel')}
             </span>
           </button>
@@ -382,11 +376,11 @@ export function CopilotSidebar(props: {
             className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider"
             style={{ color: 'var(--text-muted)' }}
           >
-            {props.lang === 'zh' ? '最近会话' : 'Recent Sessions'} ({sessions.length})
+            {t(props.lang, 'recentSessions')} ({sessions.length})
           </div>
           {sessions.length === 0 ? (
             <div className="px-2 py-4 text-center" style={{ color: 'var(--text-muted)' }}>
-              {props.lang === 'zh' ? '暂无历史会话' : 'No saved sessions yet'}
+              {t(props.lang, 'noSessions')}
             </div>
           ) : (
             <div className="space-y-0.5">
@@ -415,19 +409,18 @@ export function CopilotSidebar(props: {
         </div>
       )}
 
-      {/* Live Context Pill */}
+      {/* Quiet Live Context Pill */}
       <div
         className="flex flex-wrap items-center justify-between gap-1.5 border-b px-3.5 py-2 text-[11px]"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex flex-wrap items-center gap-1.5">
-          <span style={{ color: 'var(--text-muted)' }}>Context</span>
           <span className="rounded-md bg-indigo-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
             @{props.conn}/{props.bucket || '*'}/{props.prefix}
           </span>
           {props.selectedKeys.length > 0 && (
             <span className="rounded-md bg-violet-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-violet-700 dark:text-violet-300">
-              {props.selectedKeys.length} selected
+              {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
             </span>
           )}
         </div>
@@ -442,10 +435,6 @@ export function CopilotSidebar(props: {
       <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
         {!props.configured && (
           <div className="surface-card space-y-2.5 rounded-2xl p-4 text-[12px]">
-            <div className="flex items-center gap-2 font-semibold text-indigo-700 dark:text-indigo-300">
-              <Sparkles className="h-3.5 w-3.5" />
-              {t(props.lang, 'connectModel')}
-            </div>
             <p className="text-[11.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
               {t(props.lang, 'noModelBanner')}
             </p>
@@ -465,7 +454,7 @@ export function CopilotSidebar(props: {
               className="px-0.5 text-[10.5px] font-semibold uppercase tracking-wider"
               style={{ color: 'var(--text-muted)' }}
             >
-              {props.lang === 'zh' ? '快捷专家指令' : 'Quick Actions'}
+              {t(props.lang, 'quickActions')}
             </div>
             {quickPrompts.map((qp) => (
               <button
@@ -537,7 +526,7 @@ export function CopilotSidebar(props: {
                     className="flex w-full items-center gap-1.5 font-medium opacity-80 hover:opacity-100"
                   >
                     <Brain className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
-                    <span>{props.lang === 'zh' ? '推理过程' : 'Reasoning'}</span>
+                    <span>{t(props.lang, 'reasoning')}</span>
                     {expandedThinking[m.id] ? (
                       <ChevronDown className="ml-auto h-3 w-3" />
                     ) : (

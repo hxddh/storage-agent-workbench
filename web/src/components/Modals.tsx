@@ -15,7 +15,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { apiJson } from '../api'
-import { formatBytes } from '../i18n'
+import { formatBytes, type Lang, t } from '../i18n'
 import type {
   ActiveTab,
   BucketInfo,
@@ -31,6 +31,7 @@ const INPUT_CLS =
 
 // ── 1. Connect Cloud Storage + Auto-Import Modal ─────────────────────────────────────────────
 export function ConnectCloudModal(props: {
+  lang: Lang
   open: boolean
   initialTab: 'new' | 'discover'
   catalog: ProviderCatalogItem[]
@@ -100,7 +101,9 @@ export function ConnectCloudModal(props: {
       setTestRes({
         ok: r.ok,
         msg: r.ok
-          ? `Connected in ${r.latencyMs}ms · ${r.buckets?.length ?? 0} bucket(s) visible`
+          ? props.lang === 'zh'
+            ? `连接成功 (${r.latencyMs}ms) · 发现 ${r.buckets?.length ?? 0} 个存储桶`
+            : `Connected in ${r.latencyMs}ms · ${r.buckets?.length ?? 0} bucket(s) visible`
           : `${r.error || 'Failed'}${r.hint ? ` — ${r.hint}` : ''}`,
       })
     } catch (err) {
@@ -114,7 +117,9 @@ export function ConnectCloudModal(props: {
     try {
       await apiJson('/api/connections', { method: 'POST', body: JSON.stringify(payload()) })
       props.onNotify(
-        `Saved connection "${payload().name}" (secrets isolated in ~/.sagent/secrets.json)`,
+        props.lang === 'zh'
+          ? `已保存连接「${payload().name}」`
+          : `Saved connection "${payload().name}"`,
       )
       props.onSaved()
       props.onClose()
@@ -139,10 +144,10 @@ export function ConnectCloudModal(props: {
         >
           <div>
             <div className="font-semibold text-[14.5px] tracking-tight">
-              Connect Cloud Object Storage
+              {t(props.lang, 'connectModalTitle')}
             </div>
             <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Official SDK connections · credentials stay encrypted locally
+              {t(props.lang, 'connectModalSub')}
             </div>
           </div>
           <button
@@ -174,7 +179,7 @@ export function ConnectCloudModal(props: {
                 color: tab === 'new' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
             >
-              <Plus className="h-3.5 w-3.5" /> New Connection
+              <Plus className="h-3.5 w-3.5" /> {t(props.lang, 'newConnTab')}
             </button>
             <button
               type="button"
@@ -187,8 +192,8 @@ export function ConnectCloudModal(props: {
                 color: tab === 'discover' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
             >
-              <DownloadCloud className="h-3.5 w-3.5" /> Auto-Import Local Creds ({discovered.length}
-              )
+              <DownloadCloud className="h-3.5 w-3.5" /> {t(props.lang, 'discoverTab')} (
+              {discovered.length})
             </button>
           </div>
         </div>
@@ -197,8 +202,7 @@ export function ConnectCloudModal(props: {
           <div className="space-y-2.5 p-5">
             {discovered.length === 0 ? (
               <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                No ambient credentials found in ~/.aws, ~/.ossutilconfig, ~/.cos.yaml, rclone.conf,
-                or ~/.mc/config.json.
+                {t(props.lang, 'noCredsFound')}
               </div>
             ) : (
               discovered.map((d) => (
@@ -228,13 +232,17 @@ export function ConnectCloudModal(props: {
                         method: 'POST',
                         body: JSON.stringify({ suggestedName: d.suggestedName }),
                       })
-                      props.onNotify(`Imported ${d.suggestedName}`)
+                      props.onNotify(
+                        props.lang === 'zh'
+                          ? `已导入 ${d.suggestedName}`
+                          : `Imported ${d.suggestedName}`,
+                      )
                       props.onSaved()
                       props.onClose()
                     }}
                     className="btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium"
                   >
-                    Import
+                    {t(props.lang, 'importBtn')}
                   </button>
                 </div>
               ))
@@ -276,7 +284,7 @@ export function ConnectCloudModal(props: {
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Connection name"
+                placeholder={props.lang === 'zh' ? '连接名称' : 'Connection name'}
                 className={INPUT_CLS}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
@@ -324,7 +332,11 @@ export function ConnectCloudModal(props: {
             <input
               value={defaultBucket}
               onChange={(e) => setDefaultBucket(e.target.value)}
-              placeholder="Optional Default Bucket (required if IAM denies ListBuckets; COS include -AppID)"
+              placeholder={
+                props.lang === 'zh'
+                  ? '可选：默认存储桶（无 ListBuckets 权限时必填；COS 需含 -AppID）'
+                  : 'Optional Default Bucket (required if IAM denies ListBuckets; COS include -AppID)'
+              }
               className={`w-full ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
@@ -354,14 +366,14 @@ export function ConnectCloudModal(props: {
                 className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
-                {testing ? 'Testing...' : 'Test Live Connection'}
+                {testing ? t(props.lang, 'testingConn') : t(props.lang, 'testConn')}
               </button>
               <button
                 type="button"
                 onClick={() => void handleSave()}
                 className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
               >
-                Save Connection
+                {t(props.lang, 'saveConn')}
               </button>
             </div>
           </div>
@@ -373,6 +385,7 @@ export function ConnectCloudModal(props: {
 
 // ── 2. AI Model Presets Modal (China + Global + Local Ollama) ────────────────────────────────
 export function ModelSetupModal(props: {
+  lang: Lang
   open: boolean
   presets: ModelPreset[]
   onClose: () => void
@@ -431,7 +444,11 @@ export function ModelSetupModal(props: {
         baseUrl: baseUrl.trim() || undefined,
       }),
     })
-    props.onNotify(`AI Model saved: ${preset.label} (${modelId})`)
+    props.onNotify(
+      props.lang === 'zh'
+        ? `已保存模型：${preset.label} (${modelId})`
+        : `AI Model saved: ${preset.label} (${modelId})`,
+    )
     props.onSaved()
     props.onClose()
   }
@@ -451,8 +468,8 @@ export function ModelSetupModal(props: {
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
-            <Cpu className="h-4 w-4 text-indigo-600 dark:text-indigo-400" /> Configure AI Copilot
-            Model
+            <Cpu className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />{' '}
+            {t(props.lang, 'modelModalTitle')}
           </div>
           <button
             type="button"
@@ -553,14 +570,14 @@ export function ModelSetupModal(props: {
               className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
-              {testing ? 'Verifying...' : 'Verify Key'}
+              {testing ? t(props.lang, 'verifying') : t(props.lang, 'verifyKey')}
             </button>
             <button
               type="button"
               onClick={() => void handleSave()}
               className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
             >
-              Save Model
+              {t(props.lang, 'saveModel')}
             </button>
           </div>
         </div>
@@ -571,6 +588,7 @@ export function ModelSetupModal(props: {
 
 // ── 3. Cross-Cloud Copy / Prefix Sync Modal ──────────────────────────────────────────────────
 export function CopySyncModal(props: {
+  lang: Lang
   open: boolean
   sourceConn: string
   sourceBucket: string
@@ -645,8 +663,8 @@ export function CopySyncModal(props: {
           <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
             <ArrowRightLeft className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
             {isCopy
-              ? `Copy ${props.sourceKeys.length} Selected Object(s)`
-              : 'Cross-Cloud Streaming Prefix Sync'}
+              ? `${t(props.lang, 'copySelectedTitle')} (${props.sourceKeys.length})`
+              : t(props.lang, 'copySyncTitle')}
           </div>
           <button
             type="button"
@@ -663,8 +681,8 @@ export function CopySyncModal(props: {
             className="rounded-xl border p-3 font-mono-num"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
           >
-            Source: {props.sourceConn}/{props.sourceBucket}/
-            {isCopy ? `(${props.sourceKeys.length} files)` : props.sourcePrefix || '*'}
+            {props.lang === 'zh' ? '源路径' : 'Source'}: {props.sourceConn}/{props.sourceBucket}/
+            {isCopy ? `(${props.sourceKeys.length})` : props.sourcePrefix || '*'}
           </div>
 
           <div className="grid grid-cols-2 gap-2.5">
@@ -684,7 +702,7 @@ export function CopySyncModal(props: {
               value={destBucket}
               onChange={(e) => setDestBucket(e.target.value)}
               list="dest-buckets"
-              placeholder="Destination Bucket"
+              placeholder={props.lang === 'zh' ? '目标存储桶' : 'Destination Bucket'}
               className={INPUT_CLS}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
@@ -699,7 +717,7 @@ export function CopySyncModal(props: {
             <input
               value={destPrefix}
               onChange={(e) => setDestPrefix(e.target.value)}
-              placeholder="Destination prefix (e.g. archive/)"
+              placeholder={props.lang === 'zh' ? '目标前缀 (如 archive/)' : 'Destination prefix'}
               className={`font-mono-num ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
@@ -709,7 +727,9 @@ export function CopySyncModal(props: {
               className={INPUT_CLS}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             >
-              <option value="">Keep original StorageClass</option>
+              <option value="">
+                {props.lang === 'zh' ? '保留原存储类型' : 'Keep original StorageClass'}
+              </option>
               <option value="STANDARD">STANDARD</option>
               <option value="STANDARD_IA">STANDARD_IA</option>
               <option value="GLACIER_IR">GLACIER_IR</option>
@@ -723,14 +743,14 @@ export function CopySyncModal(props: {
               className="btn-ghost rounded-lg border px-3.5 py-1.5 font-medium"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
-              Cancel
+              {t(props.lang, 'cancel')}
             </button>
             <button
               type="button"
               onClick={() => void handleStart()}
               className="btn-accent rounded-lg px-4 py-1.5 font-medium"
             >
-              Start Streaming Transfer
+              {t(props.lang, 'startTransfer')}
             </button>
           </div>
         </div>
@@ -741,6 +761,7 @@ export function CopySyncModal(props: {
 
 // ── 4. Safe Fix LCS Diff & Terraform Modal ───────────────────────────────────────────────────
 export function SafeFixDiffModal(props: {
+  lang: Lang
   snapshot: OpsSnapshot | null
   conn: string
   onClose: () => void
@@ -759,7 +780,11 @@ export function SafeFixDiffModal(props: {
         method: 'POST',
         body: JSON.stringify({ conn: props.conn, snapshotId: snap.id }),
       })
-      props.onNotify(`Applied safe fix & saved rollback snapshot ${snap.id}`)
+      props.onNotify(
+        props.lang === 'zh'
+          ? `已应用修复并保留快照 ${snap.id}`
+          : `Applied safe fix & saved rollback snapshot ${snap.id}`,
+      )
       props.onApplied()
       props.onClose()
     } catch (err) {
@@ -785,13 +810,13 @@ export function SafeFixDiffModal(props: {
         >
           <div>
             <div className="font-semibold text-[14.5px] tracking-tight">
-              Safe Mutation Protocol — Diff & Terraform Preview
+              {t(props.lang, 'safeFixTitle')}
             </div>
             <div
               className="mt-0.5 font-mono-num text-[11px]"
               style={{ color: 'var(--text-muted)' }}
             >
-              Snapshot {snap.id} · s3://{snap.bucket} · 1-Click Rollback Guaranteed
+              {snap.id} · s3://{snap.bucket}
             </div>
           </div>
           <button
@@ -812,7 +837,7 @@ export function SafeFixDiffModal(props: {
               className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider"
               style={{ color: 'var(--text-muted)' }}
             >
-              Unified Structural Diff
+              {t(props.lang, 'unifiedDiff')}
             </div>
             <pre
               className="max-h-56 overflow-auto rounded-xl border p-3.5 font-mono-num text-[11.5px] leading-relaxed"
@@ -841,7 +866,7 @@ export function SafeFixDiffModal(props: {
                 className="text-[10.5px] font-semibold uppercase tracking-wider"
                 style={{ color: 'var(--text-muted)' }}
               >
-                Equivalent Terraform HCL
+                {t(props.lang, 'terraformHcl')}
               </span>
               <button
                 type="button"
@@ -853,7 +878,7 @@ export function SafeFixDiffModal(props: {
                 className="flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
               >
                 {copiedTf ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                Copy HCL
+                {copiedTf ? t(props.lang, 'copied') : t(props.lang, 'copyHcl')}
               </button>
             </div>
             <pre
@@ -875,7 +900,7 @@ export function SafeFixDiffModal(props: {
             className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
-            Cancel
+            {t(props.lang, 'cancel')}
           </button>
           <button
             type="button"
@@ -883,7 +908,7 @@ export function SafeFixDiffModal(props: {
             disabled={applying}
             className="btn-accent rounded-lg px-4 py-1.5 text-xs font-medium"
           >
-            {applying ? 'Applying...' : 'Apply & Keep Snapshot'}
+            {applying ? t(props.lang, 'applying') : t(props.lang, 'applyKeepSnap')}
           </button>
         </div>
       </div>
@@ -893,6 +918,7 @@ export function SafeFixDiffModal(props: {
 
 // ── 5. Snapshots & Inline 2-Step Rollback Modal ──────────────────────────────────────────────
 export function SnapshotsModal(props: {
+  lang: Lang
   open: boolean
   onClose: () => void
   onRolledBack: () => void
@@ -930,8 +956,8 @@ export function SnapshotsModal(props: {
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
-            <History className="h-4 w-4 text-indigo-600 dark:text-indigo-400" /> Pre-Flight
-            Snapshots & 1-Click Rollback
+            <History className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />{' '}
+            {t(props.lang, 'snapshotsTitle')}
           </div>
           <button
             type="button"
@@ -946,7 +972,7 @@ export function SnapshotsModal(props: {
         <div className="flex-1 space-y-2.5 overflow-y-auto p-5">
           {snaps.length === 0 ? (
             <div className="py-12 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              No mutation snapshots yet. Use Audit → Preview Safe Fix to apply tracked changes.
+              {t(props.lang, 'noSnapshots')}
             </div>
           ) : (
             snaps.map((s) => (
@@ -977,7 +1003,9 @@ export function SnapshotsModal(props: {
                         method: 'POST',
                         body: JSON.stringify({ conn: s.connectionId }),
                       })
-                      props.onNotify(`Rolled back ${s.id}`)
+                      props.onNotify(
+                        props.lang === 'zh' ? `已回滚快照 ${s.id}` : `Rolled back ${s.id}`,
+                      )
                       setConfirmId(null)
                       void load()
                       props.onRolledBack()
@@ -989,7 +1017,9 @@ export function SnapshotsModal(props: {
                     }`}
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
-                    {confirmId === s.id ? 'Confirm Rollback?' : 'Rollback'}
+                    {confirmId === s.id
+                      ? t(props.lang, 'confirmRollback')
+                      : t(props.lang, 'rollback')}
                   </button>
                 )}
               </div>
@@ -1001,8 +1031,9 @@ export function SnapshotsModal(props: {
   )
 }
 
-// ── 6. Command Palette (⌘K) ──────────────────────────────────────────────────────────────────
+// ── 6. Raycast-Grade Keyboard-First Command Palette (⌘K) ─────────────────────────────────────
 export function CommandPaletteModal(props: {
+  lang: Lang
   open: boolean
   connections: ConnectionSummary[]
   bucketsByConn: Record<string, BucketInfo[]>
@@ -1013,61 +1044,80 @@ export function CommandPaletteModal(props: {
   onOpenModel: () => void
   onToggleTheme: () => void
   onToggleCopilot: () => void
+  onToggleSidebar: () => void
 }) {
   const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+
   useEffect(() => {
-    if (props.open) setQuery('')
+    if (props.open) {
+      setQuery('')
+      setActiveIndex(0)
+    }
   }, [props.open])
 
   if (!props.open) return null
 
+  const zh = props.lang === 'zh'
   const items: Array<{ id: string; label: string; group: string; run: () => void }> = [
     {
       id: 'tab-objects',
-      label: 'Switch to Objects Explorer',
-      group: 'Views',
+      label: zh ? '切换到：对象浏览' : 'Switch to Objects Explorer',
+      group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('objects'),
     },
     {
       id: 'tab-analytics',
-      label: 'Switch to Space & Cost Treemap',
-      group: 'Views',
+      label: zh ? '切换到：空间与成本热图' : 'Switch to Space & Cost Treemap',
+      group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('analytics'),
     },
     {
       id: 'tab-lakehouse',
-      label: 'Switch to Cloud Lakehouse Inspector',
-      group: 'Views',
+      label: zh ? '切换到：云端数据湖透视' : 'Switch to Cloud Lakehouse Inspector',
+      group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('lakehouse'),
     },
     {
       id: 'tab-gov',
-      label: 'Switch to Audit, Undelete & CORS Probe',
-      group: 'Views',
+      label: zh
+        ? '切换到：安全体检、误删恢复与 CORS 探针'
+        : 'Switch to Audit, Undelete & CORS Probe',
+      group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('governance'),
     },
     {
       id: 'act-connect',
-      label: 'Connect Cloud Storage (AWS / OSS / COS / R2 / MinIO)',
-      group: 'Actions',
+      label: zh
+        ? '连接云存储 (AWS / OSS / COS / R2 / MinIO)'
+        : 'Connect Cloud Storage (AWS / OSS / COS / R2 / MinIO)',
+      group: zh ? '操作' : 'Actions',
       run: props.onOpenConnect,
     },
     {
       id: 'act-model',
-      label: 'Configure AI Copilot Model (DeepSeek / Qwen / Claude / Ollama)',
-      group: 'Actions',
+      label: zh
+        ? '配置 AI Copilot 模型 (DeepSeek / Qwen / Claude / Ollama)'
+        : 'Configure AI Copilot Model (DeepSeek / Qwen / Claude / Ollama)',
+      group: zh ? '操作' : 'Actions',
       run: props.onOpenModel,
     },
     {
       id: 'act-copilot',
-      label: 'Toggle AI Copilot Sidebar (⌘L)',
-      group: 'Actions',
+      label: zh ? '展开 / 收起 AI Copilot (⌘L)' : 'Toggle AI Copilot Sidebar (⌘L)',
+      group: zh ? '操作' : 'Actions',
       run: props.onToggleCopilot,
     },
     {
+      id: 'act-sidebar',
+      label: zh ? '展开 / 收起左侧边栏 (⌘B)' : 'Toggle Left Sidebar (⌘B)',
+      group: zh ? '操作' : 'Actions',
+      run: props.onToggleSidebar,
+    },
+    {
       id: 'act-theme',
-      label: 'Toggle Dark / Light Theme',
-      group: 'Actions',
+      label: zh ? '切换深色 / 浅色外观' : 'Toggle Dark / Light Theme',
+      group: zh ? '操作' : 'Actions',
       run: props.onToggleTheme,
     },
   ]
@@ -1075,8 +1125,8 @@ export function CommandPaletteModal(props: {
     for (const b of props.bucketsByConn[c.id] || []) {
       items.push({
         id: `bk-${c.id}-${b.name}`,
-        label: `Open bucket ${c.name} / ${b.name}`,
-        group: 'Buckets',
+        label: zh ? `打开存储桶 ${c.name} / ${b.name}` : `Open bucket ${c.name} / ${b.name}`,
+        group: zh ? '存储桶' : 'Buckets',
         run: () => props.onSelectBucket(c.id, b.name),
       })
     }
@@ -1084,6 +1134,7 @@ export function CommandPaletteModal(props: {
 
   const q = query.trim().toLowerCase()
   const filtered = q ? items.filter((it) => it.label.toLowerCase().includes(q)) : items
+  const safeIdx = Math.min(activeIndex, Math.max(0, filtered.length - 1))
 
   return (
     <div
@@ -1103,8 +1154,24 @@ export function CommandPaletteModal(props: {
           <input
             autoFocus
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Jump to bucket, view, or action..."
+            onChange={(e) => {
+              setQuery(e.target.value)
+              setActiveIndex(0)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setActiveIndex((i) => Math.min(filtered.length - 1, i + 1))
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setActiveIndex((i) => Math.max(0, i - 1))
+              } else if (e.key === 'Enter' && filtered[safeIdx]) {
+                e.preventDefault()
+                filtered[safeIdx]!.run()
+                props.onClose()
+              }
+            }}
+            placeholder={t(props.lang, 'commandPlaceholder')}
             className="flex-1 bg-transparent text-[13.5px] outline-none"
           />
           <kbd
@@ -1115,25 +1182,39 @@ export function CommandPaletteModal(props: {
           </kbd>
         </div>
         <div className="max-h-80 overflow-y-auto p-2">
-          {filtered.map((it) => (
-            <button
-              key={it.id}
-              type="button"
-              onClick={() => {
-                it.run()
-                props.onClose()
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[12.5px] transition hover:bg-indigo-500/10"
-            >
-              <span className="font-medium">{it.label}</span>
-              <span
-                className="rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
-                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-              >
-                {it.group}
-              </span>
-            </button>
-          ))}
+          {filtered.length === 0 ? (
+            <div className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+              {t(props.lang, 'noSearchMatch')}
+            </div>
+          ) : (
+            filtered.map((it, i) => {
+              const selected = i === safeIdx
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  onMouseEnter={() => setActiveIndex(i)}
+                  onClick={() => {
+                    it.run()
+                    props.onClose()
+                  }}
+                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[12.5px] transition ${
+                    selected
+                      ? 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                      : 'hover:bg-indigo-500/8'
+                  }`}
+                >
+                  <span className="font-medium">{it.label}</span>
+                  <span
+                    className="rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
+                    style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                  >
+                    {it.group}
+                  </span>
+                </button>
+              )
+            })
+          )}
         </div>
       </div>
     </div>
@@ -1142,6 +1223,7 @@ export function CommandPaletteModal(props: {
 
 // ── 7. Transfer Queue Drawer ─────────────────────────────────────────────────────────────────
 export function TransfersDrawer(props: {
+  lang: Lang
   open: boolean
   jobs: TransferJob[]
   onClose: () => void
@@ -1157,7 +1239,7 @@ export function TransfersDrawer(props: {
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <span className="font-semibold text-[12.5px] tracking-tight">
-          Background Transfer Queue ({props.jobs.length})
+          {t(props.lang, 'transferQueueTitle')} ({props.jobs.length})
         </span>
         <div className="flex items-center gap-2">
           <button
@@ -1165,7 +1247,7 @@ export function TransfersDrawer(props: {
             onClick={() => void apiJson('/api/transfers/clear', { method: 'POST' })}
             className="btn-ghost flex items-center gap-1 rounded-md px-2 py-1 text-[11px]"
           >
-            <Trash2 className="h-3 w-3" /> Clear
+            <Trash2 className="h-3 w-3" /> {t(props.lang, 'clearQueue')}
           </button>
           <button
             type="button"
@@ -1180,7 +1262,7 @@ export function TransfersDrawer(props: {
       <div className="max-h-64 space-y-2 overflow-y-auto p-3.5">
         {props.jobs.length === 0 ? (
           <div className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-            No transfers yet.
+            {t(props.lang, 'noTransfers')}
           </div>
         ) : (
           props.jobs.map((j) => {
@@ -1245,7 +1327,7 @@ export function TransfersDrawer(props: {
                       }
                       className="text-rose-600 hover:underline dark:text-rose-400"
                     >
-                      Cancel
+                      {t(props.lang, 'cancel')}
                     </button>
                   )}
                 </div>
