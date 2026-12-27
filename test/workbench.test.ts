@@ -474,6 +474,23 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
     expect(classifyBashCommand("echo $(echo $'it\\'s )' && rm /tmp/x)").risk).toBe('destructive')
     expect(classifyBashCommand("echo 'foo\\'$(rm /tmp/x)").risk).toBe('destructive')
     expect(classifyBashCommand("echo $'literal $(rm /tmp/x)'").risk).toBe('read')
+    expect(classifyBashCommand("cat <<ls\necho '$(rm /tmp/example-file)'\nls").risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand("cat <<-EOF\n\t'$(rm /tmp/example-file)'\n\tEOF").risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand("cat <<EOF\necho '\nEOF\nrm -rf /tmp/x").risk).toBe('destructive')
+    expect(classifyBashCommand("cat <<'EOF'\necho '$(rm /tmp/example-file)'\nEOF").risk).toBe(
+      'read',
+    )
+    expect(classifyBashCommand("cat <<'EOF'\nhello\nEOF\nrm -rf /tmp/x").risk).toBe('destructive')
+    expect(
+      classifyBashCommand('echo "$(cat <<EOF\n\'$(rm /tmp/example-file)\'\nEOF\n)"').risk,
+    ).toBe('destructive')
+    expect(classifyBashCommand('echo "$(echo \'"\')" ; rm -rf /tmp/x').risk).toBe('destructive')
+    expect(classifyBashCommand('echo $((1 << 2))\nrm -rf /tmp/x').risk).toBe('destructive')
+    expect(classifyBashCommand("echo hi # '\nrm -rf /tmp/x").risk).toBe('destructive')
 
     // 2. OSS / COS secret redaction
     const redacted = redactSecrets(

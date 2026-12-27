@@ -88,10 +88,329 @@ const READ_POSIX = new Set([
 
 const mk = (risk: RiskLevel, category: string, reason: string) => ({ risk, category, reason })
 
+type QuoteState = '"' | "'" | "$'" | null
+
+/** Scan balanced $(...), <(...), or >(...) starting at the opening `(` index. Returns index after closing `)`. */
+function scanBalancedParen(raw: string, openParenIdx: number): number {
+  let depth = 1
+  let j = openParenIdx + 1
+  let innerQuote: QuoteState = null
+  while (j < raw.length && depth > 0) {
+    const c = raw[j]!
+    if (innerQuote === "$'") {
+      if (c === '\\' && j + 1 < raw.length) {
+        j += 2
+        continue
+      }
+      if (c === "'") innerQuote = null
+      j++
+      continue
+    }
+    if (innerQuote === "'") {
+      if (c === "'") innerQuote = null
+      j++
+      continue
+    }
+    if (innerQuote === '"') {
+      if (c === '\\' && j + 1 < raw.length) {
+        j += 2
+        continue
+      }
+      if (c === '"') innerQuote = null
+      j++
+      continue
+    }
+    if (c === '$' && raw[j + 1] === "'") {
+      innerQuote = "$'"
+      j += 2
+      continue
+    }
+    if (c === '"' || c === "'") {
+      innerQuote = c
+      j++
+      continue
+    }
+    if (c === '\\' && j + 1 < raw.length) {
+      j += 2
+      continue
+    }
+    if (c === '(') depth++
+    else if (c === ')') depth--
+    j++
+  }
+  return j
+}
+
+interface PendingHeredoc {
+  delimiter: string
+  stripTabs: boolean
+  quoted: boolean
+}
+
+/**
+ * Strip heredoc bodies from shell input before line/quote parsing so quotes inside
+ * heredoc bodies cannot corrupt subsequent lines, while returning unquoted heredoc
+ * bodies for quote-ignoring command-substitution extraction.
+ */
+function extractHeredocs(raw: string): {
+  stripped: string
+  unquotedBodies: string[]
+  hasUnsafeHeredoc: boolean
+} {
+  let stripped = ''
+  const unquotedBodies: string[] = []
+  let hasUnsafeHeredoc = false
+  let quote: QuoteState = null
+  const subshellStack: Array<{ outerQuote: QuoteState; parenDepth: number; isArith?: boolean }> = []
+  const pending: PendingHeredoc[] = []
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    const next = raw[i + 1]
+
+    if (quote === "$'") {
+      if (ch === '\\' && next) {
+        stripped += ch + next
+        i++
+        continue
+      }
+      if (ch === "'") quote = null
+      stripped += ch
+      continue
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      stripped += ch
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && next) {
+        stripped += ch + next
+        i++
+        continue
+      }
+      if (ch === '$' && next === '(' && raw[i + 2] === '(') {
+        subshellStack.push({ outerQuote: '"', parenDepth: 2, isArith: true })
+        quote = null
+        stripped += '$(('
+        i += 2
+        continue
+      }
+      if (ch === '$' && next === '(') {
+        subshellStack.push({ outerQuote: '"', parenDepth: 1 })
+        quote = null
+        stripped += '$('
+        i++
+        continue
+      }
+      if (ch === '"') quote = null
+      stripped += ch
+      continue
+    }
+
+    // Outside quotes: skip # comments so `# <<EOF` or `# '` cannot corrupt parsing
+    if (ch === '#' && (i === 0 || /[\s;|&(\n]/.test(raw[i - 1]!))) {
+      const nl = raw.indexOf('\n', i)
+      if (nl === -1) break
+      i = nl - 1
+      continue
+    }
+
+    if (ch === '\\' && next) {
+      stripped += ch + next
+      i++
+      continue
+    }
+    if (ch === '$' && next === "'") {
+      quote = "$'"
+      stripped += "$'"
+      i++
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      stripped += ch
+      continue
+    }
+
+    // Track arithmetic $((...)) and ((...)) so bit-shift `<<` is never mistaken for a heredoc
+    if (ch === '$' && next === '(' && raw[i + 2] === '(') {
+      subshellStack.push({ outerQuote: null, parenDepth: 2, isArith: true })
+      stripped += '$(('
+      i += 2
+      continue
+    }
+    if (ch === '(' && next === '(') {
+      subshellStack.push({ outerQuote: null, parenDepth: 2, isArith: true })
+      stripped += '(('
+      i++
+      continue
+    }
+    if (ch === '$' && next === '(') {
+      subshellStack.push({ outerQuote: null, parenDepth: 1 })
+      stripped += '$('
+      i++
+      continue
+    }
+    if (ch === '(' && subshellStack.length > 0) {
+      subshellStack[subshellStack.length - 1]!.parenDepth++
+      stripped += ch
+      continue
+    }
+    if (ch === ')' && subshellStack.length > 0) {
+      const top = subshellStack[subshellStack.length - 1]!
+      top.parenDepth--
+      if (top.parenDepth <= 0) {
+        subshellStack.pop()
+        quote = top.outerQuote
+      }
+      stripped += ch
+      continue
+    }
+
+    // Detect heredoc operator `<<` / `<<-` (but not here-string `<<<` or arithmetic bit-shift `<<`)
+    if (
+      ch === '<' &&
+      next === '<' &&
+      raw[i + 2] !== '<' &&
+      !subshellStack[subshellStack.length - 1]?.isArith
+    ) {
+      let k = i + 2
+      let stripTabs = false
+      if (raw[k] === '-') {
+        stripTabs = true
+        k++
+      }
+      while (k < raw.length && (raw[k] === ' ' || raw[k] === '\t')) k++
+      let delimiter = ''
+      let quoted = false
+      while (k < raw.length) {
+        const c = raw[k]!
+        if (/[\s;&|<>()\n]/.test(c)) break
+        if (c === '\\' && k + 1 < raw.length) {
+          quoted = true
+          delimiter += raw[k + 1]!
+          k += 2
+          continue
+        }
+        if (c === '$' && raw[k + 1] === "'") {
+          quoted = true
+          k += 2
+          while (k < raw.length && raw[k] !== "'") {
+            if (raw[k] === '\\' && k + 1 < raw.length) {
+              delimiter += raw[k + 1]!
+              k += 2
+              continue
+            }
+            delimiter += raw[k]!
+            k++
+          }
+          if (raw[k] === "'") k++
+          continue
+        }
+        if (c === "'" || c === '"') {
+          quoted = true
+          const q = c
+          k++
+          while (k < raw.length && raw[k] !== q) {
+            if (q === '"' && raw[k] === '\\' && k + 1 < raw.length) {
+              delimiter += raw[k + 1]!
+              k += 2
+              continue
+            }
+            delimiter += raw[k]!
+            k++
+          }
+          if (raw[k] === q) k++
+          continue
+        }
+        delimiter += c
+        k++
+      }
+      if (!delimiter) {
+        hasUnsafeHeredoc = true
+      } else {
+        pending.push({ delimiter, stripTabs, quoted })
+      }
+      stripped += raw.slice(i, k)
+      i = k - 1
+      continue
+    }
+
+    stripped += ch
+    if (ch === '\n' && pending.length > 0) {
+      let pos = i + 1
+      for (const hd of pending) {
+        const bodyLines: string[] = []
+        let closed = false
+        while (pos < raw.length) {
+          const nl = raw.indexOf('\n', pos)
+          const lineEnd = nl === -1 ? raw.length : nl
+          const line = raw.slice(pos, lineEnd).replace(/\r$/, '')
+          pos = nl === -1 ? raw.length : nl + 1
+          const candidate = hd.stripTabs ? line.replace(/^\t+/, '') : line
+          if (candidate === hd.delimiter) {
+            closed = true
+            break
+          }
+          bodyLines.push(line)
+        }
+        if (!closed) hasUnsafeHeredoc = true
+        if (!hd.quoted && bodyLines.length > 0) {
+          unquotedBodies.push(bodyLines.join('\n'))
+        }
+      }
+      pending.length = 0
+      i = pos - 1
+    }
+  }
+
+  return { stripped, unquotedBodies, hasUnsafeHeredoc }
+}
+
+/**
+ * Extract $(...) and `...` from an unquoted heredoc body where Bash expands
+ * substitutions even inside single or double quotes (only `\` escapes `$` / `` ` ``).
+ */
+function extractUnquotedHeredocSubstitutions(body: string): string[] {
+  const found: string[] = []
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!
+    const next = body[i + 1]
+    if (ch === '\\' && next) {
+      i++
+      continue
+    }
+    if (ch === '`') {
+      let j = i + 1
+      let sub = ''
+      while (j < body.length && body[j] !== '`') {
+        if (body[j] === '\\' && j + 1 < body.length) {
+          sub += body[j + 1]
+          j += 2
+          continue
+        }
+        sub += body[j]
+        j++
+      }
+      if (sub.trim()) found.push(sub)
+      i = j
+      continue
+    }
+    if (ch === '$' && next === '(') {
+      const end = scanBalancedParen(body, i + 1)
+      const sub = body.slice(i + 2, Math.max(i + 2, end - 1))
+      if (sub.trim()) found.push(sub)
+      i = Math.max(i, end - 1)
+    }
+  }
+  return found
+}
+
 /** Extract balanced subshell bodies for $(...), <(...), >(...), and `...` outside single quotes. */
 function extractSubshells(raw: string): string[] {
   const found: string[] = []
-  let quote: '"' | "'" | "$'" | null = null
+  let quote: QuoteState = null
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!
     const next = raw[i + 1]
@@ -105,6 +424,12 @@ function extractSubshells(raw: string): string[] {
     }
     if (quote === "'") {
       if (ch === "'") quote = null
+      continue
+    }
+    if (quote === null && ch === '#' && (i === 0 || /[\s;|&(\n]/.test(raw[i - 1]!))) {
+      const nl = raw.indexOf('\n', i)
+      if (nl === -1) break
+      i = nl
       continue
     }
     if (ch === '\\' && next) {
@@ -141,55 +466,10 @@ function extractSubshells(raw: string): string[] {
       continue
     }
     if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
-      let depth = 1
-      let j = i + 2
-      let innerQuote: '"' | "'" | "$'" | null = null
-      while (j < raw.length && depth > 0) {
-        const c = raw[j]!
-        if (innerQuote === "$'") {
-          if (c === '\\' && j + 1 < raw.length) {
-            j += 2
-            continue
-          }
-          if (c === "'") innerQuote = null
-          j++
-          continue
-        }
-        if (innerQuote === "'") {
-          if (c === "'") innerQuote = null
-          j++
-          continue
-        }
-        if (innerQuote === '"') {
-          if (c === '\\' && j + 1 < raw.length) {
-            j += 2
-            continue
-          }
-          if (c === '"') innerQuote = null
-          j++
-          continue
-        }
-        if (c === '$' && raw[j + 1] === "'") {
-          innerQuote = "$'"
-          j += 2
-          continue
-        }
-        if (c === '"' || c === "'") {
-          innerQuote = c
-          j++
-          continue
-        }
-        if (c === '\\' && j + 1 < raw.length) {
-          j += 2
-          continue
-        }
-        if (c === '(') depth++
-        else if (c === ')') depth--
-        j++
-      }
-      const body = raw.slice(i + 2, Math.max(i + 2, j - 1))
+      const end = scanBalancedParen(raw, i + 1)
+      const body = raw.slice(i + 2, Math.max(i + 2, end - 1))
       if (body.trim()) found.push(body)
-      i = Math.max(i, j - 1)
+      i = Math.max(i, end - 1)
     }
   }
   return found
@@ -202,24 +482,25 @@ function isDevNullTarget(after: string): boolean {
   return target === '/dev/null'
 }
 
-/** Split compound shell command into executable segments while honoring quotes. */
+/** Split compound shell command into executable segments while honoring quotes and heredocs. */
 export function splitShellSegments(
   raw: string,
   depth = 0,
 ): { segments: string[]; hasRedirect: boolean } {
+  const { stripped, unquotedBodies, hasUnsafeHeredoc } = extractHeredocs(raw)
   const segments: string[] = []
   let cur = ''
-  let quote: '"' | "'" | "$'" | null = null
-  let hasRedirect = false
+  let quote: QuoteState = null
+  let hasRedirect = hasUnsafeHeredoc
   const push = () => {
     if (cur.trim()) segments.push(cur.trim())
     cur = ''
   }
 
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!
-    const prev = raw[i - 1]
-    const next = raw[i + 1]
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i]!
+    const prev = stripped[i - 1]
+    const next = stripped[i + 1]
     if (quote === "$'") {
       if (ch === '\\' && next) {
         cur += ch + next
@@ -230,14 +511,32 @@ export function splitShellSegments(
       cur += ch
       continue
     }
-    if (quote) {
-      if (ch === '\\' && quote === '"' && next) {
+    if (quote === '"') {
+      if (ch === '\\' && next) {
         cur += ch + next
         i++
         continue
       }
-      if (ch === quote) quote = null
+      if (ch === '$' && next === '(') {
+        const end = scanBalancedParen(stripped, i + 1)
+        cur += stripped.slice(i, end)
+        i = Math.max(i, end - 1)
+        continue
+      }
+      if (ch === '"') quote = null
       cur += ch
+      continue
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      cur += ch
+      continue
+    }
+    if (ch === '#' && (i === 0 || /[\s;|&(\n]/.test(prev ?? ''))) {
+      const nl = stripped.indexOf('\n', i)
+      if (nl === -1) break
+      push()
+      i = nl
       continue
     }
     if (ch === '$' && next === "'") {
@@ -268,7 +567,7 @@ export function splitShellSegments(
         continue
       }
       if (next === '>') {
-        const after = raw.slice(i + (raw[i + 2] === '>' ? 3 : 2)).trimStart()
+        const after = stripped.slice(i + (stripped[i + 2] === '>' ? 3 : 2)).trimStart()
         if (!isDevNullTarget(after)) hasRedirect = true
         cur += ch
         continue
@@ -281,7 +580,7 @@ export function splitShellSegments(
     }
     if (ch === '>' && next !== '(') {
       const skip = next === '>' ? 2 : 1
-      const after = raw.slice(i + skip).trimStart()
+      const after = stripped.slice(i + skip).trimStart()
       if (!isDevNullTarget(after)) hasRedirect = true
       if (skip === 2) {
         cur += '>>'
@@ -294,10 +593,17 @@ export function splitShellSegments(
   push()
 
   if (depth < 6) {
-    for (const sub of extractSubshells(raw)) {
+    for (const sub of extractSubshells(stripped)) {
       const nested = splitShellSegments(sub, depth + 1)
       segments.push(...nested.segments)
       if (nested.hasRedirect) hasRedirect = true
+    }
+    for (const body of unquotedBodies) {
+      for (const sub of extractUnquotedHeredocSubstitutions(body)) {
+        const nested = splitShellSegments(sub, depth + 1)
+        segments.push(...nested.segments)
+        if (nested.hasRedirect) hasRedirect = true
+      }
     }
   }
   return { segments, hasRedirect }
