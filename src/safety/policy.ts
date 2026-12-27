@@ -447,55 +447,46 @@ function extractHeredocs(raw: string): {
         k++
       }
       while (k < raw.length && (raw[k] === ' ' || raw[k] === '\t')) k++
-      let delimiter = ''
-      let quoted = false
-      while (k < raw.length) {
+      const tokenStart = k
+      while (k < raw.length && !/[\s;&|<>()\n]/.test(raw[k]!)) {
         const c = raw[k]!
-        if (/[\s;&|<>()\n]/.test(c)) break
         if (c === '\\' && k + 1 < raw.length) {
-          quoted = true
-          delimiter += raw[k + 1]!
           k += 2
-          continue
-        }
-        if (c === '$' && raw[k + 1] === "'") {
-          quoted = true
-          k += 2
-          while (k < raw.length && raw[k] !== "'") {
-            if (raw[k] === '\\' && k + 1 < raw.length) {
-              delimiter += raw[k + 1]!
-              k += 2
-              continue
-            }
-            delimiter += raw[k]!
-            k++
-          }
-          if (raw[k] === "'") k++
           continue
         }
         if (c === "'" || c === '"') {
-          quoted = true
           const q = c
           k++
           while (k < raw.length && raw[k] !== q) {
             if (q === '"' && raw[k] === '\\' && k + 1 < raw.length) {
-              delimiter += raw[k + 1]!
               k += 2
               continue
             }
-            delimiter += raw[k]!
             k++
           }
           if (raw[k] === q) k++
           continue
         }
-        delimiter += c
         k++
       }
-      if (!delimiter) {
-        hasUnsafeHeredoc = true
+      const token = raw.slice(tokenStart, k)
+      // Only strip heredoc bodies for simple, unambiguous literal delimiters; fail closed on
+      // ANSI-C ($'...'), locale ($"..."), escaped, or complex delimiters so Bash escape decoding
+      // can never close a heredoc earlier than this parser expects.
+      const simplePlain = /^[A-Za-z0-9_.-]+$/.exec(token)
+      const simpleSingle = /^'([A-Za-z0-9_.-]+)'$/.exec(token)
+      const simpleDouble = /^"([A-Za-z0-9_.-]+)"$/.exec(token)
+      const simpleEscaped = /^\\([A-Za-z0-9_.-]+)$/.exec(token)
+      if (simplePlain) {
+        pending.push({ delimiter: simplePlain[0], stripTabs, quoted: false })
+      } else if (simpleSingle) {
+        pending.push({ delimiter: simpleSingle[1]!, stripTabs, quoted: true })
+      } else if (simpleDouble) {
+        pending.push({ delimiter: simpleDouble[1]!, stripTabs, quoted: true })
+      } else if (simpleEscaped) {
+        pending.push({ delimiter: simpleEscaped[1]!, stripTabs, quoted: true })
       } else {
-        pending.push({ delimiter, stripTabs, quoted })
+        hasUnsafeHeredoc = true
       }
       atWordStart = false
       stripped += raw.slice(i, k)
@@ -831,6 +822,22 @@ export function splitShellSegments(
         const nested = splitShellSegments(sub, depth + 1)
         segments.push(...nested.segments)
         if (nested.hasRedirect) hasRedirect = true
+      }
+    }
+    if (hasUnsafeHeredoc) {
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        if (!trimmed.includes('<<')) {
+          const nested = splitShellSegments(trimmed, depth + 1)
+          segments.push(...nested.segments)
+        } else {
+          segments.push(trimmed)
+        }
+      }
+      for (const sub of extractUnquotedHeredocSubstitutions(raw)) {
+        const nested = splitShellSegments(sub, depth + 1)
+        segments.push(...nested.segments)
       }
     }
   }

@@ -510,6 +510,13 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
     expect(classifyBashCommand(`echo "\${x:-'$(rm /tmp/example-file)'}"`).risk).toBe('destructive')
     expect(classifyBashCommand(`echo \${x:-" #"} && rm -rf /tmp/x`).risk).toBe('destructive')
     expect(classifyBashCommand('echo `echo " #"` && rm -rf /tmp/x').risk).toBe('destructive')
+    expect(
+      classifyBashCommand("cat <<$'E\\x4fF'\nhello\nEOF\nrm /tmp/example-file\nEx4fF").risk,
+    ).toBe('destructive')
+    expect(classifyBashCommand("cat <<$'EOF'\ndon't\nEOF\nrm /tmp/example-file").risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand("cat <<$'EOF'\nhello\nEOF").risk).not.toBe('read')
 
     // 2. OSS / COS secret redaction
     const redacted = redactSecrets(
