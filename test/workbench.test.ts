@@ -517,6 +517,12 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       'destructive',
     )
     expect(classifyBashCommand("cat <<$'EOF'\nhello\nEOF").risk).not.toBe('read')
+    const deepReadCmd = `echo ${'$(echo '.repeat(30)}hi${')'.repeat(30)}`
+    const tDeep = Date.now()
+    expect(classifyBashCommand(deepReadCmd).risk).toBe('read')
+    expect(Date.now() - tDeep).toBeLessThan(200)
+    const deepRmCmd = `echo ${'$(echo '.repeat(30)}$(rm /tmp/example-file)${')'.repeat(30)}`
+    expect(classifyBashCommand(deepRmCmd).risk).toBe('destructive')
 
     // 2. OSS / COS secret redaction
     const redacted = redactSecrets(

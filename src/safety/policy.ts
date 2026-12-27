@@ -295,7 +295,12 @@ function isDevNullTarget(after: string): boolean {
 export function splitShellSegments(
   raw: string,
   depth = 0,
+  visited = new Set<string>(),
+  seenSegments = new Set<string>(),
 ): { segments: string[]; hasRedirect: boolean } {
+  if (visited.has(raw)) return { segments: [], hasRedirect: false }
+  visited.add(raw)
+
   const segments: string[] = []
   let cur = ''
   let quote: QuoteState = null
@@ -303,7 +308,11 @@ export function splitShellSegments(
   let hasHeredoc = false
   let arithDepth = 0
   const push = () => {
-    if (cur.trim()) segments.push(cur.trim())
+    const trimmed = cur.trim()
+    if (trimmed && !seenSegments.has(trimmed)) {
+      seenSegments.add(trimmed)
+      segments.push(trimmed)
+    }
     cur = ''
   }
 
@@ -443,8 +452,9 @@ export function splitShellSegments(
 
   if (depth < 6) {
     for (const sub of extractSubshells(raw)) {
-      const nested = splitShellSegments(sub, depth + 1)
-      segments.push(...nested.segments)
+      if (visited.has(sub)) continue
+      const nested = splitShellSegments(sub, depth + 1, visited, seenSegments)
+      for (const s of nested.segments) segments.push(s)
       if (nested.hasRedirect) hasRedirect = true
     }
     // When multi-line input contains heredocs, `#` comments, or an unclosed quote,
@@ -453,9 +463,9 @@ export function splitShellSegments(
     if (raw.includes('\n') && (hasHeredoc || quote !== null || raw.includes('#'))) {
       for (const line of raw.split(/\r?\n/)) {
         const trimmed = line.trim()
-        if (!trimmed) continue
-        const nested = splitShellSegments(trimmed, depth + 1)
-        segments.push(...nested.segments)
+        if (!trimmed || visited.has(trimmed)) continue
+        const nested = splitShellSegments(trimmed, depth + 1, visited, seenSegments)
+        for (const s of nested.segments) segments.push(s)
       }
     }
   }
