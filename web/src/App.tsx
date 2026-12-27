@@ -1,19 +1,4 @@
-import {
-  AlertCircle,
-  ArrowDownUp,
-  BarChart3,
-  CheckCircle2,
-  Command,
-  FolderOpen,
-  History,
-  Languages,
-  Moon,
-  PanelLeft,
-  ShieldCheck,
-  Sparkles,
-  Sun,
-  Table2,
-} from 'lucide-react'
+import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, Sparkles } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { apiJson, qs } from './api'
 import { CopilotSidebar } from './components/CopilotSidebar'
@@ -31,7 +16,7 @@ import {
 import { ObjectExplorer } from './components/ObjectExplorer'
 import { Sidebar } from './components/Sidebar'
 import { SpaceAnalyticsView } from './components/SpaceAnalyticsView'
-import { formatBytes, type Lang, t } from './i18n'
+import { type Lang, t } from './i18n'
 import type { ActiveTab, BucketInfo, OpsSnapshot, TransferJob, WorkbenchState } from './types'
 
 function readPref(key: string, fallback: string): string {
@@ -73,7 +58,6 @@ export function App() {
   const [loadingConn, setLoadingConn] = useState<Record<string, boolean>>({})
   const [expandedConns, setExpandedConns] = useState<Record<string, boolean>>({})
 
-  // Default closed so the workspace opens serene & uncluttered; glides open on demand (⌘L / Copilot)
   const [copilotOpen, setCopilotOpen] = useState(false)
   const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null)
   const [connectModal, setConnectModal] = useState<{ open: boolean; tab: 'new' | 'discover' }>({
@@ -218,180 +202,119 @@ export function App() {
   const activeJobs = transfers.filter((j) => j.status === 'running' || j.status === 'queued')
   const totalSpeed = activeJobs.reduce((s, j) => s + j.speedBytesPerSec, 0)
 
+  const headerLeading = !sidebarOpen ? (
+    <button
+      type="button"
+      onClick={() => setSidebarOpen(true)}
+      title={`${t(lang, 'toggleSidebar')} (⌘B)`}
+      className={`btn-ghost mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
+        IS_TAURI_MAC ? 'ml-16' : ''
+      }`}
+    >
+      <PanelLeft className="h-4 w-4" />
+    </button>
+  ) : null
+
+  const copilotTrigger = (
+    <>
+      <div className="mx-1 h-4 w-px shrink-0" style={{ backgroundColor: 'var(--border-subtle)' }} />
+      <button
+        type="button"
+        onClick={() => setCopilotOpen((v) => !v)}
+        title="Copilot (⌘L)"
+        className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition ${
+          copilotOpen ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300' : 'btn-ghost'
+        }`}
+      >
+        <Sparkles className="h-3.5 w-3.5" />
+        <span>{t(lang, 'copilot')}</span>
+      </button>
+    </>
+  )
+
   return (
-    <div className="ambient-mesh flex h-screen w-screen flex-col overflow-hidden">
-      {/* Main Serene Workspace */}
-      <div className="flex flex-1 overflow-hidden">
-        {sidebarOpen && (
-          <Sidebar
-            lang={lang}
-            isTauriMac={IS_TAURI_MAC}
-            connections={state?.connections || []}
-            bucketsByConn={bucketsByConn}
-            loadingConn={loadingConn}
-            expandedConns={expandedConns}
-            activeConn={activeConn}
-            activeBucket={activeBucket}
-            onToggleConn={(id) => {
-              const nextOpen = !expandedConns[id]
-              setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
-              if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
-            }}
-            onRefreshConn={(id) => void loadBuckets(id)}
-            onCreateBucket={async (connId, name) => {
-              try {
-                const res = await apiJson<{ bucket: string; bucketDetails: BucketInfo[] }>(
-                  '/api/buckets',
-                  { method: 'POST', body: JSON.stringify({ conn: connId, name }) },
-                )
-                setBucketsByConn((m) => ({ ...m, [connId]: res.bucketDetails || [] }))
-                setActiveConn(connId)
-                setActiveBucket(res.bucket)
-                setPrefix('')
-                notify(
-                  lang === 'zh'
-                    ? `已创建存储桶「${res.bucket}」`
-                    : `Created bucket "${res.bucket}"`,
-                )
-              } catch (err) {
-                notify(err instanceof Error ? err.message : String(err), 'err')
-              }
-            }}
-            onSelectBucket={(connId, bucket) => {
+    <div className="ambient-mesh flex h-screen w-screen overflow-hidden">
+      {/* Recessed macOS Left Rail */}
+      {sidebarOpen && (
+        <Sidebar
+          lang={lang}
+          dark={dark}
+          isTauriMac={IS_TAURI_MAC}
+          activeTab={activeTab}
+          connections={state?.connections || []}
+          bucketsByConn={bucketsByConn}
+          loadingConn={loadingConn}
+          expandedConns={expandedConns}
+          activeConn={activeConn}
+          activeBucket={activeBucket}
+          activeTransferCount={activeJobs.length}
+          totalTransferSpeed={totalSpeed}
+          totalTransfers={transfers.length}
+          snapshotsCount={state?.snapshotsCount ?? 0}
+          version={state?.version || '55.4.0'}
+          onSelectTab={setActiveTab}
+          onCollapse={() => setSidebarOpen(false)}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onToggleLang={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
+          onToggleTheme={() => setDark((d) => !d)}
+          onToggleTransfers={() => setTransfersOpen((v) => !v)}
+          onOpenSnapshots={() => setSnapshotsOpen(true)}
+          onToggleConn={(id) => {
+            const nextOpen = !expandedConns[id]
+            setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
+            if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
+          }}
+          onRefreshConn={(id) => void loadBuckets(id)}
+          onCreateBucket={async (connId, name) => {
+            try {
+              const res = await apiJson<{ bucket: string; bucketDetails: BucketInfo[] }>(
+                '/api/buckets',
+                { method: 'POST', body: JSON.stringify({ conn: connId, name }) },
+              )
+              setBucketsByConn((m) => ({ ...m, [connId]: res.bucketDetails || [] }))
               setActiveConn(connId)
-              setActiveBucket(bucket)
+              setActiveBucket(res.bucket)
               setPrefix('')
-              setSelectedKeys([])
-            }}
-            onDeleteConn={async (connId) => {
-              await apiJson(`/api/connections/${encodeURIComponent(connId)}`, { method: 'DELETE' })
-              notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
-              void refreshState(false)
-            }}
-            onOpenConnect={(tab = 'new') => setConnectModal({ open: true, tab })}
-          />
-        )}
+              notify(
+                lang === 'zh' ? `已创建存储桶「${res.bucket}」` : `Created bucket "${res.bucket}"`,
+              )
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err), 'err')
+            }
+          }}
+          onSelectBucket={(connId, bucket) => {
+            setActiveConn(connId)
+            setActiveBucket(bucket)
+            setPrefix('')
+            setSelectedKeys([])
+          }}
+          onDeleteConn={async (connId) => {
+            await apiJson(`/api/connections/${encodeURIComponent(connId)}`, { method: 'DELETE' })
+            notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
+            void refreshState(false)
+          }}
+          onOpenConnect={(tab = 'new') => setConnectModal({ open: true, tab })}
+        />
+      )}
 
-        {/* Center Main Workspace */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Airy Linear/Apple Top Header */}
-          <header
-            data-tauri-drag-region
-            className={`flex h-12 shrink-0 items-center justify-between border-b pr-4 ${
-              !sidebarOpen && IS_TAURI_MAC ? 'pl-20' : 'pl-3.5'
-            }`}
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-          >
-            {/* Left: Sidebar Toggle + Segmented Pill Navigation */}
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setSidebarOpen((v) => !v)}
-                title={`${t(lang, 'toggleSidebar')} (⌘B)`}
-                className="btn-ghost flex h-7 w-7 items-center justify-center rounded-lg"
-              >
-                <PanelLeft className="h-4 w-4" />
-              </button>
-
-              <nav
-                className="flex items-center gap-0.5 rounded-lg p-0.5"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  boxShadow: 'inset 0 1px 2px rgba(0,0,0,0.05)',
-                }}
-              >
-                {(
-                  [
-                    { id: 'objects', label: t(lang, 'objects'), icon: FolderOpen },
-                    { id: 'analytics', label: t(lang, 'analytics'), icon: BarChart3 },
-                    { id: 'lakehouse', label: t(lang, 'lakehouse'), icon: Table2 },
-                    { id: 'governance', label: t(lang, 'governance'), icon: ShieldCheck },
-                  ] as const
-                ).map((tab) => {
-                  const Icon = tab.icon
-                  const active = activeTab === tab.id
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition-all ${
-                        active ? '' : 'opacity-65 hover:opacity-100'
-                      }`}
-                      style={{
-                        backgroundColor: active ? 'var(--bg-panel)' : 'transparent',
-                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                        boxShadow: active ? 'var(--shadow-card)' : 'none',
-                      }}
-                    >
-                      <Icon
-                        className={`h-3.5 w-3.5 ${active ? 'text-indigo-500 dark:text-indigo-400' : ''}`}
-                      />
-                      {tab.label}
-                    </button>
-                  )
-                })}
-              </nav>
-            </div>
-
-            {/* Right: Quiet Utility Controls */}
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setPaletteOpen(true)}
-                className="btn-ghost hidden items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] sm:flex"
+      {/* Floating Workspace Sheet Container */}
+      <div
+        className={`flex min-w-0 flex-1 gap-2 overflow-hidden py-2 pr-2 ${
+          sidebarOpen ? 'pl-0' : 'pl-2'
+        }`}
+      >
+        <main className="workspace-sheet flex min-w-0 flex-1 flex-col overflow-hidden">
+          {!activeBucket ? (
+            <div className="flex h-full flex-col">
+              <div
+                data-tauri-drag-region
+                className="flex h-13 shrink-0 items-center justify-between border-b px-5"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
-                <Command className="h-3 w-3 opacity-60" />
-                <span>{t(lang, 'commandHint')}</span>
-                <kbd
-                  className="rounded px-1 font-mono-num text-[10px]"
-                  style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-                >
-                  ⌘K
-                </kbd>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
-                title={t(lang, 'switchLang')}
-                className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium"
-              >
-                <Languages className="h-3.5 w-3.5" />
-                <span>{lang === 'zh' ? '中' : 'EN'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setDark((d) => !d)}
-                title={t(lang, 'toggleTheme')}
-                className="btn-ghost rounded-lg p-1.5"
-              >
-                {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-              </button>
-
-              <div className="mx-1 h-4 w-px" style={{ backgroundColor: 'var(--border-subtle)' }} />
-
-              <button
-                type="button"
-                onClick={() => setCopilotOpen((v) => !v)}
-                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition ${
-                  copilotOpen
-                    ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300'
-                    : 'btn-ghost'
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                {t(lang, 'copilot')}
-              </button>
-            </div>
-          </header>
-
-          {/* Active Workspace Canvas */}
-          <div className="flex-1 overflow-hidden">
-            {!activeBucket ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
+                <div className="flex items-center">{headerLeading}</div>
+                <div className="flex items-center">{copilotTrigger}</div>
+              </div>
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
                 <div
                   className="flex h-12 w-12 items-center justify-center rounded-2xl border"
                   style={{
@@ -411,56 +334,65 @@ export function App() {
                   + {t(lang, 'addConnection')}
                 </button>
               </div>
-            ) : activeTab === 'objects' ? (
-              <ObjectExplorer
-                lang={lang}
-                conn={activeConn}
-                bucket={activeBucket}
-                prefix={prefix}
-                selectedKeys={selectedKeys}
-                onPrefixChange={setPrefix}
-                onSelectedKeysChange={setSelectedKeys}
-                onOpenCopySync={(keys) => setCopyModal({ open: true, keys })}
-                onAskCopilot={(p) => {
-                  setCopilotOpen(true)
-                  setQueuedPrompt(p)
-                }}
-                onNotify={notify}
-              />
-            ) : activeTab === 'analytics' ? (
-              <SpaceAnalyticsView
-                lang={lang}
-                conn={activeConn}
-                bucket={activeBucket}
-                prefix={prefix}
-                onDrillPrefix={(p) => setPrefix(p)}
-                onJumpToObject={(key) => {
-                  const slash = key.lastIndexOf('/')
-                  setPrefix(slash >= 0 ? key.slice(0, slash + 1) : '')
-                  setActiveTab('objects')
-                }}
-              />
-            ) : activeTab === 'lakehouse' ? (
-              <LakehouseView
-                lang={lang}
-                conn={activeConn}
-                bucket={activeBucket}
-                prefix={prefix}
-                onNotify={(m) => notify(m)}
-              />
-            ) : (
-              <GovernanceOpsView
-                lang={lang}
-                conn={activeConn}
-                bucket={activeBucket}
-                prefix={prefix}
-                onOpenFixModal={(snap, onApplied) => setFixModal({ snap, onApplied })}
-                onNotify={notify}
-              />
-            )}
-          </div>
+            </div>
+          ) : activeTab === 'objects' ? (
+            <ObjectExplorer
+              lang={lang}
+              conn={activeConn}
+              bucket={activeBucket}
+              prefix={prefix}
+              selectedKeys={selectedKeys}
+              headerLeading={headerLeading}
+              headerTrailing={copilotTrigger}
+              onPrefixChange={setPrefix}
+              onSelectedKeysChange={setSelectedKeys}
+              onOpenCopySync={(keys) => setCopyModal({ open: true, keys })}
+              onAskCopilot={(p) => {
+                setCopilotOpen(true)
+                setQueuedPrompt(p)
+              }}
+              onNotify={notify}
+            />
+          ) : activeTab === 'analytics' ? (
+            <SpaceAnalyticsView
+              lang={lang}
+              conn={activeConn}
+              bucket={activeBucket}
+              prefix={prefix}
+              headerLeading={headerLeading}
+              headerTrailing={copilotTrigger}
+              onDrillPrefix={(p) => setPrefix(p)}
+              onJumpToObject={(key) => {
+                const slash = key.lastIndexOf('/')
+                setPrefix(slash >= 0 ? key.slice(0, slash + 1) : '')
+                setActiveTab('objects')
+              }}
+            />
+          ) : activeTab === 'lakehouse' ? (
+            <LakehouseView
+              lang={lang}
+              conn={activeConn}
+              bucket={activeBucket}
+              prefix={prefix}
+              headerLeading={headerLeading}
+              headerTrailing={copilotTrigger}
+              onNotify={(m) => notify(m)}
+            />
+          ) : (
+            <GovernanceOpsView
+              lang={lang}
+              conn={activeConn}
+              bucket={activeBucket}
+              prefix={prefix}
+              headerLeading={headerLeading}
+              headerTrailing={copilotTrigger}
+              onOpenFixModal={(snap, onApplied) => setFixModal({ snap, onApplied })}
+              onNotify={notify}
+            />
+          )}
         </main>
 
+        {/* Floating Copilot Sheet (glides in cleanly beside the main sheet) */}
         <CopilotSidebar
           lang={lang}
           open={copilotOpen}
@@ -490,59 +422,7 @@ export function App() {
         />
       </div>
 
-      {/* Ultra-Quiet Precision Status Bar */}
-      <footer
-        className="flex h-7 shrink-0 items-center justify-between border-t px-4 font-mono-num text-[11px] select-none"
-        style={{
-          borderColor: 'var(--border-subtle)',
-          backgroundColor: 'var(--bg-sidebar)',
-          color: 'var(--text-muted)',
-        }}
-      >
-        <div className="flex items-center gap-4">
-          <button
-            type="button"
-            onClick={() => setTransfersOpen((v) => !v)}
-            className="flex items-center gap-1.5 transition hover:text-indigo-500 dark:hover:text-indigo-400"
-          >
-            <ArrowDownUp
-              className={`h-3 w-3 ${activeJobs.length > 0 ? 'animate-pulse text-indigo-500' : ''}`}
-            />
-            <span>
-              {t(lang, 'transfers')}{' '}
-              {activeJobs.length > 0
-                ? `${activeJobs.length} (${formatBytes(totalSpeed)}/s)`
-                : transfers.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSnapshotsOpen(true)}
-            className="flex items-center gap-1.5 transition hover:text-indigo-500 dark:hover:text-indigo-400"
-          >
-            <History className="h-3 w-3" />
-            <span>
-              {t(lang, 'snapshots')} {state?.snapshotsCount ?? 0}
-            </span>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-3">
-          {state?.model && (
-            <button
-              type="button"
-              onClick={() => setModelModalOpen(true)}
-              className="transition hover:text-indigo-500 dark:hover:text-indigo-400"
-            >
-              {state.model}
-            </button>
-          )}
-          <span className="opacity-55">v{state?.version || '55.3.0'}</span>
-        </div>
-      </footer>
-
-      {/* Modals & Drawers */}
+      {/* Modals & Floating Drawers */}
       <ConnectCloudModal
         lang={lang}
         open={connectModal.open}
@@ -625,7 +505,7 @@ export function App() {
       />
 
       {/* Frosted Glass Floating Toasts */}
-      <div className="pointer-events-none fixed right-5 bottom-11 z-50 flex flex-col gap-2">
+      <div className="pointer-events-none fixed right-5 bottom-5 z-50 flex flex-col gap-2">
         {toasts.map((toast) => (
           <div
             key={toast.id}

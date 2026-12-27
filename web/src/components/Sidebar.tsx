@@ -1,42 +1,60 @@
-import { ChevronDown, ChevronRight, Database, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import {
+  ArrowDownUp,
+  BarChart3,
+  ChevronDown,
+  ChevronRight,
+  Database,
+  FolderOpen,
+  History,
+  Languages,
+  Moon,
+  PanelLeftClose,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sun,
+  Table2,
+  Trash2,
+} from 'lucide-react'
 import { useState } from 'react'
-import { type Lang, t } from '../i18n'
-import type { BucketInfo, ConnectionSummary } from '../types'
+import { formatBytes, type Lang, t } from '../i18n'
+import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
 
 const PROVIDER_BADGE: Record<string, { label: string; cls: string }> = {
   aws: {
     label: 'AWS',
-    cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25',
+    cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/20',
   },
   oss: {
     label: 'OSS',
-    cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/25',
+    cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/20',
   },
   cos: {
     label: 'COS',
-    cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/25',
+    cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/20',
   },
   r2: {
     label: 'R2',
-    cls: 'bg-yellow-500/12 text-yellow-700 dark:text-yellow-300 border-yellow-500/25',
+    cls: 'bg-yellow-500/12 text-yellow-700 dark:text-yellow-300 border-yellow-500/20',
   },
   minio: {
     label: 'MINIO',
-    cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/25',
+    cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/20',
   },
   's3-compatible': {
     label: 'S3',
-    cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/25',
+    cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/20',
   },
   sandbox: {
     label: 'DEMO',
-    cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
+    cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/20',
   },
 }
 
 function BrandMark() {
   return (
-    <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" aria-hidden="true">
+    <svg viewBox="0 0 24 24" className="h-4.5 w-4.5 shrink-0" aria-hidden="true">
       <defs>
         <linearGradient id="saBrandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
           <stop offset="0%" stopColor="#6366f1" />
@@ -46,16 +64,16 @@ function BrandMark() {
       <path
         d="M4.5 8.2L12 3.8l7.5 4.4v7.6L12 20.2l-7.5-4.4V8.2z"
         fill="url(#saBrandGrad)"
-        fillOpacity="0.14"
+        fillOpacity="0.16"
         stroke="url(#saBrandGrad)"
-        strokeWidth="1.75"
+        strokeWidth="1.8"
         strokeLinejoin="round"
       />
       <path
         d="M4.5 8.2L12 12.5l7.5-4.3M12 12.5v7.7"
         fill="none"
         stroke="url(#saBrandGrad)"
-        strokeWidth="1.6"
+        strokeWidth="1.65"
         strokeLinecap="round"
       />
     </svg>
@@ -64,13 +82,27 @@ function BrandMark() {
 
 export function Sidebar(props: {
   lang: Lang
+  dark: boolean
   isTauriMac?: boolean
+  activeTab: ActiveTab
   connections: ConnectionSummary[]
   bucketsByConn: Record<string, BucketInfo[]>
   loadingConn: Record<string, boolean>
   expandedConns: Record<string, boolean>
   activeConn: string
   activeBucket: string
+  activeTransferCount: number
+  totalTransferSpeed: number
+  totalTransfers: number
+  snapshotsCount: number
+  version: string
+  onSelectTab: (tab: ActiveTab) => void
+  onCollapse: () => void
+  onOpenPalette: () => void
+  onToggleLang: () => void
+  onToggleTheme: () => void
+  onToggleTransfers: () => void
+  onOpenSnapshots: () => void
   onToggleConn: (connId: string) => void
   onRefreshConn: (connId: string) => void
   onCreateBucket: (connId: string, name: string) => Promise<void>
@@ -80,55 +112,105 @@ export function Sidebar(props: {
 }) {
   const [creatingFor, setCreatingFor] = useState<string | null>(null)
   const [newBucketName, setNewBucketName] = useState('')
+  const onlySandbox = props.connections.length <= 1 && props.connections[0]?.builtIn
+
+  const navItems: Array<{ id: ActiveTab; label: string; icon: typeof FolderOpen }> = [
+    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen },
+    { id: 'analytics', label: t(props.lang, 'analytics'), icon: BarChart3 },
+    { id: 'lakehouse', label: t(props.lang, 'lakehouse'), icon: Table2 },
+    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck },
+  ]
 
   return (
-    <aside
-      className="flex h-full w-60 shrink-0 flex-col border-r select-none"
-      style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
-    >
-      {/* Brand Header (natively draggable on macOS Tauri overlay titlebar) */}
+    <aside className="flex h-full w-[236px] shrink-0 flex-col px-2.5 py-2.5 select-none">
+      {/* Brand Row (draggable macOS titlebar zone) */}
       <div
         data-tauri-drag-region
-        className={`flex h-12 shrink-0 items-center border-b pr-3.5 ${
-          props.isTauriMac ? 'pl-20' : 'pl-3.5'
+        className={`flex h-9 shrink-0 items-center justify-between pr-1 ${
+          props.isTauriMac ? 'pl-16' : 'pl-2'
         }`}
-        style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex items-center gap-2.5">
-          <div
-            className="flex h-6.5 w-6.5 items-center justify-center rounded-lg border"
-            style={{
-              backgroundColor: 'var(--bg-panel)',
-              borderColor: 'var(--border-subtle)',
-              boxShadow: 'var(--shadow-card)',
-            }}
-          >
-            <BrandMark />
-          </div>
+        <div className="flex items-center gap-2">
+          <BrandMark />
           <span className="text-[13px] font-semibold tracking-[-0.02em]">Storage Agent</span>
         </div>
-      </div>
-
-      {/* Primary Connect Action */}
-      <div className="px-3 pt-3 pb-2">
         <button
           type="button"
-          onClick={() => props.onOpenConnect('new')}
-          className="btn-primary flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium"
+          onClick={props.onCollapse}
+          title={`${t(props.lang, 'toggleSidebar')} (⌘B)`}
+          className="btn-ghost flex h-7 w-7 items-center justify-center rounded-lg opacity-65 hover:opacity-100"
         >
-          <Plus className="h-3.5 w-3.5" />
-          {t(props.lang, 'addConnection')}
+          <PanelLeftClose className="h-3.5 w-3.5" />
         </button>
       </div>
 
+      {/* Spotlight Command Trigger */}
+      <button
+        type="button"
+        onClick={props.onOpenPalette}
+        className="mt-2 flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12px] transition"
+        style={{
+          backgroundColor: 'var(--bg-hover)',
+          color: 'var(--text-muted)',
+        }}
+      >
+        <span className="flex items-center gap-2">
+          <Search className="h-3.5 w-3.5 opacity-75" />
+          <span>{t(props.lang, 'commandHint')}...</span>
+        </span>
+        <kbd
+          className="rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
+          style={{ backgroundColor: 'var(--bg-panel)', boxShadow: 'var(--shadow-card)' }}
+        >
+          ⌘K
+        </kbd>
+      </button>
+
+      {/* Primary Workspace Navigation (replaces stacked top nav bar!) */}
+      <nav className="mt-3.5 space-y-0.5">
+        {navItems.map((item) => {
+          const Icon = item.icon
+          const active = props.activeTab === item.id
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => props.onSelectTab(item.id)}
+              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-[12.5px] transition-all ${
+                active ? 'font-medium' : 'btn-ghost'
+              }`}
+              style={{
+                backgroundColor: active ? 'var(--bg-panel)' : undefined,
+                color: active ? 'var(--text-primary)' : undefined,
+                boxShadow: active ? 'var(--shadow-card)' : undefined,
+              }}
+            >
+              <Icon
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  active ? 'text-indigo-500 dark:text-indigo-400' : 'opacity-70'
+                }`}
+              />
+              <span>{item.label}</span>
+            </button>
+          )
+        })}
+      </nav>
+
       {/* Connections & Buckets Tree */}
-      <div className="flex-1 overflow-y-auto px-2.5 py-2">
+      <div className="mt-5 flex-1 overflow-y-auto">
         <div
           className="mb-1.5 flex items-center justify-between px-2 text-[10.5px] font-semibold uppercase tracking-[0.06em]"
           style={{ color: 'var(--text-muted)' }}
         >
           <span>{t(props.lang, 'connections')}</span>
-          <span className="font-mono-num opacity-75">{props.connections.length}</span>
+          <button
+            type="button"
+            onClick={() => props.onOpenConnect('new')}
+            title={t(props.lang, 'addConnection')}
+            className="btn-ghost flex h-5 w-5 items-center justify-center rounded-md"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
         </div>
 
         <div className="space-y-1">
@@ -140,22 +222,16 @@ export function Sidebar(props: {
 
             return (
               <div key={conn.id}>
-                <div
-                  className="group flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[12.5px] transition"
-                  style={{
-                    backgroundColor:
-                      props.activeConn === conn.id ? 'var(--bg-hover)' : 'transparent',
-                  }}
-                >
+                <div className="group flex items-center gap-1 rounded-xl px-2 py-1.5 text-[12.5px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]">
                   <button
                     type="button"
                     onClick={() => props.onToggleConn(conn.id)}
                     className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                   >
                     {expanded ? (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+                      <ChevronDown className="h-3 w-3 shrink-0 opacity-45" />
                     ) : (
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-50" />
+                      <ChevronRight className="h-3 w-3 shrink-0 opacity-45" />
                     )}
                     <span
                       className={`shrink-0 rounded-md border px-1.5 py-0.2 font-mono-num text-[9.5px] font-semibold ${badge.cls}`}
@@ -199,7 +275,7 @@ export function Sidebar(props: {
                 </div>
 
                 {creatingFor === conn.id && (
-                  <div className="mt-1.5 ml-4 flex gap-1.5 pr-1">
+                  <div className="mt-1 ml-4 flex gap-1.5 pr-1">
                     <input
                       autoFocus
                       value={newBucketName}
@@ -214,7 +290,7 @@ export function Sidebar(props: {
                         }
                       }}
                       placeholder="new-bucket-name"
-                      className="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono-num text-[11px] outline-none focus:border-indigo-500"
+                      className="min-w-0 flex-1 rounded-lg border px-2 py-1 font-mono-num text-[11px] outline-none focus:border-indigo-500"
                       style={{
                         backgroundColor: 'var(--bg-panel)',
                         borderColor: 'var(--border-strong)',
@@ -228,7 +304,7 @@ export function Sidebar(props: {
                         setCreatingFor(null)
                         setNewBucketName('')
                       }}
-                      className="btn-primary rounded-md px-2 py-1 text-[11px] font-medium"
+                      className="btn-primary rounded-lg px-2 py-1 text-[11px] font-medium"
                     >
                       OK
                     </button>
@@ -236,10 +312,7 @@ export function Sidebar(props: {
                 )}
 
                 {expanded && (
-                  <div
-                    className="mt-1 ml-3.5 space-y-0.5 border-l pl-2.5"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
+                  <div className="mt-0.5 space-y-0.5 pl-3">
                     {loading && buckets.length === 0 ? (
                       <div className="space-y-1.5 px-2 py-1">
                         <div className="h-3.5 w-32 animate-pulse rounded bg-current opacity-10" />
@@ -257,7 +330,7 @@ export function Sidebar(props: {
                             key={b.name}
                             type="button"
                             onClick={() => props.onSelectBucket(conn.id, b.name)}
-                            className={`relative flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition ${
+                            className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition ${
                               active ? 'font-medium' : 'btn-ghost'
                             }`}
                             style={{
@@ -265,9 +338,6 @@ export function Sidebar(props: {
                               color: active ? 'var(--accent)' : undefined,
                             }}
                           >
-                            {active && (
-                              <span className="absolute top-1.5 bottom-1.5 left-0 w-[2.5px] rounded-full bg-indigo-500" />
-                            )}
                             <Database className="h-3.5 w-3.5 shrink-0 opacity-70" />
                             <span className="truncate">{b.name}</span>
                           </button>
@@ -279,6 +349,77 @@ export function Sidebar(props: {
               </div>
             )
           })}
+        </div>
+
+        {/* Gentle, non-shouting Connect CTA when only Sandbox Demo is connected */}
+        {onlySandbox && (
+          <button
+            type="button"
+            onClick={() => props.onOpenConnect('new')}
+            className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed px-3 py-2 text-[11.5px] font-medium transition hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-400"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>{t(props.lang, 'addConnection')}</span>
+          </button>
+        )}
+      </div>
+
+      {/* Ultra-Quiet Bottom Utility Strip (replaces bottom IDE status bar!) */}
+      <div
+        className="mt-2 flex items-center justify-between border-t pt-2 px-1"
+        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+      >
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={props.onToggleTransfers}
+            title={`${t(props.lang, 'transfers')} (${props.totalTransfers})`}
+            className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 font-mono-num text-[11px]"
+          >
+            <ArrowDownUp
+              className={`h-3.5 w-3.5 ${
+                props.activeTransferCount > 0 ? 'animate-pulse text-indigo-500' : ''
+              }`}
+            />
+            {props.activeTransferCount > 0 ? (
+              <span className="text-indigo-600 dark:text-indigo-400">
+                {formatBytes(props.totalTransferSpeed)}/s
+              </span>
+            ) : props.totalTransfers > 0 ? (
+              <span>{props.totalTransfers}</span>
+            ) : null}
+          </button>
+
+          <button
+            type="button"
+            onClick={props.onOpenSnapshots}
+            title={`${t(props.lang, 'snapshots')} (${props.snapshotsCount}) · v${props.version}`}
+            className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 font-mono-num text-[11px]"
+          >
+            <History className="h-3.5 w-3.5" />
+            {props.snapshotsCount > 0 && <span>{props.snapshotsCount}</span>}
+          </button>
+        </div>
+
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={props.onToggleLang}
+            title={t(props.lang, 'switchLang')}
+            className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium"
+          >
+            <Languages className="h-3.5 w-3.5" />
+            <span>{props.lang === 'zh' ? '中' : 'EN'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={props.onToggleTheme}
+            title={t(props.lang, 'toggleTheme')}
+            className="btn-ghost rounded-lg p-1.5"
+          >
+            {props.dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+          </button>
         </div>
       </div>
     </aside>

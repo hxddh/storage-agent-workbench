@@ -294,14 +294,13 @@ export function CopilotSidebar(props: {
 
   return (
     <aside
-      className={`animate-drawer flex h-full shrink-0 flex-col border-l transition-[width] duration-200 ${
-        wide ? 'w-[540px]' : 'w-[376px]'
+      className={`workspace-sheet animate-drawer flex h-full shrink-0 flex-col overflow-hidden transition-[width] duration-200 ${
+        wide ? 'w-[520px]' : 'w-[372px]'
       }`}
-      style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
     >
       {/* Header */}
       <div
-        className="flex h-12 shrink-0 items-center justify-between border-b px-3.5"
+        className="flex h-[52px] shrink-0 items-center justify-between border-b px-4"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex items-center gap-2 font-semibold tracking-tight">

@@ -1231,7 +1231,7 @@ export function TransfersDrawer(props: {
   if (!props.open) return null
   return (
     <div
-      className="surface-glass animate-modal fixed right-4 bottom-10 z-40 w-[440px] max-w-[92vw] overflow-hidden rounded-2xl border"
+      className="surface-glass animate-modal fixed bottom-12 left-4 z-40 w-[420px] max-w-[92vw] overflow-hidden rounded-2xl border"
       style={{ borderColor: 'var(--border-strong)' }}
     >
       <div

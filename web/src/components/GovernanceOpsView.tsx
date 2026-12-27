@@ -11,7 +11,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { apiJson, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
@@ -33,6 +33,115 @@ const SEV_BAR: Record<string, string> = {
   high: 'bg-amber-500',
   medium: 'bg-indigo-500',
   info: 'bg-slate-400',
+}
+
+const ZH_FINDINGS: Record<
+  string,
+  { title: string; detail: string; remediation: string; fixLabel?: string }
+> = {
+  BPA_INCOMPLETE: {
+    title: '公共访问阻止 (Block Public Access) 未全部开启',
+    detail: '当前存储桶存在未启用的公共访问阻止开关，可能因误配策略或 ACL 导致数据外泄。',
+    remediation: '立即开启全部 4 项 Block Public Access 保护。',
+    fixLabel: '开启全部 4 项 BPA 保护',
+  },
+  PUBLIC_BUCKET_ACL: {
+    title: '存储桶 ACL 暴露公共读/写权限',
+    detail: '当前桶 ACL 允许匿名公网访问，存在高危数据泄露或篡改风险。',
+    remediation: '将存储桶 ACL 收敛为私有 (private)，通过预签名 URL 或 CDN 鉴权分发。',
+  },
+  OSS_NO_REFERER: {
+    title: '公开读 OSS 桶未配置防盗链 (Referer 白名单)',
+    detail: '公开读权限的 OSS 桶未开启 Referer 防盗链，可能产生恶意盗刷与高额下行流量费。',
+    remediation: '配置合法业务域名的 Referer 白名单并关闭空 Referer 访问。',
+  },
+  PUBLIC_BUCKET_POLICY: {
+    title: '存储桶策略包含无条件公共放行 (Principal: "*")',
+    detail: '策略中存在对任意匿名主体放行读取权限的规则，且未限制来源组织或 VPC 条件。',
+    remediation: '移除通配 Principal "*" 放行规则，或补充 aws:PrincipalOrgID / SourceVpc 限制。',
+    fixLabel: '移除公开通配策略',
+  },
+  NO_DEFAULT_ENCRYPTION: {
+    title: '未开启默认服务端加密 (SSE)',
+    detail: '新写入对象未启用默认加密保护，不符合生产合规基线。',
+    remediation: '开启默认 AES256 (SSE-S3) 或 KMS 托管加密。',
+    fixLabel: '开启 AES256 默认加密',
+  },
+  CORS_WILDCARD_WRITE: {
+    title: 'CORS 规则对任意来源 (*) 放行写操作',
+    detail: '跨域配置同时允许 AllowedOrigins "*" 与 PUT/POST/DELETE，存在跨站风险。',
+    remediation: '将 AllowedOrigins 收敛为明确受信任的前端域名。',
+  },
+  LIFECYCLE_128KIB_TRAP: {
+    title: '生命周期降冷规则缺少 128 KiB 小文件体积过滤',
+    detail:
+      '小于 128 KiB (AWS) / 64 KiB (OSS/COS) 的对象转入低频存储仍按最小计费容量计费，反而更贵。',
+    remediation: '为转储规则补充 ObjectSizeGreaterThan = 131072 字节过滤器以保护小文件。',
+    fixLabel: '补充 128 KiB 小文件过滤',
+  },
+  INCOMPLETE_MULTIPARTS: {
+    title: '存在滞留的未完成分片上传 (Incomplete MPU)',
+    detail: '中断的分片上传在普通对象列表中不可见，但仍按标准存储全额持续计费。',
+    remediation: '立即清理过期分片并添加 7 天自动终止未完成分片的生命周期规则。',
+    fixLabel: '配置 7 天自动清理分片',
+  },
+  NO_ABORT_MPU_RULE: {
+    title: '未配置未完成分片自动清理生命周期规则',
+    detail: '大文件上传中断后产生的碎片将永久占用容量并持续扣费。',
+    remediation: '添加 7 天自动清理 AbortIncompleteMultipartUpload 规则。',
+    fixLabel: '添加 7 天分片清理规则',
+  },
+  VERSIONING_NO_EXPIRE: {
+    title: '已开启版本控制但缺少历史旧版本过期清理策略',
+    detail: '每次覆盖写入都会保留历史版本，若无过期规则将持续按全额存储计费。',
+    remediation: '添加非当前版本过期规则（例如保留 90 天后自动清理）。',
+    fixLabel: '配置 90 天旧版本清理',
+  },
+}
+
+function localizeFinding(
+  lang: Lang,
+  f: {
+    code: string
+    severity: string
+    category: string
+    title: string
+    detail: string
+    remediation: string
+    fixLabel?: string
+  },
+) {
+  if (lang !== 'zh') {
+    return {
+      sev: f.severity.toUpperCase(),
+      cat: f.category,
+      title: f.title,
+      detail: f.detail,
+      remediation: f.remediation,
+      fixLabel: f.fixLabel,
+    }
+  }
+  const hit = ZH_FINDINGS[f.code]
+  const sevMap: Record<string, string> = {
+    critical: '严重',
+    high: '高危',
+    medium: '中危',
+    info: '提示',
+  }
+  const catMap: Record<string, string> = {
+    security: '安全',
+    cost: '成本',
+    reliability: '可靠性',
+    governance: '治理',
+  }
+  return {
+    sev: sevMap[f.severity] || f.severity,
+    cat: catMap[f.category] || f.category,
+    title: hit?.title || f.title,
+    detail: hit?.detail || f.detail,
+    remediation: hit?.remediation || f.remediation,
+    fixLabel: hit?.fixLabel || f.fixLabel,
+  }
 }
 
 function HealthScoreRing(props: { score: number; grade: string }) {
@@ -89,6 +198,8 @@ export function GovernanceOpsView(props: {
   conn: string
   bucket: string
   prefix: string
+  headerLeading?: ReactNode
+  headerTrailing?: ReactNode
   onOpenFixModal: (snap: OpsSnapshot, onApplied: () => void) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
@@ -282,74 +393,79 @@ export function GovernanceOpsView(props: {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* Sub-tab bar */}
-      <div
-        className="flex flex-wrap items-center justify-between gap-2.5 border-b px-6 py-2.5"
-        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+      {/* ONE Unified 52px Header with inline segmented sub-tabs */}
+      <header
+        data-tauri-drag-region
+        className="flex h-[52px] shrink-0 items-center justify-between gap-2.5 border-b px-5"
+        style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div
-          className="inline-flex flex-wrap items-center gap-0.5 rounded-xl p-1"
-          style={{ backgroundColor: 'var(--bg-elevated)' }}
-        >
-          {[
-            { id: 'audit', label: t(props.lang, 'runAudit'), icon: ShieldAlert },
-            { id: 'config', label: t(props.lang, 'bucketConfig'), icon: SlidersHorizontal },
-            { id: 'undelete', label: t(props.lang, 'undelete'), icon: RotateCcw },
-            { id: 'cors', label: t(props.lang, 'corsProbe'), icon: Globe },
-            { id: 'xray', label: t(props.lang, 'urlXray'), icon: Link2 },
-          ].map((item) => {
-            const Icon = item.icon
-            const active = subTab === item.id
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSubTab(item.id as any)}
-                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all ${
-                  active ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
-                }`}
-                style={{
-                  backgroundColor: active ? 'var(--bg-panel)' : 'transparent',
-                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                }}
-              >
-                <Icon
-                  className={`h-3.5 w-3.5 ${active ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
-                />
-                {item.label}
-              </button>
-            )
-          })}
+        <div className="flex min-w-0 items-center gap-2">
+          {props.headerLeading}
+          <div
+            className="inline-flex items-center gap-0.5 rounded-xl p-1"
+            style={{ backgroundColor: 'var(--bg-elevated)' }}
+          >
+            {[
+              { id: 'audit', label: t(props.lang, 'runAudit'), icon: ShieldAlert },
+              { id: 'config', label: t(props.lang, 'bucketConfig'), icon: SlidersHorizontal },
+              { id: 'undelete', label: t(props.lang, 'undelete'), icon: RotateCcw },
+              { id: 'cors', label: t(props.lang, 'corsProbe'), icon: Globe },
+              { id: 'xray', label: t(props.lang, 'urlXray'), icon: Link2 },
+            ].map((item) => {
+              const Icon = item.icon
+              const active = subTab === item.id
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSubTab(item.id as any)}
+                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all ${
+                    active ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
+                  }`}
+                  style={{
+                    backgroundColor: active ? 'var(--bg-panel)' : 'transparent',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  }}
+                >
+                  <Icon
+                    className={`h-3.5 w-3.5 ${active ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
+                  />
+                  {item.label}
+                </button>
+              )
+            })}
+          </div>
         </div>
 
-        {subTab === 'audit' && (
-          <div className="flex items-center gap-2">
-            {audit && (
-              <a
-                href="/api/audit/report.html"
-                target="_blank"
-                rel="noreferrer"
-                className="btn-ghost flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  backgroundColor: 'var(--bg-canvas)',
-                }}
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                {t(props.lang, 'printPdf')}
-              </a>
-            )}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {subTab === 'audit' && audit && (
+            <a
+              href="/api/audit/report.html"
+              target="_blank"
+              rel="noreferrer"
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                backgroundColor: 'var(--bg-panel)',
+              }}
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              {t(props.lang, 'printPdf')}
+            </a>
+          )}
+          {subTab === 'audit' && (
             <button
               type="button"
               onClick={() => void runAudit()}
-              className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
+              className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
               {t(props.lang, 'rescan')}
             </button>
-          </div>
-        )}
-      </div>
+          )}
+          {props.headerTrailing}
+        </div>
+      </header>
 
       {/* Sub-tab body */}
       <div className="flex-1 overflow-y-auto px-6 py-5">
@@ -412,7 +528,7 @@ export function GovernanceOpsView(props: {
               </div>
             </div>
 
-            {/* Findings List with 1-Click Safe Fix (Zero AI Key!) */}
+            {/* Findings List with 100% Localized Titles, Explanations & 1-Click Safe Fix */}
             {findings.length === 0 ? (
               <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
                 <CheckCircle2 className="h-9 w-9 text-emerald-500" />
@@ -425,54 +541,59 @@ export function GovernanceOpsView(props: {
               </div>
             ) : (
               <div className="space-y-3">
-                {findings.map((f, idx) => (
-                  <div
-                    key={`${f.bucket}-${f.code}-${idx}`}
-                    className="surface-card relative flex flex-wrap items-start justify-between gap-4 overflow-hidden rounded-2xl py-4 pl-5 pr-4"
-                  >
-                    <span
-                      className={`absolute inset-y-0 left-0 w-[3px] ${SEV_BAR[f.severity] || SEV_BAR.info}`}
-                    />
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold uppercase ${
-                            SEV_CLS[f.severity] || SEV_CLS.info
-                          }`}
+                {findings.map((f, idx) => {
+                  const loc = localizeFinding(props.lang, f)
+                  return (
+                    <div
+                      key={`${f.bucket}-${f.code}-${idx}`}
+                      className="surface-card relative flex flex-wrap items-start justify-between gap-4 overflow-hidden rounded-2xl py-4 pl-5 pr-4"
+                    >
+                      <span
+                        className={`absolute inset-y-0 left-0 w-[3px] ${SEV_BAR[f.severity] || SEV_BAR.info}`}
+                      />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
+                              SEV_CLS[f.severity] || SEV_CLS.info
+                            }`}
+                          >
+                            {loc.sev}
+                          </span>
+                          <span
+                            className="font-mono-num text-[11px]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {loc.cat}
+                          </span>
+                          <span className="font-semibold text-[13px] tracking-tight">
+                            {loc.title}
+                          </span>
+                        </div>
+                        <p
+                          className="text-[12.5px] leading-relaxed"
+                          style={{ color: 'var(--text-secondary)' }}
                         >
-                          {f.severity}
-                        </span>
-                        <span
-                          className="font-mono-num text-[11px]"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          {f.category}
-                        </span>
-                        <span className="font-semibold text-[13px] tracking-tight">{f.title}</span>
+                          {loc.detail}
+                        </p>
+                        <div className="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
+                          → {loc.remediation}
+                        </div>
                       </div>
-                      <p
-                        className="text-[12.5px] leading-relaxed"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        {f.detail}
-                      </p>
-                      <div className="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
-                        → {f.remediation}
-                      </div>
-                    </div>
 
-                    {f.fixActionId && (
-                      <button
-                        type="button"
-                        onClick={() => void handlePreviewFix(f.bucket, f.fixActionId!)}
-                        className="btn-primary flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
-                      >
-                        <Wrench className="h-3.5 w-3.5" />
-                        {f.fixLabel || t(props.lang, 'previewSafeFix')}
-                      </button>
-                    )}
-                  </div>
-                ))}
+                      {f.fixActionId && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePreviewFix(f.bucket, f.fixActionId!)}
+                          className="btn-primary flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
+                        >
+                          <Wrench className="h-3.5 w-3.5" />
+                          {loc.fixLabel || t(props.lang, 'previewSafeFix')}
+                        </button>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
             )}
           </div>
@@ -495,7 +616,7 @@ export function GovernanceOpsView(props: {
                   <button
                     type="button"
                     onClick={() => void handleRestoreSelected()}
-                    className="btn-accent flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
+                    className="btn-accent flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     {t(props.lang, 'restoreSelected')} ({delSelected.size})
@@ -504,7 +625,7 @@ export function GovernanceOpsView(props: {
                 <button
                   type="button"
                   onClick={() => void loadDeleted()}
-                  className="btn-ghost flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium"
+                  className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     backgroundColor: 'var(--bg-panel)',
@@ -626,7 +747,7 @@ export function GovernanceOpsView(props: {
                   value={corsOrigin}
                   onChange={(e) => setCorsOrigin(e.target.value)}
                   placeholder="https://your-frontend.com"
-                  className="sm:col-span-2 rounded-lg border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                  className="sm:col-span-2 rounded-xl border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -635,7 +756,7 @@ export function GovernanceOpsView(props: {
                 <select
                   value={corsMethod}
                   onChange={(e) => setCorsMethod(e.target.value)}
-                  className="rounded-lg border px-3 py-2 text-[12.5px] outline-none focus:border-indigo-500"
+                  className="rounded-xl border px-3 py-2 text-[12.5px] outline-none focus:border-indigo-500"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -656,14 +777,14 @@ export function GovernanceOpsView(props: {
                     ? '可选：实际对象 URL（留空则直接校验当前存储桶 CORS 规则）'
                     : 'Optional live object URL (leave empty to evaluate bucket CORS rules directly)'
                 }
-                className="w-full rounded-lg border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                className="w-full rounded-xl border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
               <button
                 type="button"
                 onClick={() => void handleCorsProbe()}
                 disabled={corsLoading}
-                className="btn-primary rounded-lg px-4 py-2 text-[12px] font-medium"
+                className="btn-primary rounded-xl px-4 py-2 text-[12px] font-medium"
               >
                 {corsLoading ? t(props.lang, 'probing') : t(props.lang, 'runCorsTest')}
               </button>
@@ -700,7 +821,7 @@ export function GovernanceOpsView(props: {
                           corsResult.suggestedRule,
                         )
                       }
-                      className="btn-accent flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-medium"
+                      className="btn-accent flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
                     >
                       <Wrench className="h-3.5 w-3.5" />
                       {t(props.lang, 'applyCorsFix')}
@@ -740,7 +861,7 @@ export function GovernanceOpsView(props: {
               <button
                 type="button"
                 onClick={() => void handleXray()}
-                className="btn-primary rounded-lg px-4 py-2 text-[12px] font-medium"
+                className="btn-primary rounded-xl px-4 py-2 text-[12px] font-medium"
               >
                 {t(props.lang, 'decodeDiagnose')}
               </button>
@@ -806,7 +927,7 @@ export function GovernanceOpsView(props: {
                         onClick={() =>
                           void saveGov('bpa', { publicAccessBlock: gov.publicAccessBlock })
                         }
-                        className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
+                        className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
                       >
                         <Save className="h-3.5 w-3.5" />
                         {savingKind === 'bpa' ? t(props.lang, 'saving') : t(props.lang, 'saveBpa')}
@@ -869,7 +990,7 @@ export function GovernanceOpsView(props: {
                           )
                         }
                       }}
-                      className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
+                      className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
                     >
                       <Save className="h-3.5 w-3.5" />
                       {savingKind === 'policy'
@@ -913,7 +1034,7 @@ export function GovernanceOpsView(props: {
                           )
                         }
                       }}
-                      className="btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
+                      className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
                     >
                       <Save className="h-3.5 w-3.5" />
                       {savingKind === 'cors' ? t(props.lang, 'saving') : t(props.lang, 'saveCors')}

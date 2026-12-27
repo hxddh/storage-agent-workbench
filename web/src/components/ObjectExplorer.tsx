@@ -21,6 +21,9 @@ import {
   History,
   Layers,
   Link2,
+  Maximize2,
+  Minimize2,
+  MoreHorizontal,
   Play,
   RefreshCw,
   RotateCcw,
@@ -32,7 +35,7 @@ import {
   Upload,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiJson, qs } from '../api'
 import { formatBytes, formatTimeAgo, type Lang, t } from '../i18n'
 import type {
@@ -56,30 +59,68 @@ interface SqlResult {
 
 type SortKey = 'name' | 'size' | 'class' | 'modified'
 
-function fileIcon(entry: ObjectEntry) {
-  if (entry.isFolder) return <Folder className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
+function fileIconTile(entry: ObjectEntry) {
+  if (entry.isFolder) {
+    return (
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
+        <Folder className="h-3.5 w-3.5" />
+      </span>
+    )
+  }
   const lower = entry.name.toLowerCase()
-  if (lower.endsWith('.parquet'))
-    return <Table2 className="h-4 w-4 text-violet-600 dark:text-violet-400" />
-  if (lower.endsWith('.csv') || lower.endsWith('.tsv'))
-    return <FileSpreadsheet className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+  if (lower.endsWith('.parquet')) {
+    return (
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-500/10 text-violet-600 dark:text-violet-400">
+        <Table2 className="h-3.5 w-3.5" />
+      </span>
+    )
+  }
+  if (lower.endsWith('.csv') || lower.endsWith('.tsv')) {
+    return (
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+        <FileSpreadsheet className="h-3.5 w-3.5" />
+      </span>
+    )
+  }
   if (
     lower.endsWith('.json') ||
     lower.endsWith('.jsonl') ||
     lower.endsWith('.yaml') ||
     lower.endsWith('.sql')
-  )
-    return <FileCode2 className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+  ) {
+    return (
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400">
+        <FileCode2 className="h-3.5 w-3.5" />
+      </span>
+    )
+  }
   if (
     lower.endsWith('.gz') ||
     lower.endsWith('.zip') ||
     lower.endsWith('.zst') ||
     lower.endsWith('.tar')
+  ) {
+    return (
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-orange-500/10 text-orange-600 dark:text-orange-400">
+        <FileArchive className="h-3.5 w-3.5" />
+      </span>
+    )
+  }
+  if (/\.(png|jpe?g|gif|webp|svg)$/.test(lower)) {
+    return (
+      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-pink-500/10 text-pink-600 dark:text-pink-400">
+        <FileImage className="h-3.5 w-3.5" />
+      </span>
+    )
+  }
+  return (
+    <span
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+      style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+    >
+      <FileText className="h-3.5 w-3.5" />
+    </span>
   )
-    return <FileArchive className="h-4 w-4 text-orange-600 dark:text-orange-400" />
-  if (/\.(png|jpe?g|gif|webp|svg)$/.test(lower))
-    return <FileImage className="h-4 w-4 text-pink-600 dark:text-pink-400" />
-  return <FileText className="h-4 w-4 opacity-55" />
 }
 
 function classBadge(sc?: string) {
@@ -149,6 +190,8 @@ export function ObjectExplorer(props: {
   bucket: string
   prefix: string
   selectedKeys: string[]
+  headerLeading?: ReactNode
+  headerTrailing?: ReactNode
   onPrefixChange: (prefix: string) => void
   onSelectedKeysChange: (keys: string[]) => void
   onOpenCopySync: (keys: string[]) => void
@@ -175,6 +218,8 @@ export function ObjectExplorer(props: {
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; entry: ObjectEntry } | null>(null)
 
   const [inspectedKey, setInspectedKey] = useState<string | null>(null)
+  const [inspectorExpanded, setInspectorExpanded] = useState(false)
+  const [inspectorWidth, setInspectorWidth] = useState(640)
   const [inspectorTab, setInspectorTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
     'preview',
   )
@@ -245,6 +290,7 @@ export function ObjectExplorer(props: {
   useEffect(() => {
     void loadList()
     setInspectedKey(null)
+    setInspectorExpanded(false)
     clearSelRef.current([])
   }, [loadList])
 
@@ -253,6 +299,22 @@ export function ObjectExplorer(props: {
     window.addEventListener('click', close)
     return () => window.removeEventListener('click', close)
   }, [])
+
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startW = inspectorWidth
+    const onMove = (ev: MouseEvent) => {
+      const delta = startX - ev.clientX
+      setInspectorWidth(Math.max(380, Math.min(960, startW + delta)))
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   const runRecursiveSearch = async (queryText: string) => {
     if (!props.bucket) return
@@ -368,7 +430,7 @@ export function ObjectExplorer(props: {
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 40,
+    estimateSize: () => 46,
     overscan: 16,
   })
 
@@ -388,7 +450,8 @@ export function ObjectExplorer(props: {
         e.preventDefault()
         searchInputRef.current?.focus()
       } else if (e.key === 'Escape' && inspectedKey) {
-        setInspectedKey(null)
+        if (inspectorExpanded) setInspectorExpanded(false)
+        else setInspectedKey(null)
       } else if (e.key === 'ArrowDown' && rows.length > 0) {
         e.preventDefault()
         setFocusedIndex((idx) => {
@@ -420,6 +483,7 @@ export function ObjectExplorer(props: {
     rows,
     focusedIndex,
     inspectedKey,
+    inspectorExpanded,
     props.prefix,
     props.onPrefixChange,
     loadInspector,
@@ -566,6 +630,7 @@ export function ObjectExplorer(props: {
 
   const segments = props.prefix.split('/').filter(Boolean)
   const selectedSet = useMemo(() => new Set(props.selectedKeys), [props.selectedKeys])
+  const zh = props.lang === 'zh'
 
   const toggleSelect = (key: string) => {
     const next = new Set(props.selectedKeys)
@@ -591,23 +656,23 @@ export function ObjectExplorer(props: {
     const out = [
       { label: 'Top 50', sql: 'SELECT * FROM data LIMIT 50' },
       {
-        label: props.lang === 'zh' ? `按 ${firstStr} 分组` : `Group by ${firstStr}`,
+        label: zh ? `按 ${firstStr} 分组` : `Group by ${firstStr}`,
         sql: `SELECT ${firstStr}, COUNT(*) AS cnt FROM data GROUP BY ${firstStr} ORDER BY cnt DESC LIMIT 25`,
       },
     ]
     if (cols.includes('http_status')) {
       out.push({
-        label: props.lang === 'zh' ? '4xx/5xx 异常' : '4xx/5xx Errors',
+        label: zh ? '4xx/5xx 异常' : '4xx/5xx Errors',
         sql: 'SELECT bucket, operation, http_status, COUNT(*) AS errs, AVG(latency_ms) AS avg_ms FROM data WHERE http_status >= 400 GROUP BY bucket, operation, http_status ORDER BY errs DESC',
       })
     } else if (cols.includes('amount_usd')) {
       out.push({
-        label: props.lang === 'zh' ? '按区域汇总金额' : 'Revenue by Region',
+        label: zh ? '按区域汇总金额' : 'Revenue by Region',
         sql: 'SELECT region, COUNT(*) AS orders, SUM(amount_usd) AS total_usd, AVG(amount_usd) AS avg_usd FROM data GROUP BY region ORDER BY total_usd DESC',
       })
     }
     return out
-  }, [preview, props.lang])
+  }, [preview, zh])
 
   return (
     <div
@@ -633,16 +698,18 @@ export function ObjectExplorer(props: {
         </div>
       )}
 
-      {/* Clean, Uncluttered Path & Action Toolbar */}
-      <div
-        className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-2.5"
-        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+      {/* ONE Unified 52px Workspace Header */}
+      <header
+        data-tauri-drag-region
+        className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b px-5"
+        style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="group flex min-w-0 items-center gap-0.5 text-[13px]">
+        <div className="group flex min-w-0 items-center gap-0.5 text-[13.5px]">
+          {props.headerLeading}
           <button
             type="button"
             onClick={() => props.onPrefixChange('')}
-            className="btn-ghost rounded-md px-1.5 py-0.5 font-semibold tracking-[-0.01em]"
+            className="btn-ghost rounded-lg px-2 py-1 font-semibold tracking-[-0.015em]"
             style={{ color: 'var(--text-primary)' }}
           >
             {props.bucket}
@@ -651,17 +718,25 @@ export function ObjectExplorer(props: {
             const target = `${segments.slice(0, i + 1).join('/')}/`
             return (
               <span key={target} className="flex items-center gap-0.5">
-                <ChevronRight className="h-3.5 w-3.5 opacity-35" />
+                <ChevronRight className="h-3.5 w-3.5 opacity-30" />
                 <button
                   type="button"
                   onClick={() => props.onPrefixChange(target)}
-                  className="btn-ghost rounded-md px-1.5 py-0.5 font-medium"
+                  className="btn-ghost rounded-lg px-1.5 py-1 font-medium"
                 >
                   {seg}
                 </button>
               </span>
             )
           })}
+          {page && !searchResults && (
+            <span
+              className="ml-2 hidden rounded-full px-2 py-0.5 font-mono-num text-[11px] sm:inline"
+              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+            >
+              {page.folders.length + page.objects.length}
+            </span>
+          )}
           <button
             type="button"
             title={t(props.lang, 'copyUri')}
@@ -675,11 +750,11 @@ export function ObjectExplorer(props: {
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           {/* Clean Search Capsule */}
           <div
-            className="flex items-center overflow-hidden rounded-lg border transition focus-within:border-indigo-500/60"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            className="flex items-center overflow-hidden rounded-xl border transition focus-within:border-indigo-500/60"
+            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
           >
             <Search
               className="pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0"
@@ -701,12 +776,12 @@ export function ObjectExplorer(props: {
                   ? t(props.lang, 'searchAllPlaceholder')
                   : t(props.lang, 'searchPlaceholder')
               }
-              className="w-36 bg-transparent px-2 py-1 text-[12px] outline-none transition-[width] focus:w-48"
+              className="w-32 bg-transparent px-2 py-1 text-[12px] outline-none transition-[width] focus:w-44"
               style={{ color: 'var(--text-primary)' }}
             />
             <button
               type="button"
-              title={props.lang === 'zh' ? '切换全桶递归搜索' : 'Toggle recursive search'}
+              title={zh ? '切换全桶递归搜索' : 'Toggle recursive search'}
               onClick={() => {
                 const next = !recursiveMode
                 setRecursiveMode(next)
@@ -738,7 +813,7 @@ export function ObjectExplorer(props: {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="btn-primary flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium"
+            className="btn-primary flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12px] font-medium"
           >
             <Upload className="h-3.5 w-3.5" />
             {t(props.lang, 'upload')}
@@ -748,38 +823,38 @@ export function ObjectExplorer(props: {
             type="button"
             onClick={() => setNewFolderOpen((v) => !v)}
             title={t(props.lang, 'newFolder')}
-            className="btn-ghost rounded-lg border p-1.5"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            className="btn-ghost rounded-xl p-1.5"
           >
-            <FolderPlus className="h-3.5 w-3.5" />
+            <FolderPlus className="h-4 w-4" />
           </button>
 
           <button
             type="button"
             onClick={() => props.onOpenCopySync(props.selectedKeys)}
             title={t(props.lang, 'copySync')}
-            className="btn-ghost rounded-lg border p-1.5"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            className="btn-ghost rounded-xl p-1.5"
           >
-            <ArrowRightLeft className="h-3.5 w-3.5" />
+            <ArrowRightLeft className="h-4 w-4" />
           </button>
 
           <button
             type="button"
             onClick={() => void loadList()}
             title={t(props.lang, 'refresh')}
-            className="btn-ghost rounded-lg p-1.5"
+            className="btn-ghost rounded-xl p-1.5"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
+
+          {props.headerTrailing}
         </div>
-      </div>
+      </header>
 
       {/* Inline New Folder Bar */}
       {newFolderOpen && (
         <div
-          className="flex items-center gap-2 border-b px-5 py-2"
-          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+          className="flex items-center gap-2 border-b px-5 py-2.5"
+          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
         >
           <input
             autoFocus
@@ -789,292 +864,340 @@ export function ObjectExplorer(props: {
               if (e.key === 'Enter') void handleCreateFolder()
               else if (e.key === 'Escape') setNewFolderOpen(false)
             }}
-            placeholder={props.lang === 'zh' ? '输入新目录名...' : 'folder-name'}
-            className="w-60 rounded-lg border px-2.5 py-1 text-xs outline-none focus:border-indigo-500"
-            style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-strong)' }}
+            placeholder={zh ? '输入新目录名...' : 'folder-name'}
+            className="w-64 rounded-xl border px-3 py-1.5 text-xs outline-none focus:border-indigo-500"
+            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
           />
           <button
             type="button"
             onClick={() => void handleCreateFolder()}
-            className="btn-primary rounded-lg px-3 py-1 text-xs font-medium"
+            className="btn-primary rounded-xl px-3.5 py-1.5 text-xs font-medium"
           >
             {t(props.lang, 'create')}
           </button>
           <button
             type="button"
             onClick={() => setNewFolderOpen(false)}
-            className="btn-ghost rounded-lg px-2 py-1 text-xs"
+            className="btn-ghost rounded-xl px-2.5 py-1.5 text-xs"
           >
             {t(props.lang, 'cancel')}
           </button>
         </div>
       )}
 
-      {/* Main Split: Virtualized Object Table + Live Inspector / SQL Studio */}
+      {/* Main Split: Borderless Floating Pill File List + Draggable Resizable Inspector */}
       <div className="relative flex flex-1 overflow-hidden">
-        {/* Table Pane */}
-        <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-          <div
-            className={`grid items-center border-b px-5 py-2 text-[11px] font-medium select-none ${
-              inspectedKey ? 'grid-cols-[28px_1fr_88px]' : 'grid-cols-[28px_1fr_96px_124px_112px]'
-            }`}
-            style={{
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-muted)',
-              backgroundColor: 'var(--bg-canvas)',
-            }}
-          >
-            <div />
-            <button
-              type="button"
-              onClick={() => toggleSort('name')}
-              className="flex items-center gap-1 text-left transition hover:text-indigo-500 dark:hover:text-indigo-400"
+        {/* Table Pane (hidden when Inspector is expanded fullscreen) */}
+        {!inspectorExpanded && (
+          <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+            {/* Whisper-Quiet Column Headers */}
+            <div
+              className={`grid items-center px-6 pt-3 pb-1.5 text-[11px] font-medium select-none ${
+                inspectedKey
+                  ? 'grid-cols-[26px_1fr_84px]'
+                  : 'grid-cols-[26px_1fr_92px_120px_108px_88px]'
+              }`}
+              style={{ color: 'var(--text-muted)' }}
             >
-              {t(props.lang, 'colName')} {renderSortIcon('name')}
-            </button>
-            <button
-              type="button"
-              onClick={() => toggleSort('size')}
-              className="flex items-center justify-end gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400"
-            >
-              {t(props.lang, 'colSize')} {renderSortIcon('size')}
-            </button>
-            {!inspectedKey && (
+              <div />
               <button
                 type="button"
-                onClick={() => toggleSort('class')}
-                className="flex items-center justify-center gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400"
+                onClick={() => toggleSort('name')}
+                className="flex items-center gap-1 text-left transition hover:text-indigo-500 dark:hover:text-indigo-400"
               >
-                {t(props.lang, 'colClass')} {renderSortIcon('class')}
+                {t(props.lang, 'colName')} {renderSortIcon('name')}
               </button>
-            )}
-            {!inspectedKey && (
               <button
                 type="button"
-                onClick={() => toggleSort('modified')}
+                onClick={() => toggleSort('size')}
                 className="flex items-center justify-end gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400"
               >
-                {t(props.lang, 'colModified')} {renderSortIcon('modified')}
+                {t(props.lang, 'colSize')} {renderSortIcon('size')}
               </button>
-            )}
-          </div>
-
-          {error ? (
-            <div className="p-5 text-xs text-rose-600 dark:text-rose-400">{error}</div>
-          ) : (
-            <div ref={scrollRef} className="flex-1 overflow-y-auto">
-              {rows.length === 0 && !loading ? (
-                <div
-                  className="flex h-60 flex-col items-center justify-center gap-2.5 text-xs"
-                  style={{ color: 'var(--text-muted)' }}
+              {!inspectedKey && (
+                <button
+                  type="button"
+                  onClick={() => toggleSort('class')}
+                  className="flex items-center justify-center gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400"
                 >
-                  <Folder className="h-8 w-8 opacity-30" />
-                  <div>
-                    {searchResults ? t(props.lang, 'noSearchMatch') : t(props.lang, 'emptyPrefix')}
+                  {t(props.lang, 'colClass')} {renderSortIcon('class')}
+                </button>
+              )}
+              {!inspectedKey && (
+                <button
+                  type="button"
+                  onClick={() => toggleSort('modified')}
+                  className="flex items-center justify-end gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400"
+                >
+                  {t(props.lang, 'colModified')} {renderSortIcon('modified')}
+                </button>
+              )}
+              {!inspectedKey && <div />}
+            </div>
+
+            {error ? (
+              <div className="p-6 text-xs text-rose-600 dark:text-rose-400">{error}</div>
+            ) : (
+              <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 pb-16">
+                {rows.length === 0 && !loading ? (
+                  <div
+                    className="flex h-64 flex-col items-center justify-center gap-2.5 text-xs"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <Folder className="h-9 w-9 opacity-25" />
+                    <div>
+                      {searchResults
+                        ? t(props.lang, 'noSearchMatch')
+                        : t(props.lang, 'emptyPrefix')}
+                    </div>
                   </div>
-                </div>
-              ) : (
-                <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}>
-                  {rowVirtualizer.getVirtualItems().map((vRow) => {
-                    const entry = rows[vRow.index]!
-                    const isSelected = selectedSet.has(entry.key)
-                    const isInspected = inspectedKey === entry.key
-                    const isFocused = focusedIndex === vRow.index
-                    return (
-                      <div
-                        key={entry.key}
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          width: '100%',
-                          height: `${vRow.size}px`,
-                          transform: `translateY(${vRow.start}px)`,
-                          borderColor: 'var(--border-subtle)',
-                          backgroundColor: isInspected
-                            ? 'var(--accent-soft)'
-                            : isSelected || isFocused
-                              ? 'var(--bg-hover)'
-                              : 'transparent',
-                        }}
-                        className={`grid cursor-pointer items-center border-b px-5 text-[12.5px] transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03] ${
-                          inspectedKey
-                            ? 'grid-cols-[28px_1fr_88px]'
-                            : 'grid-cols-[28px_1fr_96px_124px_112px]'
-                        }`}
-                        onClick={() => {
-                          setFocusedIndex(vRow.index)
-                          if (entry.isFolder) props.onPrefixChange(entry.key)
-                          else void loadInspector(entry.key)
-                        }}
-                        onContextMenu={(e) => {
-                          if (entry.isFolder) return
-                          e.preventDefault()
-                          setCtxMenu({ x: e.clientX, y: e.clientY, entry })
-                        }}
-                      >
+                ) : (
+                  <div
+                    style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}
+                  >
+                    {rowVirtualizer.getVirtualItems().map((vRow) => {
+                      const entry = rows[vRow.index]!
+                      const isSelected = selectedSet.has(entry.key)
+                      const isInspected = inspectedKey === entry.key
+                      const isFocused = focusedIndex === vRow.index
+                      return (
                         <div
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            if (!entry.isFolder) toggleSelect(entry.key)
+                          key={entry.key}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            height: `${vRow.size - 2}px`,
+                            transform: `translateY(${vRow.start}px)`,
+                            backgroundColor: isInspected
+                              ? 'var(--accent-soft)'
+                              : isSelected || isFocused
+                                ? 'var(--bg-hover)'
+                                : 'transparent',
+                          }}
+                          className={`group grid cursor-pointer items-center rounded-xl px-3 text-[13px] transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.035] ${
+                            inspectedKey
+                              ? 'grid-cols-[26px_1fr_84px]'
+                              : 'grid-cols-[26px_1fr_92px_120px_108px_88px]'
+                          }`}
+                          onClick={() => {
+                            setFocusedIndex(vRow.index)
+                            if (entry.isFolder) props.onPrefixChange(entry.key)
+                            else void loadInspector(entry.key)
+                          }}
+                          onContextMenu={(e) => {
+                            if (entry.isFolder) return
+                            e.preventDefault()
+                            setCtxMenu({ x: e.clientX, y: e.clientY, entry })
                           }}
                         >
-                          {!entry.isFolder && (
-                            <input
-                              type="checkbox"
-                              checked={isSelected}
-                              onChange={() => {}}
-                              className="h-3.5 w-3.5 rounded accent-indigo-500"
-                            />
+                          <div
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              if (!entry.isFolder) toggleSelect(entry.key)
+                            }}
+                          >
+                            {!entry.isFolder && (
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={() => {}}
+                                className={`h-3.5 w-3.5 rounded accent-indigo-500 transition ${
+                                  isSelected ? 'opacity-100' : 'opacity-30 group-hover:opacity-100'
+                                }`}
+                              />
+                            )}
+                          </div>
+                          <div className="flex min-w-0 items-center gap-2.5 pr-2">
+                            {fileIconTile(entry)}
+                            <span
+                              className={`truncate ${
+                                entry.isFolder ? 'font-medium' : 'font-normal'
+                              }`}
+                            >
+                              {entry.name}
+                            </span>
+                          </div>
+                          <div
+                            className="font-mono-num text-right text-[12px]"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            {entry.isFolder ? '—' : formatBytes(entry.size)}
+                          </div>
+                          {!inspectedKey && (
+                            <div className="flex justify-center">
+                              {entry.isFolder ? null : classBadge(entry.storageClass)}
+                            </div>
+                          )}
+                          {!inspectedKey && (
+                            <div
+                              className="font-mono-num text-right text-[11.5px]"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {formatTimeAgo(entry.lastModified, props.lang)}
+                            </div>
+                          )}
+                          {!inspectedKey && (
+                            <div className="flex items-center justify-end gap-0.5 opacity-0 transition group-hover:opacity-100">
+                              {!entry.isFolder && (
+                                <>
+                                  <a
+                                    href={`/api/objects/download${qs({ conn: props.conn, bucket: props.bucket, key: entry.key })}`}
+                                    onClick={(e) => e.stopPropagation()}
+                                    title={t(props.lang, 'download')}
+                                    className="btn-ghost rounded-lg p-1.5"
+                                  >
+                                    <Download className="h-3.5 w-3.5" />
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      void loadInspector(entry.key, 'preview')
+                                      void handlePresign(entry.key)
+                                    }}
+                                    title={t(props.lang, 'presign')}
+                                    className="btn-ghost rounded-lg p-1.5"
+                                  >
+                                    <Link2 className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      setCtxMenu({ x: e.clientX, y: e.clientY, entry })
+                                    }}
+                                    title="..."
+                                    className="btn-ghost rounded-lg p-1.5"
+                                  >
+                                    <MoreHorizontal className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           )}
                         </div>
-                        <div className="flex min-w-0 items-center gap-2.5 pr-2">
-                          {fileIcon(entry)}
-                          <span className={`truncate ${entry.isFolder ? 'font-medium' : ''}`}>
-                            {entry.name}
-                          </span>
-                        </div>
-                        <div
-                          className="font-mono-num text-right text-[12px]"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          {entry.isFolder ? '—' : formatBytes(entry.size)}
-                        </div>
-                        {!inspectedKey && (
-                          <div className="flex justify-center">
-                            {entry.isFolder ? null : classBadge(entry.storageClass)}
-                          </div>
-                        )}
-                        {!inspectedKey && (
-                          <div
-                            className="font-mono-num text-right text-[11.5px]"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            {formatTimeAgo(entry.lastModified, props.lang)}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
+                      )
+                    })}
+                  </div>
+                )}
 
-              {page?.truncated && page.nextCursor && !searchResults && (
-                <div className="flex justify-center p-4">
-                  <button
-                    type="button"
-                    disabled={loadingMore}
-                    onClick={() => void loadMore()}
-                    className="btn-ghost rounded-lg border px-4 py-1.5 text-xs font-medium"
+                {page?.truncated && page.nextCursor && !searchResults && (
+                  <div className="flex justify-center p-4">
+                    <button
+                      type="button"
+                      disabled={loadingMore}
+                      onClick={() => void loadMore()}
+                      className="btn-ghost rounded-xl border px-4 py-1.5 text-xs font-medium"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: 'var(--bg-panel)',
+                      }}
+                    >
+                      {loadingMore ? t(props.lang, 'loadingMore') : t(props.lang, 'loadMore')}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Single-Line Linear-Style Floating Glass Multi-Select Dock */}
+            {props.selectedKeys.length > 0 && (
+              <div className="pointer-events-none absolute right-0 bottom-5 left-0 z-20 flex justify-center px-4">
+                <div className="surface-glass animate-modal pointer-events-auto flex max-w-full items-center gap-2 overflow-x-auto rounded-2xl px-3.5 py-2 text-[12px] whitespace-nowrap">
+                  <span className="font-mono-num font-semibold text-indigo-600 dark:text-indigo-400">
+                    {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
+                  </span>
+                  <div
+                    className="h-4 w-px shrink-0"
+                    style={{ backgroundColor: 'var(--border-strong)' }}
+                  />
+                  <select
+                    value={batchClass}
+                    onChange={(e) => setBatchClass(e.target.value)}
+                    className="rounded-lg border px-2 py-1 text-[11.5px] outline-none"
                     style={{
-                      borderColor: 'var(--border-subtle)',
                       backgroundColor: 'var(--bg-panel)',
+                      borderColor: 'var(--border-subtle)',
                     }}
                   >
-                    {loadingMore ? t(props.lang, 'loadingMore') : t(props.lang, 'loadMore')}
+                    <option value="STANDARD">STANDARD</option>
+                    <option value="STANDARD_IA">STANDARD_IA</option>
+                    <option value="GLACIER_IR">GLACIER_IR</option>
+                    <option value="DEEP_ARCHIVE">DEEP_ARCHIVE</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleBatchStorageClass()}
+                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    {t(props.lang, 'storageClass')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => props.onOpenCopySync(props.selectedKeys)}
+                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium"
+                  >
+                    <ArrowRightLeft className="h-3.5 w-3.5" />
+                    {t(props.lang, 'copy')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!confirmDelete) setConfirmDelete(true)
+                      else void handleDeleteKeys(props.selectedKeys)
+                    }}
+                    className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition ${
+                      confirmDelete
+                        ? 'bg-rose-600 text-white'
+                        : 'text-rose-600 hover:bg-rose-500/12 dark:text-rose-400'
+                    }`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {confirmDelete
+                      ? `${t(props.lang, 'confirmDelete')} (${props.selectedKeys.length})`
+                      : t(props.lang, 'delete')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      props.onSelectedKeysChange([])
+                      setConfirmDelete(false)
+                    }}
+                    className="btn-ghost rounded-md p-1"
+                  >
+                    <X className="h-3.5 w-3.5" />
                   </button>
                 </div>
-              )}
-            </div>
-          )}
-
-          {/* Single-Line Linear-Style Floating Glass Multi-Select Dock */}
-          {props.selectedKeys.length > 0 && (
-            <div className="pointer-events-none absolute right-0 bottom-10 left-0 z-20 flex justify-center px-4">
-              <div className="surface-glass animate-modal pointer-events-auto flex max-w-full items-center gap-2 overflow-x-auto rounded-2xl px-3.5 py-2 text-[12px] whitespace-nowrap">
-                <span className="font-mono-num font-semibold text-indigo-600 dark:text-indigo-400">
-                  {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
-                </span>
-                <div
-                  className="h-4 w-px shrink-0"
-                  style={{ backgroundColor: 'var(--border-strong)' }}
-                />
-                <select
-                  value={batchClass}
-                  onChange={(e) => setBatchClass(e.target.value)}
-                  className="rounded-md border px-2 py-1 text-[11.5px] outline-none"
-                  style={{
-                    backgroundColor: 'var(--bg-panel)',
-                    borderColor: 'var(--border-subtle)',
-                  }}
-                >
-                  <option value="STANDARD">STANDARD</option>
-                  <option value="STANDARD_IA">STANDARD_IA</option>
-                  <option value="GLACIER_IR">GLACIER_IR</option>
-                  <option value="DEEP_ARCHIVE">DEEP_ARCHIVE</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void handleBatchStorageClass()}
-                  className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium"
-                >
-                  <Layers className="h-3.5 w-3.5" />
-                  {t(props.lang, 'storageClass')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => props.onOpenCopySync(props.selectedKeys)}
-                  className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium"
-                >
-                  <ArrowRightLeft className="h-3.5 w-3.5" />
-                  {t(props.lang, 'copy')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!confirmDelete) setConfirmDelete(true)
-                    else void handleDeleteKeys(props.selectedKeys)
-                  }}
-                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition ${
-                    confirmDelete
-                      ? 'bg-rose-600 text-white'
-                      : 'text-rose-600 hover:bg-rose-500/12 dark:text-rose-400'
-                  }`}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  {confirmDelete
-                    ? `${t(props.lang, 'confirmDelete')} (${props.selectedKeys.length})`
-                    : t(props.lang, 'delete')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    props.onSelectedKeysChange([])
-                    setConfirmDelete(false)
-                  }}
-                  className="btn-ghost rounded-md p-1"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
               </div>
-            </div>
-          )}
-
-          {/* Minimal Count Footer */}
-          <div
-            className="flex items-center justify-between border-t px-5 py-1.5 font-mono-num text-[11px]"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-muted)',
-              backgroundColor: 'var(--bg-canvas)',
-            }}
-          >
-            <span>
-              {searchResults
-                ? `${searchResults.length} ${t(props.lang, 'objectsCount')}`
-                : page
-                  ? `${page.folders.length} ${t(props.lang, 'foldersCount')} · ${page.objects.length} ${t(props.lang, 'objectsCount')}`
-                  : ''}
-            </span>
-            <span className="opacity-55">/ · ↑↓ · ↵</span>
+            )}
           </div>
-        </div>
+        )}
 
-        {/* Elevated Inspector & SQL Studio Drawer */}
+        {/* Draggable Splitter Handle */}
+        {inspectedKey && !inspectorExpanded && (
+          <div
+            onMouseDown={startResize}
+            title={zh ? '拖拽调整预览宽度' : 'Drag to resize inspector'}
+            className="group relative z-10 w-1.5 shrink-0 cursor-col-resize"
+          >
+            <div
+              className="mx-auto h-full w-px transition-colors group-hover:w-[2px] group-hover:bg-indigo-500/70"
+              style={{ backgroundColor: 'var(--border-subtle)' }}
+            />
+          </div>
+        )}
+
+        {/* Elevated Resizable & Expandable Inspector / SQL Studio */}
         {inspectedKey && (
           <div
-            className="animate-drawer flex w-[56%] min-w-[440px] max-w-[820px] shrink-0 flex-col border-l"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            style={{
+              width: inspectorExpanded ? '100%' : `min(${inspectorWidth}px, 60%)`,
+              backgroundColor: 'var(--bg-panel)',
+            }}
+            className="animate-drawer flex min-w-0 max-w-full shrink-0 flex-col overflow-hidden"
           >
             {/* Inspector Header */}
             <div
@@ -1082,7 +1205,7 @@ export function ObjectExplorer(props: {
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               <div className="min-w-0">
-                <div className="truncate text-[13.5px] font-semibold tracking-[-0.015em]">
+                <div className="truncate text-[14px] font-semibold tracking-[-0.015em]">
                   {inspectedKey.split('/').pop()}
                 </div>
                 <div
@@ -1108,7 +1231,7 @@ export function ObjectExplorer(props: {
                   type="button"
                   onClick={() =>
                     props.onAskCopilot(
-                      props.lang === 'zh'
+                      zh
                         ? `请深入分析对象 "${inspectedKey}"（位于 ${props.bucket}，连接 ${props.conn}），检查字段结构、数据异常或存储优化建议。`
                         : `Analyze object "${inspectedKey}" in bucket "${props.bucket}" (connection "${props.conn}") — inspect its schema, data anomalies, or storage efficiency.`,
                     )
@@ -1135,7 +1258,30 @@ export function ObjectExplorer(props: {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setInspectedKey(null)}
+                  onClick={() => setInspectorExpanded((v) => !v)}
+                  title={
+                    inspectorExpanded
+                      ? zh
+                        ? '退出全宽预览'
+                        : 'Restore split view'
+                      : zh
+                        ? '全宽专注预览'
+                        : 'Expand preview'
+                  }
+                  className="btn-ghost rounded-lg p-1.5"
+                >
+                  {inspectorExpanded ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInspectorExpanded(false)
+                    setInspectedKey(null)
+                  }}
                   className="btn-ghost rounded-lg p-1.5"
                 >
                   <X className="h-4 w-4" />
@@ -1294,8 +1440,12 @@ export function ObjectExplorer(props: {
                     >
                       <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
                         {sqlResult
-                          ? `${sqlResult.rows.length}/${sqlResult.totalMatched} rows · ${sqlResult.elapsedMs}ms`
-                          : 'Table: data · ⌘↵'}
+                          ? zh
+                            ? `返回 ${sqlResult.rows.length}/${sqlResult.totalMatched} 行 · ${sqlResult.elapsedMs}ms`
+                            : `${sqlResult.rows.length}/${sqlResult.totalMatched} rows · ${sqlResult.elapsedMs}ms`
+                          : zh
+                            ? '表名: data · ⌘↵ 执行'
+                            : 'Table: data · ⌘↵'}
                       </span>
                       <div className="flex items-center gap-1.5">
                         {sqlResult && sqlResult.rows.length > 0 && (
@@ -1353,7 +1503,7 @@ export function ObjectExplorer(props: {
 
                   {sqlResult && (
                     <div
-                      className="max-h-[460px] overflow-auto rounded-xl border"
+                      className="max-h-[500px] overflow-auto rounded-xl border"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
                       <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
@@ -1410,10 +1560,11 @@ export function ObjectExplorer(props: {
                             color: 'var(--text-secondary)',
                           }}
                         >
-                          {preview.rowCount.toLocaleString()} rows · {preview.schema.length} cols
+                          {preview.rowCount.toLocaleString()} {zh ? '行' : 'rows'} ·{' '}
+                          {preview.schema.length} {zh ? '列' : 'cols'}
                         </span>
                         <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
-                          Range {formatBytes(preview.rangeBytesFetched)} /{' '}
+                          {zh ? '按需读取' : 'Range'} {formatBytes(preview.rangeBytesFetched)} /{' '}
                           {formatBytes(preview.size)}
                         </span>
                       </div>
@@ -1448,7 +1599,7 @@ export function ObjectExplorer(props: {
                                 parquetSubTab === 'data' ? 'var(--bg-panel)' : 'transparent',
                             }}
                           >
-                            Data ({preview.rows.length})
+                            {zh ? '数据' : 'Data'} ({preview.rows.length})
                           </button>
                           <button
                             type="button"
@@ -1461,7 +1612,7 @@ export function ObjectExplorer(props: {
                                 parquetSubTab === 'schema' ? 'var(--bg-panel)' : 'transparent',
                             }}
                           >
-                            Schema ({preview.schema.length})
+                            {zh ? '结构' : 'Schema'} ({preview.schema.length})
                           </button>
                         </div>
                       </div>
@@ -1484,19 +1635,19 @@ export function ObjectExplorer(props: {
                                 className="border-b px-3 py-2"
                                 style={{ borderColor: 'var(--border-subtle)' }}
                               >
-                                Column
+                                {zh ? '列名' : 'Column'}
                               </th>
                               <th
                                 className="border-b px-3 py-2"
                                 style={{ borderColor: 'var(--border-subtle)' }}
                               >
-                                Physical Type
+                                {zh ? '物理类型' : 'Physical Type'}
                               </th>
                               <th
                                 className="border-b px-3 py-2"
                                 style={{ borderColor: 'var(--border-subtle)' }}
                               >
-                                Logical / Repetition
+                                {zh ? '逻辑 / 约束' : 'Logical / Repetition'}
                               </th>
                             </tr>
                           </thead>
@@ -1523,7 +1674,7 @@ export function ObjectExplorer(props: {
                       </div>
                     ) : (
                       <div
-                        className="max-h-[540px] overflow-auto rounded-xl border"
+                        className="max-h-[580px] overflow-auto rounded-xl border"
                         style={{ borderColor: 'var(--border-subtle)' }}
                       >
                         <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
@@ -1572,8 +1723,8 @@ export function ObjectExplorer(props: {
                       style={{ color: 'var(--text-muted)' }}
                     >
                       <span>
-                        {preview.format.toUpperCase()} · {preview.rows.length} rows ·{' '}
-                        {preview.columns.length} cols
+                        {preview.format.toUpperCase()} · {preview.rows.length} {zh ? '行' : 'rows'}{' '}
+                        · {preview.columns.length} {zh ? '列' : 'cols'}
                       </span>
                       <button
                         type="button"
@@ -1592,7 +1743,7 @@ export function ObjectExplorer(props: {
                       </button>
                     </div>
                     <div
-                      className="max-h-[540px] overflow-auto rounded-xl border"
+                      className="max-h-[580px] overflow-auto rounded-xl border"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
                       <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
@@ -1633,7 +1784,7 @@ export function ObjectExplorer(props: {
                 ) : preview.kind === 'image' ? (
                   <div className="flex flex-col items-center gap-3">
                     <div
-                      className="flex max-h-[380px] w-full items-center justify-center overflow-hidden rounded-xl border p-4"
+                      className="flex max-h-[420px] w-full items-center justify-center overflow-hidden rounded-xl border p-4"
                       style={{
                         borderColor: 'var(--border-subtle)',
                         backgroundColor: 'var(--bg-canvas)',
@@ -1642,7 +1793,7 @@ export function ObjectExplorer(props: {
                       <img
                         src={preview.dataUrl}
                         alt={preview.key}
-                        className="max-h-[340px] max-w-full object-contain"
+                        className="max-h-[380px] max-w-full object-contain"
                       />
                     </div>
                     <div
@@ -1787,12 +1938,12 @@ export function ObjectExplorer(props: {
                             <span className="font-semibold">{v.versionId}</span>
                             {v.isLatest && (
                               <span className="rounded-md bg-indigo-500/12 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
-                                LATEST
+                                {zh ? '最新' : 'LATEST'}
                               </span>
                             )}
                             {v.isDeleteMarker && (
                               <span className="rounded-md bg-rose-500/12 px-1.5 py-0.2 text-[10px] font-medium text-rose-600 dark:text-rose-300">
-                                DELETE MARKER
+                                {zh ? '删除标记' : 'DELETE MARKER'}
                               </span>
                             )}
                           </div>
