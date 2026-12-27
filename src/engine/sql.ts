@@ -179,7 +179,7 @@ function stripOuterParens(expr: string): string {
     for (let i = 0; i < s.length; i++) {
       const ch = s[i]!
       if (quote) {
-        if (ch === quote && s[i - 1] !== '\\') quote = null
+        if (ch === quote) quote = null
         continue
       }
       if (ch === "'" || ch === '"') quote = ch
@@ -210,7 +210,7 @@ function splitTopLevelLogical(expr: string, keyword: 'AND' | 'OR'): string[] {
   for (let i = 0; i < expr.length; i++) {
     const ch = expr[i]!
     if (quote) {
-      if (ch === quote && expr[i - 1] !== '\\') quote = null
+      if (ch === quote) quote = null
       continue
     }
     if (ch === "'" || ch === '"') {

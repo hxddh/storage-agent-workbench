@@ -604,6 +604,16 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
     expect(longWild.rows.length).toBe(1)
     expect(Date.now() - tLong).toBeLessThan(200)
 
+    const winPathRes = executeSqlOnRows(
+      [
+        { path: 'C:\\', x: 1 },
+        { path: 'D:\\', x: 1 },
+      ],
+      ['path', 'x'],
+      "SELECT path FROM data WHERE path = 'C:\\' AND x = 1",
+    )
+    expect(winPathRes.rows).toEqual([{ path: 'C:\\' }])
+
     // 5. boundedGunzip safely previews compressed JSONL larger than 2 MiB uncompressed
     const bigLines: string[] = []
     for (let i = 0; i < 40_000; i++) {
