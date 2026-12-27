@@ -503,8 +503,9 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
     const agg = executeSqlOnRows(
       sqlRows,
       ['id', 'ms', 'name'],
-      'SELECT AVG(ms) AS avg_ms, MIN(ms) AS min_ms, SUM(ms) AS sum_ms FROM data',
+      'SELECT COUNT(ms) AS cnt_ms, AVG(ms) AS avg_ms, MIN(ms) AS min_ms, SUM(ms) AS sum_ms FROM data',
     )
+    expect(agg.rows[0]!.cnt_ms).toBe(4)
     expect(agg.rows[0]!.avg_ms).toBe(20)
     expect(agg.rows[0]!.min_ms).toBe(10)
     expect(agg.rows[0]!.sum_ms).toBe(40)

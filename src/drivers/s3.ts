@@ -534,7 +534,7 @@ export class S3StorageDriver implements StorageDriver {
           return null
         throw err
       }),
-      this.client.send(new GetBucketVersioningCommand({ Bucket: bucket })),
+      swallowNotConfigured(this.client.send(new GetBucketVersioningCommand({ Bucket: bucket }))),
       this.client.send(new GetBucketOwnershipControlsCommand({ Bucket: bucket })).catch(() => null),
       swallowNotConfigured(
         this.client.send(new GetBucketLifecycleConfigurationCommand({ Bucket: bucket })),

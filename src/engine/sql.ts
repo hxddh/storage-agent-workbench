@@ -270,8 +270,7 @@ function parseSelectList(selectPart: string): SelectExpr[] {
 function computeAgg(agg: NonNullable<SelectExpr['agg']>, field: string, group: Row[]): unknown {
   if (agg === 'COUNT') {
     if (field === '*') return group.length
-    return group.filter((r) => r[field] !== null && r[field] !== undefined && r[field] !== '')
-      .length
+    return group.filter((r) => r[field] !== null && r[field] !== undefined).length
   }
   const nums: number[] = []
   for (const r of group) {
