@@ -234,10 +234,9 @@ export class CosStorageDriver implements StorageDriver {
     destKey: string,
     opts?: { storageClass?: string; metadata?: Record<string, string>; contentType?: string },
   ): Promise<{ etag?: string }> {
-    const copyHost = this.endpoint
-      ? this.endpoint.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
-      : `${sourceBucket}.cos.${this.region}.myqcloud.com`
-    const copySource = `${copyHost}/${sourceKey.split('/').map(encodeURIComponent).join('/')}`
+    // cos-nodejs-sdk-v5 getSourceParams requires canonical bucket-qualified COS host format
+    // independently of any custom request Domain/Protocol configured on the client.
+    const copySource = `${sourceBucket}.cos.${this.region}.myqcloud.com/${sourceKey.split('/').map(encodeURIComponent).join('/')}`
     const headers: Record<string, string> = {}
     for (const [k, v] of Object.entries(opts?.metadata || {})) {
       headers[`x-cos-meta-${k}`] = v

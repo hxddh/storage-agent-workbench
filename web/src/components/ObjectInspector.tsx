@@ -260,6 +260,7 @@ export function ObjectInspector(props: {
       const seq = ++loadSeqRef.current
       presignSeqRef.current++
       sqlSeqRef.current++
+      setSqlRunning(false)
       setInspectorTab(tab)
       setParquetSubTab('data')
       setPreviewFilter('')
