@@ -14,10 +14,13 @@ const tauri = JSON.parse(
 )
 const cargoRaw = readFileSync(resolve(root, 'apps/desktop/src-tauri/Cargo.toml'), 'utf8')
 const cargoMatch = /^version\s*=\s*"([^"]+)"/m.exec(cargoRaw)
+const appTsxRaw = readFileSync(resolve(root, 'web/src/App.tsx'), 'utf8')
+const appFallbackMatch = /version=\{state\.version \|\| '([^']+)'\}/.exec(appTsxRaw)
 
 const pkgVer = String(pkg.version || '').trim()
 const tauriVer = String(tauri.version || '').trim()
 const cargoVer = cargoMatch ? cargoMatch[1].trim() : ''
+const appFallbackVer = appFallbackMatch ? appFallbackMatch[1].trim() : ''
 
 const errors = []
 if (!/^\d+\.\d+\.\d+$/.test(pkgVer)) {
@@ -29,11 +32,17 @@ if (tauriVer !== pkgVer) {
 if (cargoVer !== pkgVer) {
   errors.push(`Cargo.toml version (${cargoVer}) !== package.json (${pkgVer})`)
 }
+if (appFallbackVer && appFallbackVer !== pkgVer) {
+  errors.push(`web/src/App.tsx fallback version (${appFallbackVer}) !== package.json (${pkgVer})`)
+}
 
 const tagArgIdx = process.argv.indexOf('--tag')
+const isGitHubTagRef =
+  process.env.GITHUB_REF_TYPE === 'tag' ||
+  (process.env.GITHUB_REF ? process.env.GITHUB_REF.startsWith('refs/tags/') : false)
 const rawTag =
   (tagArgIdx >= 0 ? process.argv[tagArgIdx + 1] : '') ||
-  (process.env.GITHUB_REF_NAME?.startsWith('v') ? process.env.GITHUB_REF_NAME : '')
+  (isGitHubTagRef && process.env.GITHUB_REF_NAME?.startsWith('v') ? process.env.GITHUB_REF_NAME : '')
 if (rawTag) {
   const expected = `v${pkgVer}`
   if (rawTag !== expected) {
@@ -47,4 +56,6 @@ if (errors.length > 0) {
   process.exit(1)
 }
 
-console.log(`Version sync OK: v${pkgVer} (package.json, tauri.conf.json, Cargo.toml${rawTag ? `, tag ${rawTag}` : ''})`)
+console.log(
+  `Version sync OK: v${pkgVer} (package.json, tauri.conf.json, Cargo.toml, App.tsx${rawTag ? `, tag ${rawTag}` : ''})`,
+)
