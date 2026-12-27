@@ -1,10 +1,10 @@
 import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw, Sparkles } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { apiJson, qs } from './api'
+import { CommandPaletteModal } from './components/CommandPalette'
 import { CopilotSidebar } from './components/CopilotSidebar'
 import { GovernanceOpsView } from './components/GovernanceOpsView'
 import {
-  CommandPaletteModal,
   ConnectCloudModal,
   CopySyncModal,
   ModelSetupModal,
@@ -51,6 +51,25 @@ function detectDesktopMac(): boolean {
 const IS_TAURI_MAC = detectDesktopMac()
 
 function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => void }) {
+  const [timedOut, setTimedOut] = useState(false)
+
+  useEffect(() => {
+    if (props.error) {
+      setTimedOut(false)
+      return
+    }
+    const timer = window.setTimeout(() => setTimedOut(true), 8000)
+    return () => window.clearTimeout(timer)
+  }, [props.error])
+
+  const effectiveError =
+    props.error ||
+    (timedOut
+      ? props.lang === 'zh'
+        ? '本地引擎响应超时，请点击下方重试'
+        : 'Local engine startup timed out. Please retry.'
+      : '')
+
   return (
     <div
       data-tauri-drag-region
@@ -64,7 +83,11 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
           boxShadow: 'var(--shadow-sheet)',
         }}
       >
-        <svg viewBox="0 0 24 24" className="h-7 w-7 animate-pulse" aria-hidden="true">
+        <svg
+          viewBox="0 0 24 24"
+          className={`h-7 w-7 ${effectiveError ? '' : 'animate-pulse'}`}
+          aria-hidden="true"
+        >
           <defs>
             <linearGradient id="saBootGrad" x1="0%" y1="0%" x2="100%" y2="100%">
               <stop offset="0%" stopColor="#6366f1" />
@@ -91,13 +114,16 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
       <div className="text-center">
         <div className="text-[14px] font-semibold tracking-[-0.02em]">Storage Agent</div>
         <div className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-          {props.error ? props.error : t(props.lang, 'bootingEngine')}
+          {effectiveError || t(props.lang, 'bootingEngine')}
         </div>
       </div>
-      {props.error && (
+      {effectiveError && (
         <button
           type="button"
-          onClick={props.onRetry}
+          onClick={() => {
+            setTimedOut(false)
+            props.onRetry()
+          }}
           className="btn-primary mt-1 flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-medium"
         >
           <RefreshCw className="h-3.5 w-3.5" />
@@ -202,8 +228,19 @@ export function App() {
         setFixModal((m) => (m.snap ? { snap: null, onApplied: () => {} } : m))
       }
     }
+    const onMenu = (ev: Event) => {
+      const action = (ev as CustomEvent<string>).detail
+      if (action === 'connect') setConnectModal({ open: true, tab: 'new' })
+      else if (action === 'palette') setPaletteOpen((v) => !v)
+      else if (action === 'sidebar') setSidebarOpen((v) => !v)
+      else if (action === 'copilot') setCopilotOpen((v) => !v)
+    }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('sagent:menu', onMenu)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('sagent:menu', onMenu)
+    }
   }, [])
 
   const loadBuckets = useCallback(
@@ -383,7 +420,7 @@ export function App() {
           totalTransferSpeed={totalSpeed}
           totalTransfers={transfers.length}
           snapshotsCount={state.snapshotsCount ?? 0}
-          version={state.version || '56.0.0'}
+          version={state.version || '57.0.0'}
           onSelectTab={setActiveTab}
           onCollapse={() => setSidebarOpen(false)}
           onOpenPalette={() => setPaletteOpen(true)}
@@ -508,6 +545,10 @@ export function App() {
                 setPrefix(slash >= 0 ? key.slice(0, slash + 1) : '')
                 setActiveTab('objects')
               }}
+              onAskCopilot={(p) => {
+                setCopilotOpen(true)
+                setQueuedPrompt(p)
+              }}
               onNotify={(m) => notify(m)}
             />
           ) : (
@@ -520,6 +561,10 @@ export function App() {
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
               onOpenFixModal={(snap, onApplied) => setFixModal({ snap, onApplied })}
+              onAskCopilot={(p) => {
+                setCopilotOpen(true)
+                setQueuedPrompt(p)
+              }}
               onNotify={notify}
             />
           )}

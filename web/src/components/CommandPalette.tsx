@@ -1,0 +1,304 @@
+import { Search, Sparkles } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { type Lang, t } from '../i18n'
+import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
+
+// Raycast-Grade Unified Command + URI + Presigned URL X-Ray + AI Intent Bar (⌘K)
+export function CommandPaletteModal(props: {
+  lang: Lang
+  open: boolean
+  connections: ConnectionSummary[]
+  bucketsByConn: Record<string, BucketInfo[]>
+  onClose: () => void
+  onSelectBucket: (conn: string, bucket: string) => void
+  onSelectTab: (tab: ActiveTab) => void
+  onOpenInsightsMode?: (mode: 'space' | 'lakehouse') => void
+  onOpenGovTool?: (tool: 'undelete' | 'cors' | 'xray', xrayUrl?: string) => void
+  onJumpUri?: (uri: string) => void
+  onAskCopilot?: (prompt: string) => void
+  onOpenConnect: () => void
+  onOpenModel: () => void
+  onToggleTheme: () => void
+  onToggleCopilot: () => void
+  onToggleSidebar: () => void
+}) {
+  const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+
+  useEffect(() => {
+    if (props.open) {
+      setQuery('')
+      setActiveIndex(0)
+    }
+  }, [props.open])
+
+  if (!props.open) return null
+
+  const zh = props.lang === 'zh'
+  const raw = query.trim()
+  const q = raw.toLowerCase()
+
+  const items: Array<{
+    id: string
+    label: string
+    hint?: string
+    group: string
+    accent?: boolean
+    run: () => void
+  }> = [
+    {
+      id: 'tab-objects',
+      label: zh ? '文件浏览 (Files)' : 'Switch to Files',
+      group: zh ? '视图' : 'Views',
+      run: () => props.onSelectTab('objects'),
+    },
+    {
+      id: 'tab-analytics',
+      label: zh ? '洞察：空间与成本热图' : 'Insights: Space & Cost Treemap',
+      group: zh ? '视图' : 'Views',
+      run: () => {
+        props.onSelectTab('insights')
+        props.onOpenInsightsMode?.('space')
+      },
+    },
+    {
+      id: 'tab-lakehouse',
+      label: zh
+        ? '洞察：云端数据湖透视 (Delta / Iceberg)'
+        : 'Insights: Cloud Lakehouse (Delta / Iceberg)',
+      group: zh ? '视图' : 'Views',
+      run: () => {
+        props.onSelectTab('insights')
+        props.onOpenInsightsMode?.('lakehouse')
+      },
+    },
+    {
+      id: 'tab-gov',
+      label: zh ? '治理：安全与成本体检' : 'Guard: Security & Cost Audit',
+      group: zh ? '视图' : 'Views',
+      run: () => props.onSelectTab('governance'),
+    },
+    {
+      id: 'tab-undelete',
+      label: zh ? '诊断工具：误删恢复 (Time-Travel Undelete)' : 'Diagnostics: Time-Travel Undelete',
+      group: zh ? '诊断' : 'Tools',
+      run: () => {
+        props.onSelectTab('governance')
+        props.onOpenGovTool?.('undelete')
+      },
+    },
+    {
+      id: 'tab-cors',
+      label: zh ? '诊断工具：CORS 跨域预检探针' : 'Diagnostics: CORS Preflight Probe',
+      group: zh ? '诊断' : 'Tools',
+      run: () => {
+        props.onSelectTab('governance')
+        props.onOpenGovTool?.('cors')
+      },
+    },
+    {
+      id: 'tab-xray',
+      label: zh ? '诊断工具：预签名 URL 403 透视' : 'Diagnostics: Presigned URL X-Ray',
+      group: zh ? '诊断' : 'Tools',
+      run: () => {
+        props.onSelectTab('governance')
+        props.onOpenGovTool?.('xray')
+      },
+    },
+    {
+      id: 'act-connect',
+      label: zh
+        ? '连接云存储 (AWS / OSS / COS / R2 / MinIO) (⌘N)'
+        : 'Connect Cloud Storage (AWS / OSS / COS / R2 / MinIO) (⌘N)',
+      group: zh ? '操作' : 'Actions',
+      run: props.onOpenConnect,
+    },
+    {
+      id: 'act-model',
+      label: zh
+        ? '配置 AI Copilot 模型 (DeepSeek / Qwen / Claude / Ollama)'
+        : 'Configure AI Copilot Model (DeepSeek / Qwen / Claude / Ollama)',
+      group: zh ? '操作' : 'Actions',
+      run: props.onOpenModel,
+    },
+    {
+      id: 'act-copilot',
+      label: zh ? '展开 / 收起 AI Copilot (⌘L)' : 'Toggle AI Copilot Sidebar (⌘L)',
+      group: zh ? '操作' : 'Actions',
+      run: props.onToggleCopilot,
+    },
+    {
+      id: 'act-sidebar',
+      label: zh ? '展开 / 收起左侧边栏 (⌘B)' : 'Toggle Left Sidebar (⌘B)',
+      group: zh ? '操作' : 'Actions',
+      run: props.onToggleSidebar,
+    },
+    {
+      id: 'act-theme',
+      label: zh ? '切换深色 / 浅色外观' : 'Toggle Dark / Light Theme',
+      group: zh ? '操作' : 'Actions',
+      run: props.onToggleTheme,
+    },
+  ]
+  for (const c of props.connections) {
+    for (const b of props.bucketsByConn[c.id] || []) {
+      items.push({
+        id: `bk-${c.id}-${b.name}`,
+        label: `${c.name} / ${b.name}`,
+        group: zh ? '存储桶' : 'Buckets',
+        run: () => props.onSelectBucket(c.id, b.name),
+      })
+    }
+  }
+
+  // Smart intent items when the user pastes a storage URI, presigned URL, or types natural language
+  const smartItems: typeof items = []
+  if (/^(s3|oss|cos):\/\/.+/i.test(raw) && props.onJumpUri) {
+    smartItems.push({
+      id: 'smart-uri',
+      label: `${t(props.lang, 'openUriAction')}：${raw}`,
+      group: 'URI',
+      accent: true,
+      run: () => props.onJumpUri?.(raw),
+    })
+  }
+  if (
+    /^https?:\/\/.+/i.test(raw) &&
+    /(x-amz-|signature=|ossaccesskeyid=|q-signature=|expires=)/i.test(raw) &&
+    props.onOpenGovTool
+  ) {
+    smartItems.push({
+      id: 'smart-xray',
+      label: t(props.lang, 'xrayUrlAction'),
+      hint: raw.slice(0, 48),
+      group: 'X-Ray',
+      accent: true,
+      run: () => {
+        props.onSelectTab('governance')
+        props.onOpenGovTool?.('xray', raw)
+      },
+    })
+  }
+
+  const matchedStatic = q
+    ? items.filter((it) => it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q))
+    : items
+
+  const askAiItem =
+    raw.length >= 2 && props.onAskCopilot
+      ? [
+          {
+            id: 'smart-ai',
+            label: `${t(props.lang, 'askAiIntent')}：「${raw}」`,
+            group: 'AI',
+            accent: true,
+            run: () => props.onAskCopilot?.(raw),
+          },
+        ]
+      : []
+
+  const filtered =
+    matchedStatic.length > 0
+      ? [...smartItems, ...matchedStatic, ...askAiItem]
+      : [...smartItems, ...askAiItem]
+  const safeIdx = Math.min(activeIndex, Math.max(0, filtered.length - 1))
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-24 backdrop-blur-md"
+      onClick={props.onClose}
+    >
+      <div
+        className="surface-modal animate-modal w-full max-w-lg overflow-hidden rounded-2xl border"
+        style={{ borderColor: 'var(--border-subtle)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          className="flex items-center gap-2.5 border-b px-4 py-3.5"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          {matchedStatic.length === 0 && raw.length >= 2 ? (
+            <Sparkles className="h-4 w-4 text-indigo-500" />
+          ) : (
+            <Search className="h-4 w-4 text-indigo-500" />
+          )}
+          <input
+            autoFocus
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value)
+              setActiveIndex(0)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setActiveIndex((i) => Math.min(filtered.length - 1, i + 1))
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setActiveIndex((i) => Math.max(0, i - 1))
+              } else if (e.key === 'Enter' && filtered[safeIdx]) {
+                e.preventDefault()
+                filtered[safeIdx]!.run()
+                props.onClose()
+              }
+            }}
+            placeholder={t(props.lang, 'commandPlaceholder')}
+            className="flex-1 bg-transparent text-[13.5px] outline-none"
+          />
+          <kbd
+            className="rounded-md border px-1.5 py-0.5 font-mono-num text-[10px]"
+            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+          >
+            ESC
+          </kbd>
+        </div>
+        <div className="max-h-80 overflow-y-auto p-2">
+          {filtered.length === 0 ? (
+            <div className="py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+              {t(props.lang, 'noSearchMatch')}
+            </div>
+          ) : (
+            filtered.map((it, i) => {
+              const selected = i === safeIdx
+              return (
+                <button
+                  key={it.id}
+                  type="button"
+                  onMouseEnter={() => setActiveIndex(i)}
+                  onClick={() => {
+                    it.run()
+                    props.onClose()
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] transition ${
+                    selected
+                      ? 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                      : 'hover:bg-indigo-500/8'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    {it.accent && <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-500" />}
+                    <span className="truncate font-medium">{it.label}</span>
+                  </span>
+                  <span
+                    className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono-num text-[10px] ${
+                      it.accent
+                        ? 'bg-indigo-500/15 font-semibold text-indigo-600 dark:text-indigo-300'
+                        : ''
+                    }`}
+                    style={
+                      it.accent
+                        ? undefined
+                        : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }
+                    }
+                  >
+                    {it.group}
+                  </span>
+                </button>
+              )
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

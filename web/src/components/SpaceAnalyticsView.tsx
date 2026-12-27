@@ -7,6 +7,7 @@ import {
   HardDrive,
   Layers,
   RefreshCw,
+  Sparkles,
   Table2,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
@@ -14,39 +15,6 @@ import { apiJson, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { SpaceAnalyticsReport } from '../types'
 import { LakehouseView } from './LakehouseView'
-
-const TILE_PALETTE = [
-  {
-    card: 'from-indigo-500/[0.11] to-indigo-500/[0.03] border-indigo-500/25 hover:border-indigo-500/45',
-    badge: 'text-indigo-700 dark:text-indigo-300',
-    icon: 'text-indigo-600 dark:text-indigo-400',
-  },
-  {
-    card: 'from-violet-500/[0.11] to-violet-500/[0.03] border-violet-500/25 hover:border-violet-500/45',
-    badge: 'text-violet-700 dark:text-violet-300',
-    icon: 'text-violet-600 dark:text-violet-400',
-  },
-  {
-    card: 'from-emerald-500/[0.11] to-emerald-500/[0.03] border-emerald-500/25 hover:border-emerald-500/45',
-    badge: 'text-emerald-700 dark:text-emerald-300',
-    icon: 'text-emerald-600 dark:text-emerald-400',
-  },
-  {
-    card: 'from-sky-500/[0.11] to-sky-500/[0.03] border-sky-500/25 hover:border-sky-500/45',
-    badge: 'text-sky-700 dark:text-sky-300',
-    icon: 'text-sky-600 dark:text-sky-400',
-  },
-  {
-    card: 'from-rose-500/[0.11] to-rose-500/[0.03] border-rose-500/25 hover:border-rose-500/45',
-    badge: 'text-rose-700 dark:text-rose-300',
-    icon: 'text-rose-600 dark:text-rose-400',
-  },
-  {
-    card: 'from-teal-500/[0.11] to-teal-500/[0.03] border-teal-500/25 hover:border-teal-500/45',
-    badge: 'text-teal-700 dark:text-teal-300',
-    icon: 'text-teal-600 dark:text-teal-400',
-  },
-]
 
 export function SpaceAnalyticsView(props: {
   lang: Lang
@@ -58,6 +26,7 @@ export function SpaceAnalyticsView(props: {
   headerTrailing?: ReactNode
   onDrillPrefix: (prefix: string) => void
   onJumpToObject: (key: string) => void
+  onAskCopilot?: (prompt: string) => void
   onNotify?: (msg: string) => void
 }) {
   const [mode, setMode] = useState<'space' | 'lakehouse'>('space')
@@ -94,6 +63,12 @@ export function SpaceAnalyticsView(props: {
   const segments = props.prefix.split('/').filter(Boolean)
   const objUnit = t(props.lang, 'objectsCount')
   const maxHistCount = report ? Math.max(1, ...report.sizeHistogram.map((h) => h.count)) : 1
+  const hasSmallAlert = Boolean(report && report.smallObjectCount > 0)
+  const hasWasteAlert = Boolean(
+    report &&
+      (report.hiddenWaste.noncurrentVersionCount > 0 ||
+        report.hiddenWaste.incompleteMultipartCount > 0),
+  )
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -229,7 +204,7 @@ export function SpaceAnalyticsView(props: {
           <div className="text-xs text-rose-600 dark:text-rose-400">{error}</div>
         ) : report ? (
           <div className="space-y-5">
-            {/* KPI Row */}
+            {/* Serene KPI Row — monochrome chrome, signal color reserved strictly for anomalies */}
             <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
               <div className="surface-card rounded-2xl p-4">
                 <div
@@ -237,7 +212,13 @@ export function SpaceAnalyticsView(props: {
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <span>{t(props.lang, 'actualBillable')}</span>
-                  <span className="rounded-lg bg-indigo-500/10 p-1.5 text-indigo-600 dark:text-indigo-400">
+                  <span
+                    className="rounded-lg p-1.5"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
                     <HardDrive className="h-3.5 w-3.5" />
                   </span>
                 </div>
@@ -260,11 +241,17 @@ export function SpaceAnalyticsView(props: {
                   <span>
                     {t(props.lang, 'estMonthlyCost')} ({report.provider.toUpperCase()})
                   </span>
-                  <span className="rounded-lg bg-emerald-500/10 p-1.5 text-emerald-600 dark:text-emerald-400">
+                  <span
+                    className="rounded-lg p-1.5"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
                     <DollarSign className="h-3.5 w-3.5" />
                   </span>
                 </div>
-                <div className="mt-2 font-mono-num text-xl font-semibold tracking-tight text-emerald-600 dark:text-emerald-400">
+                <div className="mt-2 font-mono-num text-xl font-semibold tracking-tight">
                   ${report.estimatedMonthlyUsd.toFixed(4)}/mo
                 </div>
                 <div
@@ -281,11 +268,24 @@ export function SpaceAnalyticsView(props: {
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <span>{t(props.lang, 'smallFiles')}</span>
-                  <span className="rounded-lg bg-amber-500/10 p-1.5 text-amber-600 dark:text-amber-400">
+                  <span
+                    className={`rounded-lg p-1.5 ${
+                      hasSmallAlert ? 'bg-amber-500/12 text-amber-600 dark:text-amber-400' : ''
+                    }`}
+                    style={
+                      hasSmallAlert
+                        ? undefined
+                        : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }
+                    }
+                  >
                     <AlertTriangle className="h-3.5 w-3.5" />
                   </span>
                 </div>
-                <div className="mt-2 font-mono-num text-xl font-semibold tracking-tight text-amber-600 dark:text-amber-400">
+                <div
+                  className={`mt-2 font-mono-num text-xl font-semibold tracking-tight ${
+                    hasSmallAlert ? 'text-amber-600 dark:text-amber-400' : ''
+                  }`}
+                >
                   {report.smallObjectCount.toLocaleString()}
                 </div>
                 <div
@@ -302,11 +302,24 @@ export function SpaceAnalyticsView(props: {
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <span>{t(props.lang, 'hiddenWaste')}</span>
-                  <span className="rounded-lg bg-rose-500/10 p-1.5 text-rose-600 dark:text-rose-400">
+                  <span
+                    className={`rounded-lg p-1.5 ${
+                      hasWasteAlert ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400' : ''
+                    }`}
+                    style={
+                      hasWasteAlert
+                        ? undefined
+                        : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }
+                    }
+                  >
                     <Layers className="h-3.5 w-3.5" />
                   </span>
                 </div>
-                <div className="mt-2 font-mono-num text-xl font-semibold tracking-tight text-rose-600 dark:text-rose-400">
+                <div
+                  className={`mt-2 font-mono-num text-xl font-semibold tracking-tight ${
+                    hasWasteAlert ? 'text-rose-600 dark:text-rose-400' : ''
+                  }`}
+                >
                   {report.hiddenWaste.noncurrentVersionCount} {props.lang === 'zh' ? '旧版' : 'old'}{' '}
                   · {report.hiddenWaste.incompleteMultipartCount} MPU
                 </div>
@@ -321,15 +334,37 @@ export function SpaceAnalyticsView(props: {
               </div>
             </div>
 
-            {/* Interactive Prefix Treemap */}
+            {/* Restrained Proportional Prefix Treemap */}
             <div className="surface-card rounded-2xl p-5">
-              <div className="mb-3.5">
-                <h3 className="text-[13.5px] font-semibold tracking-tight">
-                  {t(props.lang, 'treemapTitle')}
-                </h3>
-                <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                  {t(props.lang, 'treemapSubtitle')}
-                </p>
+              <div className="mb-3.5 flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-[13.5px] font-semibold tracking-tight">
+                    {t(props.lang, 'treemapTitle')}
+                  </h3>
+                  <p className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                    {t(props.lang, 'treemapSubtitle')}
+                  </p>
+                </div>
+                {props.onAskCopilot && (hasSmallAlert || hasWasteAlert) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      props.onAskCopilot?.(
+                        props.lang === 'zh'
+                          ? `请结合当前桶 ${props.bucket}${props.prefix ? `/${props.prefix}` : ''} 的空间统计（${report.smallObjectCount} 个小文件，低频计费膨胀 +${formatBytes(report.smallFileIaPenaltyBytes)}，${report.hiddenWaste.noncurrentVersionCount} 个历史旧版，${report.hiddenWaste.incompleteMultipartCount} 个未完成分片），给出 Top 3 可直接落地的降本与生命周期优化方案。`
+                          : `Based on ${props.bucket}${props.prefix ? `/${props.prefix}` : ''} analytics (${report.smallObjectCount} small files with +${formatBytes(report.smallFileIaPenaltyBytes)} IA billing penalty, ${report.hiddenWaste.noncurrentVersionCount} noncurrent versions, ${report.hiddenWaste.incompleteMultipartCount} incomplete MPUs), recommend the top 3 concrete cost-saving lifecycle actions.`,
+                      )
+                    }
+                    className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium text-indigo-600 hover:border-indigo-500/40 dark:text-indigo-400"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-canvas)',
+                    }}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {props.lang === 'zh' ? 'AI 降本建议' : 'AI Cost Plan'}
+                  </button>
+                )}
               </div>
 
               {report.treemap.length === 0 ? (
@@ -338,17 +373,11 @@ export function SpaceAnalyticsView(props: {
                 </div>
               ) : (
                 <div className="flex flex-wrap gap-2.5">
-                  {report.treemap.map((node, i) => {
+                  {report.treemap.map((node) => {
                     const basis = Math.max(18, Math.min(100, Math.round(node.sharePct * 1.4)))
                     const highSmallRatio =
                       node.objectCount >= 5 && node.smallUnder128KiB / node.objectCount > 0.7
-                    const palette = highSmallRatio
-                      ? {
-                          card: 'from-amber-500/[0.15] to-rose-500/[0.06] border-amber-500/35 hover:border-amber-500/55',
-                          badge: 'text-amber-700 dark:text-amber-300',
-                          icon: 'text-amber-600 dark:text-amber-400',
-                        }
-                      : TILE_PALETTE[i % TILE_PALETTE.length]!
+                    const barWidth = Math.max(4, Math.min(100, node.sharePct))
                     return (
                       <button
                         key={node.prefix + node.name}
@@ -357,22 +386,47 @@ export function SpaceAnalyticsView(props: {
                         style={{
                           flexBasis: `${basis}%`,
                           flexGrow: Math.max(1, Math.round(node.sharePct)),
+                          borderColor: highSmallRatio ? undefined : 'var(--border-subtle)',
+                          backgroundColor: highSmallRatio ? undefined : 'var(--bg-canvas)',
                         }}
-                        className={`group flex min-w-[175px] flex-col justify-between rounded-xl border bg-gradient-to-br p-3.5 text-left transition-all duration-150 ${palette.card} ${
+                        className={`group relative flex min-w-[175px] flex-col justify-between overflow-hidden rounded-xl border p-3.5 text-left transition-all duration-150 ${
+                          highSmallRatio
+                            ? 'border-amber-500/35 bg-amber-500/[0.06] hover:border-amber-500/55'
+                            : 'hover:border-indigo-500/40'
+                        } ${
                           node.isFolder
-                            ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-md'
+                            ? 'cursor-pointer hover:-translate-y-0.5 hover:shadow-sm'
                             : 'cursor-default'
                         }`}
                       >
+                        {/* Top proportional hairline */}
+                        <span
+                          className={`absolute top-0 left-0 h-[2px] transition-all ${
+                            highSmallRatio
+                              ? 'bg-amber-500/80'
+                              : 'bg-indigo-500/55 group-hover:bg-indigo-500'
+                          }`}
+                          style={{ width: `${barWidth}%` }}
+                        />
                         <div className="flex items-center justify-between gap-2">
-                          <span className="flex items-center gap-1.5 truncate font-semibold text-[12.5px] text-slate-900 dark:text-slate-100">
+                          <span className="flex items-center gap-1.5 truncate font-semibold text-[12.5px]">
                             {node.isFolder && (
-                              <Folder className={`h-3.5 w-3.5 shrink-0 ${palette.icon}`} />
+                              <Folder
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  highSmallRatio
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-indigo-500/80 dark:text-indigo-400/85'
+                                }`}
+                              />
                             )}
                             <span className="truncate">{node.name}</span>
                           </span>
                           <span
-                            className={`font-mono-num text-[11.5px] font-semibold ${palette.badge}`}
+                            className={`font-mono-num text-[11.5px] font-semibold ${
+                              highSmallRatio
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-indigo-600 dark:text-indigo-400'
+                            }`}
                           >
                             {node.sharePct}%
                           </span>
@@ -424,14 +478,12 @@ export function SpaceAnalyticsView(props: {
                           </span>
                         </div>
                         <div
-                          className="h-2 w-full overflow-hidden rounded-full"
+                          className="h-1.5 w-full overflow-hidden rounded-full"
                           style={{ backgroundColor: 'var(--bg-elevated)' }}
                         >
                           <div
-                            className={`h-full rounded-full bg-gradient-to-r transition-all duration-300 ${
-                              isTrap
-                                ? 'from-amber-500 to-amber-400'
-                                : 'from-indigo-500 to-indigo-400'
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              isTrap ? 'bg-amber-500/85' : 'bg-indigo-500/80'
                             }`}
                             style={{ width: `${bucket.count > 0 ? Math.max(3, pct) : 0}%` }}
                           />
@@ -459,7 +511,7 @@ export function SpaceAnalyticsView(props: {
                       <span className="font-semibold">{sc.storageClass}</span>
                       <span style={{ color: 'var(--text-secondary)' }}>
                         {sc.count} {objUnit} · {formatBytes(sc.bytes)} ·{' '}
-                        <strong className="text-emerald-600 dark:text-emerald-400">
+                        <strong style={{ color: 'var(--text-primary)' }}>
                           ${sc.estimatedMonthlyUsd.toFixed(4)}/mo
                         </strong>
                       </span>

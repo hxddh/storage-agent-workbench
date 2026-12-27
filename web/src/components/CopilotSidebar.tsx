@@ -282,18 +282,91 @@ export function CopilotSidebar(props: {
 
   if (!props.open) return null
 
-  const quickPrompts =
-    props.lang === 'zh'
+  const zh = props.lang === 'zh'
+  const bucketLabel = props.bucket || (zh ? '当前桶' : 'this bucket')
+  const inspectedName = props.inspectedKey
+    ? props.inspectedKey.split('/').pop() || props.inspectedKey
+    : ''
+  const inspectedLower = inspectedName.toLowerCase()
+
+  const quickPrompts = (() => {
+    if (props.inspectedKey) {
+      if (/\.(parquet|csv|tsv|jsonl|ndjson)$/i.test(inspectedLower)) {
+        return zh
+          ? [
+              `分析 ${inspectedName} 的 Schema 结构、空值分布与潜在异常字段`,
+              `针对 ${inspectedName} 写 2 条高频业务分析 SQL 并解读结果`,
+              `检查 ${inspectedName} 所在前缀的分区命名与小文件合并建议`,
+            ]
+          : [
+              `Inspect ${inspectedName} schema, null ratios, and potential data anomalies`,
+              `Write 2 practical SQL queries for ${inspectedName} and summarize insights`,
+              `Review partitioning and small-file compaction strategy around ${inspectedName}`,
+            ]
+      }
+      if (/\.(json|ya?ml|toml|env|conf|ini|log|txt)$/i.test(inspectedLower)) {
+        return zh
+          ? [
+              `审查 ${inspectedName} 是否存在敏感密钥、错误配置或异常日志`,
+              `总结 ${inspectedName} 的核心配置结构并指出可优化项`,
+              `检查 ${bucketLabel} 中与 ${inspectedName} 相关的访问权限与安全风险`,
+            ]
+          : [
+              `Audit ${inspectedName} for leaked secrets, misconfigurations, or error spikes`,
+              `Summarize key settings in ${inspectedName} and highlight improvements`,
+              `Check bucket permissions and exposure risks around ${inspectedName}`,
+            ]
+      }
+      return zh
+        ? [
+            `解读当前正在查看的对象 ${inspectedName} 及其元数据、存储类型与成本影响`,
+            `检查 ${inspectedName} 的版本历史、缓存头 (Cache-Control) 与分发建议`,
+            `分析 ${bucketLabel} 的费用热点与安全风险`,
+          ]
+        : [
+            `Explain ${inspectedName}, its metadata, storage class, and cost impact`,
+            `Review ${inspectedName} versions, Cache-Control headers, and delivery best practices`,
+            `Analyze cost hotspots and security posture in ${bucketLabel}`,
+          ]
+    }
+    if (props.activeTab === 'insights') {
+      return zh
+        ? [
+            `基于 ${bucketLabel} 的容量与小文件分布，给出 Top 3 可直接落地的降本方案`,
+            `对比 ${bucketLabel} 转为低频/归档存储的收益与 128 KiB 计费陷阱`,
+            `诊断 ${bucketLabel} 中的 Delta/Iceberg 表健康度、小文件与孤儿 Parquet 风险`,
+          ]
+        : [
+            `Give the top 3 concrete cost-saving actions for ${bucketLabel} based on size distribution`,
+            `Compare IA/Archive savings vs 128 KiB minimum-billing traps in ${bucketLabel}`,
+            `Inspect Delta/Iceberg health, small files, and orphan Parquet risks in ${bucketLabel}`,
+          ]
+    }
+    if (props.activeTab === 'governance') {
+      return zh
+        ? [
+            `按最小权限原则为 ${bucketLabel} 生成可落地的安全加固与 Bucket Policy 草案`,
+            `逐项解释 ${bucketLabel} 体检中的高危发现并给出零中断整改顺序`,
+            `排查 ${bucketLabel} 的 CORS 跨域策略与防盗链最佳实践`,
+          ]
+        : [
+            `Draft a least-privilege Bucket Policy and security hardening plan for ${bucketLabel}`,
+            `Prioritize audit findings in ${bucketLabel} into a zero-downtime remediation plan`,
+            `Review CORS rules and anti-hotlink protection for ${bucketLabel}`,
+          ]
+    }
+    return zh
       ? [
-          `分析 ${props.bucket || '当前桶'} 费用热点和小文件浪费，给出可落地的省钱方案`,
-          `全面检查 ${props.bucket || '当前桶'} 的安全暴露风险与最小权限整改方案`,
-          `诊断 ${props.bucket || '当前桶'} 中的 Delta/Iceberg 表结构、快照和孤儿文件风险`,
+          `分析 ${bucketLabel} 费用热点和小文件浪费，给出可落地的省钱方案`,
+          `全面检查 ${bucketLabel} 的安全暴露风险与最小权限整改方案`,
+          `诊断 ${bucketLabel} 中的 Delta/Iceberg 表结构、快照和孤儿文件风险`,
         ]
       : [
-          `Analyze ${props.bucket || 'this bucket'} storage hotspots & small-file IA traps`,
-          `Audit ${props.bucket || 'this bucket'} for public exposure and least-privilege fixes`,
-          `Inspect Delta/Iceberg tables and orphan Parquet risk in ${props.bucket || 'this bucket'}`,
+          `Analyze ${bucketLabel} storage hotspots & small-file IA traps`,
+          `Audit ${bucketLabel} for public exposure and least-privilege fixes`,
+          `Inspect Delta/Iceberg tables and orphan Parquet risk in ${bucketLabel}`,
         ]
+  })()
 
   return (
     <aside

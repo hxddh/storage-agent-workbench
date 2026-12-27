@@ -120,11 +120,11 @@ export function Sidebar(props: {
   ]
 
   return (
-    <aside className="flex h-full w-[236px] shrink-0 flex-col px-2.5 py-2.5 select-none">
-      {/* Brand Row (draggable macOS titlebar zone with exact traffic-light clearance) */}
+    <aside className="flex h-full w-[236px] shrink-0 flex-col px-2.5 py-2 select-none">
+      {/* Brand Row (draggable macOS titlebar zone aligned to 52px sheet header) */}
       <div
         data-tauri-drag-region
-        className={`flex h-9 shrink-0 items-center justify-between pr-1 ${
+        className={`flex h-[52px] shrink-0 items-center justify-between pr-1 ${
           props.isTauriMac ? 'pl-[74px]' : 'pl-2'
         }`}
       >
@@ -146,7 +146,7 @@ export function Sidebar(props: {
       <button
         type="button"
         onClick={props.onOpenPalette}
-        className="mt-2 flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12px] transition hover:bg-black/[0.06] dark:hover:bg-white/[0.07]"
+        className="mt-1 flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12px] transition hover:bg-black/[0.06] dark:hover:bg-white/[0.07]"
         style={{
           backgroundColor: 'var(--bg-hover)',
           color: 'var(--text-muted)',

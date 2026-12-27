@@ -8,6 +8,7 @@ import {
   Save,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Wrench,
   XCircle,
 } from 'lucide-react'
@@ -202,6 +203,7 @@ export function GovernanceOpsView(props: {
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onOpenFixModal: (snap: OpsSnapshot, onApplied: () => void) => void
+  onAskCopilot?: (prompt: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [subTab, setSubTab] = useState<'audit' | 'config' | 'undelete' | 'cors' | 'xray'>('audit')
@@ -653,16 +655,38 @@ export function GovernanceOpsView(props: {
                         </div>
                       </div>
 
-                      {f.fixActionId && (
-                        <button
-                          type="button"
-                          onClick={() => void handlePreviewFix(f.bucket, f.fixActionId!)}
-                          className="btn-primary flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
-                        >
-                          <Wrench className="h-3.5 w-3.5" />
-                          {loc.fixLabel || t(props.lang, 'previewSafeFix')}
-                        </button>
-                      )}
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {props.onAskCopilot && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              props.onAskCopilot?.(
+                                props.lang === 'zh'
+                                  ? `针对存储桶 ${f.bucket} 的审计问题「${loc.title}」(${f.code})：${loc.detail} 请给出零中断的最小权限整改方案和验证步骤。`
+                                  : `For bucket ${f.bucket} audit finding "${loc.title}" (${f.code}): ${loc.detail} Provide a zero-downtime least-privilege remediation plan and verification steps.`,
+                              )
+                            }
+                            className="btn-ghost flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-canvas)',
+                            }}
+                          >
+                            <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                            {props.lang === 'zh' ? '问 AI' : 'Ask AI'}
+                          </button>
+                        )}
+                        {f.fixActionId && (
+                          <button
+                            type="button"
+                            onClick={() => void handlePreviewFix(f.bucket, f.fixActionId!)}
+                            className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
+                          >
+                            <Wrench className="h-3.5 w-3.5" />
+                            {loc.fixLabel || t(props.lang, 'previewSafeFix')}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )
                 })}
