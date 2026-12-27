@@ -52,18 +52,34 @@ const IS_TAURI_MAC = detectDesktopMac()
 
 function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => void }) {
   const [timedOut, setTimedOut] = useState(false)
+  const [nativeErr, setNativeErr] = useState('')
 
   useEffect(() => {
-    if (props.error) {
+    const readNative = () => {
+      const msg = (window as unknown as { __SAGENT_BOOT_ERROR__?: string }).__SAGENT_BOOT_ERROR__
+      if (msg) setNativeErr(msg)
+    }
+    readNative()
+    const onNativeErr = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail
+      if (detail) setNativeErr(detail)
+    }
+    window.addEventListener('sagent:boot-error', onNativeErr)
+    return () => window.removeEventListener('sagent:boot-error', onNativeErr)
+  }, [])
+
+  useEffect(() => {
+    if (props.error || nativeErr) {
       setTimedOut(false)
       return
     }
     const timer = window.setTimeout(() => setTimedOut(true), 8000)
     return () => window.clearTimeout(timer)
-  }, [props.error])
+  }, [props.error, nativeErr])
 
   const effectiveError =
     props.error ||
+    nativeErr ||
     (timedOut
       ? props.lang === 'zh'
         ? '本地引擎响应超时，请点击下方重试'
@@ -122,6 +138,7 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
           type="button"
           onClick={() => {
             setTimedOut(false)
+            setNativeErr('')
             props.onRetry()
           }}
           className="btn-primary mt-1 flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-medium"
@@ -225,6 +242,23 @@ export function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault()
         setConnectModal({ open: true, tab: 'new' })
+      } else if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        ['1', '2', '3'].includes(e.key)
+      ) {
+        const target = e.target as HTMLElement | null
+        const typing =
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+        if (!typing) {
+          e.preventDefault()
+          setActiveTab(e.key === '1' ? 'objects' : e.key === '2' ? 'insights' : 'governance')
+        }
       } else if (e.key === 'Escape') {
         setPaletteOpen(false)
         setConnectModal((m) => (m.open ? { ...m, open: false } : m))
@@ -240,6 +274,9 @@ export function App() {
       else if (action === 'palette') setPaletteOpen((v) => !v)
       else if (action === 'sidebar') setSidebarOpen((v) => !v)
       else if (action === 'copilot') setCopilotOpen((v) => !v)
+      else if (action === 'tab:objects') setActiveTab('objects')
+      else if (action === 'tab:insights') setActiveTab('insights')
+      else if (action === 'tab:governance') setActiveTab('governance')
     }
     window.addEventListener('keydown', onKey)
     window.addEventListener('sagent:menu', onMenu)
@@ -276,7 +313,7 @@ export function App() {
   )
 
   const refreshState = useCallback(
-    async (init = false) => {
+    async (init = false): Promise<WorkbenchState | null> => {
       try {
         setBootError('')
         const s = await apiJson<WorkbenchState>('/api/state')
@@ -287,10 +324,12 @@ export function App() {
           setExpandedConns({ [def.id]: true })
           void loadBuckets(def.id, true)
         }
+        return s
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         if (init) setBootError(msg)
         else notify(msg, 'err')
+        return null
       }
     },
     [loadBuckets, notify],
@@ -555,8 +594,33 @@ export function App() {
                 await apiJson(`/api/connections/${encodeURIComponent(connId)}`, {
                   method: 'DELETE',
                 })
+                setBucketsByConn((m) => {
+                  const next = { ...m }
+                  delete next[connId]
+                  return next
+                })
+                setExpandedConns((m) => {
+                  const next = { ...m }
+                  delete next[connId]
+                  return next
+                })
                 notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
-                void refreshState(false)
+                const nextState = await refreshState(false)
+                if (connId === activeConn) {
+                  setActiveBucket('')
+                  setPrefix('')
+                  setInspectedKey(null)
+                  setSelectedKeys([])
+                  const fallback =
+                    nextState?.connections.find((c) => c.isDefault) || nextState?.connections[0]
+                  if (fallback) {
+                    setActiveConn(fallback.id)
+                    setExpandedConns((m) => ({ ...m, [fallback.id]: true }))
+                    void loadBuckets(fallback.id, true)
+                  } else {
+                    setActiveConn('')
+                  }
+                }
               } catch (err) {
                 notify(err instanceof Error ? err.message : String(err), 'err')
               }
@@ -614,6 +678,7 @@ export function App() {
               bucket={activeBucket}
               prefix={prefix}
               selectedKeys={selectedKeys}
+              transfers={transfers}
               modalOpen={anyModalOpen}
               providerBadge={providerBadge}
               headerLeading={headerLeading}
@@ -651,7 +716,7 @@ export function App() {
                 setCopilotOpen(true)
                 setQueuedPrompt(p)
               }}
-              onNotify={(m) => notify(m)}
+              onNotify={notify}
             />
           ) : (
             <GovernanceOpsView

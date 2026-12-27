@@ -706,19 +706,56 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       if (req.method === 'POST' && path === '/api/objects/folder') {
         const body = await readJsonBody(req)
         const bucket = String(body.bucket || '').trim()
-        const rawPrefix = String(body.prefix || '')
-          .trim()
-          .replace(/^\/+/, '')
+        const rawPrefix = String(body.prefix || '').trim()
+        const hasControlChars = (s: string) => {
+          for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i)
+            if (c < 0x20 || c === 0x7f) return true
+          }
+          return false
+        }
+        const validBucket =
+          /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) &&
+          !bucket.includes('..') &&
+          !bucket.includes('.-') &&
+          !bucket.includes('-.') &&
+          !/^\d{1,3}(\.\d{1,3}){3}$/.test(bucket)
+
         if (!bucket || !rawPrefix) {
           sendJson(res, 400, { error: 'bucket and prefix are required' })
           return
         }
-        const folderKey = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`
+        if (!validBucket) {
+          sendJson(res, 400, {
+            error: 'Invalid bucket name (must be 3-63 lowercase letters, digits, hyphens, or dots)',
+          })
+          return
+        }
+        if (hasControlChars(rawPrefix) || rawPrefix.includes('\\')) {
+          sendJson(res, 400, {
+            error: 'Invalid folder prefix (backslashes and control characters are not allowed)',
+          })
+          return
+        }
+        if (rawPrefix.startsWith('/') || !rawPrefix.endsWith('/') || rawPrefix.includes('//')) {
+          sendJson(res, 400, {
+            error: 'Invalid folder prefix (must be relative, non-empty, and end with "/")',
+          })
+          return
+        }
+        const segments = rawPrefix.slice(0, -1).split('/')
+        if (segments.length === 0 || segments.some((s) => !s || s === '.' || s === '..')) {
+          sendJson(res, 400, {
+            error: 'Invalid folder prefix (path traversal segments "." or ".." are not allowed)',
+          })
+          return
+        }
+
         const driver = getDriver(body.conn)
-        await driver.putObject(bucket, folderKey, Buffer.alloc(0), {
+        await driver.putObject(bucket, rawPrefix, Buffer.alloc(0), {
           contentType: 'application/x-directory',
         })
-        sendJson(res, 201, { ok: true, prefix: folderKey })
+        sendJson(res, 201, { ok: true, prefix: rawPrefix })
         return
       }
 

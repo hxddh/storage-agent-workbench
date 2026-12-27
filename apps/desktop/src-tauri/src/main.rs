@@ -42,8 +42,26 @@ fn restore_window_bounds(win: &tauri::WebviewWindow) {
   if bounds.width >= 960 && bounds.width <= 6000 && bounds.height >= 640 && bounds.height <= 4000 {
     let _ = win.set_size(PhysicalSize::new(bounds.width, bounds.height));
   }
-  if bounds.x > -3000 && bounds.x < 6000 && bounds.y > -1000 && bounds.y < 4000 {
+  let on_screen = win
+    .available_monitors()
+    .ok()
+    .map(|monitors| {
+      monitors.iter().any(|m| {
+        let pos = m.position();
+        let size = m.size();
+        let max_x = pos.x.saturating_add(size.width as i32);
+        let max_y = pos.y.saturating_add(size.height as i32);
+        bounds.x >= pos.x.saturating_sub(80)
+          && bounds.x < max_x.saturating_sub(120)
+          && bounds.y >= pos.y.saturating_sub(40)
+          && bounds.y < max_y.saturating_sub(120)
+      })
+    })
+    .unwrap_or(false);
+  if on_screen {
     let _ = win.set_position(PhysicalPosition::new(bounds.x, bounds.y));
+  } else {
+    let _ = win.center();
   }
 }
 
@@ -156,6 +174,15 @@ fn setup_native_menu(app: &tauri::App) {
   let palette = MenuItemBuilder::with_id("sagent-palette", "Command && AI...")
     .accelerator("CmdOrCtrl+K")
     .build(app);
+  let tab_objects = MenuItemBuilder::with_id("sagent-tab-objects", "Objects")
+    .accelerator("CmdOrCtrl+1")
+    .build(app);
+  let tab_insights = MenuItemBuilder::with_id("sagent-tab-insights", "Insights")
+    .accelerator("CmdOrCtrl+2")
+    .build(app);
+  let tab_governance = MenuItemBuilder::with_id("sagent-tab-governance", "Governance")
+    .accelerator("CmdOrCtrl+3")
+    .build(app);
   let sidebar = MenuItemBuilder::with_id("sagent-sidebar", "Toggle Sidebar")
     .accelerator("CmdOrCtrl+B")
     .build(app);
@@ -163,10 +190,22 @@ fn setup_native_menu(app: &tauri::App) {
     .accelerator("CmdOrCtrl+L")
     .build(app);
 
-  if let (Ok(c), Ok(p), Ok(s), Ok(ai)) = (connect, palette, sidebar, copilot) {
+  if let (Ok(c), Ok(p), Ok(t1), Ok(t2), Ok(t3), Ok(s), Ok(ai)) = (
+    connect,
+    palette,
+    tab_objects,
+    tab_insights,
+    tab_governance,
+    sidebar,
+    copilot,
+  ) {
     if let Ok(workspace) = SubmenuBuilder::new(app, "Workspace")
       .item(&c)
       .item(&p)
+      .separator()
+      .item(&t1)
+      .item(&t2)
+      .item(&t3)
       .separator()
       .item(&s)
       .item(&ai)
@@ -191,6 +230,18 @@ fn setup_native_menu(app: &tauri::App) {
   let _ = app.set_menu(menu);
 }
 
+fn report_boot_error(handle: &tauri::AppHandle, msg: &str) {
+  if let Some(win) = handle.get_webview_window("main") {
+    if let Ok(encoded) = serde_json::to_string(msg) {
+      let js = format!(
+        "window.__SAGENT_BOOT_ERROR__ = {0}; window.dispatchEvent(new CustomEvent('sagent:boot-error', {{ detail: {0} }}));",
+        encoded
+      );
+      let _ = win.eval(&js);
+    }
+  }
+}
+
 fn main() {
   let app = tauri::Builder::default()
     .plugin(tauri_plugin_shell::init())
@@ -202,6 +253,9 @@ fn main() {
         let action = match event.id().0.as_str() {
           "sagent-connect" => Some("connect"),
           "sagent-palette" => Some("palette"),
+          "sagent-tab-objects" => Some("tab:objects"),
+          "sagent-tab-insights" => Some("tab:insights"),
+          "sagent-tab-governance" => Some("tab:governance"),
           "sagent-sidebar" => Some("sidebar"),
           "sagent-copilot" => Some("copilot"),
           _ => None,
@@ -231,7 +285,7 @@ fn main() {
 
       // Spawn sidecar and wait asynchronously off the main UI thread
       std::thread::spawn(move || {
-        let child = Command::new(sidecar)
+        match Command::new(&sidecar)
           .args([
             "--port",
             &port.to_string(),
@@ -242,24 +296,35 @@ fn main() {
           .stdout(Stdio::null())
           .stderr(Stdio::null())
           .spawn()
-          .ok();
-
-        if let Some(proc) = child {
-          if let Ok(mut guard) = handle.state::<SidecarState>().0.lock() {
-            *guard = Some(proc);
-          }
-          if wait_for_port(port, Duration::from_secs(15)) {
-            if let Some(win) = handle.get_webview_window("main") {
-              let url = format!(
-                "http://127.0.0.1:{}/?token={}&desktop={}",
-                port,
-                token,
-                desktop_platform_tag()
-              );
-              if let Ok(parsed) = url.parse() {
-                let _ = win.navigate(parsed);
-              }
+        {
+          Ok(proc) => {
+            if let Ok(mut guard) = handle.state::<SidecarState>().0.lock() {
+              *guard = Some(proc);
             }
+            if wait_for_port(port, Duration::from_secs(15)) {
+              if let Some(win) = handle.get_webview_window("main") {
+                let url = format!(
+                  "http://127.0.0.1:{}/?token={}&desktop={}",
+                  port,
+                  token,
+                  desktop_platform_tag()
+                );
+                if let Ok(parsed) = url.parse() {
+                  let _ = win.navigate(parsed);
+                }
+              }
+            } else {
+              report_boot_error(
+                &handle,
+                "Local Storage Agent engine failed to start within 15 seconds.",
+              );
+            }
+          }
+          Err(err) => {
+            report_boot_error(
+              &handle,
+              &format!("Failed to launch local engine ({}): {}", sidecar.display(), err),
+            );
           }
         }
       });

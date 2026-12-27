@@ -223,7 +223,24 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       expect(typeof searchRes.truncated).toBe('boolean')
       expect(searchRes.objects.every((o) => o.key.endsWith('.parquet'))).toBe(true)
 
-      // Create folder (/api/objects/folder) + Delete object (/api/objects/delete with items)
+      // Create folder (/api/objects/folder): rejects invalid bucket, traversal, backslash, missing trailing slash (#14)
+      for (const badPayload of [
+        { conn: 'sandbox', bucket: 'INVALID_BUCKET', prefix: 'ok/' },
+        { conn: 'sandbox', bucket: 'my..bucket', prefix: 'ok/' },
+        { conn: 'sandbox', bucket: 'prod-datalake', prefix: 'a/../escape/' },
+        { conn: 'sandbox', bucket: 'prod-datalake', prefix: 'dir\\sub/' },
+        { conn: 'sandbox', bucket: 'prod-datalake', prefix: 'missing-slash' },
+        { conn: 'sandbox', bucket: 'prod-datalake', prefix: '/leading-slash/' },
+        { conn: 'sandbox', bucket: 'prod-datalake', prefix: 'a//b/' },
+      ]) {
+        const badRes = await fetch(`${srv.url}/api/objects/folder`, {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify(badPayload),
+        })
+        expect(badRes.status).toBe(400)
+      }
+
       const folderRes = await fetch(`${srv.url}/api/objects/folder`, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },

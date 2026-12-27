@@ -129,10 +129,10 @@ export function Sidebar(props: {
     }
   }
 
-  const navItems: Array<{ id: ActiveTab; label: string; icon: typeof FolderOpen }> = [
-    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen },
-    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3 },
-    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck },
+  const navItems: Array<{ id: ActiveTab; label: string; icon: typeof FolderOpen; kbd: string }> = [
+    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen, kbd: '⌘1' },
+    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3, kbd: '⌘2' },
+    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck, kbd: '⌘3' },
   ]
 
   return (
@@ -140,19 +140,21 @@ export function Sidebar(props: {
       {/* Brand Row (draggable macOS titlebar zone aligned to 52px sheet header) */}
       <div
         data-tauri-drag-region
-        className={`flex h-[52px] shrink-0 items-center justify-between pr-1 ${
+        className={`flex h-[52px] shrink-0 items-center justify-between gap-1 pr-1 ${
           props.isTauriMac ? 'pl-[74px]' : 'pl-2'
         }`}
       >
-        <div className="pointer-events-none flex items-center gap-2">
+        <div className="pointer-events-none flex min-w-0 items-center gap-2">
           <BrandMark />
-          <span className="text-[13px] font-semibold tracking-[-0.02em]">Storage Agent</span>
+          <span className="truncate text-[13px] font-semibold tracking-[-0.02em]">
+            Storage Agent
+          </span>
         </div>
         <button
           type="button"
           onClick={props.onCollapse}
           title={`${t(props.lang, 'toggleSidebar')} (⌘B)`}
-          className="btn-ghost flex h-7 w-7 items-center justify-center rounded-lg opacity-65 hover:opacity-100"
+          className="btn-ghost flex h-7 w-7 shrink-0 items-center justify-center rounded-lg opacity-65 hover:opacity-100"
         >
           <PanelLeftClose className="h-3.5 w-3.5" />
         </button>
@@ -190,7 +192,7 @@ export function Sidebar(props: {
               key={item.id}
               type="button"
               onClick={() => props.onSelectTab(item.id)}
-              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-[12.5px] transition-all ${
+              className={`group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-[12.5px] transition-all ${
                 active ? 'font-medium' : 'btn-ghost'
               }`}
               style={{
@@ -204,7 +206,13 @@ export function Sidebar(props: {
                   active ? 'text-indigo-500 dark:text-indigo-400' : 'opacity-70'
                 }`}
               />
-              <span>{item.label}</span>
+              <span className="truncate">{item.label}</span>
+              <span
+                className="ml-auto font-mono-num text-[10px] opacity-0 transition-opacity group-hover:opacity-55"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {item.kbd}
+              </span>
             </button>
           )
         })}
