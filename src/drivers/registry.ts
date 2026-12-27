@@ -30,17 +30,10 @@ export function resetSandboxDriver(): void {
   singletonSandbox = new SandboxStorageDriver()
 }
 
-function destroyDriver(driver: StorageDriver): void {
-  try {
-    ;(driver as { destroy?: () => void }).destroy?.()
-  } catch {
-    // ignore cleanup error
-  }
-}
-
-export function clearDriverCache(): void {
-  for (const entry of driverCache.values()) {
-    destroyDriver(entry.driver)
+export function clearDriverCache(connectionId?: string): void {
+  if (connectionId) {
+    driverCache.delete(connectionId.trim().toLowerCase())
+    return
   }
   driverCache.clear()
 }
@@ -99,8 +92,8 @@ export function getDriver(connectionId?: string): StorageDriver {
   const cacheKey = chosen.name.toLowerCase()
   const cached = driverCache.get(cacheKey)
   if (cached && cached.fingerprint === fp) return cached.driver
-  if (cached) destroyDriver(cached.driver)
 
+  // Evict without calling destroy() so active transfers/streams holding the previous driver finish cleanly
   const driver = createDriverFromProfile(chosen)
   driverCache.set(cacheKey, { fingerprint: fp, driver })
   return driver
@@ -315,7 +308,7 @@ export function importDiscoveredConnection(conn: DiscoveredConnection): StorageP
     defaultBucket: conn.defaultBucket,
   }
   upsertStorageProfile(profile, true)
-  clearDriverCache()
+  clearDriverCache(profile.name)
   return profile
 }
 

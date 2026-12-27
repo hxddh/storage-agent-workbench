@@ -91,10 +91,18 @@ const mk = (risk: RiskLevel, category: string, reason: string) => ({ risk, categ
 /** Extract balanced subshell bodies for $(...), <(...), >(...), and `...` outside single quotes. */
 function extractSubshells(raw: string): string[] {
   const found: string[] = []
-  let quote: '"' | "'" | null = null
+  let quote: '"' | "'" | "$'" | null = null
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!
     const next = raw[i + 1]
+    if (quote === "$'") {
+      if (ch === '\\' && next) {
+        i++
+        continue
+      }
+      if (ch === "'") quote = null
+      continue
+    }
     if (quote === "'") {
       if (ch === "'") quote = null
       continue
@@ -108,6 +116,10 @@ function extractSubshells(raw: string): string[] {
         quote = null
         continue
       }
+    } else if (ch === '$' && next === "'") {
+      quote = "$'"
+      i++
+      continue
     } else if (ch === '"' || ch === "'") {
       quote = ch
       continue
@@ -131,16 +143,35 @@ function extractSubshells(raw: string): string[] {
     if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
       let depth = 1
       let j = i + 2
-      let innerQuote: '"' | "'" | null = null
+      let innerQuote: '"' | "'" | "$'" | null = null
       while (j < raw.length && depth > 0) {
         const c = raw[j]!
-        if (innerQuote) {
-          if (c === '\\' && innerQuote === '"' && j + 1 < raw.length) {
+        if (innerQuote === "$'") {
+          if (c === '\\' && j + 1 < raw.length) {
             j += 2
             continue
           }
-          if (c === innerQuote) innerQuote = null
+          if (c === "'") innerQuote = null
           j++
+          continue
+        }
+        if (innerQuote === "'") {
+          if (c === "'") innerQuote = null
+          j++
+          continue
+        }
+        if (innerQuote === '"') {
+          if (c === '\\' && j + 1 < raw.length) {
+            j += 2
+            continue
+          }
+          if (c === '"') innerQuote = null
+          j++
+          continue
+        }
+        if (c === '$' && raw[j + 1] === "'") {
+          innerQuote = "$'"
+          j += 2
           continue
         }
         if (c === '"' || c === "'") {
@@ -178,7 +209,7 @@ export function splitShellSegments(
 ): { segments: string[]; hasRedirect: boolean } {
   const segments: string[] = []
   let cur = ''
-  let quote: '"' | "'" | null = null
+  let quote: '"' | "'" | "$'" | null = null
   let hasRedirect = false
   const push = () => {
     if (cur.trim()) segments.push(cur.trim())
@@ -189,6 +220,16 @@ export function splitShellSegments(
     const ch = raw[i]!
     const prev = raw[i - 1]
     const next = raw[i + 1]
+    if (quote === "$'") {
+      if (ch === '\\' && next) {
+        cur += ch + next
+        i++
+        continue
+      }
+      if (ch === "'") quote = null
+      cur += ch
+      continue
+    }
     if (quote) {
       if (ch === '\\' && quote === '"' && next) {
         cur += ch + next
@@ -197,6 +238,12 @@ export function splitShellSegments(
       }
       if (ch === quote) quote = null
       cur += ch
+      continue
+    }
+    if (ch === '$' && next === "'") {
+      quote = "$'"
+      cur += "$'"
+      i++
       continue
     }
     if (ch === '"' || ch === "'") {

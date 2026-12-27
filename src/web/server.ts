@@ -524,11 +524,19 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         }
         if (path.endsWith('/test')) {
           const drv = createDriverFromProfile(profile)
-          sendJson(res, 200, await drv.testConnection())
+          try {
+            sendJson(res, 200, await drv.testConnection())
+          } finally {
+            try {
+              ;(drv as { destroy?: () => void }).destroy?.()
+            } catch {
+              // ignore cleanup errors
+            }
+          }
           return
         }
         upsertStorageProfile(profile, true)
-        clearDriverCache()
+        clearDriverCache(profile.name)
         sendJson(res, 200, {
           ok: true,
           connections: buildConnectionsList(),
@@ -541,7 +549,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       if (req.method === 'DELETE' && connDel) {
         const id = decodeURIComponent(connDel[1]!)
         const deleted = removeStorageProfile(id)
-        clearDriverCache()
+        clearDriverCache(id)
         sendJson(res, 200, {
           deleted,
           connections: buildConnectionsList(),

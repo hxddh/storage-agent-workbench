@@ -16,7 +16,12 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { getSandboxDriver, resetSandboxDriver } from '../src/drivers/registry.js'
+import {
+  clearDriverCache,
+  getDriver,
+  getSandboxDriver,
+  resetSandboxDriver,
+} from '../src/drivers/registry.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
 import { inspectCloudLakehouseTables } from '../src/engine/lakehouse.js'
 import {
@@ -462,6 +467,12 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
     expect(classifyBashCommand('ls 2>/dev/null').risk).toBe('read')
     expect(classifyBashCommand('echo "don\'t $(rm /tmp/example-file)"').risk).toBe('destructive')
     expect(classifyBashCommand("echo 'literal $(rm /tmp/example-file)'").risk).toBe('read')
+    expect(classifyBashCommand("echo $'it\\'s'$(rm /tmp/example-file)").risk).toBe('destructive')
+    expect(classifyBashCommand("echo $'it\\'s' && rm -rf /tmp/x").risk).toBe('destructive')
+    expect(classifyBashCommand("echo $'slash \\\\' && rm -rf /tmp/x").risk).toBe('destructive')
+    expect(classifyBashCommand("echo $(echo $'it\\'s )' && rm /tmp/x)").risk).toBe('destructive')
+    expect(classifyBashCommand("echo 'foo\\'$(rm /tmp/x)").risk).toBe('destructive')
+    expect(classifyBashCommand("echo $'literal $(rm /tmp/x)'").risk).toBe('read')
 
     // 2. OSS / COS secret redaction
     const redacted = redactSecrets(
@@ -598,7 +609,39 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       )
       expect(dl.status).toBe(200)
       expect(dl.headers.get('content-disposition')).toContain("filename*=UTF-8''")
+
+      // Saving/deleting another connection must neither evict unrelated cached drivers nor destroy in-use clients
+      for (const name of ['conn-a', 'conn-b']) {
+        const res = await fetch(`${srv.url}/api/connections`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            name,
+            provider: 'minio',
+            region: 'us-east-1',
+            endpoint: 'http://127.0.0.1:9000',
+            accessKeyId: 'minioadmin',
+            secretAccessKey: 'minioadmin',
+          }),
+        })
+        expect(res.status).toBe(200)
+      }
+      const drvA = getDriver('conn-a') as unknown as { destroy: () => void }
+      let destroyedCount = 0
+      const origDestroy = drvA.destroy.bind(drvA)
+      drvA.destroy = () => {
+        destroyedCount++
+        origDestroy()
+      }
+      clearDriverCache('conn-b')
+      expect(getDriver('conn-a')).toBe(drvA)
+      expect(destroyedCount).toBe(0)
+      clearDriverCache()
+      expect(destroyedCount).toBe(0)
+      expect(getDriver('conn-a')).not.toBe(drvA)
+      origDestroy()
     } finally {
+      clearDriverCache()
       await srv.close()
       if (prevHome === undefined) delete process.env.SAGENT_HOME
       else process.env.SAGENT_HOME = prevHome
