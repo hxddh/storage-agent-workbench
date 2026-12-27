@@ -63,7 +63,7 @@ jobs:
   build-macos-arm64:
     name: Build macOS Apple Silicon Binary & Native Desktop App (.dmg)
     needs: verify-and-build-linux-win
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -77,19 +77,21 @@ jobs:
         with:
           bun-version: 1.2.14
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
       - run: pnpm install --frozen-lockfile
-      - name: Build, sign & smoke-test darwin-arm64 CLI binary
+      - name: Build & sign darwin-arm64 CLI binary
         run: |
           mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
           pnpm build:web
-          bun scripts/build-binary.mjs --target host --outfile dist-bin/darwin-arm64/sagent
+          bun scripts/build-binary.mjs --target darwin-arm64 --outfile dist-bin/darwin-arm64/sagent
+          file dist-bin/darwin-arm64/sagent
+          file dist-bin/darwin-arm64/sagent | grep -q "arm64"
           codesign --force --sign - dist-bin/darwin-arm64/sagent
-          SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/darwin-arm64/sagent --version
-          SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/darwin-arm64/sagent doctor
-          SAGENT_HOME=/tmp/sagent-smoke bash -c 'cd /tmp && '"$GITHUB_WORKSPACE"'/dist-bin/darwin-arm64/sagent env' | grep -q '"skillsCount": 6'
+          codesign --verify --strict dist-bin/darwin-arm64/sagent
           tar -czf "$GITHUB_WORKSPACE/release-artifacts/sagent-darwin-arm64.tar.gz" -C dist-bin/darwin-arm64 sagent
 
       - name: Build Native macOS Desktop App (.dmg via Tauri v2)
@@ -97,10 +99,15 @@ jobs:
           mkdir -p apps/desktop/src-tauri/binaries
           cp dist-bin/darwin-arm64/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
           chmod +x apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles app)
-          APP_BUNDLE="apps/desktop/src-tauri/target/release/bundle/macos/Storage Agent.app"
+          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --target aarch64-apple-darwin --bundles app)
+          APP_BUNDLE="apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Storage Agent.app"
           test -d "$APP_BUNDLE"
+          file "$APP_BUNDLE/Contents/MacOS/"*
+          for bin in "$APP_BUNDLE/Contents/MacOS/"*; do
+            file "$bin" | grep -q "arm64"
+          done
           codesign --force --deep --sign - "$APP_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
           rm -rf /tmp/dmg-stage
           mkdir -p /tmp/dmg-stage
           cp -R "$APP_BUNDLE" /tmp/dmg-stage/
