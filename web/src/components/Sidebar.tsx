@@ -14,7 +14,6 @@ import {
   Search,
   ShieldCheck,
   Sun,
-  Table2,
   Trash2,
 } from 'lucide-react'
 import { useState } from 'react'
@@ -116,21 +115,20 @@ export function Sidebar(props: {
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: typeof FolderOpen }> = [
     { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen },
-    { id: 'analytics', label: t(props.lang, 'analytics'), icon: BarChart3 },
-    { id: 'lakehouse', label: t(props.lang, 'lakehouse'), icon: Table2 },
+    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3 },
     { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck },
   ]
 
   return (
     <aside className="flex h-full w-[236px] shrink-0 flex-col px-2.5 py-2.5 select-none">
-      {/* Brand Row (draggable macOS titlebar zone) */}
+      {/* Brand Row (draggable macOS titlebar zone with exact traffic-light clearance) */}
       <div
         data-tauri-drag-region
         className={`flex h-9 shrink-0 items-center justify-between pr-1 ${
-          props.isTauriMac ? 'pl-16' : 'pl-2'
+          props.isTauriMac ? 'pl-[74px]' : 'pl-2'
         }`}
       >
-        <div className="flex items-center gap-2">
+        <div className="pointer-events-none flex items-center gap-2">
           <BrandMark />
           <span className="text-[13px] font-semibold tracking-[-0.02em]">Storage Agent</span>
         </div>
@@ -144,29 +142,29 @@ export function Sidebar(props: {
         </button>
       </div>
 
-      {/* Spotlight Command Trigger */}
+      {/* Spotlight Command + AI Intent Trigger */}
       <button
         type="button"
         onClick={props.onOpenPalette}
-        className="mt-2 flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12px] transition"
+        className="mt-2 flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12px] transition hover:bg-black/[0.06] dark:hover:bg-white/[0.07]"
         style={{
           backgroundColor: 'var(--bg-hover)',
           color: 'var(--text-muted)',
         }}
       >
-        <span className="flex items-center gap-2">
-          <Search className="h-3.5 w-3.5 opacity-75" />
-          <span>{t(props.lang, 'commandHint')}...</span>
+        <span className="flex items-center gap-2 truncate">
+          <Search className="h-3.5 w-3.5 shrink-0 opacity-75" />
+          <span className="truncate">{t(props.lang, 'commandHint')}...</span>
         </span>
         <kbd
-          className="rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
+          className="shrink-0 rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
           style={{ backgroundColor: 'var(--bg-panel)', boxShadow: 'var(--shadow-card)' }}
         >
           ⌘K
         </kbd>
       </button>
 
-      {/* Primary Workspace Navigation (replaces stacked top nav bar!) */}
+      {/* Primary 3-Pillar Workspace Navigation */}
       <nav className="mt-3.5 space-y-0.5">
         {navItems.map((item) => {
           const Icon = item.icon

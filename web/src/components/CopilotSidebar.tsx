@@ -56,6 +56,7 @@ export function CopilotSidebar(props: {
   conn: string
   bucket: string
   prefix: string
+  inspectedKey?: string | null
   selectedKeys: string[]
   activeTab: ActiveTab
   queuedPrompt: string | null
@@ -117,6 +118,7 @@ export function CopilotSidebar(props: {
               conn: props.conn,
               bucket: props.bucket,
               prefix: props.prefix,
+              inspectedKey: props.inspectedKey || undefined,
               selectedKeys: props.selectedKeys,
               activeTab: props.activeTab,
             },
@@ -224,6 +226,7 @@ export function CopilotSidebar(props: {
       props.conn,
       props.bucket,
       props.prefix,
+      props.inspectedKey,
       props.selectedKeys,
       props.activeTab,
       sessionId,
@@ -413,10 +416,18 @@ export function CopilotSidebar(props: {
         className="flex flex-wrap items-center justify-between gap-1.5 border-b px-3.5 py-2 text-[11px]"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="rounded-md bg-indigo-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="max-w-full truncate rounded-md bg-indigo-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
             @{props.conn}/{props.bucket || '*'}/{props.prefix}
           </span>
+          {props.inspectedKey && (
+            <span
+              title={props.inspectedKey}
+              className="max-w-[180px] truncate rounded-md bg-sky-500/10 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-sky-700 dark:text-sky-300"
+            >
+              {t(props.lang, 'inspectingFile')}: {props.inspectedKey.split('/').pop()}
+            </span>
+          )}
           {props.selectedKeys.length > 0 && (
             <span className="rounded-md bg-violet-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-violet-700 dark:text-violet-300">
               {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
@@ -446,8 +457,8 @@ export function CopilotSidebar(props: {
             >
               {props.configured
                 ? props.lang === 'zh'
-                  ? '已自动感知当前桶、前缀与选中文件，直接提问即可分析与排障。'
-                  : 'Aware of your active bucket, prefix, and selected files.'
+                  ? '已自动感知当前桶、前缀与正在预览的文件，直接提问即可分析与排障。'
+                  : 'Aware of your active bucket, prefix, and currently inspected file.'
                 : t(props.lang, 'noModelBanner')}
             </p>
             {!props.configured && (
@@ -495,22 +506,23 @@ export function CopilotSidebar(props: {
           ) : m.role === 'tool' ? (
             <div
               key={m.id}
-              className="surface-card flex items-center gap-2 rounded-xl px-3 py-2 font-mono-num text-[11px]"
+              className="flex items-center gap-2 rounded-xl px-2.5 py-1.5 font-mono-num text-[11px]"
+              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
             >
-              <Terminal className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
-              <span className="font-semibold">{m.toolName}</span>
-              <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
-                {m.text}
-              </span>
-              <span className="ml-auto shrink-0">
+              <span className="shrink-0">
                 {m.ok === true ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                 ) : m.ok === false ? (
-                  <XCircle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+                  <XCircle className="h-3 w-3 text-rose-600 dark:text-rose-400" />
                 ) : (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                  <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />
                 )}
               </span>
+              <Terminal className="h-3 w-3 shrink-0 opacity-55" />
+              <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                {m.toolName}
+              </span>
+              <span className="truncate opacity-80">{m.text}</span>
             </div>
           ) : m.role === 'error' ? (
             <div
@@ -565,7 +577,7 @@ export function CopilotSidebar(props: {
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-                  Thinking...
+                  {t(props.lang, 'thinking')}
                 </div>
               ) : null}
             </div>
@@ -577,7 +589,7 @@ export function CopilotSidebar(props: {
           <div className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-[12px]">
             <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
               <ShieldAlert className="h-4 w-4" />
-              Approval Required ({approval.risk})
+              {t(props.lang, 'approvalRequired')} ({approval.risk})
             </div>
             <div className="text-[11.5px] leading-relaxed">{approval.reason}</div>
             <pre
@@ -587,24 +599,30 @@ export function CopilotSidebar(props: {
               {approval.preview}
             </pre>
             <div className="flex flex-wrap gap-1.5">
-              {(['allow-once', 'allow-session', 'deny'] as const).map((dec) => (
+              {(
+                [
+                  { id: 'allow-once', label: t(props.lang, 'allowOnce') },
+                  { id: 'allow-session', label: t(props.lang, 'allowSession') },
+                  { id: 'deny', label: t(props.lang, 'deny') },
+                ] as const
+              ).map((dec) => (
                 <button
-                  key={dec}
+                  key={dec.id}
                   type="button"
                   onClick={async () => {
                     await apiJson('/api/approve', {
                       method: 'POST',
-                      body: JSON.stringify({ id: approval.id, decision: dec }),
+                      body: JSON.stringify({ id: approval.id, decision: dec.id }),
                     })
                     setApproval(null)
                   }}
                   className={`rounded-lg px-3 py-1 text-[11px] font-medium transition ${
-                    dec === 'deny'
+                    dec.id === 'deny'
                       ? 'border border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
                       : 'btn-primary'
                   }`}
                 >
-                  {dec}
+                  {dec.label}
                 </button>
               ))}
             </div>

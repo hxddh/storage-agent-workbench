@@ -3,9 +3,13 @@
   "identifier": "default",
   "description": "Default capability for Storage Agent Desktop Workbench",
   "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*/*"]
+  },
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
+    "core:window:allow-toggle-maximize",
     "shell:allow-open"
   ]
 }

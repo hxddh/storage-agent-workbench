@@ -1,16 +1,19 @@
 import {
   AlertTriangle,
+  BarChart3,
   ChevronRight,
   DollarSign,
   Folder,
   HardDrive,
   Layers,
   RefreshCw,
+  Table2,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { apiJson, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { SpaceAnalyticsReport } from '../types'
+import { LakehouseView } from './LakehouseView'
 
 const TILE_PALETTE = [
   {
@@ -50,19 +53,28 @@ export function SpaceAnalyticsView(props: {
   conn: string
   bucket: string
   prefix: string
+  initialMode?: { mode: 'space' | 'lakehouse'; nonce: number } | null
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onDrillPrefix: (prefix: string) => void
   onJumpToObject: (key: string) => void
+  onNotify?: (msg: string) => void
 }) {
+  const [mode, setMode] = useState<'space' | 'lakehouse'>('space')
+  const [lakehouseCount, setLakehouseCount] = useState<number | null>(null)
   const [report, setReport] = useState<SpaceAnalyticsReport | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (props.initialMode) setMode(props.initialMode.mode)
+  }, [props.initialMode])
 
   const load = useCallback(async () => {
     if (!props.bucket) return
     setLoading(true)
     setError('')
+    setLakehouseCount(null)
     try {
       const data = await apiJson<SpaceAnalyticsReport>(
         `/api/analytics/space${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix, maxObjects: 5000 })}`,
@@ -85,65 +97,122 @@ export function SpaceAnalyticsView(props: {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* Unified 52px Header */}
+      {/* Unified 52px Insights Header */}
       <header
         data-tauri-drag-region
         className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex min-w-0 items-center gap-1 text-[13.5px]">
+        <div className="flex min-w-0 items-center gap-2 text-[13.5px]">
           {props.headerLeading}
-          <button
-            type="button"
-            onClick={() => props.onDrillPrefix('')}
-            className="btn-ghost rounded-lg px-2 py-1 font-semibold tracking-[-0.015em]"
-            style={{ color: 'var(--text-primary)' }}
+          <div
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-xl p-1"
+            style={{ backgroundColor: 'var(--bg-elevated)' }}
           >
-            {props.bucket}
-          </button>
-          {segments.map((seg, i) => {
-            const p = `${segments.slice(0, i + 1).join('/')}/`
-            return (
-              <span key={p} className="flex items-center gap-0.5">
-                <ChevronRight className="h-3.5 w-3.5 opacity-30" />
-                <button
-                  type="button"
-                  onClick={() => props.onDrillPrefix(p)}
-                  className="btn-ghost rounded-lg px-1.5 py-1 font-medium"
-                >
-                  {seg}
-                </button>
-              </span>
-            )
-          })}
-          {report && (
-            <span
-              className="ml-2 rounded-full px-2 py-0.5 font-mono-num text-[11px]"
-              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+            <button
+              type="button"
+              onClick={() => setMode('space')}
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all ${
+                mode === 'space' ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
+              }`}
+              style={{
+                backgroundColor: mode === 'space' ? 'var(--bg-panel)' : 'transparent',
+                color: mode === 'space' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              }}
             >
-              {report.scannedObjects.toLocaleString()} {objUnit}
-              {report.truncated ? (props.lang === 'zh' ? ' · 抽样' : ' · sampled') : ''}
-            </span>
-          )}
+              <BarChart3
+                className={`h-3.5 w-3.5 ${mode === 'space' ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
+              />
+              {t(props.lang, 'analytics')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('lakehouse')}
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all ${
+                mode === 'lakehouse' ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
+              }`}
+              style={{
+                backgroundColor: mode === 'lakehouse' ? 'var(--bg-panel)' : 'transparent',
+                color: mode === 'lakehouse' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              }}
+            >
+              <Table2
+                className={`h-3.5 w-3.5 ${mode === 'lakehouse' ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
+              />
+              {t(props.lang, 'lakehouse')}
+              {lakehouseCount !== null && lakehouseCount > 0 && (
+                <span className="rounded-full bg-indigo-500/15 px-1.5 font-mono-num text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
+                  {lakehouseCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="hidden min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap sm:flex">
+            <button
+              type="button"
+              onClick={() => props.onDrillPrefix('')}
+              className="btn-ghost shrink-0 rounded-lg px-2 py-1 text-[13px] font-semibold tracking-[-0.015em]"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              {props.bucket}
+            </button>
+            {segments.map((seg, i) => {
+              const p = `${segments.slice(0, i + 1).join('/')}/`
+              return (
+                <span key={p} className="flex min-w-0 items-center gap-0.5">
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-30" />
+                  <button
+                    type="button"
+                    onClick={() => props.onDrillPrefix(p)}
+                    className="btn-ghost truncate rounded-lg px-1.5 py-1 text-[13px] font-medium"
+                  >
+                    {seg}
+                  </button>
+                </span>
+              )
+            })}
+            {mode === 'space' && report && (
+              <span
+                className="ml-1.5 shrink-0 rounded-full px-2 py-0.5 font-mono-num text-[11px]"
+                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+              >
+                {report.scannedObjects.toLocaleString()} {objUnit}
+                {report.truncated ? (props.lang === 'zh' ? ' · 抽样' : ' · sampled') : ''}
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => void load()}
-            className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            {t(props.lang, 'rescan')}
-          </button>
+          {mode === 'space' && (
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              {t(props.lang, 'rescan')}
+            </button>
+          )}
           {props.headerTrailing}
         </div>
       </header>
 
       {/* Body */}
       <div className="flex-1 overflow-y-auto px-6 py-5">
-        {loading && !report ? (
+        {mode === 'lakehouse' ? (
+          <LakehouseView
+            embedded
+            lang={props.lang}
+            conn={props.conn}
+            bucket={props.bucket}
+            prefix=""
+            onCountChange={setLakehouseCount}
+            onNotify={(m) => props.onNotify?.(m)}
+          />
+        ) : loading && !report ? (
           <div className="space-y-5">
             <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
               {[0, 1, 2, 3].map((k) => (

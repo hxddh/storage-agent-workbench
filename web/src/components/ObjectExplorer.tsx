@@ -317,6 +317,8 @@ export function ObjectExplorer(props: {
   headerTrailing?: ReactNode
   onPrefixChange: (prefix: string) => void
   onSelectedKeysChange: (keys: string[]) => void
+  onInspectedKeyChange?: (key: string | null) => void
+  onOpenLakehouse?: () => void
   onOpenCopySync: (keys: string[]) => void
   onAskCopilot: (prompt: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
@@ -628,9 +630,22 @@ export function ObjectExplorer(props: {
     overscan: 16,
   })
 
-  // Native desktop keyboard navigation (/, ↑, ↓, Enter, Backspace, Escape)
+  const onInspectedRef = useRef(props.onInspectedKeyChange)
+  onInspectedRef.current = props.onInspectedKeyChange
+  useEffect(() => {
+    onInspectedRef.current?.(inspectedKey)
+  }, [inspectedKey])
+
+  // Native macOS Finder / TablePlus keyboard ergonomics (/, ⌘F, Space Quick Look, ↑, ↓, Enter, Backspace, Escape)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        searchInputRef.current?.focus()
+        searchInputRef.current?.select()
+        return
+      }
+
       const target = e.target as HTMLElement | null
       const typing =
         target &&
@@ -643,6 +658,16 @@ export function ObjectExplorer(props: {
       if (e.key === '/' && !e.metaKey && !e.ctrlKey) {
         e.preventDefault()
         searchInputRef.current?.focus()
+      } else if (e.key === ' ' && !e.metaKey && !e.ctrlKey) {
+        if (focusedIndex >= 0 && rows[focusedIndex] && !rows[focusedIndex]!.isFolder) {
+          e.preventDefault()
+          const targetKey = rows[focusedIndex]!.key
+          if (inspectedKey === targetKey) setInspectedKey(null)
+          else void loadInspector(targetKey)
+        } else if (inspectedKey) {
+          e.preventDefault()
+          setInspectedKey(null)
+        }
       } else if (e.key === 'Escape' && inspectedKey) {
         if (editing) setEditing(false)
         else if (inspectorExpanded) setInspectorExpanded(false)
@@ -957,12 +982,30 @@ export function ObjectExplorer(props: {
           })}
           {page && !searchResults && (
             <span
-              className="ml-1.5 hidden rounded-full px-2 py-0.5 font-mono-num text-[11px] sm:inline"
+              className="ml-1.5 hidden shrink-0 rounded-full px-2 py-0.5 font-mono-num text-[11px] sm:inline"
               style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
             >
               {page.folders.length + page.objects.length}
             </span>
           )}
+          {props.onOpenLakehouse &&
+            page?.folders.some(
+              (f) =>
+                f.name === '_delta_log' ||
+                f.name === 'metadata' ||
+                f.name === 'delta_orders' ||
+                f.name === 'iceberg_events',
+            ) && (
+              <button
+                type="button"
+                onClick={props.onOpenLakehouse}
+                title={t(props.lang, 'lakehouseTitle')}
+                className="ml-1 hidden shrink-0 items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[10.5px] font-medium text-violet-700 transition hover:bg-violet-500/18 dark:text-violet-300 md:inline-flex"
+              >
+                <Table2 className="h-3 w-3" />
+                {t(props.lang, 'lakehouse')}
+              </button>
+            )}
           <button
             type="button"
             title={t(props.lang, 'copyUri')}
@@ -970,7 +1013,7 @@ export function ObjectExplorer(props: {
               void navigator.clipboard.writeText(`s3://${props.bucket}/${props.prefix}`)
               props.onNotify(t(props.lang, 'copied'))
             }}
-            className="btn-ghost ml-0.5 rounded-md p-1 opacity-0 transition group-hover:opacity-100"
+            className="btn-ghost ml-0.5 shrink-0 rounded-md p-1 opacity-0 transition group-hover:opacity-100"
           >
             <Copy className="h-3 w-3" />
           </button>

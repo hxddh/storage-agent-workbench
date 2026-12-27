@@ -9,6 +9,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Sparkles,
   Trash2,
   X,
   XCircle,
@@ -1031,7 +1032,7 @@ export function SnapshotsModal(props: {
   )
 }
 
-// ── 6. Raycast-Grade Keyboard-First Command Palette (⌘K) ─────────────────────────────────────
+// ── 6. Raycast-Grade Unified Command + AI Intent Bar (⌘K) ────────────────────────────────────
 export function CommandPaletteModal(props: {
   lang: Lang
   open: boolean
@@ -1040,6 +1041,10 @@ export function CommandPaletteModal(props: {
   onClose: () => void
   onSelectBucket: (conn: string, bucket: string) => void
   onSelectTab: (tab: ActiveTab) => void
+  onOpenInsightsMode?: (mode: 'space' | 'lakehouse') => void
+  onOpenGovTool?: (tool: 'undelete' | 'cors' | 'xray', xrayUrl?: string) => void
+  onJumpUri?: (uri: string) => void
+  onAskCopilot?: (prompt: string) => void
   onOpenConnect: () => void
   onOpenModel: () => void
   onToggleTheme: () => void
@@ -1059,38 +1064,81 @@ export function CommandPaletteModal(props: {
   if (!props.open) return null
 
   const zh = props.lang === 'zh'
-  const items: Array<{ id: string; label: string; group: string; run: () => void }> = [
+  const raw = query.trim()
+  const q = raw.toLowerCase()
+
+  const items: Array<{
+    id: string
+    label: string
+    hint?: string
+    group: string
+    accent?: boolean
+    run: () => void
+  }> = [
     {
       id: 'tab-objects',
-      label: zh ? '切换到：对象浏览' : 'Switch to Objects Explorer',
+      label: zh ? '文件浏览 (Files)' : 'Switch to Files',
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('objects'),
     },
     {
       id: 'tab-analytics',
-      label: zh ? '切换到：空间与成本热图' : 'Switch to Space & Cost Treemap',
+      label: zh ? '洞察：空间与成本热图' : 'Insights: Space & Cost Treemap',
       group: zh ? '视图' : 'Views',
-      run: () => props.onSelectTab('analytics'),
+      run: () => {
+        props.onSelectTab('insights')
+        props.onOpenInsightsMode?.('space')
+      },
     },
     {
       id: 'tab-lakehouse',
-      label: zh ? '切换到：云端数据湖透视' : 'Switch to Cloud Lakehouse Inspector',
+      label: zh
+        ? '洞察：云端数据湖透视 (Delta / Iceberg)'
+        : 'Insights: Cloud Lakehouse (Delta / Iceberg)',
       group: zh ? '视图' : 'Views',
-      run: () => props.onSelectTab('lakehouse'),
+      run: () => {
+        props.onSelectTab('insights')
+        props.onOpenInsightsMode?.('lakehouse')
+      },
     },
     {
       id: 'tab-gov',
-      label: zh
-        ? '切换到：安全体检、误删恢复与 CORS 探针'
-        : 'Switch to Audit, Undelete & CORS Probe',
+      label: zh ? '治理：安全与成本体检' : 'Guard: Security & Cost Audit',
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('governance'),
     },
     {
+      id: 'tab-undelete',
+      label: zh ? '诊断工具：误删恢复 (Time-Travel Undelete)' : 'Diagnostics: Time-Travel Undelete',
+      group: zh ? '诊断' : 'Tools',
+      run: () => {
+        props.onSelectTab('governance')
+        props.onOpenGovTool?.('undelete')
+      },
+    },
+    {
+      id: 'tab-cors',
+      label: zh ? '诊断工具：CORS 跨域预检探针' : 'Diagnostics: CORS Preflight Probe',
+      group: zh ? '诊断' : 'Tools',
+      run: () => {
+        props.onSelectTab('governance')
+        props.onOpenGovTool?.('cors')
+      },
+    },
+    {
+      id: 'tab-xray',
+      label: zh ? '诊断工具：预签名 URL 403 透视' : 'Diagnostics: Presigned URL X-Ray',
+      group: zh ? '诊断' : 'Tools',
+      run: () => {
+        props.onSelectTab('governance')
+        props.onOpenGovTool?.('xray')
+      },
+    },
+    {
       id: 'act-connect',
       label: zh
-        ? '连接云存储 (AWS / OSS / COS / R2 / MinIO)'
-        : 'Connect Cloud Storage (AWS / OSS / COS / R2 / MinIO)',
+        ? '连接云存储 (AWS / OSS / COS / R2 / MinIO) (⌘N)'
+        : 'Connect Cloud Storage (AWS / OSS / COS / R2 / MinIO) (⌘N)',
       group: zh ? '操作' : 'Actions',
       run: props.onOpenConnect,
     },
@@ -1125,15 +1173,63 @@ export function CommandPaletteModal(props: {
     for (const b of props.bucketsByConn[c.id] || []) {
       items.push({
         id: `bk-${c.id}-${b.name}`,
-        label: zh ? `打开存储桶 ${c.name} / ${b.name}` : `Open bucket ${c.name} / ${b.name}`,
+        label: `${c.name} / ${b.name}`,
         group: zh ? '存储桶' : 'Buckets',
         run: () => props.onSelectBucket(c.id, b.name),
       })
     }
   }
 
-  const q = query.trim().toLowerCase()
-  const filtered = q ? items.filter((it) => it.label.toLowerCase().includes(q)) : items
+  // Smart intent items when the user pastes a storage URI, presigned URL, or types natural language
+  const smartItems: typeof items = []
+  if (/^(s3|oss|cos):\/\/.+/i.test(raw) && props.onJumpUri) {
+    smartItems.push({
+      id: 'smart-uri',
+      label: `${t(props.lang, 'openUriAction')}：${raw}`,
+      group: 'URI',
+      accent: true,
+      run: () => props.onJumpUri?.(raw),
+    })
+  }
+  if (
+    /^https?:\/\/.+/i.test(raw) &&
+    /(x-amz-|signature=|ossaccesskeyid=|q-signature=|expires=)/i.test(raw) &&
+    props.onOpenGovTool
+  ) {
+    smartItems.push({
+      id: 'smart-xray',
+      label: t(props.lang, 'xrayUrlAction'),
+      hint: raw.slice(0, 48),
+      group: 'X-Ray',
+      accent: true,
+      run: () => {
+        props.onSelectTab('governance')
+        props.onOpenGovTool?.('xray', raw)
+      },
+    })
+  }
+
+  const matchedStatic = q
+    ? items.filter((it) => it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q))
+    : items
+
+  const askAiItem =
+    raw.length >= 2 && props.onAskCopilot
+      ? [
+          {
+            id: 'smart-ai',
+            label: `${t(props.lang, 'askAiIntent')}：「${raw}」`,
+            group: 'AI',
+            accent: true,
+            run: () => props.onAskCopilot?.(raw),
+          },
+        ]
+      : []
+
+  const filtered =
+    matchedStatic.length > 0
+      ? [...smartItems, ...matchedStatic, ...askAiItem]
+      : [...smartItems, ...askAiItem]
   const safeIdx = Math.min(activeIndex, Math.max(0, filtered.length - 1))
 
   return (
@@ -1150,7 +1246,11 @@ export function CommandPaletteModal(props: {
           className="flex items-center gap-2.5 border-b px-4 py-3.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <Search className="h-4 w-4 text-indigo-500" />
+          {matchedStatic.length === 0 && raw.length >= 2 ? (
+            <Sparkles className="h-4 w-4 text-indigo-500" />
+          ) : (
+            <Search className="h-4 w-4 text-indigo-500" />
+          )}
           <input
             autoFocus
             value={query}
@@ -1198,16 +1298,27 @@ export function CommandPaletteModal(props: {
                     it.run()
                     props.onClose()
                   }}
-                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[12.5px] transition ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] transition ${
                     selected
                       ? 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
                       : 'hover:bg-indigo-500/8'
                   }`}
                 >
-                  <span className="font-medium">{it.label}</span>
+                  <span className="flex min-w-0 items-center gap-2">
+                    {it.accent && <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-500" />}
+                    <span className="truncate font-medium">{it.label}</span>
+                  </span>
                   <span
-                    className="rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
-                    style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                    className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono-num text-[10px] ${
+                      it.accent
+                        ? 'bg-indigo-500/15 font-semibold text-indigo-600 dark:text-indigo-300'
+                        : ''
+                    }`}
+                    style={
+                      it.accent
+                        ? undefined
+                        : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }
+                    }
                   >
                     {it.group}
                   </span>

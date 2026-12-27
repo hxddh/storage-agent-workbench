@@ -279,11 +279,16 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`)
       const path = url.pathname
 
-      // Auto-authenticate browser on `/?token=...`
+      // Auto-authenticate browser on `/?token=...` (and preserve native desktop shell hint)
       if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
         const qTok = url.searchParams.get('token')
         if (qTok && safeMatch(qTok)) {
-          res.writeHead(302, { location: '/', 'set-cookie': makeCookieHeader() })
+          const cookies = [makeCookieHeader()]
+          const desk = url.searchParams.get('desktop')
+          if (desk && ['macos', 'windows', 'linux'].includes(desk)) {
+            cookies.push(`sagent_desktop=${desk}; SameSite=Strict; Path=/`)
+          }
+          res.writeHead(302, { location: '/', 'set-cookie': cookies })
           res.end()
           return
         }
@@ -1100,19 +1105,31 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           return
         }
 
-        // Inject active Workbench context so Copilot knows exact connection/bucket/prefix/selected objects
+        // Inject active Workbench context so Copilot knows exact connection/bucket/prefix/inspected/selected objects
         const wb = body.workbenchContext as
           | {
               conn?: string
               bucket?: string
               prefix?: string
+              inspectedKey?: string | null
               selectedKeys?: string[]
               activeTab?: string
             }
           | undefined
-        const ctxNote = wb?.bucket
-          ? `[Active Workbench Context: connection="${wb.conn || 'sandbox'}", bucket="${wb.bucket}", prefix="${wb.prefix || ''}", tab="${wb.activeTab || 'objects'}"${wb.selectedKeys?.length ? `, selectedKeys=${JSON.stringify(wb.selectedKeys.slice(0, 10))}` : ''}]\n\n`
-          : ''
+        const ctxParts = wb?.bucket
+          ? [
+              `connection="${wb.conn || 'sandbox'}"`,
+              `bucket="${wb.bucket}"`,
+              `prefix="${wb.prefix || ''}"`,
+              `tab="${wb.activeTab || 'objects'}"`,
+              ...(wb.inspectedKey ? [`currentlyInspecting="${wb.inspectedKey}"`] : []),
+              ...(wb.selectedKeys?.length
+                ? [`selectedKeys=${JSON.stringify(wb.selectedKeys.slice(0, 10))}`]
+                : []),
+            ]
+          : []
+        const ctxNote =
+          ctxParts.length > 0 ? `[Active Workbench Context: ${ctxParts.join(', ')}]\n\n` : ''
         const prompt = `${ctxNote}${rawPrompt}`
 
         const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''

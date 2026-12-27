@@ -305,4 +305,4 @@ export interface WorkbenchState {
   transfers: TransferJob[]
 }
 
-export type ActiveTab = 'objects' | 'analytics' | 'lakehouse' | 'governance'
+export type ActiveTab = 'objects' | 'insights' | 'governance'

@@ -5,6 +5,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{menu::Menu, Manager, RunEvent};
+#[cfg(target_os = "macos")]
+use tauri::WindowEvent;
 
 struct SidecarState(Mutex<Option<Child>>);
 
@@ -30,9 +32,19 @@ fn wait_for_port(port: u16, timeout: Duration) -> bool {
     if TcpStream::connect(("127.0.0.1", port)).is_ok() {
       return true;
     }
-    std::thread::sleep(Duration::from_millis(40));
+    std::thread::sleep(Duration::from_millis(35));
   }
   false
+}
+
+fn desktop_platform_tag() -> &'static str {
+  if cfg!(target_os = "macos") {
+    "macos"
+  } else if cfg!(target_os = "windows") {
+    "windows"
+  } else {
+    "linux"
+  }
 }
 
 fn resolve_sidecar_path(app: &tauri::App) -> std::path::PathBuf {
@@ -75,59 +87,93 @@ fn main() {
     .plugin(tauri_plugin_shell::init())
     .manage(SidecarState(Mutex::new(None)))
     .setup(|app| {
-      // Enable standard macOS/Windows native app menu so ⌘C / ⌘V / ⌘A / ⌘Z / ⌘Q work natively
+      // Native OS menu bar so ⌘C / ⌘V / ⌘A / ⌘Z / ⌘H / ⌘M / ⌘Q work natively
       if let Ok(menu) = Menu::default(app.handle()) {
         let _ = app.set_menu(menu);
+      }
+
+      // Show window immediately with serene embedded boot state (zero frozen Dock bounce)
+      if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
       }
 
       let port = pick_free_port();
       let token = generate_token();
       let sidecar = resolve_sidecar_path(app);
+      let handle = app.handle().clone();
 
-      let child = Command::new(sidecar)
-        .args([
-          "--port",
-          &port.to_string(),
-          "--token",
-          &token,
-          "--no-open",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok();
+      // Spawn sidecar and wait asynchronously off the main UI thread
+      std::thread::spawn(move || {
+        let child = Command::new(sidecar)
+          .args([
+            "--port",
+            &port.to_string(),
+            "--token",
+            &token,
+            "--no-open",
+          ])
+          .stdout(Stdio::null())
+          .stderr(Stdio::null())
+          .spawn()
+          .ok();
 
-      if let Some(proc) = child {
-        if let Ok(mut guard) = app.state::<SidecarState>().0.lock() {
-          *guard = Some(proc);
-        }
-        if wait_for_port(port, Duration::from_secs(12)) {
-          if let Some(win) = app.get_webview_window("main") {
-            let url = format!("http://127.0.0.1:{}/?token={}", port, token);
-            if let Ok(parsed) = url.parse() {
-              let _ = win.navigate(parsed);
+        if let Some(proc) = child {
+          if let Ok(mut guard) = handle.state::<SidecarState>().0.lock() {
+            *guard = Some(proc);
+          }
+          if wait_for_port(port, Duration::from_secs(15)) {
+            if let Some(win) = handle.get_webview_window("main") {
+              let url = format!(
+                "http://127.0.0.1:{}/?token={}&desktop={}",
+                port,
+                token,
+                desktop_platform_tag()
+              );
+              if let Ok(parsed) = url.parse() {
+                let _ = win.navigate(parsed);
+              }
             }
           }
         }
-      }
+      });
 
-      if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.set_focus();
-      }
       Ok(())
     })
     .build(tauri::generate_context!())
     .expect("error building Storage Agent Desktop");
 
   app.run(|app_handle, event| {
-    if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
-      if let Ok(mut guard) = app_handle.state::<SidecarState>().0.lock() {
-        if let Some(mut child) = guard.take() {
-          let _ = child.kill();
-          let _ = child.wait();
+    match event {
+      #[cfg(target_os = "macos")]
+      RunEvent::WindowEvent {
+        label,
+        event: WindowEvent::CloseRequested { api, .. },
+        ..
+      } if label == "main" => {
+        // Native macOS convention: red × hides window; clicking Dock icon restores instantaneously
+        api.prevent_close();
+        if let Some(win) = app_handle.get_webview_window("main") {
+          let _ = win.hide();
         }
       }
+      #[cfg(target_os = "macos")]
+      RunEvent::Reopen { .. } => {
+        if let Some(win) = app_handle.get_webview_window("main") {
+          let _ = win.unminimize();
+          let _ = win.show();
+          let _ = win.set_focus();
+        }
+      }
+      RunEvent::Exit => {
+        if let Ok(mut guard) = app_handle.state::<SidecarState>().0.lock() {
+          if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+          }
+        }
+      }
+      _ => {}
     }
   });
 }

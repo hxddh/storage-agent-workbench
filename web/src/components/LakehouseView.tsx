@@ -18,13 +18,16 @@ export function LakehouseView(props: {
   conn: string
   bucket: string
   prefix: string
+  embedded?: boolean
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
+  onCountChange?: (count: number) => void
   onNotify: (msg: string) => void
 }) {
   const [tables, setTables] = useState<LakehouseTableReport[]>([])
   const [loading, setLoading] = useState(false)
   const [copiedSql, setCopiedSql] = useState<string | null>(null)
+  const onCountRef = props.onCountChange
 
   const load = useCallback(async () => {
     if (!props.bucket) return
@@ -33,53 +36,57 @@ export function LakehouseView(props: {
       const res = await apiJson<{ tables: LakehouseTableReport[] }>(
         `/api/lakehouse/inspect${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })}`,
       )
-      setTables(res.tables || [])
+      const list = res.tables || []
+      setTables(list)
+      onCountRef?.(list.length)
     } finally {
       setLoading(false)
     }
-  }, [props.conn, props.bucket, props.prefix])
+  }, [props.conn, props.bucket, props.prefix, onCountRef])
 
   useEffect(() => {
     void load()
   }, [load])
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
-      {/* Unified 52px Header */}
-      <header
-        data-tauri-drag-region
-        className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b px-5"
-        style={{ borderColor: 'var(--border-subtle)' }}
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          {props.headerLeading}
-          <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em]">
-            {t(props.lang, 'lakehouse')} · {props.bucket}
-          </h2>
-          <span
-            className="hidden truncate text-[11.5px] md:inline"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            Delta Lake &amp; Apache Iceberg
-          </span>
-        </div>
+    <div className={props.embedded ? 'space-y-5' : 'flex h-full flex-col overflow-hidden'}>
+      {/* Standalone Header (omitted when embedded inside unified Insights view) */}
+      {!props.embedded && (
+        <header
+          data-tauri-drag-region
+          className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b px-5"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            {props.headerLeading}
+            <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.015em]">
+              {t(props.lang, 'lakehouse')} · {props.bucket}
+            </h2>
+            <span
+              className="hidden truncate text-[11.5px] md:inline"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Delta Lake &amp; Apache Iceberg
+            </span>
+          </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => void load()}
-            className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            {t(props.lang, 'scanBucket')}
-          </button>
-          {props.headerTrailing}
-        </div>
-      </header>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              {t(props.lang, 'scanBucket')}
+            </button>
+            {props.headerTrailing}
+          </div>
+        </header>
+      )}
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+      <div className={props.embedded ? 'space-y-5' : 'flex-1 overflow-y-auto px-6 py-5 space-y-5'}>
         {loading && tables.length === 0 ? (
           <div
             className="flex h-44 items-center justify-center gap-2.5 text-xs"

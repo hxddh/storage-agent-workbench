@@ -1,9 +1,8 @@
-import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, Sparkles } from 'lucide-react'
+import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw, Sparkles } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { apiJson, qs } from './api'
 import { CopilotSidebar } from './components/CopilotSidebar'
 import { GovernanceOpsView } from './components/GovernanceOpsView'
-import { LakehouseView } from './components/LakehouseView'
 import {
   CommandPaletteModal,
   ConnectCloudModal,
@@ -35,13 +34,83 @@ function writePref(key: string, value: string) {
   }
 }
 
-const IS_TAURI_MAC =
-  typeof window !== 'undefined' &&
-  '__TAURI_INTERNALS__' in window &&
-  /Mac/i.test(navigator.platform || navigator.userAgent)
+function detectDesktopMac(): boolean {
+  if (typeof window === 'undefined') return false
+  const uaMac = /Mac/i.test(navigator.platform || navigator.userAgent)
+  if ('__TAURI_INTERNALS__' in window && uaMac) return true
+  if (/(?:^|;\s*)sagent_desktop=macos(?:;|$)/.test(document.cookie)) return true
+  try {
+    const q = new URLSearchParams(window.location.search).get('desktop')
+    if (q === 'macos') return true
+  } catch {
+    // ignore
+  }
+  return false
+}
+
+const IS_TAURI_MAC = detectDesktopMac()
+
+function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => void }) {
+  return (
+    <div
+      data-tauri-drag-region
+      className="ambient-mesh flex h-screen w-screen flex-col items-center justify-center gap-4 select-none"
+    >
+      <div
+        className="flex h-14 w-14 items-center justify-center rounded-2xl border"
+        style={{
+          backgroundColor: 'var(--bg-panel)',
+          borderColor: 'var(--border-subtle)',
+          boxShadow: 'var(--shadow-sheet)',
+        }}
+      >
+        <svg viewBox="0 0 24 24" className="h-7 w-7 animate-pulse" aria-hidden="true">
+          <defs>
+            <linearGradient id="saBootGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#6366f1" />
+              <stop offset="100%" stopColor="#38bdf8" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M4.5 8.2L12 3.8l7.5 4.4v7.6L12 20.2l-7.5-4.4V8.2z"
+            fill="url(#saBootGrad)"
+            fillOpacity="0.16"
+            stroke="url(#saBootGrad)"
+            strokeWidth="1.8"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M4.5 8.2L12 12.5l7.5-4.3M12 12.5v7.7"
+            fill="none"
+            stroke="url(#saBootGrad)"
+            strokeWidth="1.65"
+            strokeLinecap="round"
+          />
+        </svg>
+      </div>
+      <div className="text-center">
+        <div className="text-[14px] font-semibold tracking-[-0.02em]">Storage Agent</div>
+        <div className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+          {props.error ? props.error : t(props.lang, 'bootingEngine')}
+        </div>
+      </div>
+      {props.error && (
+        <button
+          type="button"
+          onClick={props.onRetry}
+          className="btn-primary mt-1 flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-medium"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          {t(props.lang, 'bootRetry')}
+        </button>
+      )}
+    </div>
+  )
+}
 
 export function App() {
   const [state, setState] = useState<WorkbenchState | null>(null)
+  const [bootError, setBootError] = useState('')
   const [lang, setLang] = useState<Lang>(() =>
     readPref('sagent.lang', 'zh') === 'en' ? 'en' : 'zh',
   )
@@ -51,8 +120,18 @@ export function App() {
   const [activeConn, setActiveConn] = useState('sandbox')
   const [activeBucket, setActiveBucket] = useState('')
   const [prefix, setPrefix] = useState('')
+  const [inspectedKey, setInspectedKey] = useState<string | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
   const [activeTab, setActiveTab] = useState<ActiveTab>('objects')
+  const [insightsMode, setInsightsMode] = useState<{
+    mode: 'space' | 'lakehouse'
+    nonce: number
+  } | null>(null)
+  const [govFocusTool, setGovFocusTool] = useState<{
+    tool: 'undelete' | 'cors' | 'xray'
+    xrayUrl?: string
+    nonce: number
+  } | null>(null)
 
   const [bucketsByConn, setBucketsByConn] = useState<Record<string, BucketInfo[]>>({})
   const [loadingConn, setLoadingConn] = useState<Record<string, boolean>>({})
@@ -111,6 +190,9 @@ export function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault()
         setSidebarOpen((v) => !v)
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        setConnectModal({ open: true, tab: 'new' })
       } else if (e.key === 'Escape') {
         setPaletteOpen(false)
         setConnectModal((m) => (m.open ? { ...m, open: false } : m))
@@ -151,6 +233,7 @@ export function App() {
   const refreshState = useCallback(
     async (init = false) => {
       try {
+        setBootError('')
         const s = await apiJson<WorkbenchState>('/api/state')
         setState(s)
         setTransfers(s.transfers || [])
@@ -160,7 +243,9 @@ export function App() {
           void loadBuckets(def.id, true)
         }
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), 'err')
+        const msg = err instanceof Error ? err.message : String(err)
+        if (init) setBootError(msg)
+        else notify(msg, 'err')
       }
     },
     [loadBuckets, notify],
@@ -171,6 +256,7 @@ export function App() {
   }, [refreshState])
 
   useEffect(() => {
+    if (!state) return
     const es = new EventSource('/api/transfers/stream')
     es.addEventListener('init', (ev) => {
       try {
@@ -197,7 +283,26 @@ export function App() {
       }
     })
     return () => es.close()
-  }, [])
+  }, [state])
+
+  if (!state) {
+    return (
+      <DesktopBootScreen lang={lang} error={bootError} onRetry={() => void refreshState(true)} />
+    )
+  }
+
+  const jumpToUri = (uri: string) => {
+    const clean = uri.replace(/^(s3|oss|cos):\/\//i, '')
+    const slash = clean.indexOf('/')
+    const b = slash >= 0 ? clean.slice(0, slash) : clean
+    const rest = slash >= 0 ? clean.slice(slash + 1) : ''
+    const lastSlash = rest.lastIndexOf('/')
+    if (b) {
+      setActiveBucket(b)
+      setPrefix(lastSlash >= 0 ? rest.slice(0, lastSlash + 1) : '')
+      setActiveTab('objects')
+    }
+  }
 
   const activeJobs = transfers.filter((j) => j.status === 'running' || j.status === 'queued')
   const totalSpeed = activeJobs.reduce((s, j) => s + j.speedBytesPerSec, 0)
@@ -208,7 +313,7 @@ export function App() {
       onClick={() => setSidebarOpen(true)}
       title={`${t(lang, 'toggleSidebar')} (⌘B)`}
       className={`btn-ghost mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
-        IS_TAURI_MAC ? 'ml-16' : ''
+        IS_TAURI_MAC ? 'ml-[66px]' : ''
       }`}
     >
       <PanelLeft className="h-4 w-4" />
@@ -222,17 +327,23 @@ export function App() {
         type="button"
         onClick={() => setCopilotOpen((v) => !v)}
         title="Copilot (⌘L)"
-        className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition ${
+        className={`relative flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
           copilotOpen ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300' : 'btn-ghost'
         }`}
       >
         <Sparkles className="h-3.5 w-3.5" />
         <span>{t(lang, 'copilot')}</span>
+        {state.configured && (
+          <span
+            className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+            title={state.model || 'AI Ready'}
+          />
+        )}
       </button>
     </>
   )
 
-  const activeConnInfo = state?.connections.find((c) => c.id === activeConn)
+  const activeConnInfo = state.connections.find((c) => c.id === activeConn)
   const providerMeta: Record<string, { label: string; cls: string }> = {
     aws: { label: 'AWS', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
     oss: { label: 'OSS', cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300' },
@@ -262,7 +373,7 @@ export function App() {
           dark={dark}
           isTauriMac={IS_TAURI_MAC}
           activeTab={activeTab}
-          connections={state?.connections || []}
+          connections={state.connections}
           bucketsByConn={bucketsByConn}
           loadingConn={loadingConn}
           expandedConns={expandedConns}
@@ -271,8 +382,8 @@ export function App() {
           activeTransferCount={activeJobs.length}
           totalTransferSpeed={totalSpeed}
           totalTransfers={transfers.length}
-          snapshotsCount={state?.snapshotsCount ?? 0}
-          version={state?.version || '55.5.0'}
+          snapshotsCount={state.snapshotsCount ?? 0}
+          version={state.version || '56.0.0'}
           onSelectTab={setActiveTab}
           onCollapse={() => setSidebarOpen(false)}
           onOpenPalette={() => setPaletteOpen(true)}
@@ -296,6 +407,7 @@ export function App() {
               setActiveConn(connId)
               setActiveBucket(res.bucket)
               setPrefix('')
+              setInspectedKey(null)
               notify(
                 lang === 'zh' ? `已创建存储桶「${res.bucket}」` : `Created bucket "${res.bucket}"`,
               )
@@ -307,6 +419,7 @@ export function App() {
             setActiveConn(connId)
             setActiveBucket(bucket)
             setPrefix('')
+            setInspectedKey(null)
             setSelectedKeys([])
           }}
           onDeleteConn={async (connId) => {
@@ -329,7 +442,7 @@ export function App() {
             <div className="flex h-full flex-col">
               <div
                 data-tauri-drag-region
-                className="flex h-13 shrink-0 items-center justify-between border-b px-5"
+                className="flex h-[52px] shrink-0 items-center justify-between border-b px-5"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
                 <div className="flex items-center">{headerLeading}</div>
@@ -350,7 +463,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setConnectModal({ open: true, tab: 'new' })}
-                  className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
+                  className="btn-primary rounded-xl px-4 py-1.5 text-xs font-medium"
                 >
                   + {t(lang, 'addConnection')}
                 </button>
@@ -368,6 +481,11 @@ export function App() {
               headerTrailing={copilotTrigger}
               onPrefixChange={setPrefix}
               onSelectedKeysChange={setSelectedKeys}
+              onInspectedKeyChange={setInspectedKey}
+              onOpenLakehouse={() => {
+                setActiveTab('insights')
+                setInsightsMode({ mode: 'lakehouse', nonce: Date.now() })
+              }}
               onOpenCopySync={(keys) => setCopyModal({ open: true, keys })}
               onAskCopilot={(p) => {
                 setCopilotOpen(true)
@@ -375,12 +493,13 @@ export function App() {
               }}
               onNotify={notify}
             />
-          ) : activeTab === 'analytics' ? (
+          ) : activeTab === 'insights' ? (
             <SpaceAnalyticsView
               lang={lang}
               conn={activeConn}
               bucket={activeBucket}
               prefix={prefix}
+              initialMode={insightsMode}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
               onDrillPrefix={(p) => setPrefix(p)}
@@ -389,15 +508,6 @@ export function App() {
                 setPrefix(slash >= 0 ? key.slice(0, slash + 1) : '')
                 setActiveTab('objects')
               }}
-            />
-          ) : activeTab === 'lakehouse' ? (
-            <LakehouseView
-              lang={lang}
-              conn={activeConn}
-              bucket={activeBucket}
-              prefix={prefix}
-              headerLeading={headerLeading}
-              headerTrailing={copilotTrigger}
               onNotify={(m) => notify(m)}
             />
           ) : (
@@ -406,6 +516,7 @@ export function App() {
               conn={activeConn}
               bucket={activeBucket}
               prefix={prefix}
+              focusTool={govFocusTool}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
               onOpenFixModal={(snap, onApplied) => setFixModal({ snap, onApplied })}
@@ -418,28 +529,18 @@ export function App() {
         <CopilotSidebar
           lang={lang}
           open={copilotOpen}
-          configured={Boolean(state?.configured)}
-          model={state?.model || null}
+          configured={Boolean(state.configured)}
+          model={state.model || null}
           conn={activeConn}
           bucket={activeBucket}
           prefix={prefix}
+          inspectedKey={inspectedKey}
           selectedKeys={selectedKeys}
           activeTab={activeTab}
           queuedPrompt={queuedPrompt}
           onConsumeQueuedPrompt={() => setQueuedPrompt(null)}
           onOpenModelSetup={() => setModelModalOpen(true)}
-          onJumpUri={(uri) => {
-            const clean = uri.replace(/^(s3|oss|cos):\/\//i, '')
-            const slash = clean.indexOf('/')
-            const b = slash >= 0 ? clean.slice(0, slash) : clean
-            const rest = slash >= 0 ? clean.slice(slash + 1) : ''
-            const lastSlash = rest.lastIndexOf('/')
-            if (b) {
-              setActiveBucket(b)
-              setPrefix(lastSlash >= 0 ? rest.slice(0, lastSlash + 1) : '')
-              setActiveTab('objects')
-            }
-          }}
+          onJumpUri={jumpToUri}
           onClose={() => setCopilotOpen(false)}
         />
       </div>
@@ -449,7 +550,7 @@ export function App() {
         lang={lang}
         open={connectModal.open}
         initialTab={connectModal.tab}
-        catalog={state?.providerCatalog || []}
+        catalog={state.providerCatalog || []}
         onClose={() => setConnectModal((m) => ({ ...m, open: false }))}
         onSaved={() => void refreshState(false)}
         onNotify={notify}
@@ -458,7 +559,7 @@ export function App() {
       <ModelSetupModal
         lang={lang}
         open={modelModalOpen}
-        presets={state?.modelPresets || []}
+        presets={state.modelPresets || []}
         onClose={() => setModelModalOpen(false)}
         onSaved={() => void refreshState(false)}
         onNotify={notify}
@@ -471,7 +572,7 @@ export function App() {
         sourceBucket={activeBucket}
         sourcePrefix={prefix}
         sourceKeys={copyModal.keys}
-        connections={state?.connections || []}
+        connections={state.connections}
         bucketsByConn={bucketsByConn}
         onClose={() => setCopyModal({ open: false, keys: [] })}
         onStarted={() => {
@@ -503,15 +604,23 @@ export function App() {
       <CommandPaletteModal
         lang={lang}
         open={paletteOpen}
-        connections={state?.connections || []}
+        connections={state.connections}
         bucketsByConn={bucketsByConn}
         onClose={() => setPaletteOpen(false)}
         onSelectBucket={(c, b) => {
           setActiveConn(c)
           setActiveBucket(b)
           setPrefix('')
+          setInspectedKey(null)
         }}
         onSelectTab={setActiveTab}
+        onOpenInsightsMode={(mode) => setInsightsMode({ mode, nonce: Date.now() })}
+        onOpenGovTool={(tool, xrayUrl) => setGovFocusTool({ tool, xrayUrl, nonce: Date.now() })}
+        onJumpUri={jumpToUri}
+        onAskCopilot={(prompt) => {
+          setCopilotOpen(true)
+          setQueuedPrompt(prompt)
+        }}
         onOpenConnect={() => setConnectModal({ open: true, tab: 'new' })}
         onOpenModel={() => setModelModalOpen(true)}
         onToggleTheme={() => setDark((d) => !d)}

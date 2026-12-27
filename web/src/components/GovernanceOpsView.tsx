@@ -198,12 +198,14 @@ export function GovernanceOpsView(props: {
   conn: string
   bucket: string
   prefix: string
+  focusTool?: { tool: 'undelete' | 'cors' | 'xray'; xrayUrl?: string; nonce: number } | null
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onOpenFixModal: (snap: OpsSnapshot, onApplied: () => void) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [subTab, setSubTab] = useState<'audit' | 'config' | 'undelete' | 'cors' | 'xray'>('audit')
+  const [lastTool, setLastTool] = useState<'undelete' | 'cors' | 'xray'>('undelete')
 
   // Audit state
   const [audit, setAudit] = useState<DriverAuditReport | null>(null)
@@ -287,6 +289,22 @@ export function GovernanceOpsView(props: {
     if (subTab === 'undelete') void loadDeleted()
     if (subTab === 'config') void loadGovernance()
   }, [subTab, loadDeleted, loadGovernance])
+
+  useEffect(() => {
+    if (!props.focusTool) return
+    setLastTool(props.focusTool.tool)
+    setSubTab(props.focusTool.tool)
+    if (props.focusTool.tool === 'xray' && props.focusTool.xrayUrl) {
+      const targetUrl = props.focusTool.xrayUrl
+      setXrayInput(targetUrl)
+      void apiJson<Record<string, any>>('/api/explain-url', {
+        method: 'POST',
+        body: JSON.stringify({ url: targetUrl }),
+      })
+        .then((res) => setXrayResult(res))
+        .catch(() => {})
+    }
+  }, [props.focusTool])
 
   const saveGov = async (kind: string, payload: Record<string, unknown>) => {
     setSavingKind(kind)
@@ -391,9 +409,11 @@ export function GovernanceOpsView(props: {
     medium: t(props.lang, 'mediumSev'),
   }
 
+  const isToolTab = subTab === 'undelete' || subTab === 'cors' || subTab === 'xray'
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* ONE Unified 52px Header with inline segmented sub-tabs */}
+      {/* ONE Unified 52px Header with 3 spacious segmented workspaces */}
       <header
         data-tauri-drag-region
         className="flex h-[52px] shrink-0 items-center justify-between gap-2.5 border-b px-5"
@@ -406,20 +426,22 @@ export function GovernanceOpsView(props: {
             style={{ backgroundColor: 'var(--bg-elevated)' }}
           >
             {[
-              { id: 'audit', label: t(props.lang, 'runAudit'), icon: ShieldAlert },
-              { id: 'config', label: t(props.lang, 'bucketConfig'), icon: SlidersHorizontal },
-              { id: 'undelete', label: t(props.lang, 'undelete'), icon: RotateCcw },
-              { id: 'cors', label: t(props.lang, 'corsProbe'), icon: Globe },
-              { id: 'xray', label: t(props.lang, 'urlXray'), icon: Link2 },
+              { id: 'audit' as const, label: t(props.lang, 'runAudit'), icon: ShieldAlert },
+              {
+                id: 'config' as const,
+                label: t(props.lang, 'bucketConfig'),
+                icon: SlidersHorizontal,
+              },
+              { id: 'tools' as const, label: t(props.lang, 'diagnostics'), icon: Wrench },
             ].map((item) => {
               const Icon = item.icon
-              const active = subTab === item.id
+              const active = item.id === 'tools' ? isToolTab : subTab === item.id
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setSubTab(item.id as any)}
-                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all ${
+                  onClick={() => setSubTab(item.id === 'tools' ? lastTool : item.id)}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12px] font-medium transition-all ${
                     active ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
                   }`}
                   style={{
@@ -469,6 +491,42 @@ export function GovernanceOpsView(props: {
 
       {/* Sub-tab body */}
       <div className="flex-1 overflow-y-auto px-6 py-5">
+        {isToolTab && (
+          <div className="mb-5 flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'undelete', label: t(props.lang, 'undelete'), icon: RotateCcw },
+                { id: 'cors', label: t(props.lang, 'corsProbe'), icon: Globe },
+                { id: 'xray', label: t(props.lang, 'urlXray'), icon: Link2 },
+              ] as const
+            ).map((tool) => {
+              const Icon = tool.icon
+              const active = subTab === tool.id
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  onClick={() => {
+                    setLastTool(tool.id)
+                    setSubTab(tool.id)
+                  }}
+                  className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium transition ${
+                    active
+                      ? 'border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                      : 'btn-ghost'
+                  }`}
+                  style={{
+                    borderColor: active ? undefined : 'var(--border-subtle)',
+                    backgroundColor: active ? undefined : 'var(--bg-panel)',
+                  }}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {tool.label}
+                </button>
+              )
+            })}
+          </div>
+        )}
         {subTab === 'audit' && auditLoading && !audit && (
           <div className="space-y-4">
             <div className="surface-card flex items-center gap-4 rounded-2xl p-5">
@@ -881,7 +939,7 @@ export function GovernanceOpsView(props: {
               </button>
             </div>
             {xrayResult && (
-              <pre className="surface-card overflow-auto rounded-2xl p-4 font-mono-num text-[11.5px] leading-relaxed">
+              <pre className="surface-card overflow-auto whitespace-pre-wrap break-words rounded-2xl p-4 font-mono-num text-[11.5px] leading-relaxed">
                 {JSON.stringify(xrayResult, null, 2)}
               </pre>
             )}
