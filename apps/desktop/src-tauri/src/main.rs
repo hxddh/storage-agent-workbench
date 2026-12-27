@@ -432,7 +432,7 @@ fn spawn_sidecar_async(handle: tauri::AppHandle) {
     *restarting = true;
     if let Ok(mut err_guard) = state.boot_error.lock() {
       *err_guard = None;
-    }
+    };
   }
 
   std::thread::spawn(move || {

@@ -472,31 +472,55 @@ export class OssStorageDriver implements StorageDriver {
       await c.deleteBucketLifecycle(bucket)
       return
     }
-    await c.putBucketLifecycle(
-      bucket,
-      rules.map((r) => {
-        if (r.raw && typeof r.raw === 'object') return r.raw
-        return {
-          id: r.id,
+    const normalizeOssStorageClass = (sc: string): string => {
+      const upper = sc.toUpperCase()
+      if (upper === 'IA' || upper === 'STANDARD_IA') return 'IA'
+      if (upper === 'ARCHIVE' || upper === 'GLACIER' || upper === 'GLACIER_IR') return 'Archive'
+      if (upper === 'COLDARCHIVE' || upper === 'COLD_ARCHIVE') return 'ColdArchive'
+      if (upper === 'DEEPCOLDARCHIVE' || upper === 'DEEP_ARCHIVE') return 'DeepColdArchive'
+      return sc
+    }
+    const serialized: Array<Record<string, unknown>> = []
+    for (const r of rules) {
+      if (r.raw && typeof r.raw === 'object') {
+        serialized.push(structuredClone(r.raw) as Record<string, unknown>)
+        continue
+      }
+      const transitions = (r.transitions || []).filter((t) => t.storageClass)
+      const firstTransition = transitions[0]
+      serialized.push({
+        id: r.id,
+        status: r.status,
+        prefix: r.prefix ?? '',
+        ...(r.expirationDays ? { expiration: { days: r.expirationDays } } : {}),
+        ...(firstTransition
+          ? {
+              transition: {
+                ...(firstTransition.days !== undefined ? { days: firstTransition.days } : {}),
+                storageClass: normalizeOssStorageClass(firstTransition.storageClass),
+              },
+            }
+          : {}),
+        ...(r.noncurrentExpirationDays
+          ? { noncurrentVersionExpiration: { noncurrentDays: r.noncurrentExpirationDays } }
+          : {}),
+        ...(r.abortIncompleteMultipartDays
+          ? { abortMultipartUpload: { days: r.abortIncompleteMultipartDays } }
+          : {}),
+      })
+      for (let i = 1; i < transitions.length; i++) {
+        const extra = transitions[i]!
+        serialized.push({
+          id: `${r.id}-t${i + 1}`,
           status: r.status,
           prefix: r.prefix ?? '',
-          ...(r.expirationDays ? { days: r.expirationDays } : {}),
-          ...(r.transitions?.length
-            ? {
-                transition: r.transitions.map((t) => ({
-                  ...(t.days !== undefined ? { days: t.days } : {}),
-                  storageClass: t.storageClass,
-                })),
-              }
-            : {}),
-          ...(r.noncurrentExpirationDays
-            ? { noncurrentVersionExpiration: { noncurrentDays: r.noncurrentExpirationDays } }
-            : {}),
-          ...(r.abortIncompleteMultipartDays
-            ? { abortMultipartUpload: { days: r.abortIncompleteMultipartDays } }
-            : {}),
-        }
-      }) as never,
-    )
+          transition: {
+            ...(extra.days !== undefined ? { days: extra.days } : {}),
+            storageClass: normalizeOssStorageClass(extra.storageClass),
+          },
+        })
+      }
+    }
+    await c.putBucketLifecycle(bucket, serialized as never)
   }
 }

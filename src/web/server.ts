@@ -87,6 +87,8 @@ const MIME_BY_EXT: Record<string, string> = {
 }
 
 function safeInt(raw: unknown, fallback: number, min: number, max: number): number {
+  if (raw === null || raw === undefined) return fallback
+  if (typeof raw === 'string' && raw.trim() === '') return fallback
   const n = Number(raw)
   if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(min, Math.trunc(n)))

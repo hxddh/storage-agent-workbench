@@ -103,8 +103,13 @@ function extractSubshells(raw: string): string[] {
       i++
       continue
     }
-    if (ch === '"' || ch === "'") {
-      quote = quote === ch ? null : ch
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null
+        continue
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
       continue
     }
     if (ch === '`') {

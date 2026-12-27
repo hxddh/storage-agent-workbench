@@ -460,6 +460,8 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
     expect(classifyBashCommand('echo secret > /tmp/out.txt').risk).not.toBe('read')
     expect(classifyBashCommand('ls 2> /tmp/err.txt').risk).not.toBe('read')
     expect(classifyBashCommand('ls 2>/dev/null').risk).toBe('read')
+    expect(classifyBashCommand('echo "don\'t $(rm /tmp/example-file)"').risk).toBe('destructive')
+    expect(classifyBashCommand("echo 'literal $(rm /tmp/example-file)'").risk).toBe('read')
 
     // 2. OSS / COS secret redaction
     const redacted = redactSecrets(
@@ -569,6 +571,23 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
         await fetch(`${srv.url}/api/state`, { headers: { authorization: 'Bearer v582-token' } })
       ).json()) as { model: string }
       expect(st.model).toBe('compatible/anthropic/claude-sonnet-4')
+
+      // Omitted optional numeric query params must keep defaults (not Number(null) === 0 -> 1)
+      const listDefault = (await (
+        await fetch(`${srv.url}/api/objects?conn=sandbox&bucket=prod-datalake`, {
+          headers: { authorization: 'Bearer v582-token' },
+        })
+      ).json()) as { folders: unknown[]; objects: unknown[] }
+      expect(listDefault.folders.length).toBeGreaterThanOrEqual(4)
+
+      const prevDefault = (await (
+        await fetch(
+          `${srv.url}/api/objects/preview?conn=sandbox&bucket=prod-datalake&key=${encodeURIComponent('events/dt=2026-12-25/part-00000.parquet')}`,
+          { headers: { authorization: 'Bearer v582-token' } },
+        )
+      ).json()) as { kind: string; rows?: unknown[] }
+      expect(prevDefault.kind).toBe('parquet')
+      expect(prevDefault.rows?.length).toBe(100)
 
       // Download sets safe Content-Disposition for unicode filenames
       await drv.putObject('prod-datalake', 'reports/月度报告.txt', Buffer.from('ok', 'utf8'))
