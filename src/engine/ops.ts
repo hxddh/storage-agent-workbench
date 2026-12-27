@@ -8,7 +8,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import type {
   BucketGovernance,
   CorsRule,
@@ -104,8 +104,9 @@ export async function runDriverAudit(
           title: `Public Access Block incomplete (${off.join(', ')})`,
           detail: `${off.length}/4 Block Public Access protections are turned off on "${b.name}".`,
           remediation: 'Enable all 4 Block Public Access flags immediately.',
-          fixActionId: 'enable_bpa',
-          fixLabel: 'Enable All 4 BPA Flags',
+          ...(driver.putBucketPublicAccessBlock
+            ? { fixActionId: 'enable_bpa' as const, fixLabel: 'Enable All 4 BPA Flags' }
+            : {}),
         })
       }
     }
@@ -155,8 +156,12 @@ export async function runDriverAudit(
             detail: `Policy grants Principal "*" without restrictive Condition on ${JSON.stringify(st.Action)}.`,
             remediation:
               'Remove wildcard Principal "*" statement or restrict with aws:PrincipalOrgID / SourceVpc.',
-            fixActionId: 'remove_public_policy_wildcard',
-            fixLabel: 'Remove Public Wildcard Policy',
+            ...(driver.putBucketPolicy
+              ? {
+                  fixActionId: 'remove_public_policy_wildcard' as const,
+                  fixLabel: 'Remove Public Wildcard Policy',
+                }
+              : {}),
           })
         }
       }
@@ -172,8 +177,12 @@ export async function runDriverAudit(
         title: 'Default server-side encryption is disabled',
         detail: `Bucket "${b.name}" has no default SSE-S3 or SSE-KMS rule.`,
         remediation: 'Enable AES256 (SSE-S3) or KMS default encryption.',
-        fixActionId: 'enable_encryption_aes256',
-        fixLabel: 'Enable AES256 Encryption',
+        ...(driver.putBucketEncryption
+          ? {
+              fixActionId: 'enable_encryption_aes256' as const,
+              fixLabel: 'Enable AES256 Encryption',
+            }
+          : {}),
       })
     }
 
@@ -214,8 +223,9 @@ export async function runDriverAudit(
             'Objects smaller than 128 KiB (AWS) / 64 KiB (OSS/COS) are billed at the minimum billable size plus transition fees.',
           estimatedMonthlyWasteUsd: 184.6,
           remediation: 'Add ObjectSizeGreaterThan = 131072 bytes to protect small files.',
-          fixActionId: 'fix_128kib_lifecycle',
-          fixLabel: 'Add 128 KiB Size Filter',
+          ...(driver.putBucketLifecycle
+            ? { fixActionId: 'fix_128kib_lifecycle' as const, fixLabel: 'Add 128 KiB Size Filter' }
+            : {}),
         })
       }
     }
@@ -232,8 +242,12 @@ export async function runDriverAudit(
         estimatedMonthlyWasteUsd: Math.round(gov.incompleteMultiparts.length * 14.2 * 100) / 100,
         remediation:
           'Abort stale multipart uploads and add a 7-day AbortIncompleteMultipartUpload rule.',
-        fixActionId: hasAbortMpu ? 'abort_stale_multiparts' : 'add_abort_mpu_7d',
-        fixLabel: hasAbortMpu ? 'Abort Stale Multiparts' : 'Add 7-Day Auto-Abort Rule & Clean',
+        fixActionId:
+          hasAbortMpu || !driver.putBucketLifecycle ? 'abort_stale_multiparts' : 'add_abort_mpu_7d',
+        fixLabel:
+          hasAbortMpu || !driver.putBucketLifecycle
+            ? 'Abort Stale Multiparts'
+            : 'Add 7-Day Auto-Abort Rule & Clean',
       })
     } else if (!hasAbortMpu) {
       bucketFindings.push({
@@ -244,8 +258,9 @@ export async function runDriverAudit(
         title: 'No lifecycle rule to abort incomplete multipart uploads',
         detail: 'Failed uploads will accumulate hidden storage charges forever.',
         remediation: 'Add a 7-day AbortIncompleteMultipartUpload lifecycle rule.',
-        fixActionId: 'add_abort_mpu_7d',
-        fixLabel: 'Add 7-Day Auto-Abort Rule',
+        ...(driver.putBucketLifecycle
+          ? { fixActionId: 'add_abort_mpu_7d' as const, fixLabel: 'Add 7-Day Auto-Abort Rule' }
+          : {}),
       })
     }
 
@@ -260,8 +275,12 @@ export async function runDriverAudit(
         title: `Versioning enabled with ${noncurrentCount} noncurrent version(s) and no expiration rule`,
         detail: 'Historical object versions accumulate indefinitely at full storage cost.',
         remediation: 'Add NoncurrentVersionExpiration (e.g. 90 days) lifecycle rule.',
-        fixActionId: 'add_noncurrent_expire_90d',
-        fixLabel: 'Expire Old Versions (90d)',
+        ...(driver.putBucketLifecycle
+          ? {
+              fixActionId: 'add_noncurrent_expire_90d' as const,
+              fixLabel: 'Expire Old Versions (90d)',
+            }
+          : {}),
       })
     }
 
@@ -351,14 +370,36 @@ export function listOpsSnapshots(limit = 40): OpsSnapshot[] {
   return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit)
 }
 
+const OPS_SNAPSHOT_ID_RE = /^ops_[a-zA-Z0-9_-]{4,64}$/
+
+function resolveSafeSnapshotPath(id: string): string | null {
+  if (!OPS_SNAPSHOT_ID_RE.test(id)) return null
+  const dir = resolve(opsSnapshotsDir())
+  const full = resolve(dir, `${id}.json`)
+  if (!full.startsWith(`${dir}${sep}`)) return null
+  return full
+}
+
 export function loadOpsSnapshot(id: string): OpsSnapshot | null {
-  const p = join(opsSnapshotsDir(), `${id}.json`)
-  if (!existsSync(p)) return null
-  return JSON.parse(readFileSync(p, 'utf8')) as OpsSnapshot
+  const p = resolveSafeSnapshotPath(id)
+  if (!p || !existsSync(p)) return null
+  const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<OpsSnapshot>
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.id !== id ||
+    !parsed.actionId ||
+    !parsed.bucket
+  ) {
+    return null
+  }
+  return parsed as OpsSnapshot
 }
 
 function saveOpsSnapshot(snap: OpsSnapshot): void {
-  writeFileSync(join(opsSnapshotsDir(), `${snap.id}.json`), JSON.stringify(snap, null, 2), {
+  const p = resolveSafeSnapshotPath(snap.id)
+  if (!p) throw new Error(`Invalid snapshot ID "${snap.id}".`)
+  writeFileSync(p, JSON.stringify(snap, null, 2), {
     mode: 0o600,
   })
 }
@@ -413,9 +454,8 @@ export async function previewSafeFix(
     previousState = gov.lifecycleRules
     proposedState = gov.lifecycleRules.map((r) => {
       const hasIa = (r.transitions || []).some((t) => /IA|INFREQUENT/i.test(t.storageClass))
-      if (!hasIa) return r
-      const { raw: _drop, ...clean } = r
-      return { ...clean, minObjectSizeBytes: 131072 }
+      if (!hasIa || (r.minObjectSizeBytes ?? 0) >= 131072) return r
+      return { ...r, minObjectSizeBytes: 131072 }
     })
     terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  # Adds filter { object_size_greater_than = 131072 } while preserving existing rules\n}`
   } else if (actionId === 'add_abort_mpu_7d' || actionId === 'abort_stale_multiparts') {
@@ -466,6 +506,8 @@ export async function previewSafeFix(
     previousState = gov.corsRules
     proposedState = [...gov.corsRules, newRule]
     terraformHcl = `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  cors_rule {\n    allowed_origins = ${JSON.stringify(newRule.allowedOrigins)}\n    allowed_methods = ${JSON.stringify(newRule.allowedMethods)}\n    allowed_headers = ${JSON.stringify(newRule.allowedHeaders || ['*'])}\n    max_age_seconds = ${newRule.maxAgeSeconds ?? 3600}\n  }\n}`
+  } else {
+    throw new Error(`Unsupported Safe Fix action: "${String(actionId)}".`)
   }
 
   const snap: OpsSnapshot = {
@@ -491,6 +533,11 @@ export async function applySafeFix(
 ): Promise<OpsSnapshot> {
   const snap = loadOpsSnapshot(snapshotId)
   if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (snap.connectionId && snap.connectionId.toLowerCase() !== driver.id.toLowerCase()) {
+    throw new Error(
+      `Snapshot "${snapshotId}" belongs to connection "${snap.connectionId}", not "${driver.id}".`,
+    )
+  }
 
   if (snap.actionId === 'enable_bpa') {
     if (!driver.putBucketPublicAccessBlock)
@@ -523,6 +570,8 @@ export async function applySafeFix(
   } else if (snap.actionId === 'apply_cors_rule') {
     if (!driver.putBucketCors) throw new Error('Driver does not support CORS mutation.')
     await driver.putBucketCors(snap.bucket, snap.proposedState as CorsRule[])
+  } else {
+    throw new Error(`Unsupported snapshot action "${String(snap.actionId)}".`)
   }
 
   snap.applied = true
@@ -536,6 +585,11 @@ export async function rollbackSafeFix(
 ): Promise<OpsSnapshot> {
   const snap = loadOpsSnapshot(snapshotId)
   if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (snap.connectionId && snap.connectionId.toLowerCase() !== driver.id.toLowerCase()) {
+    throw new Error(
+      `Snapshot "${snapshotId}" belongs to connection "${snap.connectionId}", not "${driver.id}".`,
+    )
+  }
 
   if (snap.actionId === 'enable_bpa' && driver.putBucketPublicAccessBlock) {
     await driver.putBucketPublicAccessBlock(
@@ -559,6 +613,10 @@ export async function rollbackSafeFix(
     }
   } else if (snap.actionId === 'apply_cors_rule' && driver.putBucketCors) {
     await driver.putBucketCors(snap.bucket, snap.previousState as CorsRule[])
+  } else if (snap.actionId === 'enable_encryption_aes256') {
+    // Encryption rollback is informational when prior encryption was None
+  } else {
+    throw new Error(`Unsupported snapshot action "${String(snap.actionId)}".`)
   }
 
   snap.rolledBackAt = new Date().toISOString()
@@ -665,8 +723,32 @@ export async function probeCors(
     maxAgeSeconds: 3600,
   }
 
+  // Validate any explicitly provided probe URL before simulation or live fetch (guard scheme & block metadata SSRF)
+  let parsedUrl: URL | null = null
+  if (params.url) {
+    try {
+      parsedUrl = new URL(params.url)
+    } catch {
+      throw new Error(`Invalid CORS probe URL: "${params.url}".`)
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error(`CORS probe only supports http:// or https:// URLs.`)
+    }
+    const host = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (
+      host === '169.254.169.254' ||
+      host.startsWith('169.254.') ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata.goog' ||
+      host === 'fd00:ec2::254' ||
+      host.startsWith('fe80:')
+    ) {
+      throw new Error(`Blocked CORS probe to link-local/metadata host "${host}".`)
+    }
+  }
+
   // If Sandbox or no live HTTP URL provided, evaluate deterministically against bucket CORS rules
-  if (driver.provider === 'sandbox' || !params.url) {
+  if (driver.provider === 'sandbox' || !parsedUrl) {
     const gov = await driver.getBucketGovernance(bucket)
     const matched = gov.corsRules.find(
       (r) =>
@@ -694,7 +776,6 @@ export async function probeCors(
     }
   }
 
-  // Real live HTTP OPTIONS preflight probe
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), 10_000)
   try {
@@ -705,7 +786,11 @@ export async function probeCors(
     if (requestHeaders.length > 0) {
       headers['Access-Control-Request-Headers'] = requestHeaders.join(', ')
     }
-    const resp = await fetch(params.url, { method: 'OPTIONS', headers, signal: ac.signal })
+    const resp = await fetch(parsedUrl.toString(), {
+      method: 'OPTIONS',
+      headers,
+      signal: ac.signal,
+    })
     const resHeaders: Record<string, string> = {}
     for (const [k, v] of resp.headers.entries()) {
       if (k.startsWith('access-control-') || k === 'vary' || k === 'server') {
@@ -720,7 +805,7 @@ export async function probeCors(
       (acao === '*' || acao === origin) &&
       (!acam || acam.includes(method) || acam === '*')
     return {
-      url: params.url,
+      url: parsedUrl.toString(),
       origin,
       method,
       requestHeaders,
@@ -735,7 +820,7 @@ export async function probeCors(
     }
   } catch (err) {
     return {
-      url: params.url,
+      url: parsedUrl.toString(),
       origin,
       method,
       requestHeaders,

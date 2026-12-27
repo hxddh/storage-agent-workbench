@@ -26,6 +26,42 @@ function cleanEtag(etag?: string): string | undefined {
   return etag ? etag.replace(/^"+|"+$/g, '') : undefined
 }
 
+const COS_REGIONAL_SERVICE_HOST_RE =
+  /^(?:(?:cos|cos-internal|cos-dualstack)\.[a-z0-9.-]+\.(?:myqcloud\.com|tencentcos\.cn)|(?:cn-south|cn-south-2|cn-north|cn-east|cn-southwest|sg)\.myqcloud\.com)(?::\d+)?$/i
+
+const COS_GLOBAL_SERVICE_HOST_RE = /^service\.cos\.(?:myqcloud\.com|tencentcos\.cn)(?::\d+)?$/i
+
+export function resolveCosDomainOptions(endpoint: string): {
+  Domain?: string
+  Protocol?: 'http:' | 'https:'
+} {
+  const trimmed = endpoint.trim()
+  if (!trimmed) return {}
+  const protoMatch = /^(https?):\/\//i.exec(trimmed)
+  const protocol: 'http:' | 'https:' =
+    protoMatch?.[1]?.toLowerCase() === 'http' ? 'http:' : 'https:'
+  const hostCandidate = trimmed.replace(/^https?:\/\//i, '').split('/')[0] || ''
+
+  // Preserve explicit COS SDK host templates such as {Bucket}.cos.custom.internal
+  if (/\{\{?(?:Bucket|Region|AppId)\}\}?/i.test(hostCandidate)) {
+    return { Domain: hostCandidate, Protocol: protocol }
+  }
+
+  try {
+    const u = new URL(protoMatch ? trimmed : `https://${trimmed}`)
+    if (COS_GLOBAL_SERVICE_HOST_RE.test(u.host)) {
+      return { Protocol: u.protocol === 'http:' ? 'http:' : 'https:' }
+    }
+    const domain = COS_REGIONAL_SERVICE_HOST_RE.test(u.host) ? `{Bucket}.${u.host}` : u.host
+    return {
+      Domain: domain,
+      Protocol: u.protocol === 'http:' ? 'http:' : 'https:',
+    }
+  } catch {
+    return { Domain: hostCandidate || trimmed, Protocol: protocol }
+  }
+}
+
 export class CosStorageDriver implements StorageDriver {
   readonly id: string
   readonly provider: CloudProvider = 'cos'
@@ -39,10 +75,12 @@ export class CosStorageDriver implements StorageDriver {
     this.region = profile.region || 'ap-guangzhou'
     this.endpoint = profile.endpoint?.trim() || undefined
     this.defaultBucket = profile.defaultBucket?.trim() || undefined
+    const domainOpts = this.endpoint ? resolveCosDomainOptions(this.endpoint) : {}
     this.cos = new COS({
       SecretId: profile.accessKeyId,
       SecretKey: profile.secretAccessKey,
       ...(profile.sessionToken ? { SecurityToken: profile.sessionToken } : {}),
+      ...domainOpts,
     })
   }
 
@@ -120,12 +158,13 @@ export class CosStorageDriver implements StorageDriver {
       }))
 
     const truncated = String(res.IsTruncated) === 'true'
+    const lastKey = res.Contents?.at(-1)?.Key || objects.at(-1)?.key
     return {
       bucket,
       prefix,
       folders,
       objects,
-      nextCursor: truncated ? res.NextMarker : undefined,
+      nextCursor: truncated ? res.NextMarker || lastKey : undefined,
       truncated,
     }
   }
@@ -216,19 +255,26 @@ export class CosStorageDriver implements StorageDriver {
     sourceKey: string,
     destBucket: string,
     destKey: string,
-    opts?: { storageClass?: string },
+    opts?: { storageClass?: string; metadata?: Record<string, string>; contentType?: string },
   ): Promise<{ etag?: string }> {
-    const copySource = `${sourceBucket}.cos.${this.region}.myqcloud.com/${sourceKey
-      .split('/')
-      .map(encodeURIComponent)
-      .join('/')}`
+    // cos-nodejs-sdk-v5 getSourceParams requires canonical bucket-qualified COS host format
+    // independently of any custom request Domain/Protocol configured on the client.
+    const copySource = `${sourceBucket}.cos.${this.region}.myqcloud.com/${sourceKey.split('/').map(encodeURIComponent).join('/')}`
+    const headers: Record<string, string> = {}
+    for (const [k, v] of Object.entries(opts?.metadata || {})) {
+      headers[`x-cos-meta-${k}`] = v
+    }
+    const replaceMeta = Boolean(opts?.metadata || opts?.contentType)
     const res = await this.cos.putObjectCopy({
       Bucket: destBucket,
       Region: this.region,
       Key: destKey,
       CopySource: copySource,
       StorageClass: opts?.storageClass as never,
-    })
+      ...(opts?.contentType ? { ContentType: opts.contentType } : {}),
+      ...(replaceMeta ? { MetadataDirective: 'Replaced' } : {}),
+      ...(Object.keys(headers).length > 0 ? { Headers: headers } : {}),
+    } as never)
     return { etag: cleanEtag(res.ETag) }
   }
 
@@ -376,13 +422,30 @@ export class CosStorageDriver implements StorageDriver {
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
     const p = { Bucket: bucket, Region: this.region }
     const cosAny = this.cos as any
+    const isCosNotConfigured = (err: unknown): boolean => {
+      const e = err as { statusCode?: number; code?: string; error?: { Code?: string } }
+      const code = String(e?.code || e?.error?.Code || '')
+      if (code === 'NoSuchBucket') return false
+      return (
+        e?.statusCode === 404 ||
+        /^NoSuch(CORSConfiguration|LifecycleConfiguration|BucketPolicy|ServerSideEncryptionConfiguration)/i.test(
+          code,
+        )
+      )
+    }
+    const swallowNotConfigured = (pr: Promise<any>): Promise<any> =>
+      pr.catch((err) => {
+        if (isCosNotConfigured(err)) return null
+        throw err
+      })
+
     const [acl, pol, cors, lc, ver, enc, mpu] = await Promise.all([
       cosAny.getBucketAcl(p).catch(() => null),
-      cosAny.getBucketPolicy(p).catch(() => null),
-      cosAny.getBucketCors(p).catch(() => null),
-      cosAny.getBucketLifecycle(p).catch(() => null),
-      cosAny.getBucketVersioning(p).catch(() => null),
-      cosAny.getBucketEncryption(p).catch(() => null),
+      swallowNotConfigured(cosAny.getBucketPolicy(p)).catch(() => null),
+      swallowNotConfigured(cosAny.getBucketCors(p)),
+      swallowNotConfigured(cosAny.getBucketLifecycle(p)),
+      cosAny.getBucketVersioning(p),
+      swallowNotConfigured(cosAny.getBucketEncryption(p)).catch(() => null),
       this.listMultipartUploads(bucket, 200),
     ])
 
@@ -398,15 +461,22 @@ export class CosStorageDriver implements StorageDriver {
       }
     }
 
+    const toArr = (v: unknown): string[] =>
+      Array.isArray(v) ? v.map(String) : typeof v === 'string' && v ? [v] : []
+
     const corsRules: CorsRule[] = ((cors?.CORSRules || []) as Array<Record<string, any>>).map(
-      (c) => ({
-        id: c.ID,
-        allowedOrigins: c.AllowedOrigin || [],
-        allowedMethods: c.AllowedMethod || [],
-        allowedHeaders: c.AllowedHeader,
-        exposeHeaders: c.ExposeHeader,
-        maxAgeSeconds: c.MaxAgeSeconds,
-      }),
+      (c) => {
+        const headers = toArr(c.AllowedHeaders ?? c.AllowedHeader)
+        const expose = toArr(c.ExposeHeaders ?? c.ExposeHeader)
+        return {
+          id: c.ID,
+          allowedOrigins: toArr(c.AllowedOrigins ?? c.AllowedOrigin),
+          allowedMethods: toArr(c.AllowedMethods ?? c.AllowedMethod),
+          allowedHeaders: headers.length > 0 ? headers : undefined,
+          exposeHeaders: expose.length > 0 ? expose : undefined,
+          maxAgeSeconds: c.MaxAgeSeconds ? Number(c.MaxAgeSeconds) : undefined,
+        }
+      },
     )
 
     const lifecycleRules: LifecycleRuleView[] = (
@@ -420,18 +490,21 @@ export class CosStorageDriver implements StorageDriver {
       raw: r,
     }))
 
-    const encAlgo = enc?.Rule?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm || 'None'
+    const encAlgo =
+      enc?.EncryptionConfiguration?.Rules?.[0]?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm ||
+      enc?.ServerSideEncryptionConfiguration?.Rule?.[0]?.ApplyServerSideEncryptionByDefault
+        ?.SSEAlgorithm ||
+      enc?.Rule?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm ||
+      'None'
+
+    const verStatus = ver?.VersioningConfiguration?.Status ?? ver?.Status
 
     return {
       bucket,
       provider: 'cos',
       region: this.region,
       versioning:
-        ver?.Status === 'Enabled'
-          ? 'Enabled'
-          : ver?.Status === 'Suspended'
-            ? 'Suspended'
-            : 'Disabled',
+        verStatus === 'Enabled' ? 'Enabled' : verStatus === 'Suspended' ? 'Suspended' : 'Disabled',
       encryption: encAlgo,
       acl: acl?.ACL || 'private',
       policy: parsedPolicy,
@@ -442,6 +515,10 @@ export class CosStorageDriver implements StorageDriver {
   }
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
+    if (rules.length === 0) {
+      await this.cos.deleteBucketCors({ Bucket: bucket, Region: this.region })
+      return
+    }
     await this.cos.putBucketCors({
       Bucket: bucket,
       Region: this.region,

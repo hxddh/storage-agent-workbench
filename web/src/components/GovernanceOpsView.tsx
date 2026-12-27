@@ -134,6 +134,7 @@ function localizeFinding(
     cost: '成本',
     reliability: '可靠性',
     governance: '治理',
+    lakehouse: '数据湖',
   }
   return {
     sev: sevMap[f.severity] || f.severity,
@@ -213,11 +214,13 @@ export function GovernanceOpsView(props: {
   // Audit state
   const [audit, setAudit] = useState<DriverAuditReport | null>(null)
   const [auditLoading, setAuditLoading] = useState(false)
+  const [auditError, setAuditError] = useState('')
   const [sevFilter, setSevFilter] = useState<'all' | 'critical' | 'high' | 'medium'>('all')
 
   // Bucket Config Editor state
   const [gov, setGov] = useState<Record<string, any> | null>(null)
   const [govLoading, setGovLoading] = useState(false)
+  const [govError, setGovError] = useState('')
   const [policyDraft, setPolicyDraft] = useState('')
   const [corsDraft, setCorsDraft] = useState('[]')
   const [savingKind, setSavingKind] = useState<string | null>(null)
@@ -225,7 +228,9 @@ export function GovernanceOpsView(props: {
   // Undelete state
   const [deleted, setDeleted] = useState<DeletedObjectCandidate[]>([])
   const [delLoading, setDelLoading] = useState(false)
+  const [delError, setDelError] = useState('')
   const [delSelected, setDelSelected] = useState<Set<string>>(new Set())
+  const [restoringIds, setRestoringIds] = useState<Set<string>>(new Set())
 
   // CORS Probe state
   const [corsOrigin, setCorsOrigin] = useState('https://app.example.com')
@@ -237,50 +242,80 @@ export function GovernanceOpsView(props: {
   // Presigned URL X-Ray state
   const [xrayInput, setXrayInput] = useState('')
   const [xrayResult, setXrayResult] = useState<Record<string, any> | null>(null)
+  const [xrayLoading, setXrayLoading] = useState(false)
+
+  const auditSeqRef = useRef(0)
+  const govSeqRef = useRef(0)
+  const delSeqRef = useRef(0)
+  const corsSeqRef = useRef(0)
+  const xraySeqRef = useRef(0)
+  const onNotifyRef = useRef(props.onNotify)
+  onNotifyRef.current = props.onNotify
 
   const runAudit = useCallback(async () => {
+    if (!props.bucket) return
+    const seq = ++auditSeqRef.current
     setAuditLoading(true)
+    setAuditError('')
     try {
       const data = await apiJson<DriverAuditReport>('/api/audit', {
         method: 'POST',
         body: JSON.stringify({ conn: props.conn, bucket: props.bucket }),
       })
+      if (auditSeqRef.current !== seq) return
       setAudit(data)
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      if (auditSeqRef.current !== seq) return
+      const msg = err instanceof Error ? err.message : String(err)
+      setAuditError(msg)
+      onNotifyRef.current(msg, 'err')
     } finally {
-      setAuditLoading(false)
+      if (auditSeqRef.current === seq) setAuditLoading(false)
     }
-  }, [props.conn, props.bucket, props.onNotify])
+  }, [props.conn, props.bucket])
 
   const loadGovernance = useCallback(async () => {
     if (!props.bucket) return
+    const seq = ++govSeqRef.current
     setGovLoading(true)
+    setGovError('')
     try {
       const data = await apiJson<Record<string, any>>(
         `/api/governance${qs({ conn: props.conn, bucket: props.bucket })}`,
       )
+      if (govSeqRef.current !== seq) return
       setGov(data)
       setPolicyDraft(data.policy ? JSON.stringify(data.policy, null, 2) : '')
       setCorsDraft(JSON.stringify(data.corsRules || [], null, 2))
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      if (govSeqRef.current !== seq) return
+      const msg = err instanceof Error ? err.message : String(err)
+      setGovError(msg)
+      onNotifyRef.current(msg, 'err')
     } finally {
-      setGovLoading(false)
+      if (govSeqRef.current === seq) setGovLoading(false)
     }
-  }, [props.conn, props.bucket, props.onNotify])
+  }, [props.conn, props.bucket])
 
   const loadDeleted = useCallback(async () => {
     if (!props.bucket) return
+    const seq = ++delSeqRef.current
     setDelLoading(true)
+    setDelError('')
     try {
       const res = await apiJson<{ deleted: DeletedObjectCandidate[] }>(
         `/api/ops/deleted${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })}`,
       )
+      if (delSeqRef.current !== seq) return
       setDeleted(res.deleted || [])
       setDelSelected(new Set())
+    } catch (err) {
+      if (delSeqRef.current !== seq) return
+      const msg = err instanceof Error ? err.message : String(err)
+      setDelError(msg)
+      onNotifyRef.current(msg, 'err')
     } finally {
-      setDelLoading(false)
+      if (delSeqRef.current === seq) setDelLoading(false)
     }
   }, [props.conn, props.bucket, props.prefix])
 
@@ -288,9 +323,36 @@ export function GovernanceOpsView(props: {
   const subTabRef = useRef(subTab)
   subTabRef.current = subTab
 
+  // Clear stale cross-bucket governance & audit state immediately when conn/bucket changes
   useEffect(() => {
+    auditSeqRef.current += 1
+    govSeqRef.current += 1
+    corsSeqRef.current += 1
+    setAudit(null)
+    setAuditError('')
+    setGov(null)
+    setGovError('')
+    setGovLoading(false)
+    setPolicyDraft('')
+    setCorsDraft('[]')
+    setCorsResult(null)
+    setCorsLoading(false)
+    setSevFilter('all')
     void runAudit()
   }, [runAudit])
+
+  // Clear stale undelete candidates when prefix changes
+  const delScopeKey = `${props.conn}\0${props.bucket}\0${props.prefix}`
+  const lastDelScopeRef = useRef(delScopeKey)
+  useEffect(() => {
+    if (lastDelScopeRef.current === delScopeKey) return
+    lastDelScopeRef.current = delScopeKey
+    delSeqRef.current += 1
+    setDeleted([])
+    setDelError('')
+    setDelLoading(false)
+    setDelSelected(new Set())
+  }, [delScopeKey])
 
   useEffect(() => {
     const nextNonce = props.refreshNonce ?? 0
@@ -313,28 +375,38 @@ export function GovernanceOpsView(props: {
     setSubTab(props.focusTool.tool)
     if (props.focusTool.tool === 'xray' && props.focusTool.xrayUrl) {
       const targetUrl = props.focusTool.xrayUrl
+      const seq = ++xraySeqRef.current
       setXrayInput(targetUrl)
+      setXrayLoading(true)
       void apiJson<Record<string, any>>('/api/explain-url', {
         method: 'POST',
         body: JSON.stringify({ url: targetUrl }),
       })
-        .then((res) => setXrayResult(res))
+        .then((res) => {
+          if (xraySeqRef.current === seq) setXrayResult(res)
+        })
         .catch(() => {})
+        .finally(() => {
+          if (xraySeqRef.current === seq) setXrayLoading(false)
+        })
     }
   }, [props.focusTool])
 
   const saveGov = async (kind: string, payload: Record<string, unknown>) => {
+    if (savingKind) return
+    const targetConn = props.conn
+    const targetBucket = props.bucket
     setSavingKind(kind)
     try {
       const res = await apiJson<{ governance: Record<string, any> }>('/api/governance/save', {
         method: 'POST',
-        body: JSON.stringify({ conn: props.conn, bucket: props.bucket, kind, ...payload }),
+        body: JSON.stringify({ conn: targetConn, bucket: targetBucket, kind, ...payload }),
       })
       setGov(res.governance)
       props.onNotify(
         props.lang === 'zh'
-          ? `已保存 ${props.bucket} 的 ${kind} 配置`
-          : `Saved ${kind} on ${props.bucket}`,
+          ? `已保存 ${targetBucket} 的 ${kind} 配置`
+          : `Saved ${kind} on ${targetBucket}`,
       )
       void runAudit()
     } catch (err) {
@@ -362,7 +434,9 @@ export function GovernanceOpsView(props: {
     const items = deleted
       .filter((d) => delSelected.has(d.deleteMarkerVersionId))
       .map((d) => ({ key: d.key, deleteMarkerVersionId: d.deleteMarkerVersionId }))
-    if (items.length === 0) return
+    if (items.length === 0 || restoringIds.size > 0) return
+    const batchIds = new Set(items.map((it) => it.deleteMarkerVersionId))
+    setRestoringIds(batchIds)
     try {
       const res = await apiJson<{ restored: number }>('/api/ops/undelete', {
         method: 'POST',
@@ -376,10 +450,13 @@ export function GovernanceOpsView(props: {
       void loadDeleted()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setRestoringIds(new Set())
     }
   }
 
   const handleCorsProbe = async () => {
+    const seq = ++corsSeqRef.current
     setCorsLoading(true)
     try {
       const res = await apiJson<CorsProbeResult>('/api/ops/cors-probe', {
@@ -392,32 +469,40 @@ export function GovernanceOpsView(props: {
           url: corsUrl.trim() || undefined,
         }),
       })
+      if (corsSeqRef.current !== seq) return
       setCorsResult(res)
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      if (corsSeqRef.current === seq) {
+        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      }
     } finally {
-      setCorsLoading(false)
+      if (corsSeqRef.current === seq) setCorsLoading(false)
     }
   }
 
   const handleXray = async () => {
-    if (!xrayInput.trim()) return
+    if (!xrayInput.trim() || xrayLoading) return
+    const seq = ++xraySeqRef.current
+    setXrayLoading(true)
     try {
       const res = await apiJson<Record<string, any>>('/api/explain-url', {
         method: 'POST',
         body: JSON.stringify({ url: xrayInput.trim() }),
       })
+      if (xraySeqRef.current !== seq) return
       setXrayResult(res)
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      if (xraySeqRef.current === seq) {
+        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      }
+    } finally {
+      if (xraySeqRef.current === seq) setXrayLoading(false)
     }
   }
 
-  const findings = (
-    audit?.actionableFindings ||
-    audit?.buckets.flatMap((b) => b.findings) ||
-    []
-  ).filter((f) => sevFilter === 'all' || f.severity === sevFilter)
+  const allFindings = audit?.actionableFindings || audit?.buckets.flatMap((b) => b.findings) || []
+  const findings = allFindings.filter((f) => sevFilter === 'all' || f.severity === sevFilter)
+  const totalIssues = audit ? audit.summary.critical + audit.summary.high + audit.summary.medium : 0
 
   const sevLabels: Record<'all' | 'critical' | 'high' | 'medium', string> = {
     all: t(props.lang, 'allSev'),
@@ -432,11 +517,11 @@ export function GovernanceOpsView(props: {
     <div className="flex h-full flex-col overflow-hidden">
       {/* ONE Unified 52px Header with 3 spacious segmented workspaces */}
       <header
-        data-tauri-drag-region
-        className="flex h-[52px] shrink-0 items-center justify-between gap-2.5 border-b px-5"
+        data-tauri-drag-region="deep"
+        className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b px-3 sm:gap-2.5 sm:px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
           {props.headerLeading}
           <div
             className="inline-flex items-center gap-0.5 rounded-xl p-1"
@@ -457,8 +542,9 @@ export function GovernanceOpsView(props: {
                 <button
                   key={item.id}
                   type="button"
+                  title={item.label}
                   onClick={() => setSubTab(item.id === 'tools' ? lastTool : item.id)}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12px] font-medium transition-all ${
+                  className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-all sm:px-3 ${
                     active ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
                   }`}
                   style={{
@@ -467,39 +553,38 @@ export function GovernanceOpsView(props: {
                   }}
                 >
                   <Icon
-                    className={`h-3.5 w-3.5 ${active ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
+                    className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
                   />
-                  {item.label}
+                  <span className={active ? 'inline' : 'hidden sm:inline'}>{item.label}</span>
                 </button>
               )
             })}
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
           {subTab === 'audit' && audit && (
             <a
               href="/api/audit/report.html"
               target="_blank"
               rel="noreferrer"
-              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
-              style={{
-                borderColor: 'var(--border-subtle)',
-                backgroundColor: 'var(--bg-panel)',
-              }}
+              title={t(props.lang, 'printPdf')}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[12px] font-medium sm:px-3"
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              {t(props.lang, 'printPdf')}
+              <span className="hidden sm:inline">{t(props.lang, 'printPdf')}</span>
             </a>
           )}
           {subTab === 'audit' && (
             <button
               type="button"
               onClick={() => void runAudit()}
-              className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
+              title={t(props.lang, 'rescan')}
+              className="btn-primary flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium sm:px-3.5"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
-              {t(props.lang, 'rescan')}
+              <span className="hidden sm:inline">{t(props.lang, 'rescan')}</span>
             </button>
           )}
           {props.headerTrailing}
@@ -507,7 +592,7 @@ export function GovernanceOpsView(props: {
       </header>
 
       {/* Sub-tab body */}
-      <div className="flex-1 overflow-y-auto px-6 py-5">
+      <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5">
         {isToolTab && (
           <div className="mb-5 flex flex-wrap items-center gap-1.5">
             {(
@@ -534,7 +619,6 @@ export function GovernanceOpsView(props: {
                   }`}
                   style={{
                     borderColor: active ? undefined : 'var(--border-subtle)',
-                    backgroundColor: active ? undefined : 'var(--bg-panel)',
                   }}
                 >
                   <Icon className="h-3.5 w-3.5" />
@@ -556,6 +640,26 @@ export function GovernanceOpsView(props: {
             {[0, 1, 2].map((k) => (
               <div key={k} className="surface-card h-24 animate-pulse rounded-2xl opacity-60" />
             ))}
+          </div>
+        )}
+        {subTab === 'audit' && !auditLoading && !audit && auditError && (
+          <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
+            <XCircle className="h-6 w-6 text-rose-500" />
+            <div className="text-[13.5px] font-semibold text-rose-700 dark:text-rose-300">
+              {props.lang === 'zh' ? '安全审计扫描失败' : 'Governance audit failed'}
+            </div>
+            <div className="max-w-md text-xs" style={{ color: 'var(--text-secondary)' }}>
+              {auditError}
+            </div>
+            <button
+              type="button"
+              onClick={() => void runAudit()}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {props.lang === 'zh' ? '重试扫描' : 'Retry scan'}
+            </button>
           </div>
         )}
         {subTab === 'audit' && audit && (
@@ -619,15 +723,36 @@ export function GovernanceOpsView(props: {
 
             {/* Findings List with 100% Localized Titles, Explanations & 1-Click Safe Fix */}
             {findings.length === 0 ? (
-              <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
-                <CheckCircle2 className="h-9 w-9 text-emerald-500" />
-                <div className="text-[13.5px] font-semibold">
-                  {t(props.lang, 'zeroIssues')} ({props.bucket})
+              totalIssues === 0 ? (
+                <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
+                  <CheckCircle2 className="h-9 w-9 text-emerald-500" />
+                  <div className="text-[13.5px] font-semibold">
+                    {t(props.lang, 'zeroIssues')} ({props.bucket})
+                  </div>
+                  <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    {t(props.lang, 'allPassed')}
+                  </div>
                 </div>
-                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {t(props.lang, 'allPassed')}
+              ) : (
+                <div className="surface-card flex flex-col items-center justify-center gap-2.5 rounded-2xl py-12 text-center">
+                  <div
+                    className="text-[13px] font-medium"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {props.lang === 'zh'
+                      ? `当前筛选（${sevLabels[sevFilter]}）下无风险项`
+                      : `No findings match the "${sevLabels[sevFilter]}" filter`}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSevFilter('all')}
+                    className="btn-ghost rounded-xl border px-3 py-1.5 text-xs font-medium"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    {props.lang === 'zh' ? '查看全部问题' : 'Show all findings'}
+                  </button>
                 </div>
-              </div>
+              )
             ) : (
               <div className="space-y-3">
                 {findings.map((f, idx) => {
@@ -635,7 +760,7 @@ export function GovernanceOpsView(props: {
                   return (
                     <div
                       key={`${f.bucket}-${f.code}-${idx}`}
-                      className="surface-card relative flex flex-wrap items-start justify-between gap-4 overflow-hidden rounded-2xl py-4 pl-5 pr-4"
+                      className="surface-card relative flex flex-col gap-3.5 overflow-hidden rounded-2xl py-4 pl-5 pr-4 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
                     >
                       <span
                         className={`absolute inset-y-0 left-0 w-[3px] ${SEV_BAR[f.severity] || SEV_BAR.info}`}
@@ -682,10 +807,7 @@ export function GovernanceOpsView(props: {
                               )
                             }
                             className="btn-ghost flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium"
-                            style={{
-                              borderColor: 'var(--border-subtle)',
-                              backgroundColor: 'var(--bg-canvas)',
-                            }}
+                            style={{ borderColor: 'var(--border-subtle)' }}
                           >
                             <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
                             {props.lang === 'zh' ? '问 AI' : 'Ask AI'}
@@ -726,6 +848,7 @@ export function GovernanceOpsView(props: {
                 {delSelected.size > 0 && (
                   <button
                     type="button"
+                    disabled={restoringIds.size > 0}
                     onClick={() => void handleRestoreSelected()}
                     className="btn-accent flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
                   >
@@ -737,10 +860,7 @@ export function GovernanceOpsView(props: {
                   type="button"
                   onClick={() => void loadDeleted()}
                   className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    backgroundColor: 'var(--bg-panel)',
-                  }}
+                  style={{ borderColor: 'var(--border-subtle)' }}
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${delLoading ? 'animate-spin' : ''}`} />
                   {t(props.lang, 'rescan')}
@@ -748,7 +868,26 @@ export function GovernanceOpsView(props: {
               </div>
             </div>
 
-            {deleted.length === 0 ? (
+            {delError ? (
+              <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
+                <XCircle className="h-6 w-6 text-rose-500" />
+                <div className="text-[13px] font-semibold text-rose-700 dark:text-rose-300">
+                  {props.lang === 'zh' ? '扫描已删除对象失败' : 'Failed to scan deleted objects'}
+                </div>
+                <div className="max-w-md text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  {delError}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadDeleted()}
+                  className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {props.lang === 'zh' ? '重试扫描' : 'Retry scan'}
+                </button>
+              </div>
+            ) : deleted.length === 0 ? (
               <div
                 className="surface-card rounded-2xl py-14 text-center text-xs"
                 style={{ color: 'var(--text-muted)' }}
@@ -756,8 +895,8 @@ export function GovernanceOpsView(props: {
                 {t(props.lang, 'noDeleteMarkers')}
               </div>
             ) : (
-              <div className="surface-card overflow-hidden rounded-2xl">
-                <table className="w-full text-left text-[12px]">
+              <div className="surface-card overflow-x-auto rounded-2xl">
+                <table className="w-full min-w-[520px] text-left text-[12px]">
                   <thead>
                     <tr
                       className="border-b text-[11px] font-medium"
@@ -777,6 +916,7 @@ export function GovernanceOpsView(props: {
                   <tbody>
                     {deleted.map((d) => {
                       const checked = delSelected.has(d.deleteMarkerVersionId)
+                      const isRestoring = restoringIds.has(d.deleteMarkerVersionId)
                       return (
                         <tr
                           key={d.deleteMarkerVersionId}
@@ -812,28 +952,46 @@ export function GovernanceOpsView(props: {
                           <td className="px-3 py-2.5 text-right">
                             <button
                               type="button"
+                              disabled={isRestoring}
                               onClick={async () => {
-                                await apiJson('/api/ops/undelete', {
-                                  method: 'POST',
-                                  body: JSON.stringify({
-                                    conn: props.conn,
-                                    bucket: props.bucket,
-                                    items: [
-                                      {
-                                        key: d.key,
-                                        deleteMarkerVersionId: d.deleteMarkerVersionId,
-                                      },
-                                    ],
-                                  }),
-                                })
-                                props.onNotify(
-                                  props.lang === 'zh' ? `已恢复 ${d.key}` : `Restored ${d.key}`,
+                                if (restoringIds.has(d.deleteMarkerVersionId)) return
+                                setRestoringIds((prev) =>
+                                  new Set(prev).add(d.deleteMarkerVersionId),
                                 )
-                                void loadDeleted()
+                                try {
+                                  await apiJson('/api/ops/undelete', {
+                                    method: 'POST',
+                                    body: JSON.stringify({
+                                      conn: props.conn,
+                                      bucket: props.bucket,
+                                      items: [
+                                        {
+                                          key: d.key,
+                                          deleteMarkerVersionId: d.deleteMarkerVersionId,
+                                        },
+                                      ],
+                                    }),
+                                  })
+                                  props.onNotify(
+                                    props.lang === 'zh' ? `已恢复 ${d.key}` : `Restored ${d.key}`,
+                                  )
+                                  void loadDeleted()
+                                } catch (err) {
+                                  props.onNotify(
+                                    err instanceof Error ? err.message : String(err),
+                                    'err',
+                                  )
+                                } finally {
+                                  setRestoringIds((prev) => {
+                                    const next = new Set(prev)
+                                    next.delete(d.deleteMarkerVersionId)
+                                    return next
+                                  })
+                                }
                               }}
-                              className="rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-400"
+                              className="rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-400"
                             >
-                              {t(props.lang, 'restoreNow')}
+                              {isRestoring ? t(props.lang, 'saving') : t(props.lang, 'restoreNow')}
                             </button>
                           </td>
                         </tr>
@@ -919,7 +1077,13 @@ export function GovernanceOpsView(props: {
                       className="font-mono-num text-[11px]"
                       style={{ color: 'var(--text-muted)' }}
                     >
-                      ({corsResult.mode})
+                      (
+                      {props.lang === 'zh'
+                        ? corsResult.mode === 'live-http'
+                          ? '实时 HTTP 预检'
+                          : '规则模拟'
+                        : corsResult.mode}
+                      )
                     </span>
                   </div>
                   {!corsResult.allowed && (
@@ -971,10 +1135,11 @@ export function GovernanceOpsView(props: {
               />
               <button
                 type="button"
+                disabled={xrayLoading}
                 onClick={() => void handleXray()}
                 className="btn-primary rounded-xl px-4 py-2 text-[12px] font-medium"
               >
-                {t(props.lang, 'decodeDiagnose')}
+                {xrayLoading ? t(props.lang, 'probing') : t(props.lang, 'decodeDiagnose')}
               </button>
             </div>
             {xrayResult && (
@@ -996,19 +1161,43 @@ export function GovernanceOpsView(props: {
                 <RefreshCw className="h-4 w-4 animate-spin text-indigo-500" />
                 {t(props.lang, 'loadingConfig')}
               </div>
+            ) : !gov && govError ? (
+              <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
+                <XCircle className="h-6 w-6 text-rose-500" />
+                <div className="text-[13px] font-semibold text-rose-700 dark:text-rose-300">
+                  {props.lang === 'zh' ? '加载存储桶配置失败' : 'Failed to load bucket config'}
+                </div>
+                <div className="max-w-md text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  {govError}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadGovernance()}
+                  className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {props.lang === 'zh' ? '重试加载' : 'Retry'}
+                </button>
+              </div>
             ) : gov ? (
               <>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   {[
                     [
                       props.lang === 'zh' ? '版本控制' : 'Versioning',
-                      String(gov.versioning || 'Disabled'),
+                      String(gov.versioning || (props.lang === 'zh' ? '未开启' : 'Disabled')),
                     ],
                     [
                       props.lang === 'zh' ? '默认加密' : 'Encryption',
-                      String(gov.encryption || 'None'),
+                      String(gov.encryption || (props.lang === 'zh' ? '无' : 'None')),
                     ],
-                    ['ACL / Ownership', String(gov.ownership || gov.acl || 'Standard')],
+                    [
+                      props.lang === 'zh' ? 'ACL / 所有权' : 'ACL / Ownership',
+                      String(
+                        gov.ownership || gov.acl || (props.lang === 'zh' ? '标准' : 'Standard'),
+                      ),
+                    ],
                     [
                       props.lang === 'zh' ? '生命周期规则' : 'Lifecycle Rules',
                       `${(gov.lifecycleRules || []).length}`,
@@ -1096,7 +1285,7 @@ export function GovernanceOpsView(props: {
                           void saveGov('policy', { policy: parsed })
                         } catch (err) {
                           props.onNotify(
-                            `Invalid Policy JSON: ${err instanceof Error ? err.message : String(err)}`,
+                            `${props.lang === 'zh' ? '策略 JSON 格式无效' : 'Invalid Policy JSON'}: ${err instanceof Error ? err.message : String(err)}`,
                             'err',
                           )
                         }
@@ -1140,7 +1329,7 @@ export function GovernanceOpsView(props: {
                           void saveGov('cors', { corsRules: parsed })
                         } catch (err) {
                           props.onNotify(
-                            `Invalid CORS JSON: ${err instanceof Error ? err.message : String(err)}`,
+                            `${props.lang === 'zh' ? 'CORS JSON 格式无效' : 'Invalid CORS JSON'}: ${err instanceof Error ? err.message : String(err)}`,
                             'err',
                           )
                         }

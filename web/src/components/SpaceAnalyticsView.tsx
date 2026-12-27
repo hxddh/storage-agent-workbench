@@ -10,7 +10,7 @@ import {
   Sparkles,
   Table2,
 } from 'lucide-react'
-import { type ReactNode, useCallback, useEffect, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { SpaceAnalyticsReport } from '../types'
@@ -19,8 +19,10 @@ import { LakehouseView } from './LakehouseView'
 export function SpaceAnalyticsView(props: {
   lang: Lang
   conn: string
+  provider?: string
   bucket: string
   prefix: string
+  refreshNonce?: number
   initialMode?: { mode: 'space' | 'lakehouse'; nonce: number } | null
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
@@ -29,11 +31,16 @@ export function SpaceAnalyticsView(props: {
   onAskCopilot?: (prompt: string) => void
   onNotify?: (msg: string, tone?: 'ok' | 'err') => void
 }) {
-  const [mode, setMode] = useState<'space' | 'lakehouse'>('space')
+  const [mode, setMode] = useState<'space' | 'lakehouse'>(props.initialMode?.mode || 'space')
   const [lakehouseCount, setLakehouseCount] = useState<number | null>(null)
   const [report, setReport] = useState<SpaceAnalyticsReport | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+
+  const loadSeqRef = useRef(0)
+  const loadedScopeRef = useRef('')
+  const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
+  const scopeKey = `${props.conn}\0${props.bucket}\0${props.prefix}`
 
   useEffect(() => {
     if (props.initialMode) setMode(props.initialMode.mode)
@@ -41,24 +48,52 @@ export function SpaceAnalyticsView(props: {
 
   const load = useCallback(async () => {
     if (!props.bucket) return
+    const seq = ++loadSeqRef.current
+    const targetScope = `${props.conn}\0${props.bucket}\0${props.prefix}`
     setLoading(true)
     setError('')
-    setLakehouseCount(null)
     try {
       const data = await apiJson<SpaceAnalyticsReport>(
         `/api/analytics/space${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix, maxObjects: 5000 })}`,
       )
+      if (loadSeqRef.current !== seq) return
+      loadedScopeRef.current = targetScope
       setReport(data)
     } catch (err) {
+      if (loadSeqRef.current !== seq) return
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (loadSeqRef.current === seq) setLoading(false)
     }
   }, [props.conn, props.bucket, props.prefix])
 
+  // Clear stale analytics data immediately when location changes
+  const prevScopeRef = useRef(scopeKey)
   useEffect(() => {
-    void load()
-  }, [load])
+    if (prevScopeRef.current === scopeKey) return
+    prevScopeRef.current = scopeKey
+    loadSeqRef.current += 1
+    loadedScopeRef.current = ''
+    setLoading(false)
+    setReport(null)
+    setError('')
+    setLakehouseCount(null)
+  }, [scopeKey])
+
+  // Load space analytics lazily only when space mode is active
+  useEffect(() => {
+    if (mode === 'space' && loadedScopeRef.current !== scopeKey) {
+      void load()
+    }
+  }, [mode, scopeKey, load])
+
+  useEffect(() => {
+    const nextNonce = props.refreshNonce ?? 0
+    if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = nextNonce
+      if (mode === 'space') void load()
+    }
+  }, [props.refreshNonce, mode, load])
 
   const segments = props.prefix.split('/').filter(Boolean)
   const objUnit = t(props.lang, 'objectsCount')
@@ -74,11 +109,11 @@ export function SpaceAnalyticsView(props: {
     <div className="flex h-full flex-col overflow-hidden">
       {/* Unified 52px Insights Header */}
       <header
-        data-tauri-drag-region
-        className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b px-5"
+        data-tauri-drag-region="deep"
+        className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b px-3 sm:gap-3 sm:px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex min-w-0 items-center gap-2 text-[13.5px]">
+        <div className="flex min-w-0 items-center gap-1.5 text-[13.5px] sm:gap-2">
           {props.headerLeading}
           <div
             className="inline-flex shrink-0 items-center gap-0.5 rounded-xl p-1"
@@ -87,7 +122,7 @@ export function SpaceAnalyticsView(props: {
             <button
               type="button"
               onClick={() => setMode('space')}
-              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all ${
+              className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-all sm:px-2.5 ${
                 mode === 'space' ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
               }`}
               style={{
@@ -103,7 +138,7 @@ export function SpaceAnalyticsView(props: {
             <button
               type="button"
               onClick={() => setMode('lakehouse')}
-              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all ${
+              className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-all sm:px-2.5 ${
                 mode === 'lakehouse' ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
               }`}
               style={{
@@ -159,16 +194,17 @@ export function SpaceAnalyticsView(props: {
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
           {mode === 'space' && (
             <button
               type="button"
               onClick={() => void load()}
-              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
-              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              title={t(props.lang, 'rescan')}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[12px] font-medium sm:px-3"
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              {t(props.lang, 'rescan')}
+              <span className="hidden sm:inline">{t(props.lang, 'rescan')}</span>
             </button>
           )}
           {props.headerTrailing}
@@ -176,21 +212,23 @@ export function SpaceAnalyticsView(props: {
       </header>
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto px-6 py-5">
+      <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5">
         {mode === 'lakehouse' ? (
           <LakehouseView
             embedded
             lang={props.lang}
             conn={props.conn}
+            provider={props.provider}
             bucket={props.bucket}
             prefix={props.prefix}
+            refreshNonce={props.refreshNonce}
             onCountChange={setLakehouseCount}
             onScanWholeBucket={props.prefix ? () => props.onDrillPrefix('') : undefined}
             onNotify={props.onNotify}
           />
         ) : loading && !report ? (
           <div className="space-y-5">
-            <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
               {[0, 1, 2, 3].map((k) => (
                 <div key={k} className="surface-card space-y-3 rounded-2xl p-4">
                   <div className="h-3 w-24 animate-pulse rounded bg-current opacity-10" />
@@ -202,11 +240,28 @@ export function SpaceAnalyticsView(props: {
             <div className="surface-card h-56 animate-pulse rounded-2xl opacity-60" />
           </div>
         ) : error ? (
-          <div className="text-xs text-rose-600 dark:text-rose-400">{error}</div>
+          <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
+            <AlertTriangle className="h-6 w-6 text-rose-500" />
+            <div className="text-[13.5px] font-semibold text-rose-700 dark:text-rose-300">
+              {props.lang === 'zh' ? '空间分析失败' : 'Space analytics failed'}
+            </div>
+            <div className="max-w-md text-xs" style={{ color: 'var(--text-secondary)' }}>
+              {error}
+            </div>
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {props.lang === 'zh' ? '重试扫描' : 'Retry scan'}
+            </button>
+          </div>
         ) : report ? (
           <div className="space-y-5">
             {/* Serene KPI Row — monochrome chrome, signal color reserved strictly for anomalies */}
-            <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
               <div className="surface-card rounded-2xl p-4">
                 <div
                   className="flex items-center justify-between text-[11.5px] font-medium"

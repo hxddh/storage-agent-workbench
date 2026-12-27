@@ -84,19 +84,166 @@ function compareValues(a: unknown, b: unknown): number {
   return String(a).localeCompare(String(b))
 }
 
+function matchSegmentAt(s: string, offset: number, seg: string): boolean {
+  for (let k = 0; k < seg.length; k++) {
+    const pc = seg[k]
+    if (pc !== '_' && pc !== s[offset + k]) return false
+  }
+  return true
+}
+
+function findSegmentIndex(
+  s: string,
+  seg: string,
+  start: number,
+  endLimit: number,
+  budget: { remaining: number },
+): number {
+  const maxStart = endLimit - seg.length
+  if (start > maxStart) return -1
+  if (!seg.includes('_')) {
+    const idx = s.indexOf(seg, start)
+    return idx !== -1 && idx <= maxStart ? idx : -1
+  }
+  // Pick the longest literal (non-`_`) run inside `seg` as a fast native indexOf anchor
+  let anchorStart = -1
+  let anchorLen = 0
+  let curStart = -1
+  for (let i = 0; i <= seg.length; i++) {
+    if (i < seg.length && seg[i] !== '_') {
+      if (curStart === -1) curStart = i
+    } else if (curStart !== -1) {
+      const len = i - curStart
+      if (len >= anchorLen) {
+        anchorLen = len
+        anchorStart = curStart
+      }
+      curStart = -1
+    }
+  }
+  if (anchorLen === 0) return start // all `_` wildcard segment
+  const anchor = seg.slice(anchorStart, anchorStart + anchorLen)
+  let searchFrom = start + anchorStart
+  while (searchFrom <= maxStart + anchorStart) {
+    const hit = s.indexOf(anchor, searchFrom)
+    if (hit === -1) return -1
+    const cand = hit - anchorStart
+    if (cand > maxStart) return -1
+    budget.remaining -= seg.length
+    if (budget.remaining < 0) {
+      throw new Error('SQL LIKE pattern exceeded work budget; simplify wildcard pattern.')
+    }
+    if (matchSegmentAt(s, cand, seg)) return cand
+    searchFrom = hit + 1
+  }
+  return -1
+}
+
 function likeMatch(val: unknown, pattern: string): boolean {
-  const escaped = pattern
-    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-    .replace(/%/g, '.*')
-    .replace(/_/g, '.')
-  return new RegExp(`^${escaped}$`, 'i').test(String(val ?? ''))
+  const s = String(val ?? '').toLowerCase()
+  const p = pattern.toLowerCase().replace(/%+/g, '%')
+  if (!p.includes('%')) {
+    if (s.length !== p.length) return false
+    return p.includes('_') ? matchSegmentAt(s, 0, p) : s === p
+  }
+  const parts = p.split('%')
+  const first = parts[0]!
+  const last = parts[parts.length - 1]!
+  let pos = 0
+  if (first.length > 0) {
+    if (s.length < first.length || !matchSegmentAt(s, 0, first)) return false
+    pos = first.length
+  }
+  let endLimit = s.length
+  if (last.length > 0) {
+    endLimit = s.length - last.length
+    if (endLimit < pos || !matchSegmentAt(s, endLimit, last)) return false
+  }
+  const budget = { remaining: 500_000 }
+  for (let k = 1; k < parts.length - 1; k++) {
+    const seg = parts[k]!
+    if (seg.length === 0) continue
+    const idx = findSegmentIndex(s, seg, pos, endLimit, budget)
+    if (idx === -1) return false
+    pos = idx + seg.length
+  }
+  return true
+}
+
+function stripOuterParens(expr: string): string {
+  let s = expr.trim()
+  while (s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0
+    let quote: string | null = null
+    let wrapsAll = true
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i]!
+      if (quote) {
+        if (ch === quote) quote = null
+        continue
+      }
+      if (ch === "'" || ch === '"') quote = ch
+      else if (ch === '(') depth++
+      else if (ch === ')') {
+        depth--
+        if (depth === 0 && i < s.length - 1) {
+          wrapsAll = false
+          break
+        }
+      }
+    }
+    if (!wrapsAll) break
+    s = s.slice(1, -1).trim()
+  }
+  return s
+}
+
+function splitTopLevelLogical(expr: string, keyword: 'AND' | 'OR'): string[] {
+  const out: string[] = []
+  let depth = 0
+  let quote: string | null = null
+  let start = 0
+  const upper = expr.toUpperCase()
+  const kwLen = keyword.length
+  const isBoundary = (ch: string | undefined) => !ch || /[\s()]/.test(ch)
+
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]!
+    if (quote) {
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === '(') {
+      depth++
+      continue
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1)
+      continue
+    }
+    if (
+      depth === 0 &&
+      upper.startsWith(keyword, i) &&
+      isBoundary(expr[i - 1]) &&
+      isBoundary(expr[i + kwLen])
+    ) {
+      const part = expr.slice(start, i).trim()
+      if (part) out.push(part)
+      i += kwLen - 1
+      start = i + 1
+    }
+  }
+  const tail = expr.slice(start).trim()
+  if (tail) out.push(tail)
+  return out
 }
 
 function evalSimpleCondition(row: Row, cond: string): boolean {
-  const c = cond
-    .trim()
-    .replace(/^\((.*)\)$/, '$1')
-    .trim()
+  const c = stripOuterParens(cond)
   if (!c) return true
 
   // Handle IS NOT NULL / IS NULL
@@ -140,17 +287,21 @@ function evalSimpleCondition(row: Row, cond: string): boolean {
     if (op === '<=') return cmp <= 0
   }
 
-  return true
+  throw new Error(`Unsupported WHERE condition: "${c}"`)
 }
 
 function evalWhere(row: Row, whereClause: string): boolean {
-  if (!whereClause.trim()) return true
-  // Split by top-level OR first, then AND
-  const orParts = whereClause.split(/\s+OR\s+/i)
-  return orParts.some((orPart) => {
-    const andParts = orPart.split(/\s+AND\s+/i)
-    return andParts.every((p) => evalSimpleCondition(row, p))
-  })
+  const cleaned = stripOuterParens(whereClause)
+  if (!cleaned) return true
+  const orParts = splitTopLevelLogical(cleaned, 'OR')
+  if (orParts.length > 1) {
+    return orParts.some((part) => evalWhere(row, part))
+  }
+  const andParts = splitTopLevelLogical(cleaned, 'AND')
+  if (andParts.length > 1) {
+    return andParts.every((part) => evalWhere(row, part))
+  }
+  return evalSimpleCondition(row, cleaned)
 }
 
 function parseSelectList(selectPart: string): SelectExpr[] {
@@ -179,7 +330,13 @@ function computeAgg(agg: NonNullable<SelectExpr['agg']>, field: string, group: R
     if (field === '*') return group.length
     return group.filter((r) => r[field] !== null && r[field] !== undefined).length
   }
-  const nums = group.map((r) => Number(r[field])).filter((n) => Number.isFinite(n))
+  const nums: number[] = []
+  for (const r of group) {
+    const v = r[field]
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') continue
+    const n = Number(v)
+    if (Number.isFinite(n)) nums.push(n)
+  }
   if (nums.length === 0) return null
   if (agg === 'SUM') return Math.round(nums.reduce((a, b) => a + b, 0) * 10000) / 10000
   if (agg === 'AVG') return Math.round((nums.reduce((a, b) => a + b, 0) / nums.length) * 100) / 100

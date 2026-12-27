@@ -16,8 +16,10 @@ import type { LakehouseTableReport } from '../types'
 export function LakehouseView(props: {
   lang: Lang
   conn: string
+  provider?: string
   bucket: string
   prefix: string
+  refreshNonce?: number
   embedded?: boolean
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
@@ -29,42 +31,59 @@ export function LakehouseView(props: {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [copiedSql, setCopiedSql] = useState<string | null>(null)
+  const loadSeqRef = useRef(0)
+  const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const onCountRef = useRef(props.onCountChange)
   onCountRef.current = props.onCountChange
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
 
+  const uriScheme = props.provider === 'oss' ? 'oss' : props.provider === 'cos' ? 'cos' : 's3'
+
   const load = useCallback(async () => {
     if (!props.bucket) return
+    const seq = ++loadSeqRef.current
     setLoading(true)
     setError('')
     try {
       const res = await apiJson<{ tables: LakehouseTableReport[] }>(
         `/api/lakehouse/inspect${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })}`,
       )
+      if (loadSeqRef.current !== seq) return
       const list = res.tables || []
       setTables(list)
       onCountRef.current?.(list.length)
     } catch (err) {
+      if (loadSeqRef.current !== seq) return
       const msg = err instanceof Error ? err.message : String(err)
       setError(msg)
       onNotifyRef.current?.(msg, 'err')
     } finally {
-      setLoading(false)
+      if (loadSeqRef.current === seq) setLoading(false)
     }
   }, [props.conn, props.bucket, props.prefix])
 
   useEffect(() => {
+    setTables([])
+    setError('')
     void load()
   }, [load])
+
+  useEffect(() => {
+    const nextNonce = props.refreshNonce ?? 0
+    if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = nextNonce
+      void load()
+    }
+  }, [props.refreshNonce, load])
 
   return (
     <div className={props.embedded ? 'space-y-5' : 'flex h-full flex-col overflow-hidden'}>
       {/* Standalone Header (omitted when embedded inside unified Insights view) */}
       {!props.embedded && (
         <header
-          data-tauri-drag-region
-          className="flex h-[52px] shrink-0 items-center justify-between gap-3 border-b px-5"
+          data-tauri-drag-region="deep"
+          className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:gap-3 sm:px-5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex min-w-0 items-center gap-2">
@@ -85,7 +104,7 @@ export function LakehouseView(props: {
               type="button"
               onClick={() => void load()}
               className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
-              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               {t(props.lang, 'scanBucket')}
@@ -118,7 +137,7 @@ export function LakehouseView(props: {
               type="button"
               onClick={() => void load()}
               className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
-              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
               <RefreshCw className="h-3.5 w-3.5" />
               {props.lang === 'zh' ? '重试扫描' : 'Retry scan'}
@@ -186,14 +205,14 @@ export function LakehouseView(props: {
                       )}
                     </div>
                     <div
-                      className="mt-1.5 font-mono-num text-[11.5px]"
+                      className="mt-1.5 break-all font-mono-num text-[11.5px]"
                       style={{ color: 'var(--text-muted)' }}
                     >
-                      s3://{tbl.bucket}/{tbl.tablePath} · {tbl.activeDataFiles}{' '}
+                      {uriScheme}://{tbl.bucket}/{tbl.tablePath} · {tbl.activeDataFiles}{' '}
                       {props.lang === 'zh' ? '个活跃文件' : 'active file(s)'} (
                       {formatBytes(tbl.activeBytes)})
                       {tbl.partitions.length > 0
-                        ? ` · Partitions: ${tbl.partitions.join(', ')}`
+                        ? ` · ${props.lang === 'zh' ? '分区' : 'Partitions'}: ${tbl.partitions.join(', ')}`
                         : ''}
                     </div>
                   </div>
@@ -329,6 +348,11 @@ export function LakehouseView(props: {
                                 setCopiedSql(sql)
                                 onNotifyRef.current?.(t(props.lang, 'copied'))
                                 setTimeout(() => setCopiedSql(null), 1500)
+                              } else {
+                                onNotifyRef.current?.(
+                                  props.lang === 'zh' ? '剪贴板写入失败' : 'Copy failed',
+                                  'err',
+                                )
                               }
                             })
                           }}

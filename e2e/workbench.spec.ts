@@ -470,4 +470,95 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     expect(unexpectedFailures).toEqual([])
     expect(unexpectedConsoleErrors).toEqual([])
   })
+
+  test('v58.2.0 craft & bug regressions: 2-step context delete, Inspector retry, Command Palette kbd chips, 768px tablet Copilot overlay, and 390px zero-overflow Governance/Insights', async ({
+    page,
+  }) => {
+    const { consoleErrors, failedRequests } = attachGuards(page)
+    await openWorkbench(page)
+
+    // 1. Command Palette displays Raycast-style shortcut chips
+    await page.keyboard.press('ControlOrMeta+k')
+    await expect(page.locator('[role="dialog"] kbd', { hasText: '⌘1' })).toBeVisible()
+    await expect(page.locator('[role="dialog"] kbd', { hasText: '⌘,' })).toBeVisible()
+    await page.keyboard.press('Escape')
+
+    // 2. Context menu Delete requires 2-step confirmation (never deletes on first click)
+    await page.getByText('reports').first().click()
+    await expect(page.getByText('storage-cost-summary.csv').first()).toBeVisible()
+    await page.getByRole('button', { name: /对象操作|Object actions/i }).first().click()
+    const menu = page.locator('[role="menu"]')
+    await expect(menu).toBeVisible()
+    await menu.getByRole('button', { name: /^删除$|^Delete$/ }).click()
+    // Menu stays open and asks for confirmation; object is still present
+    await expect(menu.getByRole('button', { name: /确认删除|Confirm Delete/i })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(menu).toHaveCount(0)
+    await expect(page.getByText('storage-cost-summary.csv').first()).toBeVisible()
+
+    // 3. ObjectInspector load failure shows Retry card instead of stale previous content
+    await page.getByText('storage-cost-summary.csv').first().click()
+    await expect(page.locator('[data-inspector-panel="true"]')).toBeVisible()
+    await expect(page.getByText('CSV').first()).toBeVisible()
+    await page.getByRole('button', { name: 'Close' }).first().click()
+
+    await page.route('**/api/objects/preview**', async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Simulated preview load failure' }),
+      })
+    })
+    await page.getByText('storage-cost-summary.csv').first().click()
+    await expect(
+      page.locator('[data-inspector-panel="true"]').getByText('Simulated preview load failure'),
+    ).toBeVisible()
+    await expect(page.getByRole('button', { name: /重试加载|Retry/i })).toBeVisible()
+    await page.unroute('**/api/objects/preview**')
+    await page.getByRole('button', { name: /重试加载|Retry/i }).click()
+    await expect(page.getByText('CSV').first()).toBeVisible()
+    await page.getByRole('button', { name: 'Close' }).first().click()
+
+    // 4. 768px Tablet: opening Copilot overlays cleanly without crushing <main>
+    await page.setViewportSize({ width: 768, height: 900 })
+    await page.keyboard.press('ControlOrMeta+l')
+    await expect(page.locator('[data-copilot-panel="true"]')).toBeVisible()
+    const mainBox = await page.locator('main').boundingBox()
+    expect(mainBox).not.toBeNull()
+    expect(mainBox!.width).toBeGreaterThanOrEqual(480)
+    await page.keyboard.press('Escape')
+
+    // 5. 390px Mobile: Governance & Insights headers fit without horizontal page overflow
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(`/?token=${TOKEN}`)
+    await expect(page.getByText('prod-datalake').first()).toBeVisible()
+
+    // Open mobile sidebar drawer -> switch to Governance
+    await page.locator('header button').first().click()
+    await page.getByRole('button', { name: /治理|Guard/i }).click()
+    await expect(page.getByText(/健康评分|Health Score/i)).toBeVisible()
+    const govOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    )
+    expect(govOverflow).toBeLessThanOrEqual(1)
+
+    // Switch to Insights
+    await page.locator('header button').first().click()
+    await page.getByRole('button', { name: /洞察|Insights/i }).click()
+    await expect(page.getByText(/实际|Actual/i).first()).toBeVisible()
+    const insOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    )
+    expect(insOverflow).toBeLessThanOrEqual(1)
+
+    // Only the 1 intentional 500 mock on /api/objects/preview is allowed
+    const preview500s = failedRequests.filter((f) => f.includes('/api/objects/preview'))
+    const unexpectedFailures = failedRequests.filter((f) => !f.includes('/api/objects/preview'))
+    const unexpectedConsoleErrors = consoleErrors.filter(
+      (e) => !e.includes('Failed to load resource: the server responded with a status of 500'),
+    )
+    expect(preview500s.length).toBe(1)
+    expect(unexpectedFailures).toEqual([])
+    expect(unexpectedConsoleErrors).toEqual([])
+  })
 })

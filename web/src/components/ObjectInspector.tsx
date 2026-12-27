@@ -35,6 +35,12 @@ export function isQueryableKey(key: string): boolean {
   return /\.(parquet|csv|tsv|jsonl|ndjson)(\.gz)?$/i.test(key)
 }
 
+function rawCellString(val: unknown): string {
+  if (val === null || val === undefined) return ''
+  if (typeof val === 'object') return JSON.stringify(val)
+  return String(val)
+}
+
 function exportRowsFile(
   filename: string,
   columns: string[],
@@ -49,7 +55,7 @@ function exportRowsFile(
           ...rows.map((r) =>
             columns
               .map((c) => {
-                const raw = r[c] === null || r[c] === undefined ? '' : String(r[c])
+                const raw = rawCellString(r[c])
                 return /[",\n]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw
               })
               .join(','),
@@ -62,19 +68,16 @@ function exportRowsFile(
   const a = document.createElement('a')
   a.href = url
   a.download = `${filename}.${fmt}`
+  a.style.display = 'none'
+  document.body.appendChild(a)
   a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
-function rawCellString(val: unknown): string {
-  if (val === null || val === undefined) return ''
-  if (typeof val === 'object') return JSON.stringify(val)
-  return String(val)
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
 function renderCellValue(col: string, val: unknown) {
   if (val === null || val === undefined) {
-    return <span className="italic opacity-35">null</span>
+    return <span className="italic opacity-55">null</span>
   }
   const lowerCol = col.toLowerCase()
   if (
@@ -120,7 +123,7 @@ function JsonSyntaxView(props: { text: string }) {
       } else if (tok === 'true' || tok === 'false') {
         cls = 'text-violet-700 dark:text-violet-300'
       } else if (tok === 'null') {
-        cls = 'opacity-45 italic'
+        cls = 'opacity-55 italic'
       }
       out.push({ text: tok, cls })
       last = idx + tok.length
@@ -153,6 +156,7 @@ function JsonSyntaxView(props: { text: string }) {
 export function ObjectInspector(props: {
   lang: Lang
   conn: string
+  provider?: string
   bucket: string
   objectKey: string
   initialTab?: 'preview' | 'sql' | 'meta' | 'versions'
@@ -174,6 +178,7 @@ export function ObjectInspector(props: {
   const [stat, setStat] = useState<ObjectStat | null>(null)
   const [versions, setVersions] = useState<ObjectVersion[]>([])
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState('')
 
   const [presignedUrl, setPresignedUrl] = useState<string | null>(null)
   const [presignTtl, setPresignTtl] = useState(3600)
@@ -185,6 +190,8 @@ export function ObjectInspector(props: {
 
   const [tagDraftKey, setTagDraftKey] = useState('')
   const [tagDraftVal, setTagDraftVal] = useState('')
+  const [tagSaving, setTagSaving] = useState(false)
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null)
 
   const [sqlText, setSqlText] = useState('SELECT * FROM data LIMIT 50')
   const [sqlResult, setSqlResult] = useState<SqlResult | null>(null)
@@ -198,10 +205,12 @@ export function ObjectInspector(props: {
   const handledPresignNonceRef = useRef<number>(0)
   const loadSeqRef = useRef(0)
   const sqlSeqRef = useRef(0)
+  const presignSeqRef = useRef(0)
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
 
   const zh = props.lang === 'zh'
+  const uriScheme = props.provider === 'oss' ? 'oss' : props.provider === 'cos' ? 'cos' : 's3'
   const fileName = props.objectKey.split('/').pop() || props.objectKey
   const isGzipped =
     /\.gz$/i.test(props.objectKey) || stat?.contentEncoding?.toLowerCase() === 'gzip'
@@ -249,9 +258,16 @@ export function ObjectInspector(props: {
   const loadObject = useCallback(
     async (key: string, tab: 'preview' | 'sql' | 'meta' | 'versions' = 'preview') => {
       const seq = ++loadSeqRef.current
+      presignSeqRef.current++
+      sqlSeqRef.current++
+      setSqlRunning(false)
       setInspectorTab(tab)
       setParquetSubTab('data')
       setPreviewFilter('')
+      setPreview(null)
+      setStat(null)
+      setVersions([])
+      setLoadError('')
       setEditing(false)
       setEditDraft('')
       setPresignedUrl(null)
@@ -279,7 +295,9 @@ export function ObjectInspector(props: {
         }
       } catch (err) {
         if (seq !== loadSeqRef.current) return
-        onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
+        const msg = err instanceof Error ? err.message : String(err)
+        setLoadError(msg)
+        onNotifyRef.current(msg, 'err')
       } finally {
         if (seq === loadSeqRef.current) setLoading(false)
       }
@@ -294,6 +312,7 @@ export function ObjectInspector(props: {
   const handlePresign = useCallback(
     async (ttl?: number) => {
       const expiresInSec = ttl ?? presignTtlRef.current
+      const seq = ++presignSeqRef.current
       try {
         const res = await apiJson<{ url: string }>('/api/objects/presign', {
           method: 'POST',
@@ -304,6 +323,7 @@ export function ObjectInspector(props: {
             expiresInSec,
           }),
         })
+        if (seq !== presignSeqRef.current) return
         setPresignedUrl(res.url)
         const copied = await copyToClipboard(res.url)
         onNotifyRef.current(
@@ -316,6 +336,7 @@ export function ObjectInspector(props: {
               : 'Generated presigned share URL',
         )
       } catch (err) {
+        if (seq !== presignSeqRef.current) return
         onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
       }
     },
@@ -331,7 +352,7 @@ export function ObjectInspector(props: {
   }, [props.presignRequest, props.objectKey, handlePresign])
 
   const handleSaveInlineEdit = async () => {
-    if (editSaving || isGzipped) return
+    if (editSaving || isGzipped || loadError) return
     if (!preview || (preview.kind !== 'json' && preview.kind !== 'text') || preview.truncated)
       return
     const isJson = preview.kind === 'json' || props.objectKey.toLowerCase().endsWith('.json')
@@ -377,8 +398,9 @@ export function ObjectInspector(props: {
   }
 
   const handleAddTag = async () => {
-    if (!stat || !tagDraftKey.trim()) return
+    if (!stat || !tagDraftKey.trim() || tagSaving || loadError) return
     const nextTags = { ...stat.tags, [tagDraftKey.trim()]: tagDraftVal.trim() }
+    setTagSaving(true)
     try {
       await apiJson('/api/objects/tags', {
         method: 'POST',
@@ -395,10 +417,14 @@ export function ObjectInspector(props: {
       props.onNotify(zh ? '已保存对象标签' : 'Saved object tag')
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setTagSaving(false)
     }
   }
 
   const handleRestoreDeleteMarker = async (v: ObjectVersion) => {
+    if (restoringVersionId) return
+    setRestoringVersionId(v.versionId)
     try {
       await restoreDeletedItems({
         conn: props.conn,
@@ -410,6 +436,8 @@ export function ObjectInspector(props: {
       props.onMutated()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setRestoringVersionId(null)
     }
   }
 
@@ -455,6 +483,7 @@ export function ObjectInspector(props: {
 
   return (
     <div
+      data-inspector-panel="true"
       style={
         {
           '--inspector-w': props.expanded ? '100%' : `min(${props.width}px, 60%)`,
@@ -464,8 +493,8 @@ export function ObjectInspector(props: {
       className="animate-drawer absolute inset-0 z-20 flex w-full min-w-0 max-w-full shrink-0 flex-col overflow-hidden sm:static sm:z-auto sm:w-[var(--inspector-w)]"
     >
       {/* Layer 1: Calm Inspector Titlebar with Compact Grouped Action Pill */}
-      <div className="flex items-center justify-between gap-2 px-5 pt-3.5 pb-2">
-        <div className="min-w-0">
+      <div className="flex items-center justify-between gap-2 px-4 pt-3.5 pb-2 sm:px-5">
+        <div className="min-w-0 flex-1">
           <div className="truncate text-[14px] font-semibold tracking-[-0.015em]">{fileName}</div>
           <div
             className="truncate font-mono-num text-[11px]"
@@ -475,7 +504,7 @@ export function ObjectInspector(props: {
             {stat ? ` · ${formatBytes(stat.size)}` : ''}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
           <button
             type="button"
             onClick={() =>
@@ -485,10 +514,10 @@ export function ObjectInspector(props: {
                   : `Analyze object "${props.objectKey}" in bucket "${props.bucket}" (connection "${props.conn}") — inspect its schema, data anomalies, or storage efficiency.`,
               )
             }
-            className="flex items-center gap-1 rounded-xl bg-indigo-500/12 px-2.5 py-1.5 text-[11.5px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+            className="flex items-center gap-1 rounded-xl bg-indigo-500/12 px-2 py-1.5 text-[11.5px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 sm:px-2.5 dark:text-indigo-300"
           >
             <Sparkles className="h-3 w-3" />
-            {t(props.lang, 'askAi')}
+            <span className="hidden sm:inline">{t(props.lang, 'askAi')}</span>
           </button>
 
           <div
@@ -498,7 +527,10 @@ export function ObjectInspector(props: {
             <button
               type="button"
               onClick={() =>
-                void copySafe(`s3://${props.bucket}/${props.objectKey}`, t(props.lang, 'copied'))
+                void copySafe(
+                  `${uriScheme}://${props.bucket}/${props.objectKey}`,
+                  t(props.lang, 'copied'),
+                )
               }
               title={t(props.lang, 'copyUri')}
               className="btn-ghost rounded-lg p-1.5"
@@ -534,7 +566,7 @@ export function ObjectInspector(props: {
                   ? '全宽专注预览'
                   : 'Expand preview'
             }
-            className="btn-ghost rounded-lg p-1.5"
+            className="btn-ghost hidden rounded-lg p-1.5 sm:inline-flex"
           >
             {props.expanded ? (
               <Minimize2 className="h-3.5 w-3.5" />
@@ -606,7 +638,7 @@ export function ObjectInspector(props: {
 
       {/* Layer 2: Linear-Style Whisper-Quiet Hairline Underline Tabs */}
       <div
-        className="flex items-center gap-4 border-b px-5 text-[12px]"
+        className="flex items-center gap-4 border-b px-4 text-[12px] sm:px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         {[
@@ -657,11 +689,24 @@ export function ObjectInspector(props: {
       </div>
 
       {/* Inspector Body */}
-      <div className="flex-1 overflow-auto p-5">
+      <div className="flex-1 overflow-auto p-4 sm:p-5">
         {loading ? (
           <div className="space-y-3 py-4">
             <div className="h-5 w-52 animate-pulse rounded-lg bg-current opacity-10" />
             <div className="h-44 w-full animate-pulse rounded-xl bg-current opacity-5" />
+          </div>
+        ) : loadError ? (
+          <div className="rounded-xl border border-rose-500/25 bg-rose-500/8 p-4 text-xs text-rose-700 dark:text-rose-300">
+            <div className="font-semibold">{zh ? '对象加载失败' : 'Failed to load object'}</div>
+            <div className="mt-1 break-words opacity-85">{loadError}</div>
+            <button
+              type="button"
+              onClick={() => void loadObject(props.objectKey, inspectorTab)}
+              className="btn-primary mt-3 inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-[11.5px] font-medium"
+            >
+              <RotateCcw className="h-3 w-3" />
+              {zh ? '重试加载' : 'Retry'}
+            </button>
           </div>
         ) : inspectorTab === 'sql' ? (
           <div className="space-y-3.5">
@@ -1281,7 +1326,7 @@ export function ObjectInspector(props: {
                   value={tagDraftKey}
                   onChange={(e) => setTagDraftKey(e.target.value)}
                   placeholder="key"
-                  className="w-28 rounded-lg border px-2.5 py-1 text-xs outline-none focus:border-indigo-500"
+                  className="w-24 min-w-0 rounded-lg border px-2.5 py-1 text-xs outline-none focus:border-indigo-500 sm:w-28"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -1291,7 +1336,7 @@ export function ObjectInspector(props: {
                   value={tagDraftVal}
                   onChange={(e) => setTagDraftVal(e.target.value)}
                   placeholder="value"
-                  className="flex-1 rounded-lg border px-2.5 py-1 text-xs outline-none focus:border-indigo-500"
+                  className="min-w-0 flex-1 rounded-lg border px-2.5 py-1 text-xs outline-none focus:border-indigo-500"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -1299,8 +1344,9 @@ export function ObjectInspector(props: {
                 />
                 <button
                   type="button"
+                  disabled={tagSaving || !tagDraftKey.trim()}
                   onClick={() => void handleAddTag()}
-                  className="btn-primary rounded-lg px-3 py-1 text-xs font-medium"
+                  className="btn-primary shrink-0 rounded-lg px-3 py-1 text-xs font-medium disabled:opacity-50"
                 >
                   {t(props.lang, 'addTag')}
                 </button>
@@ -1315,15 +1361,15 @@ export function ObjectInspector(props: {
               versions.map((v) => (
                 <div
                   key={v.versionId}
-                  className="flex items-center justify-between rounded-xl border p-3 text-[12px]"
+                  className="flex items-center justify-between gap-2 rounded-xl border p-3 text-[12px]"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     backgroundColor: 'var(--bg-canvas)',
                   }}
                 >
-                  <div>
-                    <div className="flex items-center gap-1.5 font-mono-num">
-                      <span className="font-semibold">{v.versionId}</span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono-num">
+                      <span className="truncate font-semibold">{v.versionId}</span>
                       {v.isLatest && (
                         <span className="rounded-md bg-indigo-500/12 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
                           {zh ? '最新' : 'LATEST'}
@@ -1345,8 +1391,9 @@ export function ObjectInspector(props: {
                   {v.isDeleteMarker && (
                     <button
                       type="button"
+                      disabled={Boolean(restoringVersionId)}
                       onClick={() => void handleRestoreDeleteMarker(v)}
-                      className="flex items-center gap-1 rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                      className="flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
                     >
                       <RotateCcw className="h-3 w-3" />
                       {t(props.lang, 'undeleteAction')}

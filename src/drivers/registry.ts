@@ -6,10 +6,12 @@
  *     ~/.aws/credentials, AWS_* env vars, ~/.ossutilconfig, ~/.cos.yaml,
  *     ~/.config/rclone/rclone.conf, ~/.mc/config.json
  */
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { readUserConfig, type StorageProfile, upsertStorageProfile } from '../state/files.js'
+import { resolveStorageProfile } from '../storage/s3.js'
 import { CosStorageDriver } from './cos.js'
 import { OssStorageDriver } from './oss.js'
 import { S3StorageDriver } from './s3.js'
@@ -28,7 +30,11 @@ export function resetSandboxDriver(): void {
   singletonSandbox = new SandboxStorageDriver()
 }
 
-export function clearDriverCache(): void {
+export function clearDriverCache(connectionId?: string): void {
+  if (connectionId) {
+    driverCache.delete(connectionId.trim().toLowerCase())
+    return
+  }
   driverCache.clear()
 }
 
@@ -46,48 +52,50 @@ export function getDriver(connectionId?: string): StorageDriver {
   const profiles = cfg.storageProfiles || []
   let chosen: StorageProfile | undefined
   if (id) {
-    chosen = profiles.find((p) => p.name === id)
+    chosen = profiles.find((p) => p.name.toLowerCase() === id.toLowerCase())
     if (!chosen) {
-      throw new Error(`Storage connection "${id}" not found.`)
+      try {
+        chosen = resolveStorageProfile(id)
+      } catch {
+        throw new Error(`Storage connection "${id}" not found.`)
+      }
     }
   } else if (cfg.defaultStorageProfile) {
-    chosen = profiles.find((p) => p.name === cfg.defaultStorageProfile) || profiles[0]
+    chosen =
+      profiles.find((p) => p.name.toLowerCase() === cfg.defaultStorageProfile!.toLowerCase()) ||
+      profiles[0]
   } else {
     chosen = profiles[0]
   }
 
   if (!chosen) {
-    // Check live AWS env vars before falling back to Sandbox
-    if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
-      chosen = {
-        name: 'aws-env',
-        provider: 'aws',
-        region: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1',
-        endpoint: process.env.AWS_ENDPOINT_URL,
-        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-        sessionToken: process.env.AWS_SESSION_TOKEN,
-      }
-    } else {
+    try {
+      chosen = resolveStorageProfile()
+    } catch {
       return getSandboxDriver()
     }
   }
 
+  const secretHash = createHash('sha256')
+    .update(`${chosen.secretAccessKey || ''}\0${chosen.sessionToken || ''}`)
+    .digest('hex')
   const fp = JSON.stringify([
     chosen.name,
     chosen.provider,
     chosen.region,
     chosen.endpoint,
     chosen.accessKeyId,
-    chosen.secretAccessKey.slice(-6),
+    secretHash,
     chosen.defaultBucket,
     chosen.forcePathStyle,
   ])
-  const cached = driverCache.get(chosen.name)
+  const cacheKey = chosen.name.toLowerCase()
+  const cached = driverCache.get(cacheKey)
   if (cached && cached.fingerprint === fp) return cached.driver
 
+  // Evict without calling destroy() so active transfers/streams holding the previous driver finish cleanly
   const driver = createDriverFromProfile(chosen)
-  driverCache.set(chosen.name, { fingerprint: fp, driver })
+  driverCache.set(cacheKey, { fingerprint: fp, driver })
   return driver
 }
 
@@ -300,7 +308,7 @@ export function importDiscoveredConnection(conn: DiscoveredConnection): StorageP
     defaultBucket: conn.defaultBucket,
   }
   upsertStorageProfile(profile, true)
-  clearDriverCache()
+  clearDriverCache(profile.name)
   return profile
 }
 

@@ -22,7 +22,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
     '[REDACTED_API_KEY]',
   ],
   [
-    /((?:aws_secret_access_key|secretAccessKey|secret_access_key|aws_session_token|sessionToken|session_token|x-amz-security-token)\s*[:=]\s*["']?)[^\s"',}\r\n]{12,}/gi,
+    /((?:aws_secret_access_key|secretAccessKey|secret_access_key|accessKeySecret|access_key_secret|secretkey|secret_key|aws_session_token|sessionToken|session_token|x-amz-security-token)\s*[:=]\s*["']?)[^\s"',}\r\n]{12,}/gi,
     '$1[REDACTED_SECRET]',
   ],
   [/\b((?:AKIA|ASIA)[0-9A-Z]{16}\s*[,:=]\s*)([A-Za-z0-9/+=]{40})\b/g, '$1[REDACTED_AWS_SECRET]'],
@@ -58,6 +58,10 @@ const AMBIENT_SECRET_ENV_KEYS = [
   'AZURE_STORAGE_SAS_TOKEN',
   'RCLONE_CONFIG_PASS',
   'CLOUDFLARE_API_TOKEN',
+  'OSS_ACCESS_KEY_SECRET',
+  'ALIBABA_CLOUD_ACCESS_KEY_SECRET',
+  'COS_SECRET_KEY',
+  'TENCENTCLOUD_SECRET_KEY',
 ]
 
 const literalSecrets = new Set<string>()
@@ -114,6 +118,8 @@ export function redactSecrets(input: string): string {
 const PROTECTED_PATH_REGEXES: RegExp[] = [
   /(^|[\\/])\.sagent[\\/](secrets\.json|web\.secret|config\.json)$/i,
   /(^|[\\/])\.aws[\\/]credentials$/i,
+  /(^|[\\/])\.ossutilconfig$/i,
+  /(^|[\\/])\.cos\.yaml$/i,
   /(^|[\\/])\.ssh[\\/](id_|config|authorized_keys|known_hosts|.*\.pem$)/i,
   /(^|[\\/])\.netrc$/i,
   /(^|[\\/])\.config[\\/]rclone[\\/]rclone\.conf$/i,
@@ -177,6 +183,8 @@ export function referencesProtectedCredentialPath(command: string): boolean {
     /\$SAGENT_HOME[\\/](?!tmp[\\/]|skills[\\/]|snapshots[\\/]|MEMORY\.md\b)/i,
     /\$\{SAGENT_HOME\}[\\/](?!tmp[\\/]|skills[\\/]|snapshots[\\/]|MEMORY\.md\b)/i,
     /\.aws[\\/]cred/i,
+    /\.ossutilconfig\b/i,
+    /\.cos\.yaml\b/i,
     /\.ssh[\\/]/i,
     /\.netrc\b/i,
     /\.config[\\/]rclone\b/i,
@@ -185,8 +193,8 @@ export function referencesProtectedCredentialPath(command: string): boolean {
     /application_default_credentials\.json/i,
     /credentials\.db\b/i,
     /msal_token_cache/i,
-    /\$\{?(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|GEMINI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AZURE_STORAGE_KEY|AZURE_STORAGE_SAS_TOKEN|SAGENT_WEB_TOKEN|SAGENT_API_KEY)\b/i,
-    /\$env:(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|GEMINI_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|SAGENT_WEB_TOKEN|SAGENT_API_KEY)\b/i,
+    /\$\{?(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|GEMINI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OSS_ACCESS_KEY_SECRET|ALIBABA_CLOUD_ACCESS_KEY_SECRET|COS_SECRET_KEY|TENCENTCLOUD_SECRET_KEY|AZURE_STORAGE_KEY|AZURE_STORAGE_SAS_TOKEN|SAGENT_WEB_TOKEN|SAGENT_TOKEN|SAGENT_API_KEY)\b/i,
+    /\$env:(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|GEMINI_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OSS_ACCESS_KEY_SECRET|COS_SECRET_KEY|SAGENT_WEB_TOKEN|SAGENT_TOKEN|SAGENT_API_KEY)\b/i,
   ]
   return patterns.some((re) => re.test(command))
 }

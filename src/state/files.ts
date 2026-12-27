@@ -305,8 +305,11 @@ export function writeUserConfig(cfg: UserConfig): void {
     ...(apiKeys && Object.keys(apiKeys).length > 0 ? { apiKeys } : {}),
     ...(Object.keys(storageSecrets).length > 0 ? { storageSecrets } : {}),
   }
+  const secretsPath = getSecretsPath()
   if (Object.keys(secretsPayload).length > 0) {
-    writeFileSync(getSecretsPath(), `${JSON.stringify(secretsPayload, null, 2)}\n`, { mode: 0o600 })
+    writeFileSync(secretsPath, `${JSON.stringify(secretsPayload, null, 2)}\n`, { mode: 0o600 })
+  } else if (existsSync(secretsPath)) {
+    writeFileSync(secretsPath, '{}\n', { mode: 0o600 })
   }
   registerConfigSecrets(cfg)
 }
@@ -314,22 +317,33 @@ export function writeUserConfig(cfg: UserConfig): void {
 export function updateUserConfig(patch: Partial<UserConfig>): UserConfig {
   const cur = readUserConfig()
   const targetProvider = patch.provider ?? cur.provider
+  const providerSwitched = Boolean(
+    patch.provider && cur.provider && patch.provider !== cur.provider,
+  )
   const nextBaseUrls = {
     ...(cur.baseUrls || {}),
     ...(patch.baseUrls || {}),
   }
   if (patch.baseUrl !== undefined && targetProvider) {
-    if (patch.baseUrl) nextBaseUrls[targetProvider] = patch.baseUrl
+    if (patch.baseUrl.trim()) nextBaseUrls[targetProvider] = patch.baseUrl.trim()
     else delete nextBaseUrls[targetProvider]
   }
   const next: UserConfig = {
     ...cur,
     ...patch,
-    ...(Object.keys(nextBaseUrls).length > 0 ? { baseUrls: nextBaseUrls } : {}),
+    ...(Object.keys(nextBaseUrls).length > 0
+      ? { baseUrls: nextBaseUrls }
+      : { baseUrls: undefined }),
     apiKeys: {
       ...(cur.apiKeys || {}),
       ...(patch.apiKeys || {}),
     },
+  }
+  // Never let a legacy top-level baseUrl leak into a newly selected provider or survive explicit clearing
+  if (providerSwitched && patch.baseUrl === undefined) {
+    delete next.baseUrl
+  } else if (patch.baseUrl !== undefined && !patch.baseUrl.trim()) {
+    delete next.baseUrl
   }
   writeUserConfig(next)
   return next

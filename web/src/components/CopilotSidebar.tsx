@@ -93,11 +93,15 @@ export function CopilotSidebar(props: {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [])
 
+  const abortRef = useRef<AbortController | null>(null)
+  const [approving, setApproving] = useState(false)
+
   const sendPrompt = useCallback(
     async (text: string) => {
       const clean = text.trim()
       if (!clean || streamingRef.current || resumingRef.current) return
       if (!props.configured) {
+        setInput(clean)
         props.onOpenModelSetup()
         return
       }
@@ -110,12 +114,89 @@ export function CopilotSidebar(props: {
 
       const assistantId = `a_${Date.now()}`
       setMessages((m) => [...m, { id: assistantId, role: 'assistant', text: '', thinking: '' }])
+      const ac = new AbortController()
+      abortRef.current = ac
+
+      const handleSseLine = (rawLine: string, stateRef: { curEvent: string }) => {
+        const line = rawLine.trimEnd()
+        if (line.startsWith('event: ')) {
+          stateRef.curEvent = line.slice(7).trim()
+          return
+        }
+        if (!line.startsWith('data: ')) return
+        let payload: Record<string, any>
+        try {
+          payload = JSON.parse(line.slice(6)) as Record<string, any>
+        } catch {
+          return
+        }
+        const curEvent = stateRef.curEvent
+        if (curEvent === 'session' && payload.sessionId) {
+          setSessionId(String(payload.sessionId))
+        } else if (curEvent === 'thinking' && payload.delta) {
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === assistantId
+                ? { ...msg, thinking: (msg.thinking || '') + String(payload.delta) }
+                : msg,
+            ),
+          )
+        } else if (curEvent === 'text' && payload.delta) {
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === assistantId ? { ...msg, text: msg.text + String(payload.delta) } : msg,
+            ),
+          )
+          scrollToBottom()
+        } else if (curEvent === 'tool_start') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `t_${payload.callId}`,
+              role: 'tool',
+              toolName: String(payload.name),
+              text:
+                props.lang === 'zh' ? `正在执行 ${payload.name}...` : `Running ${payload.name}...`,
+            },
+          ])
+        } else if (curEvent === 'tool_end') {
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === `t_${payload.callId}`
+                ? {
+                    ...msg,
+                    ok: Boolean(payload.ok),
+                    text: String(payload.summary || (props.lang === 'zh' ? '已完成' : 'Done')),
+                  }
+                : msg,
+            ),
+          )
+        } else if (curEvent === 'usage') {
+          setTokenUsage({
+            inTok: Number(payload.inputTokens || 0),
+            outTok: Number(payload.outputTokens || 0),
+          })
+        } else if (curEvent === 'approval_request') {
+          setApproval(payload as PendingApproval)
+          scrollToBottom()
+        } else if (curEvent === 'error') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `e_${Date.now()}`,
+              role: 'error',
+              text: String(payload.message || 'Error'),
+            },
+          ])
+        }
+      }
 
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
+          signal: ac.signal,
           body: JSON.stringify({
             prompt: clean,
             sessionId: sessionId || undefined,
@@ -135,7 +216,7 @@ export function CopilotSidebar(props: {
         const reader = res.body.getReader()
         const dec = new TextDecoder()
         let buf = ''
-        let curEvent = ''
+        const sseState = { curEvent: '' }
 
         while (true) {
           const { done, value } = await reader.read()
@@ -143,84 +224,26 @@ export function CopilotSidebar(props: {
           buf += dec.decode(value, { stream: true })
           const lines = buf.split('\n')
           buf = lines.pop() || ''
-          for (const line of lines) {
-            if (line.startsWith('event: ')) {
-              curEvent = line.slice(7).trim()
-            } else if (line.startsWith('data: ')) {
-              const payload = JSON.parse(line.slice(6)) as Record<string, any>
-              if (curEvent === 'session' && payload.sessionId) {
-                setSessionId(String(payload.sessionId))
-              } else if (curEvent === 'thinking' && payload.delta) {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === assistantId
-                      ? { ...msg, thinking: (msg.thinking || '') + String(payload.delta) }
-                      : msg,
-                  ),
-                )
-              } else if (curEvent === 'text' && payload.delta) {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === assistantId
-                      ? { ...msg, text: msg.text + String(payload.delta) }
-                      : msg,
-                  ),
-                )
-                scrollToBottom()
-              } else if (curEvent === 'tool_start') {
-                setMessages((prev) => [
-                  ...prev,
-                  {
-                    id: `t_${payload.callId}`,
-                    role: 'tool',
-                    toolName: String(payload.name),
-                    text: `Running ${payload.name}...`,
-                  },
-                ])
-              } else if (curEvent === 'tool_end') {
-                setMessages((prev) =>
-                  prev.map((msg) =>
-                    msg.id === `t_${payload.callId}`
-                      ? {
-                          ...msg,
-                          ok: Boolean(payload.ok),
-                          text: String(payload.summary || 'Done'),
-                        }
-                      : msg,
-                  ),
-                )
-              } else if (curEvent === 'usage') {
-                setTokenUsage({
-                  inTok: Number(payload.inputTokens || 0),
-                  outTok: Number(payload.outputTokens || 0),
-                })
-              } else if (curEvent === 'approval_request') {
-                setApproval(payload as PendingApproval)
-                scrollToBottom()
-              } else if (curEvent === 'error') {
-                setMessages((prev) => [
-                  ...prev,
-                  {
-                    id: `e_${Date.now()}`,
-                    role: 'error',
-                    text: String(payload.message || 'Error'),
-                  },
-                ])
-              }
-            }
-          }
+          for (const line of lines) handleSseLine(line, sseState)
+        }
+        buf += dec.decode()
+        if (buf.trim()) {
+          for (const line of buf.split('\n')) handleSseLine(line, sseState)
         }
         void loadSessions()
       } catch (err) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `e_${Date.now()}`,
-            role: 'error',
-            text: err instanceof Error ? err.message : String(err),
-          },
-        ])
+        if ((err as { name?: string })?.name !== 'AbortError') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `e_${Date.now()}`,
+              role: 'error',
+              text: err instanceof Error ? err.message : String(err),
+            },
+          ])
+        }
       } finally {
+        abortRef.current = null
         streamingRef.current = false
         setStreaming(false)
         setApproval(null)
@@ -232,6 +255,7 @@ export function CopilotSidebar(props: {
       }
     },
     [
+      props.lang,
       props.configured,
       props.onOpenModelSetup,
       props.conn,
@@ -250,12 +274,12 @@ export function CopilotSidebar(props: {
   queuedRef.current = props.onConsumeQueuedPrompt
 
   useEffect(() => {
-    if (props.queuedPrompt && props.open) {
-      const p = props.queuedPrompt
-      queuedRef.current()
-      void sendPrompt(p)
-    }
-  }, [props.queuedPrompt, props.open, sendPrompt])
+    if (!props.queuedPrompt || !props.open) return
+    if (streaming || resuming) return
+    const p = props.queuedPrompt
+    queuedRef.current()
+    void sendPrompt(p)
+  }, [props.queuedPrompt, props.open, streaming, resuming, sendPrompt])
 
   const resumeSession = async (id: string) => {
     if (streamingRef.current || resumingRef.current) return
@@ -400,16 +424,18 @@ export function CopilotSidebar(props: {
   return (
     <>
       <div
-        className="fixed inset-0 z-30 bg-black/40 backdrop-blur-xs md:hidden"
+        className="fixed inset-0 z-30 bg-black/40 backdrop-blur-xs xl:hidden"
         onClick={props.onClose}
       />
       <aside
-        className={`workspace-sheet animate-drawer fixed inset-y-2 right-2 left-2 z-40 flex shrink-0 flex-col overflow-hidden transition-[width] duration-200 sm:left-auto sm:w-[372px] md:static md:inset-auto md:z-auto md:h-full ${
-          wide ? 'md:w-[520px]' : 'md:w-[372px]'
+        data-copilot-panel="true"
+        className={`workspace-sheet animate-drawer fixed inset-y-2 right-2 left-2 z-40 flex shrink-0 flex-col overflow-hidden transition-[width] duration-200 sm:left-auto sm:w-[372px] xl:static xl:inset-auto xl:z-auto xl:h-full ${
+          wide ? 'xl:w-[500px]' : 'xl:w-[372px]'
         }`}
       >
         {/* Header */}
         <div
+          data-tauri-drag-region="deep"
           className="flex h-[52px] shrink-0 items-center justify-between border-b px-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
@@ -453,17 +479,17 @@ export function CopilotSidebar(props: {
             </button>
             <button
               type="button"
-              title={wide ? 'Compact width' : 'Wide mode'}
+              title={wide ? (zh ? '标准宽度' : 'Compact width') : zh ? '宽屏模式' : 'Wide mode'}
               onClick={() => setWide((w) => !w)}
-              className="btn-ghost hidden rounded-lg p-1.5 md:inline-flex"
+              className="btn-ghost hidden rounded-lg p-1.5 xl:inline-flex"
             >
               {wide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
             </button>
             <button
               type="button"
               onClick={props.onOpenModelSetup}
-              className="btn-ghost ml-1 flex items-center gap-1 rounded-lg border px-2 py-1 font-mono-num text-[11px]"
-              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+              className="btn-ghost ml-1 flex items-center gap-1 rounded-lg border bg-[var(--bg-panel)] px-2 py-1 font-mono-num text-[11px]"
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
               <Cpu className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
               <span className="max-w-[88px] truncate">
@@ -614,7 +640,7 @@ export function CopilotSidebar(props: {
             m.role === 'user' ? (
               <div
                 key={m.id}
-                className="ml-8 rounded-2xl bg-indigo-500/12 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-900 dark:text-slate-100"
+                className="ml-8 break-words rounded-2xl bg-indigo-500/12 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-900 dark:text-slate-100"
               >
                 {m.text}
               </div>
@@ -642,7 +668,7 @@ export function CopilotSidebar(props: {
             ) : m.role === 'error' ? (
               <div
                 key={m.id}
-                className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-[12px] text-rose-700 dark:text-rose-300"
+                className="break-words rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-[12px] text-rose-700 dark:text-rose-300"
               >
                 {m.text}
               </div>
@@ -685,7 +711,7 @@ export function CopilotSidebar(props: {
                   </div>
                 )}
                 {m.text ? (
-                  <MarkdownView text={m.text} onJumpUri={props.onJumpUri} />
+                  <MarkdownView text={m.text} uiLang={props.lang} onJumpUri={props.onJumpUri} />
                 ) : streaming ? (
                   <div
                     className="flex items-center gap-1.5 text-xs"
@@ -724,14 +750,30 @@ export function CopilotSidebar(props: {
                   <button
                     key={dec.id}
                     type="button"
+                    disabled={approving}
                     onClick={async () => {
-                      await apiJson('/api/approve', {
-                        method: 'POST',
-                        body: JSON.stringify({ id: approval.id, decision: dec.id }),
-                      })
-                      setApproval(null)
+                      if (approving) return
+                      setApproving(true)
+                      try {
+                        await apiJson('/api/approve', {
+                          method: 'POST',
+                          body: JSON.stringify({ id: approval.id, decision: dec.id }),
+                        })
+                        setApproval(null)
+                      } catch (err) {
+                        setMessages((prev) => [
+                          ...prev,
+                          {
+                            id: `e_${Date.now()}`,
+                            role: 'error',
+                            text: err instanceof Error ? err.message : String(err),
+                          },
+                        ])
+                      } finally {
+                        setApproving(false)
+                      }
                     }}
-                    className={`rounded-lg px-3 py-1 text-[11px] font-medium transition ${
+                    className={`rounded-lg px-3 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
                       dec.id === 'deny'
                         ? 'border border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
                         : 'btn-primary'
@@ -755,6 +797,7 @@ export function CopilotSidebar(props: {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
                   void sendPrompt(input)
@@ -772,13 +815,15 @@ export function CopilotSidebar(props: {
             {streaming ? (
               <button
                 type="button"
-                onClick={() =>
-                  sessionId &&
-                  void apiJson('/api/cancel', {
-                    method: 'POST',
-                    body: JSON.stringify({ sessionId }),
-                  })
-                }
+                onClick={() => {
+                  abortRef.current?.abort()
+                  if (sessionId) {
+                    void apiJson('/api/cancel', {
+                      method: 'POST',
+                      body: JSON.stringify({ sessionId }),
+                    }).catch(() => {})
+                  }
+                }}
                 className="rounded-xl bg-rose-600 p-2 text-white transition hover:bg-rose-500"
                 aria-label="Stop"
               >

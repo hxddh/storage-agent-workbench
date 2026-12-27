@@ -34,6 +34,13 @@
     }
   },
   "files": {
-    "includes": ["src/**/*.ts", "src/**/*.tsx", "web/src/**/*.ts", "web/src/**/*.tsx", "test/**/*.ts", "!src/generated/**"]
+    "includes": [
+      "src/**/*.ts",
+      "src/**/*.tsx",
+      "web/src/**/*.ts",
+      "web/src/**/*.tsx",
+      "test/**/*.ts",
+      "!src/generated"
+    ]
   }
 }

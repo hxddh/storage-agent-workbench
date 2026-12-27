@@ -515,7 +515,9 @@ async function main(): Promise<void> {
     const host =
       typeof values.host === 'string' && values.host.trim() ? values.host.trim() : '127.0.0.1'
     const token =
-      typeof values.token === 'string' && values.token.trim() ? values.token.trim() : undefined
+      (typeof values.token === 'string' && values.token.trim() ? values.token.trim() : undefined) ||
+      process.env.SAGENT_TOKEN?.trim() ||
+      undefined
 
     let srv: Awaited<ReturnType<typeof startWebServer>> | null = null
     const maxAttempts = explicitPort ? 1 : 10
@@ -535,15 +537,26 @@ async function main(): Promise<void> {
     }
     if (!srv) throw new Error('Failed to bind local Workbench port.')
 
+    let shuttingDown = false
     const shutdown = async () => {
-      await srv.close()
+      if (shuttingDown) return
+      shuttingDown = true
+      await srv.close().catch(() => {})
       process.exit(0)
     }
     process.once('SIGINT', () => void shutdown())
     process.once('SIGTERM', () => void shutdown())
+    // When spawned by the native desktop app, exit gracefully if parent dies (stdin EOF)
+    if (process.env.SAGENT_DESKTOP_PARENT === '1') {
+      process.stdin.resume()
+      process.stdin.once('end', () => void shutdown())
+      process.stdin.once('close', () => void shutdown())
+    }
     const openUrl = `${srv.url}/?token=${srv.token}`
     console.log(`Storage Agent v${APP_VERSION} Workbench listening on ${srv.url}`)
-    console.log(`Open (auto-authenticates browser): ${openUrl}`)
+    if (process.env.SAGENT_DESKTOP_PARENT !== '1') {
+      console.log(`Open (auto-authenticates browser): ${openUrl}`)
+    }
     if (!values['no-open'] && process.stdout.isTTY && !process.env.CI) {
       openBrowserUrl(openUrl)
     }

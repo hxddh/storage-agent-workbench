@@ -60,7 +60,6 @@ const READ_POSIX = new Set([
   'sort',
   'uniq',
   'tr',
-  'awk',
   'stat',
   'file',
   'du',
@@ -76,7 +75,6 @@ const READ_POSIX = new Set([
   'dig',
   'nslookup',
   'host',
-  'openssl',
   'base64',
   'sha256sum',
   'shasum',
@@ -90,32 +88,278 @@ const READ_POSIX = new Set([
 
 const mk = (risk: RiskLevel, category: string, reason: string) => ({ risk, category, reason })
 
-/** Split compound shell command into executable segments while honoring quotes. */
-export function splitShellSegments(raw: string): { segments: string[]; hasRedirect: boolean } {
+type QuoteState = '"' | "'" | "$'" | null
+
+/** Scan legacy backtick substitution starting at opening `` ` ``. Returns index after closing `` ` ``. */
+function scanBacktick(raw: string, openTickIdx: number): number {
+  let j = openTickIdx + 1
+  while (j < raw.length) {
+    const c = raw[j]!
+    if (c === '\\' && j + 1 < raw.length) {
+      j += 2
+      continue
+    }
+    if (c === '`') return j + 1
+    j++
+  }
+  return j
+}
+
+/** Scan parameter expansion `${...}` starting at opening `{`. Returns index after closing `}`. */
+function scanParamExpansion(raw: string, openBraceIdx: number, inDoubleQuote: boolean): number {
+  let depth = 1
+  let j = openBraceIdx + 1
+  let innerQuote: QuoteState = null
+  while (j < raw.length && depth > 0) {
+    const c = raw[j]!
+    if (innerQuote === "$'") {
+      if (c === '\\' && j + 1 < raw.length) {
+        j += 2
+        continue
+      }
+      if (c === "'") innerQuote = null
+      j++
+      continue
+    }
+    if (innerQuote === "'") {
+      if (c === "'") innerQuote = null
+      j++
+      continue
+    }
+    if (innerQuote === '"') {
+      if (c === '\\' && j + 1 < raw.length) {
+        j += 2
+        continue
+      }
+      if (c === '`') {
+        j = scanBacktick(raw, j)
+        continue
+      }
+      if (c === '$' && raw[j + 1] === '(') {
+        j = scanBalancedParen(raw, j + 1)
+        continue
+      }
+      if (c === '$' && raw[j + 1] === '{') {
+        j = scanParamExpansion(raw, j + 1, true)
+        continue
+      }
+      if (c === '"') innerQuote = null
+      j++
+      continue
+    }
+    if (c === '\\' && j + 1 < raw.length) {
+      j += 2
+      continue
+    }
+    if (c === '`') {
+      j = scanBacktick(raw, j)
+      continue
+    }
+    if (c === '$' && raw[j + 1] === '(') {
+      j = scanBalancedParen(raw, j + 1)
+      continue
+    }
+    if (!inDoubleQuote && c === '$' && raw[j + 1] === "'") {
+      innerQuote = "$'"
+      j += 2
+      continue
+    }
+    if (c === '"' || (!inDoubleQuote && c === "'")) {
+      innerQuote = c
+      j++
+      continue
+    }
+    if (c === '{') depth++
+    else if (c === '}') depth--
+    j++
+  }
+  return j
+}
+
+/** Scan balanced $(...), <(...), or >(...) starting at the opening `(` index. Returns index after closing `)`. */
+function scanBalancedParen(raw: string, openParenIdx: number): number {
+  let depth = 1
+  let j = openParenIdx + 1
+  let innerQuote: QuoteState = null
+  while (j < raw.length && depth > 0) {
+    const c = raw[j]!
+    if (innerQuote === "$'") {
+      if (c === '\\' && j + 1 < raw.length) {
+        j += 2
+        continue
+      }
+      if (c === "'") innerQuote = null
+      j++
+      continue
+    }
+    if (innerQuote === "'") {
+      if (c === "'") innerQuote = null
+      j++
+      continue
+    }
+    if (innerQuote === '"') {
+      if (c === '\\' && j + 1 < raw.length) {
+        j += 2
+        continue
+      }
+      if (c === '`') {
+        j = scanBacktick(raw, j)
+        continue
+      }
+      if (c === '$' && raw[j + 1] === '(') {
+        j = scanBalancedParen(raw, j + 1)
+        continue
+      }
+      if (c === '$' && raw[j + 1] === '{') {
+        j = scanParamExpansion(raw, j + 1, true)
+        continue
+      }
+      if (c === '"') innerQuote = null
+      j++
+      continue
+    }
+    if (c === '\\' && j + 1 < raw.length) {
+      j += 2
+      continue
+    }
+    if (c === '`') {
+      j = scanBacktick(raw, j)
+      continue
+    }
+    if (c === '$' && raw[j + 1] === '{') {
+      j = scanParamExpansion(raw, j + 1, false)
+      continue
+    }
+    if (c === '$' && raw[j + 1] === "'") {
+      innerQuote = "$'"
+      j += 2
+      continue
+    }
+    if (c === '"' || c === "'") {
+      innerQuote = c
+      j++
+      continue
+    }
+    if (c === '(') depth++
+    else if (c === ')') depth--
+    j++
+  }
+  return j
+}
+
+/**
+ * Conservatively extract ALL $(...), <(...), >(...), and `...` bodies without
+ * skipping quotes, heredocs, or comments so shell-quoting edge cases can never
+ * hide executable command substitutions.
+ */
+function extractSubshells(raw: string): string[] {
+  const found: string[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    const next = raw[i + 1]
+    if (ch === '`') {
+      let j = i + 1
+      let body = ''
+      while (j < raw.length && raw[j] !== '`') {
+        if (raw[j] === '\\' && j + 1 < raw.length) {
+          body += raw[j + 1]
+          j += 2
+          continue
+        }
+        body += raw[j]
+        j++
+      }
+      if (body.trim()) found.push(body)
+      i = j
+      continue
+    }
+    if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
+      const end = scanBalancedParen(raw, i + 1)
+      const bodyEnd = end > i + 2 && raw[end - 1] === ')' ? end - 1 : end
+      const body = raw.slice(i + 2, Math.max(i + 2, bodyEnd))
+      if (body.trim()) found.push(body)
+      i++ // advance only past `(` so nested/malformed parens still expose inner substitutions
+    }
+  }
+  return found
+}
+
+function isDevNullTarget(after: string): boolean {
+  if (after.startsWith('&')) return true
+  const m = after.match(/^([^\s;|&<>()]+)/)
+  const target = m?.[1]?.replace(/^["']|["']$/g, '')
+  return target === '/dev/null'
+}
+
+/** Split compound shell command into executable segments, failing closed on heredocs and comments. */
+export function splitShellSegments(
+  raw: string,
+  depth = 0,
+  visited = new Set<string>(),
+  seenSegments = new Set<string>(),
+): { segments: string[]; hasRedirect: boolean } {
+  if (visited.has(raw)) return { segments: [], hasRedirect: false }
+  visited.add(raw)
+
   const segments: string[] = []
   let cur = ''
-  let quote: '"' | "'" | null = null
+  let quote: QuoteState = null
   let hasRedirect = false
+  let hasHeredoc = false
+  let arithDepth = 0
   const push = () => {
-    if (cur.trim()) segments.push(cur.trim())
+    const trimmed = cur.trim()
+    if (trimmed && !seenSegments.has(trimmed)) {
+      seenSegments.add(trimmed)
+      segments.push(trimmed)
+    }
     cur = ''
   }
 
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!
+    const prev = raw[i - 1]
     const next = raw[i + 1]
-    if (quote) {
-      if (ch === '\\' && quote === '"' && next) {
+    if (quote === "$'") {
+      if (ch === '\\' && next) {
         cur += ch + next
         i++
         continue
       }
-      if (ch === quote) quote = null
+      if (ch === "'") quote = null
       cur += ch
       continue
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch
+    if (quote === '"') {
+      if (ch === '\\' && next) {
+        cur += ch + next
+        i++
+        continue
+      }
+      if (ch === '`') {
+        const end = scanBacktick(raw, i)
+        cur += raw.slice(i, end)
+        i = Math.max(i, end - 1)
+        continue
+      }
+      if (ch === '$' && next === '{') {
+        const end = scanParamExpansion(raw, i + 1, true)
+        cur += raw.slice(i, end)
+        i = Math.max(i, end - 1)
+        continue
+      }
+      if (ch === '$' && next === '(') {
+        const end = scanBalancedParen(raw, i + 1)
+        cur += raw.slice(i, end)
+        i = Math.max(i, end - 1)
+        continue
+      }
+      if (ch === '"') quote = null
+      cur += ch
+      continue
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null
       cur += ch
       continue
     }
@@ -124,27 +368,105 @@ export function splitShellSegments(raw: string): { segments: string[]; hasRedire
       i++
       continue
     }
+    if (ch === '`') {
+      const end = scanBacktick(raw, i)
+      cur += raw.slice(i, end)
+      i = Math.max(i, end - 1)
+      continue
+    }
+    if (ch === '$' && next === '{') {
+      const end = scanParamExpansion(raw, i + 1, false)
+      cur += raw.slice(i, end)
+      i = Math.max(i, end - 1)
+      continue
+    }
+    if (ch === '$' && next === "'") {
+      quote = "$'"
+      cur += "$'"
+      i++
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === '(' && next === '(') {
+      arithDepth++
+      cur += '(('
+      i++
+      continue
+    }
+    if (arithDepth > 0 && ch === ')' && next === ')') {
+      arithDepth--
+      cur += '))'
+      i++
+      continue
+    }
+    if (arithDepth === 0 && ch === '<' && next === '<' && raw[i + 2] !== '<') {
+      // Fail closed on all heredocs (never discard/swallow heredoc lines)
+      hasHeredoc = true
+      hasRedirect = true
+      cur += '<<'
+      i++
+      continue
+    }
     if (ch === ';' || ch === '\n' || ch === '|') {
       push()
       if (ch === '|' && next === '|') i++
       continue
     }
-    if (ch === '&' && next === '&') {
-      push()
-      i++
-      continue
+    if (ch === '&') {
+      if (next === '&') {
+        push()
+        i++
+        continue
+      }
+      if (next === '>') {
+        const after = raw.slice(i + (raw[i + 2] === '>' ? 3 : 2)).trimStart()
+        if (!isDevNullTarget(after)) hasRedirect = true
+        cur += ch
+        continue
+      }
+      if (prev !== '>' && prev !== '<') {
+        // Standalone background separator `&` starts a new command segment
+        push()
+        continue
+      }
     }
-    if (ch === '>' && raw[i - 1] !== '2') {
-      const after = raw.slice(i + 1).trimStart()
-      if (!after.startsWith('&') && !after.startsWith('/dev/null')) hasRedirect = true
+    if (ch === '>' && next !== '(') {
+      const skip = next === '>' ? 2 : 1
+      const after = raw.slice(i + skip).trimStart()
+      if (!isDevNullTarget(after)) hasRedirect = true
+      if (skip === 2) {
+        cur += '>>'
+        i++
+        continue
+      }
     }
     cur += ch
   }
   push()
 
-  for (const re of [/\$\(([^)]+)\)/g, /`([^`]+)`/g]) {
-    for (const m of raw.matchAll(re)) {
-      if (m[1]?.trim()) segments.push(...splitShellSegments(m[1]).segments)
+  if (quote !== null) hasRedirect = true
+
+  if (depth < 6) {
+    for (const sub of extractSubshells(raw)) {
+      if (visited.has(sub)) continue
+      const nested = splitShellSegments(sub, depth + 1, visited, seenSegments)
+      for (const s of nested.segments) segments.push(s)
+      if (nested.hasRedirect) hasRedirect = true
+    }
+    // When multi-line input contains heredocs, `#` comments, or an unclosed quote,
+    // also scan each physical line independently so unmatched quotes in comments or
+    // heredoc bodies can never swallow commands on subsequent lines.
+    if (raw.includes('\n') && (hasHeredoc || quote !== null || raw.includes('#'))) {
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed || visited.has(trimmed)) continue
+        const nested = splitShellSegments(trimmed, depth + 1, visited, seenSegments)
+        for (const s of nested.segments) segments.push(s)
+      }
     }
   }
   return { segments, hasRedirect }

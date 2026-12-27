@@ -14,12 +14,22 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { getSandboxDriver, resetSandboxDriver } from '../src/drivers/registry.js'
+import { CosStorageDriver } from '../src/drivers/cos.js'
+import { serializeOssLifecycleRules } from '../src/drivers/oss.js'
+import {
+  clearDriverCache,
+  getDriver,
+  getSandboxDriver,
+  resetSandboxDriver,
+} from '../src/drivers/registry.js'
+import { serializeS3LifecycleRule } from '../src/drivers/s3.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
 import { inspectCloudLakehouseTables } from '../src/engine/lakehouse.js'
 import {
   applySafeFix,
+  loadOpsSnapshot,
   previewSafeFix,
   probeCors,
   restoreDeletedObjects,
@@ -28,7 +38,10 @@ import {
   scanDeletedObjects,
 } from '../src/engine/ops.js'
 import { previewObject } from '../src/engine/preview.js'
+import { executeSqlOnRows } from '../src/engine/sql.js'
 import { transferManager } from '../src/engine/transfers.js'
+import { classifyBashCommand } from '../src/safety/policy.js'
+import { redactSecrets } from '../src/safety/redact.js'
 import { isNewerSemver, startWebServer } from '../src/web/server.js'
 
 describe('Storage Agent Workbench v55 Engines & API', () => {
@@ -444,5 +457,365 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       }
     }
     expect(missing).toEqual([])
+  })
+
+  it('v58.2.0 Security & Engine regressions: shell policy, redaction, snapshot traversal, CORS SSRF, SQL NULL/WHERE/LIKE, boundedGunzip, and OpenRouter model config', async () => {
+    // 1. Shell safety policy blocks awk/openssl, standalone &, process substitution, and file redirects
+    expect(classifyBashCommand(`awk 'BEGIN{system("id")}'`).risk).not.toBe('read')
+    expect(classifyBashCommand('openssl s_client -connect example.com:443').risk).not.toBe('read')
+    expect(classifyBashCommand('ls & rm -rf /tmp/x').risk).not.toBe('read')
+    expect(classifyBashCommand('cat <(rm -rf /tmp/x)').risk).not.toBe('read')
+    expect(classifyBashCommand('echo secret > /tmp/out.txt').risk).not.toBe('read')
+    expect(classifyBashCommand('ls 2> /tmp/err.txt').risk).not.toBe('read')
+    expect(classifyBashCommand('ls 2>/dev/null').risk).toBe('read')
+    expect(classifyBashCommand('echo "don\'t $(rm /tmp/example-file)"').risk).toBe('destructive')
+    expect(classifyBashCommand("echo 'literal $(rm /tmp/example-file)'").risk).toBe('destructive')
+    expect(classifyBashCommand("echo $'it\\'s'$(rm /tmp/example-file)").risk).toBe('destructive')
+    expect(classifyBashCommand("echo $'it\\'s' && rm -rf /tmp/x").risk).toBe('destructive')
+    expect(classifyBashCommand("echo $'slash \\\\' && rm -rf /tmp/x").risk).toBe('destructive')
+    expect(classifyBashCommand("echo $(echo $'it\\'s )' && rm /tmp/x)").risk).toBe('destructive')
+    expect(classifyBashCommand("echo 'foo\\'$(rm /tmp/x)").risk).toBe('destructive')
+    expect(classifyBashCommand("cat <<ls\necho '$(rm /tmp/example-file)'\nls").risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand("cat <<-EOF\n\t'$(rm /tmp/example-file)'\n\tEOF").risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand("cat <<EOF\necho '\nEOF\nrm -rf /tmp/x").risk).toBe('destructive')
+    expect(classifyBashCommand('cat <<EOF\nEO\\\nF\nrm /tmp/example-file\nEOF').risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand("cat <<'EOF'\nhello\nEOF").risk).not.toBe('read')
+    expect(classifyBashCommand("cat <<'EOF'\nhello\nEOF\nrm -rf /tmp/x").risk).toBe('destructive')
+    expect(
+      classifyBashCommand('echo "$(cat <<EOF\n\'$(rm /tmp/example-file)\'\nEOF\n)"').risk,
+    ).toBe('destructive')
+    expect(classifyBashCommand('echo "$(echo \'"\')" ; rm -rf /tmp/x').risk).toBe('destructive')
+    expect(classifyBashCommand('echo $((1 << 2))\nrm -rf /tmp/x').risk).toBe('destructive')
+    expect(classifyBashCommand("echo hi # '\nrm -rf /tmp/x").risk).toBe('destructive')
+    expect(classifyBashCommand('echo \\ #$(rm /tmp/example-file)').risk).toBe('destructive')
+    expect(classifyBashCommand('echo foo\\\n#$(rm /tmp/example-file)').risk).toBe('destructive')
+    expect(classifyBashCommand('echo $(echo a)#$(rm /tmp/example-file)').risk).toBe('destructive')
+    expect(classifyBashCommand('echo $(echo hi # )\nrm -rf /tmp/x)').risk).toBe('destructive')
+    expect(classifyBashCommand('echo foo # $(rm /tmp/example-file)').risk).toBe('destructive')
+    expect(classifyBashCommand('echo "`echo " #"`$(rm /tmp/example-file)"').risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand('echo "`echo \\" #\\"`$(rm /tmp/example-file)"').risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand(`echo "\${x:-" #"}$(rm /tmp/example-file)"`).risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand(`echo "\${x:-'$(rm /tmp/example-file)'}"`).risk).toBe('destructive')
+    expect(classifyBashCommand(`echo \${x:-" #"} && rm -rf /tmp/x`).risk).toBe('destructive')
+    expect(classifyBashCommand('echo `echo " #"` && rm -rf /tmp/x').risk).toBe('destructive')
+    expect(
+      classifyBashCommand("cat <<$'E\\x4fF'\nhello\nEOF\nrm /tmp/example-file\nEx4fF").risk,
+    ).toBe('destructive')
+    expect(classifyBashCommand("cat <<$'EOF'\ndon't\nEOF\nrm /tmp/example-file").risk).toBe(
+      'destructive',
+    )
+    expect(classifyBashCommand("cat <<$'EOF'\nhello\nEOF").risk).not.toBe('read')
+    const deepReadCmd = `echo ${'$(echo '.repeat(30)}hi${')'.repeat(30)}`
+    const tDeep = Date.now()
+    expect(classifyBashCommand(deepReadCmd).risk).toBe('read')
+    expect(Date.now() - tDeep).toBeLessThan(200)
+    const deepRmCmd = `echo ${'$(echo '.repeat(30)}$(rm /tmp/example-file)${')'.repeat(30)}`
+    expect(classifyBashCommand(deepRmCmd).risk).toBe('destructive')
+
+    // 2. OSS / COS secret redaction
+    const redacted = redactSecrets(
+      'OSS_ACCESS_KEY_SECRET=my_oss_secret_123456 COS_SECRET_KEY=my_cos_secret_654321 accessKeySecret: abcdef1234567890',
+    )
+    expect(redacted).not.toContain('my_oss_secret_123456')
+    expect(redacted).not.toContain('my_cos_secret_654321')
+    expect(redacted).not.toContain('abcdef1234567890')
+
+    // 3. Snapshot path traversal blocked & CORS probe blocks SSRF metadata / non-HTTP schemes
+    expect(loadOpsSnapshot('../secrets')).toBeNull()
+    expect(loadOpsSnapshot('ops_../../etc/passwd')).toBeNull()
+
+    resetSandboxDriver()
+    const drv = getSandboxDriver()
+    await expect(
+      probeCors(drv, 'prod-datalake', {
+        origin: 'https://app.example.com',
+        method: 'GET',
+        url: 'http://169.254.169.254/latest/meta-data/',
+      }),
+    ).rejects.toThrow()
+    await expect(
+      probeCors(drv, 'prod-datalake', {
+        origin: 'https://app.example.com',
+        method: 'GET',
+        url: 'file:///etc/passwd',
+      }),
+    ).rejects.toThrow()
+
+    // 4. SQL engine: NULL/empty/boolean ignored by AVG/MIN, invalid WHERE throws, LIKE is linear-time
+    const sqlRows = [
+      { id: 1, ms: 10, name: 'aaaaaaaaaaaaaaaaaaaaaaaaac' },
+      { id: 2, ms: null, name: 'beta' },
+      { id: 3, ms: '', name: 'gamma' },
+      { id: 4, ms: true, name: 'delta' },
+      { id: 5, ms: 30, name: 'epsilon' },
+    ]
+    const agg = executeSqlOnRows(
+      sqlRows,
+      ['id', 'ms', 'name'],
+      'SELECT COUNT(ms) AS cnt_ms, AVG(ms) AS avg_ms, MIN(ms) AS min_ms, SUM(ms) AS sum_ms FROM data',
+    )
+    expect(agg.rows[0]!.cnt_ms).toBe(4)
+    expect(agg.rows[0]!.avg_ms).toBe(20)
+    expect(agg.rows[0]!.min_ms).toBe(10)
+    expect(agg.rows[0]!.sum_ms).toBe(40)
+
+    expect(() =>
+      executeSqlOnRows(sqlRows, ['id', 'ms', 'name'], 'SELECT * FROM data WHERE ??? INVALID ???'),
+    ).toThrow()
+
+    const t0 = Date.now()
+    const likeRes = executeSqlOnRows(
+      sqlRows,
+      ['id', 'ms', 'name'],
+      "SELECT id FROM data WHERE name LIKE '%a%a%a%a%a%a%a%a%a%a%a%a%b'",
+    )
+    expect(likeRes.rows.length).toBe(0)
+    expect(Date.now() - t0).toBeLessThan(200)
+
+    const longVal = 'x'.repeat(2000)
+    const longRows = Array.from({ length: 100 }, (_, i) => ({
+      id: i,
+      txt: i === 50 ? `${longVal}z` : longVal,
+    }))
+    const tLong = Date.now()
+    const longLiteral = executeSqlOnRows(
+      longRows,
+      ['id', 'txt'],
+      `SELECT id FROM data WHERE txt LIKE '${longVal}'`,
+    )
+    expect(longLiteral.rows.length).toBe(99)
+    const longWild = executeSqlOnRows(
+      longRows,
+      ['id', 'txt'],
+      `SELECT id FROM data WHERE txt LIKE '%${'x'.repeat(500)}_z'`,
+    )
+    expect(longWild.rows.length).toBe(1)
+    expect(Date.now() - tLong).toBeLessThan(200)
+
+    const winPathRes = executeSqlOnRows(
+      [
+        { path: 'C:\\', x: 1 },
+        { path: 'D:\\', x: 1 },
+      ],
+      ['path', 'x'],
+      "SELECT path FROM data WHERE path = 'C:\\' AND x = 1",
+    )
+    expect(winPathRes.rows).toEqual([{ path: 'C:\\' }])
+
+    // 5. boundedGunzip safely previews compressed JSONL larger than 2 MiB uncompressed
+    const bigLines: string[] = []
+    for (let i = 0; i < 40_000; i++) {
+      bigLines.push(JSON.stringify({ idx: i, msg: 'x'.repeat(80) }))
+    }
+    const gzPayload = gzipSync(Buffer.from(`${bigLines.join('\n')}\n`, 'utf8'))
+    await drv.putObject('prod-datalake', 'logs/huge-bounded.jsonl.gz', gzPayload, {
+      contentType: 'application/gzip',
+    })
+    const bigPrev = await previewObject(drv, 'prod-datalake', 'logs/huge-bounded.jsonl.gz', {
+      maxRows: 20,
+      maxBytes: 256 * 1024,
+    })
+    expect(bigPrev.kind).toBe('table')
+    if (bigPrev.kind === 'table') {
+      expect(bigPrev.rows.length).toBe(20)
+      expect(bigPrev.truncated).toBe(true)
+    }
+
+    // 6. OpenRouter model ID with vendor slash preserved cleanly via /api/config
+    const tmpHome = mkdtempSync(join(tmpdir(), 'sagent-v582-'))
+    const prevHome = process.env.SAGENT_HOME
+    process.env.SAGENT_HOME = tmpHome
+    const srv = await startWebServer({
+      cwd: process.cwd(),
+      mode: 'plan',
+      port: 0,
+      token: 'v582-token',
+    })
+    try {
+      const headers = {
+        authorization: 'Bearer v582-token',
+        'content-type': 'application/json',
+      }
+      const cfgRes = await fetch(`${srv.url}/api/config`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          provider: 'compatible',
+          model: 'anthropic/claude-sonnet-4',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          apiKey: 'sk-or-test-1234',
+        }),
+      })
+      expect(cfgRes.status).toBe(200)
+      const st = (await (
+        await fetch(`${srv.url}/api/state`, { headers: { authorization: 'Bearer v582-token' } })
+      ).json()) as { model: string }
+      expect(st.model).toBe('compatible/anthropic/claude-sonnet-4')
+
+      // Omitted optional numeric query params must keep defaults (not Number(null) === 0 -> 1)
+      const listDefault = (await (
+        await fetch(`${srv.url}/api/objects?conn=sandbox&bucket=prod-datalake`, {
+          headers: { authorization: 'Bearer v582-token' },
+        })
+      ).json()) as { folders: unknown[]; objects: unknown[] }
+      expect(listDefault.folders.length).toBeGreaterThanOrEqual(4)
+
+      const prevDefault = (await (
+        await fetch(
+          `${srv.url}/api/objects/preview?conn=sandbox&bucket=prod-datalake&key=${encodeURIComponent('events/dt=2026-12-25/part-00000.parquet')}`,
+          { headers: { authorization: 'Bearer v582-token' } },
+        )
+      ).json()) as { kind: string; rows?: unknown[] }
+      expect(prevDefault.kind).toBe('parquet')
+      expect(prevDefault.rows?.length).toBe(100)
+
+      // Download sets safe Content-Disposition for unicode filenames
+      await drv.putObject('prod-datalake', 'reports/月度报告.txt', Buffer.from('ok', 'utf8'))
+      const dl = await fetch(
+        `${srv.url}/api/objects/download?conn=sandbox&bucket=prod-datalake&key=${encodeURIComponent('reports/月度报告.txt')}`,
+        { headers: { authorization: 'Bearer v582-token' } },
+      )
+      expect(dl.status).toBe(200)
+      expect(dl.headers.get('content-disposition')).toContain("filename*=UTF-8''")
+
+      // Saving/deleting another connection must neither evict unrelated cached drivers nor destroy in-use clients
+      for (const name of ['conn-a', 'conn-b']) {
+        const res = await fetch(`${srv.url}/api/connections`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            name,
+            provider: 'minio',
+            region: 'us-east-1',
+            endpoint: 'http://127.0.0.1:9000',
+            accessKeyId: 'minioadmin',
+            secretAccessKey: 'minioadmin',
+          }),
+        })
+        expect(res.status).toBe(200)
+      }
+      const drvA = getDriver('conn-a') as unknown as { destroy: () => void }
+      let destroyedCount = 0
+      const origDestroy = drvA.destroy.bind(drvA)
+      drvA.destroy = () => {
+        destroyedCount++
+        origDestroy()
+      }
+      clearDriverCache('conn-b')
+      expect(getDriver('conn-a')).toBe(drvA)
+      expect(destroyedCount).toBe(0)
+      clearDriverCache()
+      expect(destroyedCount).toBe(0)
+      expect(getDriver('conn-a')).not.toBe(drvA)
+      origDestroy()
+
+      // COS regional service endpoints keep bucket qualification, while custom domains stay literal
+      const cosRegional = new CosStorageDriver({
+        name: 'cos-reg',
+        provider: 'cos',
+        region: 'ap-guangzhou',
+        endpoint: 'https://cos.ap-guangzhou.myqcloud.com',
+        accessKeyId: 'AKID_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      })
+      const regUrl = await cosRegional.getPresignedUrl('example-1250000000', 'file.csv', 60)
+      expect(new URL(regUrl).host).toBe('example-1250000000.cos.ap-guangzhou.myqcloud.com')
+
+      const cosAccel = new CosStorageDriver({
+        name: 'cos-accel',
+        provider: 'cos',
+        region: 'ap-guangzhou',
+        endpoint: 'https://cos.accelerate.myqcloud.com',
+        accessKeyId: 'AKID_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      })
+      const accelUrl = await cosAccel.getPresignedUrl('example-1250000000', 'file.csv', 60)
+      expect(new URL(accelUrl).host).toBe('example-1250000000.cos.accelerate.myqcloud.com')
+
+      const cosCustom = new CosStorageDriver({
+        name: 'cos-cdn',
+        provider: 'cos',
+        region: 'ap-guangzhou',
+        endpoint: 'https://cdn.example.com',
+        accessKeyId: 'AKID_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      })
+      const customUrl = await cosCustom.getPresignedUrl('example-1250000000', 'file.csv', 60)
+      expect(new URL(customUrl).host).toBe('cdn.example.com')
+
+      const cosTemplate = new CosStorageDriver({
+        name: 'cos-tpl',
+        provider: 'cos',
+        region: 'ap-guangzhou',
+        endpoint: 'http://{Bucket}.cos.internal.example.com',
+        accessKeyId: 'AKID_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      })
+      const tplUrl = await cosTemplate.getPresignedUrl('example-1250000000', 'file.csv', 60)
+      expect(new URL(tplUrl).origin).toBe('http://example-1250000000.cos.internal.example.com')
+
+      // OSS & S3 128 KiB Safe Fix preserves tag restrictions and existing filter predicates
+      const ossSerialized = serializeOssLifecycleRules([
+        {
+          id: 'ia-tagged',
+          status: 'Enabled',
+          prefix: 'logs/',
+          minObjectSizeBytes: 131072,
+          transitions: [{ days: 30, storageClass: 'IA' }],
+          raw: {
+            id: 'ia-tagged',
+            status: 'Enabled',
+            prefix: 'logs/',
+            tag: [{ key: 'tier', value: 'cold' }],
+            filter: { not: { prefix: 'logs/hot/' } },
+            transition: { days: '30', storageClass: 'IA' },
+          },
+        },
+      ])
+      expect(ossSerialized).toHaveLength(1)
+      expect(ossSerialized[0]!.tag).toEqual([{ key: 'tier', value: 'cold' }])
+      expect(ossSerialized[0]!.filter).toEqual({
+        not: { prefix: 'logs/hot/' },
+        objectSizeGreaterThan: 131072,
+      })
+
+      const s3Serialized = serializeS3LifecycleRule({
+        id: 's3-ia-tagged',
+        status: 'Enabled',
+        prefix: 'logs/',
+        minObjectSizeBytes: 131072,
+        transitions: [{ days: 30, storageClass: 'STANDARD_IA' }],
+        raw: {
+          ID: 's3-ia-tagged',
+          Status: 'Enabled',
+          Filter: { Tag: { Key: 'tier', Value: 'cold' } },
+          Transitions: [{ Days: 30, StorageClass: 'STANDARD_IA' }],
+        },
+      })
+      expect(s3Serialized.Filter).toEqual({
+        And: {
+          Tags: [{ Key: 'tier', Value: 'cold' }],
+          ObjectSizeGreaterThan: 131072,
+        },
+      })
+    } finally {
+      clearDriverCache()
+      await srv.close()
+      if (prevHome === undefined) delete process.env.SAGENT_HOME
+      else process.env.SAGENT_HOME = prevHome
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
   })
 })

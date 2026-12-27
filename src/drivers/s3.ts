@@ -7,6 +7,8 @@ import {
   AbortMultipartUploadCommand,
   CopyObjectCommand,
   CreateBucketCommand,
+  DeleteBucketCorsCommand,
+  DeleteBucketLifecycleCommand,
   DeleteBucketPolicyCommand,
   DeleteObjectsCommand,
   GetBucketCorsCommand,
@@ -58,6 +60,17 @@ import type {
 
 function cleanEtag(etag?: string): string | undefined {
   return etag ? etag.replace(/^"+|"+$/g, '') : undefined
+}
+
+function isS3NotConfiguredOrUnsupported(err: unknown): boolean {
+  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } }
+  const code = String(e?.Code || e?.name || '')
+  if (code === 'NoSuchBucket') return false
+  const status = e?.$metadata?.httpStatusCode
+  if (status === 404 || status === 501) return true
+  return /^(NoSuch(PublicAccessBlockConfiguration|BucketPolicy|LifecycleConfiguration|CORSConfiguration|WebsiteConfiguration)|ServerSideEncryptionConfigurationNotFoundError|OwnershipControlsNotFoundError|NotImplemented|MethodNotAllowed)$/i.test(
+    code,
+  )
 }
 
 function toReadable(body: unknown): Readable {
@@ -114,9 +127,13 @@ export class S3StorageDriver implements StorageDriver {
 
     const forcePathStyle =
       profile.forcePathStyle ??
-      (profile.provider === 'minio' ||
+      (profile.provider === 'r2' ||
+        profile.provider === 'minio' ||
         profile.provider === 's3-compatible' ||
-        Boolean(this.endpoint && /localhost|127\.0\.0\.1|:\d+/.test(this.endpoint)))
+        Boolean(
+          this.endpoint &&
+            /localhost|127\.0\.0\.1|:\d+|\.r2\.cloudflarestorage\.com/i.test(this.endpoint),
+        ))
 
     this.client = new S3Client({
       region: this.region,
@@ -130,6 +147,10 @@ export class S3StorageDriver implements StorageDriver {
       },
       maxAttempts: 3,
     })
+  }
+
+  destroy(): void {
+    this.client.destroy()
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
@@ -483,16 +504,42 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
+    const swallowNotConfigured = <T>(p: Promise<T>): Promise<T | null> =>
+      p.catch((err) => {
+        if (isS3NotConfiguredOrUnsupported(err)) return null
+        throw err
+      })
+
     const [bpa, pol, enc, ver, own, lc, cors, log, mpu] = await Promise.all([
-      this.client.send(new GetPublicAccessBlockCommand({ Bucket: bucket })).catch(() => null),
-      this.client.send(new GetBucketPolicyCommand({ Bucket: bucket })).catch(() => null),
-      this.client.send(new GetBucketEncryptionCommand({ Bucket: bucket })).catch(() => null),
-      this.client.send(new GetBucketVersioningCommand({ Bucket: bucket })).catch(() => null),
+      swallowNotConfigured(
+        this.client.send(new GetPublicAccessBlockCommand({ Bucket: bucket })),
+      ).catch((err) => {
+        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
+          return null
+        throw err
+      }),
+      swallowNotConfigured(this.client.send(new GetBucketPolicyCommand({ Bucket: bucket }))).catch(
+        (err) => {
+          if (
+            (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403
+          )
+            return null
+          throw err
+        },
+      ),
+      swallowNotConfigured(
+        this.client.send(new GetBucketEncryptionCommand({ Bucket: bucket })),
+      ).catch((err) => {
+        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
+          return null
+        throw err
+      }),
+      swallowNotConfigured(this.client.send(new GetBucketVersioningCommand({ Bucket: bucket }))),
       this.client.send(new GetBucketOwnershipControlsCommand({ Bucket: bucket })).catch(() => null),
-      this.client
-        .send(new GetBucketLifecycleConfigurationCommand({ Bucket: bucket }))
-        .catch(() => null),
-      this.client.send(new GetBucketCorsCommand({ Bucket: bucket })).catch(() => null),
+      swallowNotConfigured(
+        this.client.send(new GetBucketLifecycleConfigurationCommand({ Bucket: bucket })),
+      ),
+      swallowNotConfigured(this.client.send(new GetBucketCorsCommand({ Bucket: bucket }))),
       this.client.send(new GetBucketLoggingCommand({ Bucket: bucket })).catch(() => null),
       this.listMultipartUploads(bucket, 200),
     ])
@@ -588,6 +635,10 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
+    if (rules.length === 0) {
+      await this.client.send(new DeleteBucketCorsCommand({ Bucket: bucket }))
+      return
+    }
     await this.client.send(
       new PutBucketCorsCommand({
         Bucket: bucket,
@@ -606,50 +657,15 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async putBucketLifecycle(bucket: string, rules: LifecycleRuleView[]): Promise<void> {
+    if (rules.length === 0) {
+      await this.client.send(new DeleteBucketLifecycleCommand({ Bucket: bucket }))
+      return
+    }
     await this.client.send(
       new PutBucketLifecycleConfigurationCommand({
         Bucket: bucket,
         LifecycleConfiguration: {
-          Rules: rules.map((r) => {
-            if (r.raw && typeof r.raw === 'object') {
-              return r.raw as never
-            }
-            const filter: Record<string, unknown> = {}
-            if (r.prefix && r.minObjectSizeBytes) {
-              filter.And = {
-                Prefix: r.prefix,
-                ObjectSizeGreaterThan: r.minObjectSizeBytes,
-              }
-            } else if (r.minObjectSizeBytes) {
-              filter.ObjectSizeGreaterThan = r.minObjectSizeBytes
-            } else {
-              filter.Prefix = r.prefix ?? ''
-            }
-            return {
-              ID: r.id,
-              Status: r.status,
-              Filter: filter,
-              ...(r.transitions?.length
-                ? {
-                    Transitions: r.transitions.map((t) => ({
-                      Days: t.days,
-                      StorageClass: t.storageClass as TransitionStorageClass,
-                    })),
-                  }
-                : {}),
-              ...(r.expirationDays ? { Expiration: { Days: r.expirationDays } } : {}),
-              ...(r.noncurrentExpirationDays
-                ? { NoncurrentVersionExpiration: { NoncurrentDays: r.noncurrentExpirationDays } }
-                : {}),
-              ...(r.abortIncompleteMultipartDays
-                ? {
-                    AbortIncompleteMultipartUpload: {
-                      DaysAfterInitiation: r.abortIncompleteMultipartDays,
-                    },
-                  }
-                : {}),
-            }
-          }),
+          Rules: rules.map((r) => serializeS3LifecycleRule(r) as never),
         },
       }),
     )
@@ -676,5 +692,86 @@ export class S3StorageDriver implements StorageDriver {
         },
       }),
     )
+  }
+}
+
+export function serializeS3LifecycleRule(r: LifecycleRuleView): Record<string, unknown> {
+  if (r.raw && typeof r.raw === 'object') {
+    const base = structuredClone(r.raw) as Record<string, unknown>
+    if (r.minObjectSizeBytes !== undefined) {
+      const existingFilter =
+        base.Filter && typeof base.Filter === 'object'
+          ? (base.Filter as Record<string, unknown>)
+          : {}
+      const existingPrefix =
+        typeof existingFilter.Prefix === 'string'
+          ? existingFilter.Prefix
+          : typeof base.Prefix === 'string'
+            ? base.Prefix
+            : undefined
+      delete base.Prefix
+      if (existingFilter.And && typeof existingFilter.And === 'object') {
+        base.Filter = {
+          And: {
+            ...(existingFilter.And as Record<string, unknown>),
+            ObjectSizeGreaterThan: r.minObjectSizeBytes,
+          },
+        }
+      } else if (
+        existingFilter.Tag ||
+        existingPrefix ||
+        existingFilter.ObjectSizeLessThan !== undefined
+      ) {
+        base.Filter = {
+          And: {
+            ...(existingPrefix ? { Prefix: existingPrefix } : {}),
+            ...(existingFilter.Tag ? { Tags: [existingFilter.Tag] } : {}),
+            ...(existingFilter.ObjectSizeLessThan !== undefined
+              ? { ObjectSizeLessThan: existingFilter.ObjectSizeLessThan }
+              : {}),
+            ObjectSizeGreaterThan: r.minObjectSizeBytes,
+          },
+        }
+      } else {
+        base.Filter = { ObjectSizeGreaterThan: r.minObjectSizeBytes }
+      }
+    }
+    return base
+  }
+
+  const filter: Record<string, unknown> = {}
+  if (r.prefix && r.minObjectSizeBytes) {
+    filter.And = {
+      Prefix: r.prefix,
+      ObjectSizeGreaterThan: r.minObjectSizeBytes,
+    }
+  } else if (r.minObjectSizeBytes) {
+    filter.ObjectSizeGreaterThan = r.minObjectSizeBytes
+  } else {
+    filter.Prefix = r.prefix ?? ''
+  }
+  return {
+    ID: r.id,
+    Status: r.status,
+    Filter: filter,
+    ...(r.transitions?.length
+      ? {
+          Transitions: r.transitions.map((t) => ({
+            Days: t.days,
+            StorageClass: t.storageClass as TransitionStorageClass,
+          })),
+        }
+      : {}),
+    ...(r.expirationDays ? { Expiration: { Days: r.expirationDays } } : {}),
+    ...(r.noncurrentExpirationDays
+      ? { NoncurrentVersionExpiration: { NoncurrentDays: r.noncurrentExpirationDays } }
+      : {}),
+    ...(r.abortIncompleteMultipartDays
+      ? {
+          AbortIncompleteMultipartUpload: {
+            DaysAfterInitiation: r.abortIncompleteMultipartDays,
+          },
+        }
+      : {}),
   }
 }
