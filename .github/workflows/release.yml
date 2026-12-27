@@ -63,7 +63,7 @@ jobs:
   build-macos-arm64:
     name: Build macOS Apple Silicon Binary & Native Desktop App (.dmg)
     needs: verify-and-build-linux-win
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -77,6 +77,9 @@ jobs:
         with:
           bun-version: 1.2.14
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
       - run: pnpm install --frozen-lockfile
       - name: Build, sign & smoke-test darwin-arm64 CLI binary
         run: |
@@ -94,10 +97,15 @@ jobs:
           mkdir -p apps/desktop/src-tauri/binaries
           cp dist-bin/darwin-arm64/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
           chmod +x apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-          pnpm dlx @tauri-apps/cli@2 build --config apps/desktop/src-tauri/tauri.conf.json --bundles dmg
-          DMG_FILE=$(find apps/desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' | head -n 1)
-          test -n "$DMG_FILE"
-          cp "$DMG_FILE" "$GITHUB_WORKSPACE/release-artifacts/Storage-Agent-darwin-arm64.dmg"
+          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --bundles app)
+          APP_BUNDLE="apps/desktop/src-tauri/target/release/bundle/macos/Storage Agent.app"
+          test -d "$APP_BUNDLE"
+          codesign --force --deep --sign - "$APP_BUNDLE"
+          rm -rf /tmp/dmg-stage
+          mkdir -p /tmp/dmg-stage
+          cp -R "$APP_BUNDLE" /tmp/dmg-stage/
+          ln -s /Applications /tmp/dmg-stage/Applications
+          hdiutil create -volname "Storage Agent" -srcfolder /tmp/dmg-stage -ov -format UDZO "$GITHUB_WORKSPACE/release-artifacts/Storage-Agent-darwin-arm64.dmg"
           ls -lh "$GITHUB_WORKSPACE/release-artifacts"
 
       - uses: actions/upload-artifact@v4
