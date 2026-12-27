@@ -435,6 +435,31 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await page.unroute('**/api/buckets?conn=temp-e2e-conn')
     await page.unroute('**/api/objects?conn=temp-e2e-conn**')
 
+    // 8. Quiet update pill & native macOS download completion toast
+    await page.route('**/api/update-check', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          currentVersion: '58.0.1',
+          latestVersion: '99.0.0',
+          updateAvailable: true,
+          releaseUrl: 'https://github.com/hxddh/storage-agent-workbench/releases/tag/v99.0.0',
+        }),
+      })
+    })
+    await page.goto(`/?token=${TOKEN}`)
+    await expect(page.getByRole('link', { name: 'v99.0.0' })).toBeVisible()
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent('sagent:download-done', { detail: { ok: true, fileName: 'report.csv' } }),
+      )
+    })
+    await expect(
+      page.getByText(/已保存到下载：report\.csv|Saved to Downloads: report\.csv/),
+    ).toBeVisible()
+    await page.unroute('**/api/update-check')
+
     // Only the 1 intentional 500 mock on /api/lakehouse/inspect is allowed
     const lakehouse500s = failedRequests.filter((f) => f.includes('/api/lakehouse/inspect'))
     const unexpectedFailures = failedRequests.filter((f) => !f.includes('/api/lakehouse/inspect'))

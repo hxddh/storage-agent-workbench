@@ -233,7 +233,10 @@ export class OssStorageDriver implements StorageDriver {
       headers[`x-oss-meta-${k}`] = v
     }
     if (body instanceof Readable) {
-      const res = await c.putStream(key, body, { headers } as never)
+      const res = await c.putStream(key, body, {
+        headers,
+        ...(opts?.contentLength !== undefined ? { contentLength: opts.contentLength } : {}),
+      } as never)
       return { etag: cleanEtag((res.res.headers as Record<string, string>)?.etag) }
     }
     const buf = Buffer.from(body)

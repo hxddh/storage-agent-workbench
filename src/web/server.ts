@@ -145,16 +145,77 @@ async function readJsonBody(
   return JSON.parse(raw) as Record<string, any>
 }
 
-async function readRawBuffer(req: IncomingMessage, maxBytes = 100 * 1024 * 1024): Promise<Buffer> {
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const chunk of req) {
-    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
-    total += b.length
-    if (total > maxBytes) throw new Error('Upload exceeds 100 MiB single-request limit')
-    chunks.push(b)
+export function isNewerSemver(candidate: string, current: string): boolean {
+  const parse = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]!
+      .split('.')
+      .map((n) => Number.parseInt(n, 10) || 0)
+  const a = parse(candidate)
+  const b = parse(current)
+  for (let i = 0; i < 3; i++) {
+    const av = a[i] ?? 0
+    const bv = b[i] ?? 0
+    if (av !== bv) return av > bv
   }
-  return Buffer.concat(chunks)
+  return false
+}
+
+interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion: string
+  updateAvailable: boolean
+  releaseUrl: string | null
+}
+
+const UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000
+let updateCheckCache: { expiresAt: number; data: UpdateCheckResult } | null = null
+
+async function checkLatestRelease(): Promise<UpdateCheckResult> {
+  const fallback: UpdateCheckResult = {
+    currentVersion: APP_VERSION,
+    latestVersion: APP_VERSION,
+    updateAvailable: false,
+    releaseUrl: null,
+  }
+  if (process.env.SAGENT_NO_UPDATE_CHECK === '1') return fallback
+  const now = Date.now()
+  if (updateCheckCache && updateCheckCache.expiresAt > now) {
+    return updateCheckCache.data
+  }
+  try {
+    const res = await fetch(
+      'https://api.github.com/repos/hxddh/storage-agent-workbench/releases/latest',
+      {
+        headers: {
+          accept: 'application/vnd.github+json',
+          'user-agent': `storage-agent/${APP_VERSION}`,
+        },
+        signal: AbortSignal.timeout(4500),
+      },
+    )
+    if (!res.ok) return fallback
+    const json = (await res.json()) as { tag_name?: string; html_url?: string }
+    const latest = String(json.tag_name || '')
+      .trim()
+      .replace(/^v/i, '')
+    if (!/^\d+\.\d+\.\d+$/.test(latest)) return fallback
+    const data: UpdateCheckResult = {
+      currentVersion: APP_VERSION,
+      latestVersion: latest,
+      updateAvailable: isNewerSemver(latest, APP_VERSION),
+      releaseUrl:
+        typeof json.html_url === 'string' && json.html_url.startsWith('https://')
+          ? json.html_url
+          : `https://github.com/hxddh/storage-agent-workbench/releases/tag/v${latest}`,
+    }
+    updateCheckCache = { expiresAt: now + UPDATE_CHECK_TTL_MS, data }
+    return data
+  } catch {
+    return fallback
+  }
 }
 
 function sendJson(
@@ -349,6 +410,11 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           transfers: transferManager.listJobs(30),
           mcpServers: mcp.names,
         })
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/update-check') {
+        sendJson(res, 200, await checkLatestRelease())
         return
       }
 
@@ -769,12 +835,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           sendJson(res, 400, { error: 'x-sagent-bucket and x-sagent-key headers are required' })
           return
         }
-        const data = await readRawBuffer(req)
+        const rawLen = Number(req.headers['content-length'])
+        const contentLength =
+          req.headers['content-length'] !== undefined && Number.isFinite(rawLen) && rawLen >= 0
+            ? rawLen
+            : undefined
+        const data = contentLength === 0 ? Buffer.alloc(0) : req
         const job = await transferManager.enqueueUpload({
           connectionId: conn,
           bucket,
           key,
           data,
+          contentLength,
           contentType,
           storageClass,
         })

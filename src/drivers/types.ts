@@ -130,6 +130,7 @@ export interface ConnectionTestResult {
 
 export interface PutObjectOptions {
   contentType?: string
+  contentLength?: number
   storageClass?: string
   cacheControl?: string
   metadata?: Record<string, string>

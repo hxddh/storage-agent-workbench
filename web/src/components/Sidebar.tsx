@@ -95,6 +95,7 @@ export function Sidebar(props: {
   totalTransfers: number
   snapshotsCount: number
   version: string
+  availableUpdate?: { version: string; url: string } | null
   onSelectTab: (tab: ActiveTab) => void
   onCollapse: () => void
   onOpenPalette: () => void
@@ -418,6 +419,23 @@ export function Sidebar(props: {
             <History className="h-3.5 w-3.5" />
             {props.snapshotsCount > 0 && <span>{props.snapshotsCount}</span>}
           </button>
+
+          {props.availableUpdate && (
+            <a
+              href={props.availableUpdate.url}
+              target="_blank"
+              rel="noreferrer"
+              title={
+                props.lang === 'zh'
+                  ? `发现新版本 v${props.availableUpdate.version}，点击前往下载`
+                  : `New version v${props.availableUpdate.version} available`
+              }
+              className="flex items-center gap-1 rounded-full bg-indigo-500/12 px-2 py-0.5 font-mono-num text-[10px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-indigo-500" />
+              <span>v{props.availableUpdate.version}</span>
+            </a>
+          )}
         </div>
 
         <div className="flex items-center gap-0.5">

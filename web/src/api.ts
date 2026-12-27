@@ -148,3 +148,52 @@ export function batchSetStorageClass(params: {
     body: JSON.stringify(params),
   })
 }
+
+export interface UpdateCheckResponse {
+  currentVersion: string
+  latestVersion: string
+  updateAvailable: boolean
+  releaseUrl: string | null
+}
+
+export function checkForUpdate() {
+  return apiJson<UpdateCheckResponse>('/api/update-check')
+}
+
+export function uploadObjectStream(params: {
+  conn: string
+  bucket: string
+  key: string
+  file: File
+  onProgress?: (loaded: number, total: number) => void
+}): Promise<{ ok: boolean; job?: TransferJob }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/objects/upload', true)
+    xhr.withCredentials = true
+    xhr.setRequestHeader('x-sagent-conn', params.conn)
+    xhr.setRequestHeader('x-sagent-bucket', encodeURIComponent(params.bucket))
+    xhr.setRequestHeader('x-sagent-key', encodeURIComponent(params.key))
+    xhr.setRequestHeader('content-type', params.file.type || 'application/octet-stream')
+    xhr.upload.onprogress = (ev) => {
+      const total = ev.lengthComputable && ev.total > 0 ? ev.total : params.file.size
+      params.onProgress?.(ev.loaded, total)
+    }
+    xhr.onload = () => {
+      let parsed: any = {}
+      try {
+        parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {}
+      } catch {
+        parsed = { error: xhr.responseText }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(parsed)
+      } else {
+        reject(new Error(parsed?.error || `Upload failed (${xhr.status})`))
+      }
+    }
+    xhr.onerror = () => reject(new Error('Network error during upload'))
+    xhr.onabort = () => reject(new Error('Upload aborted'))
+    xhr.send(params.file)
+  })
+}
