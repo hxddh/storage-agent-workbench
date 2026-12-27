@@ -3,13 +3,14 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{
   menu::{Menu, MenuItemBuilder, SubmenuBuilder, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID},
-  Manager, PhysicalPosition, PhysicalSize, RunEvent,
+  webview::{DownloadEvent, NewWindowResponse},
+  Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewWindowBuilder,
 };
 #[cfg(target_os = "macos")]
 use tauri::WindowEvent;
@@ -22,6 +23,54 @@ struct WindowBounds {
   height: u32,
   x: i32,
   y: i32,
+}
+
+fn open_external_url(url: &str) {
+  if !url.starts_with("http://") && !url.starts_with("https://") {
+    return;
+  }
+  #[cfg(target_os = "macos")]
+  let _ = Command::new("open").arg(url).spawn();
+  #[cfg(target_os = "windows")]
+  let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+  #[cfg(all(unix, not(target_os = "macos")))]
+  let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
+fn is_local_app_url(url: &tauri::Url) -> bool {
+  match url.scheme() {
+    "tauri" | "about" | "blob" | "data" => true,
+    "http" | "https" => matches!(
+      url.host_str(),
+      Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("tauri.localhost")
+    ),
+    _ => false,
+  }
+}
+
+fn unique_download_path(dir: &Path, raw_name: &str) -> PathBuf {
+  let clean_name = Path::new(raw_name)
+    .file_name()
+    .and_then(|s| s.to_str())
+    .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+    .unwrap_or("download");
+  let first = dir.join(clean_name);
+  if !first.exists() {
+    return first;
+  }
+  let p = Path::new(clean_name);
+  let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(clean_name);
+  let ext = p.extension().and_then(|s| s.to_str());
+  for idx in 1..1000u32 {
+    let candidate = match ext {
+      Some(e) if !e.is_empty() => dir.join(format!("{} ({}).{}", stem, idx, e)),
+      _ => dir.join(format!("{} ({})", stem, idx)),
+    };
+    if !candidate.exists() {
+      return candidate;
+    }
+  }
+  first
 }
 
 fn window_state_path() -> Option<PathBuf> {
@@ -242,6 +291,98 @@ fn report_boot_error(handle: &tauri::AppHandle, msg: &str) {
   }
 }
 
+fn create_main_window(app: &tauri::App) -> tauri::Result<tauri::WebviewWindow> {
+  let cfg = app
+    .config()
+    .app
+    .windows
+    .first()
+    .cloned()
+    .expect("missing main window config in tauri.conf.json");
+
+  let active_downloads = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
+  let dl_map_ref = Arc::clone(&active_downloads);
+
+  WebviewWindowBuilder::from_config(app, &cfg)?
+    .on_navigation(|url| {
+      if is_local_app_url(url) {
+        true
+      } else {
+        open_external_url(url.as_str());
+        false
+      }
+    })
+    .on_new_window(|url, _features| {
+      if !is_local_app_url(&url) {
+        open_external_url(url.as_str());
+      }
+      NewWindowResponse::Deny
+    })
+    .on_download(move |webview, event| {
+      match event {
+        DownloadEvent::Requested { url, destination } => {
+          let file_name = destination
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_string();
+          let downloads_dir = webview
+            .app_handle()
+            .path()
+            .download_dir()
+            .ok()
+            .or_else(|| {
+              std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join("Downloads"))
+            });
+          if let Some(dir) = downloads_dir {
+            let _ = fs::create_dir_all(&dir);
+            let target = unique_download_path(&dir, &file_name);
+            let final_name = target
+              .file_name()
+              .and_then(|s| s.to_str())
+              .unwrap_or(&file_name)
+              .to_string();
+            if let Ok(mut guard) = dl_map_ref.lock() {
+              guard.insert(url.as_str().to_string(), final_name);
+            }
+            *destination = target;
+          } else if let Ok(mut guard) = dl_map_ref.lock() {
+            guard.insert(url.as_str().to_string(), file_name);
+          }
+          true
+        }
+        DownloadEvent::Finished { url, path, success } => {
+          let tracked = dl_map_ref
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(url.as_str()));
+          let resolved_name = path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .or(tracked)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "file".to_string());
+          if let Ok(encoded) = serde_json::to_string(&resolved_name) {
+            let js = format!(
+              "window.dispatchEvent(new CustomEvent('sagent:download-done', {{ detail: {{ ok: {}, fileName: {} }} }}));",
+              if success { "true" } else { "false" },
+              encoded
+            );
+            let _ = webview.eval(&js);
+          }
+          true
+        }
+        _ => true,
+      }
+    })
+    .build()
+}
+
 fn main() {
   let app = tauri::Builder::default()
     .plugin(tauri_plugin_shell::init())
@@ -271,12 +412,11 @@ fn main() {
         }
       });
 
-      // Restore remembered window geometry & show immediately with serene embedded boot screen
-      if let Some(win) = app.get_webview_window("main") {
-        restore_window_bounds(&win);
-        let _ = win.show();
-        let _ = win.set_focus();
-      }
+      // Build main window with native Finder drag-drop, external links & ~/Downloads support
+      let win = create_main_window(app)?;
+      restore_window_bounds(&win);
+      let _ = win.show();
+      let _ = win.set_focus();
 
       let port = pick_free_port();
       let token = generate_token();

@@ -8,6 +8,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { Readable, Transform } from 'node:stream'
 import { getDriver } from '../drivers/registry.js'
 
 export type TransferJobKind = 'upload' | 'copy' | 'sync' | 'storage-class' | 'delete'
@@ -102,40 +103,103 @@ export class TransferManager extends EventEmitter {
     connectionId: string
     bucket: string
     key: string
-    data: Buffer
+    data: Buffer | Readable
+    contentLength?: number
     contentType?: string
     storageClass?: string
   }): Promise<TransferJob> {
-    const { job } = this.createJob({
+    const isStream = params.data instanceof Readable
+    const knownLength =
+      params.data instanceof Readable
+        ? params.contentLength
+        : (params.contentLength ?? params.data.byteLength)
+
+    const { job, ac } = this.createJob({
       kind: 'upload',
       title: `Upload ${params.key.split('/').pop() || params.key}`,
       destination: `${params.connectionId}/${params.bucket}/${params.key}`,
       status: 'running',
       itemsTotal: 1,
       itemsDone: 0,
-      bytesTotal: params.data.byteLength,
+      bytesTotal: knownLength ?? 0,
       bytesDone: 0,
     })
 
     const startedAt = Date.now()
+    let lastEmit = 0
+    let streamedBytes = 0
+    const emitProgress = (loaded: number, force = false) => {
+      const now = Date.now()
+      job.bytesDone = loaded
+      if (loaded > job.bytesTotal) job.bytesTotal = loaded
+      if (!force && now - lastEmit < 120) return
+      lastEmit = now
+      const elapsed = Math.max(0.05, (now - startedAt) / 1000)
+      job.speedBytesPerSec = Math.round(loaded / elapsed)
+      job.updatedAt = new Date().toISOString()
+      this.emit('update', job)
+    }
+
+    let cleanupStream: (() => void) | null = null
     try {
       const driver = getDriver(params.connectionId)
-      await driver.putObject(params.bucket, params.key, params.data, {
+      let body: Buffer | Readable = params.data
+      if (isStream) {
+        const src = params.data as Readable
+        const counter = new Transform({
+          transform(chunk: Buffer | Uint8Array, _enc, cb) {
+            streamedBytes += chunk.byteLength
+            emitProgress(streamedBytes)
+            cb(null, chunk)
+          },
+        })
+        // Guard against unhandled 'error' events if driver rejects before consuming `counter`
+        counter.on('error', () => {})
+        const onAbort = () => {
+          src.unpipe(counter)
+          src.destroy()
+          counter.destroy(new Error('Cancelled by user'))
+        }
+        const onSrcError = (err: Error) => {
+          counter.destroy(err)
+        }
+        const onSrcAborted = () => {
+          counter.destroy(new Error('Upload aborted by client'))
+        }
+        ac.signal.addEventListener('abort', onAbort, { once: true })
+        src.on('error', onSrcError)
+        src.on('aborted', onSrcAborted)
+        src.pipe(counter)
+        cleanupStream = () => {
+          ac.signal.removeEventListener('abort', onAbort)
+          src.off('error', onSrcError)
+          src.off('aborted', onSrcAborted)
+          src.unpipe(counter)
+          if (!counter.destroyed) counter.destroy()
+        }
+        body = counter
+      }
+
+      await driver.putObject(params.bucket, params.key, body, {
         contentType: params.contentType,
+        contentLength: knownLength,
         storageClass: params.storageClass,
         onProgress: (loaded) => {
-          job.bytesDone = loaded
-          const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000)
-          job.speedBytesPerSec = Math.round(loaded / elapsed)
-          job.updatedAt = new Date().toISOString()
-          this.emit('update', job)
+          emitProgress(Math.max(loaded, streamedBytes))
         },
       })
+      if (ac.signal.aborted) return job
+      const finalBytes = Math.max(knownLength ?? 0, streamedBytes, job.bytesDone)
       job.itemsDone = 1
-      job.bytesDone = params.data.byteLength
+      job.bytesTotal = finalBytes
+      job.bytesDone = finalBytes
       this.finishJob(job, 'completed')
     } catch (err) {
-      this.finishJob(job, 'failed', err instanceof Error ? err.message : String(err))
+      if (!ac.signal.aborted) {
+        this.finishJob(job, 'failed', err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      cleanupStream?.()
     }
     return job
   }

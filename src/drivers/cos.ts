@@ -202,6 +202,7 @@ export class CosStorageDriver implements StorageDriver {
       Region: this.region,
       Key: key,
       Body: body instanceof Readable ? body : Buffer.from(body),
+      ...(opts?.contentLength !== undefined ? { ContentLength: opts.contentLength } : {}),
       ContentType: opts?.contentType,
       StorageClass: opts?.storageClass as never,
       CacheControl: opts?.cacheControl,

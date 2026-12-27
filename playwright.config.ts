@@ -27,7 +27,7 @@ export default defineConfig({
     launchOptions: !process.env.CI && SYSTEM_CHROME ? { executablePath: SYSTEM_CHROME } : undefined,
   },
   webServer: {
-    command: `SAGENT_HOME=${TEMP_HOME} node dist/index.js --port ${PORT} --token ${TOKEN} --no-open`,
+    command: `SAGENT_NO_UPDATE_CHECK=1 SAGENT_HOME=${TEMP_HOME} node dist/index.js --port ${PORT} --token ${TOKEN} --no-open`,
     url: `http://127.0.0.1:${PORT}/api/health`,
     reuseExistingServer: false,
     timeout: 20_000,

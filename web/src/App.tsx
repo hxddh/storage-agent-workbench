@@ -1,6 +1,6 @@
 import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw, Sparkles } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { apiJson, qs } from './api'
+import { apiJson, checkForUpdate, qs } from './api'
 import { CommandPaletteModal } from './components/CommandPalette'
 import { CopilotSidebar } from './components/CopilotSidebar'
 import { GovernanceOpsView } from './components/GovernanceOpsView'
@@ -203,6 +203,9 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [transfersOpen, setTransfersOpen] = useState(false)
   const [transfers, setTransfers] = useState<TransferJob[]>([])
+  const [availableUpdate, setAvailableUpdate] = useState<{ version: string; url: string } | null>(
+    null,
+  )
   const [toasts, setToasts] = useState<Array<{ id: string; msg: string; tone: 'ok' | 'err' }>>([])
 
   const notify = useCallback((msg: string, tone: 'ok' | 'err' = 'ok') => {
@@ -368,6 +371,39 @@ export function App() {
     })
     return () => es.close()
   }, [state])
+
+  useEffect(() => {
+    const onDownloadDone = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ ok?: boolean; fileName?: string }>).detail
+      const fileName = detail?.fileName || 'file'
+      if (detail?.ok) {
+        notify(
+          lang === 'zh' ? `已保存到下载：${fileName}` : `Saved to Downloads: ${fileName}`,
+          'ok',
+        )
+      } else {
+        notify(lang === 'zh' ? `下载失败：${fileName}` : `Download failed: ${fileName}`, 'err')
+      }
+    }
+    window.addEventListener('sagent:download-done', onDownloadDone)
+    return () => window.removeEventListener('sagent:download-done', onDownloadDone)
+  }, [lang, notify])
+
+  const hasBooted = Boolean(state)
+  useEffect(() => {
+    if (!hasBooted) return
+    let cancelled = false
+    void checkForUpdate()
+      .then((res) => {
+        if (!cancelled && res.updateAvailable && res.latestVersion && res.releaseUrl) {
+          setAvailableUpdate({ version: res.latestVersion, url: res.releaseUrl })
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [hasBooted])
 
   if (!state) {
     return (
@@ -536,7 +572,8 @@ export function App() {
             totalTransferSpeed={totalSpeed}
             totalTransfers={transfers.length}
             snapshotsCount={state.snapshotsCount ?? 0}
-            version={state.version || '58.0.1'}
+            version={state.version || '58.1.0'}
+            availableUpdate={availableUpdate}
             onSelectTab={(tab) => {
               setActiveTab(tab)
               closeSidebarOnMobile()

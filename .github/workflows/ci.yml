@@ -47,3 +47,22 @@ jobs:
           ./dist-bin/sagent --version
           ./dist-bin/sagent doctor
           ./dist-bin/sagent skills | grep -q "s3-403-triage"
+
+  desktop-check:
+    name: Desktop Rust Check (macOS arm64)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Verify Tauri v2 desktop Rust crate compiles cleanly
+        run: |
+          mkdir -p dist-web apps/desktop/src-tauri/binaries
+          touch dist-web/index.html
+          touch apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
+          chmod +x apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
+          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin

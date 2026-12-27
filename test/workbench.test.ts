@@ -13,6 +13,7 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { getSandboxDriver, resetSandboxDriver } from '../src/drivers/registry.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
@@ -27,7 +28,8 @@ import {
   scanDeletedObjects,
 } from '../src/engine/ops.js'
 import { previewObject } from '../src/engine/preview.js'
-import { startWebServer } from '../src/web/server.js'
+import { transferManager } from '../src/engine/transfers.js'
+import { isNewerSemver, startWebServer } from '../src/web/server.js'
 
 describe('Storage Agent Workbench v55 Engines & API', () => {
   it('Range Parquet Preview, Gzipped JSONL, CSV, and SVG previews work end-to-end', async () => {
@@ -335,6 +337,76 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
         governance: { publicAccessBlock: { blockPublicPolicy: boolean } }
       }
       expect(saveJson.governance.publicAccessBlock.blockPublicPolicy).toBe(true)
+
+      // Streaming upload (multi-chunk 2 MiB binary + 0-byte edge case)
+      const prevNoCheck = process.env.SAGENT_NO_UPDATE_CHECK
+      process.env.SAGENT_NO_UPDATE_CHECK = '1'
+      try {
+        const twoMb = Buffer.alloc(2 * 1024 * 1024, 0x61)
+        const streamUp = await fetch(`${srv.url}/api/objects/upload`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'x-sagent-conn': 'sandbox',
+            'x-sagent-bucket': encodeURIComponent('prod-datalake'),
+            'x-sagent-key': encodeURIComponent('uploads/stream-2mb.bin'),
+            'content-type': 'application/octet-stream',
+            'content-length': String(twoMb.byteLength),
+          },
+          body: twoMb,
+        })
+        expect(streamUp.status).toBe(200)
+        const streamJson = (await streamUp.json()) as {
+          ok: boolean
+          job: { status: string; bytesDone: number; bytesTotal: number }
+        }
+        expect(streamJson.ok).toBe(true)
+        expect(streamJson.job.status).toBe('completed')
+        expect(streamJson.job.bytesDone).toBe(twoMb.byteLength)
+
+        const zeroUp = await fetch(`${srv.url}/api/objects/upload`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'x-sagent-conn': 'sandbox',
+            'x-sagent-bucket': encodeURIComponent('prod-datalake'),
+            'x-sagent-key': encodeURIComponent('uploads/empty.txt'),
+            'content-type': 'text/plain',
+            'content-length': '0',
+          },
+          body: Buffer.alloc(0),
+        })
+        expect(zeroUp.status).toBe(200)
+
+        // Early driver rejection before stream consumption + subsequent client abort must NOT throw uncaught error
+        const danglingSrc = new Readable({ read() {} })
+        const failedJob = await transferManager.enqueueUpload({
+          connectionId: 'sandbox',
+          bucket: 'nonexistent-bucket-xyz',
+          key: 'uploads/abort-test.bin',
+          data: danglingSrc,
+          contentLength: 1024,
+        })
+        expect(failedJob.status).toBe('failed')
+        danglingSrc.emit('aborted')
+        danglingSrc.destroy()
+
+        // Quiet update check endpoint + semver comparator
+        const upd = (await (await fetch(`${srv.url}/api/update-check`, { headers })).json()) as {
+          currentVersion: string
+          latestVersion: string
+          updateAvailable: boolean
+        }
+        expect(upd.currentVersion).toMatch(/^\d+\.\d+\.\d+$/)
+        expect(upd.updateAvailable).toBe(false)
+        expect(isNewerSemver('58.1.0', '58.0.1')).toBe(true)
+        expect(isNewerSemver('v59.0.0', '58.9.9')).toBe(true)
+        expect(isNewerSemver('58.0.1', '58.0.1')).toBe(false)
+        expect(isNewerSemver('57.9.9', '58.0.1')).toBe(false)
+      } finally {
+        if (prevNoCheck === undefined) delete process.env.SAGENT_NO_UPDATE_CHECK
+        else process.env.SAGENT_NO_UPDATE_CHECK = prevNoCheck
+      }
     } finally {
       await srv.close()
       if (prevHome === undefined) delete process.env.SAGENT_HOME

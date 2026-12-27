@@ -36,6 +36,7 @@ import {
   deleteObjects,
   qs,
   searchObjects,
+  uploadObjectStream,
 } from '../api'
 import { formatBytes, formatTimeAgo, type Lang, t } from '../i18n'
 import type { ListPage, ObjectEntry, TransferJob } from '../types'
@@ -221,6 +222,8 @@ export function ObjectExplorer(props: {
     done: number
     total: number
     current: string
+    loadedBytes: number
+    totalBytes: number
   } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [newFolderOpen, setNewFolderOpen] = useState(false)
@@ -553,20 +556,29 @@ export function ObjectExplorer(props: {
     for (let i = 0; i < entries.length; i++) {
       const { file, relPath } = entries[i]!
       const key = `${props.prefix}${relPath.replace(/^\/+/, '')}`
-      setUploadProgress({ done: i, total: entries.length, current: relPath })
+      setUploadProgress({
+        done: i,
+        total: entries.length,
+        current: relPath,
+        loadedBytes: 0,
+        totalBytes: file.size,
+      })
       try {
-        const res = await fetch('/api/objects/upload', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'x-sagent-conn': props.conn,
-            'x-sagent-bucket': encodeURIComponent(props.bucket),
-            'x-sagent-key': encodeURIComponent(key),
-            'content-type': file.type || 'application/octet-stream',
+        await uploadObjectStream({
+          conn: props.conn,
+          bucket: props.bucket,
+          key,
+          file,
+          onProgress: (loadedBytes, totalBytes) => {
+            setUploadProgress({
+              done: i,
+              total: entries.length,
+              current: relPath,
+              loadedBytes,
+              totalBytes,
+            })
           },
-          body: await file.arrayBuffer(),
         })
-        if (!res.ok) throw new Error(`Upload failed (${res.status})`)
         uploadedNames.push(relPath)
       } catch (err) {
         props.onNotify(`${relPath}: ${err instanceof Error ? err.message : String(err)}`, 'err')
@@ -1374,7 +1386,9 @@ export function ObjectExplorer(props: {
                       {zh ? '正在上传' : 'Uploading'} {uploadProgress.current}
                     </span>
                     <span className="shrink-0 font-mono-num text-[11px] text-indigo-600 dark:text-indigo-400">
-                      {uploadProgress.done + 1}/{uploadProgress.total}
+                      {uploadProgress.totalBytes > 0
+                        ? `${formatBytes(uploadProgress.loadedBytes)} / ${formatBytes(uploadProgress.totalBytes)}`
+                        : `${uploadProgress.done + 1}/${uploadProgress.total}`}
                     </span>
                   </div>
                   <div
@@ -1382,9 +1396,22 @@ export function ObjectExplorer(props: {
                     style={{ backgroundColor: 'var(--bg-elevated)' }}
                   >
                     <div
-                      className="h-full rounded-full bg-indigo-500 transition-all duration-200"
+                      className="h-full rounded-full bg-indigo-500 transition-all duration-150"
                       style={{
-                        width: `${Math.round(((uploadProgress.done + 0.5) / uploadProgress.total) * 100)}%`,
+                        width: `${Math.min(
+                          100,
+                          Math.max(
+                            4,
+                            Math.round(
+                              ((uploadProgress.done +
+                                (uploadProgress.totalBytes > 0
+                                  ? uploadProgress.loadedBytes / uploadProgress.totalBytes
+                                  : 0.5)) /
+                                uploadProgress.total) *
+                                100,
+                            ),
+                          ),
+                        )}%`,
                       }}
                     />
                   </div>
