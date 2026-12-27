@@ -497,7 +497,7 @@ export function App() {
             totalTransferSpeed={totalSpeed}
             totalTransfers={transfers.length}
             snapshotsCount={state.snapshotsCount ?? 0}
-            version={state.version || '58.0.0'}
+            version={state.version || '58.0.1'}
             onSelectTab={(tab) => {
               setActiveTab(tab)
               closeSidebarOnMobile()

@@ -109,12 +109,12 @@ jobs:
 
       - name: Build Native macOS Desktop App (.dmg via Tauri v2)
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SAGENT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          SAGENT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SAGENT_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SAGENT_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SAGENT_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SAGENT_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           mkdir -p apps/desktop/src-tauri/binaries
           cp dist-bin/darwin-arm64/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
@@ -127,17 +127,17 @@ jobs:
             file "$bin" | grep -q "arm64"
           done
 
-          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+          if [ -n "${SAGENT_APPLE_CERTIFICATE:-}" ] && [ -n "${SAGENT_APPLE_SIGNING_IDENTITY:-}" ]; then
             echo "Importing Apple Developer ID certificate for hardened runtime signing..."
             KEYCHAIN_PATH="$RUNNER_TEMP/sagent-signing.keychain-db"
             KEYCHAIN_PASS="sagent_ci_$(date +%s)"
-            echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            echo "$SAGENT_APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
             security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
             security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security import "$RUNNER_TEMP/cert.p12" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -P "${SAGENT_APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
             security list-keychains -d user -s "$KEYCHAIN_PATH"
-            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
+            codesign --force --deep --options runtime --timestamp --sign "$SAGENT_APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
           else
             echo "APPLE_CERTIFICATE not set; applying verified ad-hoc signature."
             codesign --force --deep --sign - "$APP_BUNDLE"
@@ -151,11 +151,11 @@ jobs:
           DMG_OUT="$GITHUB_WORKSPACE/release-artifacts/Storage-Agent-darwin-arm64.dmg"
           hdiutil create -volname "Storage Agent" -srcfolder /tmp/dmg-stage -ov -format UDZO "$DMG_OUT"
 
-          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_OUT"
-            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+          if [ -n "${SAGENT_APPLE_CERTIFICATE:-}" ] && [ -n "${SAGENT_APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --timestamp --sign "$SAGENT_APPLE_SIGNING_IDENTITY" "$DMG_OUT"
+            if [ -n "${SAGENT_APPLE_ID:-}" ] && [ -n "${SAGENT_APPLE_PASSWORD:-}" ] && [ -n "${SAGENT_APPLE_TEAM_ID:-}" ]; then
               echo "Submitting DMG to Apple notarization service..."
-              xcrun notarytool submit "$DMG_OUT" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+              xcrun notarytool submit "$DMG_OUT" --apple-id "$SAGENT_APPLE_ID" --password "$SAGENT_APPLE_PASSWORD" --team-id "$SAGENT_APPLE_TEAM_ID" --wait
               xcrun stapler staple "$DMG_OUT"
             fi
           fi
