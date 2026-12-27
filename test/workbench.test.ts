@@ -584,6 +584,26 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
     expect(likeRes.rows.length).toBe(0)
     expect(Date.now() - t0).toBeLessThan(200)
 
+    const longVal = 'x'.repeat(2000)
+    const longRows = Array.from({ length: 100 }, (_, i) => ({
+      id: i,
+      txt: i === 50 ? `${longVal}z` : longVal,
+    }))
+    const tLong = Date.now()
+    const longLiteral = executeSqlOnRows(
+      longRows,
+      ['id', 'txt'],
+      `SELECT id FROM data WHERE txt LIKE '${longVal}'`,
+    )
+    expect(longLiteral.rows.length).toBe(99)
+    const longWild = executeSqlOnRows(
+      longRows,
+      ['id', 'txt'],
+      `SELECT id FROM data WHERE txt LIKE '%${'x'.repeat(500)}_z'`,
+    )
+    expect(longWild.rows.length).toBe(1)
+    expect(Date.now() - tLong).toBeLessThan(200)
+
     // 5. boundedGunzip safely previews compressed JSONL larger than 2 MiB uncompressed
     const bigLines: string[] = []
     for (let i = 0; i < 40_000; i++) {

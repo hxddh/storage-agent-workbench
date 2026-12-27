@@ -84,32 +84,90 @@ function compareValues(a: unknown, b: unknown): number {
   return String(a).localeCompare(String(b))
 }
 
+function matchSegmentAt(s: string, offset: number, seg: string): boolean {
+  for (let k = 0; k < seg.length; k++) {
+    const pc = seg[k]
+    if (pc !== '_' && pc !== s[offset + k]) return false
+  }
+  return true
+}
+
+function findSegmentIndex(
+  s: string,
+  seg: string,
+  start: number,
+  endLimit: number,
+  budget: { remaining: number },
+): number {
+  const maxStart = endLimit - seg.length
+  if (start > maxStart) return -1
+  if (!seg.includes('_')) {
+    const idx = s.indexOf(seg, start)
+    return idx !== -1 && idx <= maxStart ? idx : -1
+  }
+  // Pick the longest literal (non-`_`) run inside `seg` as a fast native indexOf anchor
+  let anchorStart = -1
+  let anchorLen = 0
+  let curStart = -1
+  for (let i = 0; i <= seg.length; i++) {
+    if (i < seg.length && seg[i] !== '_') {
+      if (curStart === -1) curStart = i
+    } else if (curStart !== -1) {
+      const len = i - curStart
+      if (len >= anchorLen) {
+        anchorLen = len
+        anchorStart = curStart
+      }
+      curStart = -1
+    }
+  }
+  if (anchorLen === 0) return start // all `_` wildcard segment
+  const anchor = seg.slice(anchorStart, anchorStart + anchorLen)
+  let searchFrom = start + anchorStart
+  while (searchFrom <= maxStart + anchorStart) {
+    const hit = s.indexOf(anchor, searchFrom)
+    if (hit === -1) return -1
+    const cand = hit - anchorStart
+    if (cand > maxStart) return -1
+    budget.remaining -= seg.length
+    if (budget.remaining < 0) {
+      throw new Error('SQL LIKE pattern exceeded work budget; simplify wildcard pattern.')
+    }
+    if (matchSegmentAt(s, cand, seg)) return cand
+    searchFrom = hit + 1
+  }
+  return -1
+}
+
 function likeMatch(val: unknown, pattern: string): boolean {
   const s = String(val ?? '').toLowerCase()
   const p = pattern.toLowerCase().replace(/%+/g, '%')
-  const n = s.length
-  const m = p.length
-  let prev = new Uint8Array(m + 1)
-  let curr = new Uint8Array(m + 1)
-  prev[0] = 1
-  for (let j = 1; j <= m; j++) {
-    if (p[j - 1] === '%') prev[j] = prev[j - 1]!
+  if (!p.includes('%')) {
+    if (s.length !== p.length) return false
+    return p.includes('_') ? matchSegmentAt(s, 0, p) : s === p
   }
-  for (let i = 1; i <= n; i++) {
-    curr.fill(0)
-    for (let j = 1; j <= m; j++) {
-      const pc = p[j - 1]
-      if (pc === '%') {
-        curr[j] = prev[j]! || curr[j - 1]! ? 1 : 0
-      } else if (pc === '_' || pc === s[i - 1]) {
-        curr[j] = prev[j - 1]!
-      }
-    }
-    const tmp = prev
-    prev = curr
-    curr = tmp
+  const parts = p.split('%')
+  const first = parts[0]!
+  const last = parts[parts.length - 1]!
+  let pos = 0
+  if (first.length > 0) {
+    if (s.length < first.length || !matchSegmentAt(s, 0, first)) return false
+    pos = first.length
   }
-  return prev[m] === 1
+  let endLimit = s.length
+  if (last.length > 0) {
+    endLimit = s.length - last.length
+    if (endLimit < pos || !matchSegmentAt(s, endLimit, last)) return false
+  }
+  const budget = { remaining: 500_000 }
+  for (let k = 1; k < parts.length - 1; k++) {
+    const seg = parts[k]!
+    if (seg.length === 0) continue
+    const idx = findSegmentIndex(s, seg, pos, endLimit, budget)
+    if (idx === -1) return false
+    pos = idx + seg.length
+  }
+  return true
 }
 
 function stripOuterParens(expr: string): string {

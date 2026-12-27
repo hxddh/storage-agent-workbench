@@ -329,6 +329,10 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const sseClosers = new Set<() => void>()
   const turnGateStore = new AsyncLocalStorage<PermissionGate>()
   let mcp: ConnectedMcp = { tools: {}, names: [], close: async () => {} }
+  let resolveMcpReady!: () => void
+  const mcpReady = new Promise<void>((resolve) => {
+    resolveMcpReady = resolve
+  })
 
   const buildConnectionsList = () => {
     const saved = listSafeStorageProfiles().map((p) => ({
@@ -414,6 +418,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       // ── Workbench State & Discovery ───────────────────────────────────────────────────────
       if (req.method === 'GET' && path === '/api/state') {
+        await mcpReady
         const parsed = parseModelSpec(currentModel)
         sendJson(res, 200, {
           version: APP_VERSION,
@@ -1385,6 +1390,19 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const turnGate = new PermissionGate(currentMode, opts.cwd, prompter)
 
         try {
+          await new Promise<void>((resolveWait) => {
+            if (ac.signal.aborted) {
+              resolveWait()
+              return
+            }
+            const onAbort = () => resolveWait()
+            ac.signal.addEventListener('abort', onAbort, { once: true })
+            void mcpReady.then(() => {
+              ac.signal.removeEventListener('abort', onAbort)
+              resolveWait()
+            })
+          })
+          if (ac.signal.aborted) return
           const result = await turnGateStore.run(turnGate, () =>
             runAgentTurn({
               session,
@@ -1431,10 +1449,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const urlHost = host.includes(':') ? `[${host}]` : host === '0.0.0.0' ? '127.0.0.1' : host
 
   // Connect optional external MCP servers only after port bind succeeds (prevents orphan spawns on EADDRINUSE)
-  mcp = await connectMcpServers(
-    opts.cwd,
-    () => turnGateStore.getStore() ?? new PermissionGate(currentMode, opts.cwd),
-  )
+  try {
+    mcp = await connectMcpServers(
+      opts.cwd,
+      () => turnGateStore.getStore() ?? new PermissionGate(currentMode, opts.cwd),
+    )
+  } finally {
+    resolveMcpReady()
+  }
 
   return {
     url: `http://${urlHost}:${actualPort}`,
@@ -1446,6 +1468,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         pendingApprovals.delete(id)
         fn('deny')
       }
+      await mcpReady
       await mcp.close().catch(() => {})
       server.closeAllConnections?.()
       await new Promise<void>((resolveClose) => {
