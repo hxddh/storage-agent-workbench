@@ -74,6 +74,7 @@ export function SpaceAnalyticsView(props: {
     prevScopeRef.current = scopeKey
     loadSeqRef.current += 1
     loadedScopeRef.current = ''
+    setLoading(false)
     setReport(null)
     setError('')
     setLakehouseCount(null)

@@ -332,9 +332,11 @@ export function GovernanceOpsView(props: {
     setAuditError('')
     setGov(null)
     setGovError('')
+    setGovLoading(false)
     setPolicyDraft('')
     setCorsDraft('[]')
     setCorsResult(null)
+    setCorsLoading(false)
     setSevFilter('all')
     void runAudit()
   }, [runAudit])
@@ -348,6 +350,7 @@ export function GovernanceOpsView(props: {
     delSeqRef.current += 1
     setDeleted([])
     setDelError('')
+    setDelLoading(false)
     setDelSelected(new Set())
   }, [delScopeKey])
 

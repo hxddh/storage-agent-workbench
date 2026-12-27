@@ -399,10 +399,14 @@ export class OssStorageDriver implements StorageDriver {
       const ncExp = r.noncurrentVersionExpiration as
         | { noncurrentDays?: number | string }
         | undefined
+      const rawFilter = r.filter as { objectSizeGreaterThan?: number | string } | undefined
       return {
         id: String(r.id || `rule-${idx + 1}`),
         status: r.status === 'Enabled' ? 'Enabled' : 'Disabled',
         prefix: String(r.prefix || ''),
+        ...(rawFilter?.objectSizeGreaterThan !== undefined
+          ? { minObjectSizeBytes: Number(rawFilter.objectSizeGreaterThan) }
+          : {}),
         ...(transitions.length > 0 ? { transitions } : {}),
         expirationDays:
           r.days !== undefined
@@ -488,10 +492,14 @@ export class OssStorageDriver implements StorageDriver {
       }
       const transitions = (r.transitions || []).filter((t) => t.storageClass)
       const firstTransition = transitions[0]
+      const sizeFilter = r.minObjectSizeBytes
+        ? { filter: { objectSizeGreaterThan: r.minObjectSizeBytes } }
+        : {}
       serialized.push({
         id: r.id,
         status: r.status,
         prefix: r.prefix ?? '',
+        ...sizeFilter,
         ...(r.expirationDays ? { expiration: { days: r.expirationDays } } : {}),
         ...(firstTransition
           ? {
@@ -514,6 +522,7 @@ export class OssStorageDriver implements StorageDriver {
           id: `${r.id}-t${i + 1}`,
           status: r.status,
           prefix: r.prefix ?? '',
+          ...sizeFilter,
           transition: {
             ...(extra.days !== undefined ? { days: extra.days } : {}),
             storageClass: normalizeOssStorageClass(extra.storageClass),
