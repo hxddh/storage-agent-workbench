@@ -92,6 +92,92 @@ type QuoteState = '"' | "'" | "$'" | null
 
 const WORD_DELIM_RE = /[\s;|&(]/
 
+/** Scan legacy backtick substitution starting at opening `` ` ``. Returns index after closing `` ` ``. */
+function scanBacktick(raw: string, openTickIdx: number): number {
+  let j = openTickIdx + 1
+  while (j < raw.length) {
+    const c = raw[j]!
+    if (c === '\\' && j + 1 < raw.length) {
+      j += 2
+      continue
+    }
+    if (c === '`') return j + 1
+    j++
+  }
+  return j
+}
+
+/** Scan parameter expansion `${...}` starting at opening `{`. Returns index after closing `}`. */
+function scanParamExpansion(raw: string, openBraceIdx: number, inDoubleQuote: boolean): number {
+  let depth = 1
+  let j = openBraceIdx + 1
+  let innerQuote: QuoteState = null
+  while (j < raw.length && depth > 0) {
+    const c = raw[j]!
+    if (innerQuote === "$'") {
+      if (c === '\\' && j + 1 < raw.length) {
+        j += 2
+        continue
+      }
+      if (c === "'") innerQuote = null
+      j++
+      continue
+    }
+    if (innerQuote === "'") {
+      if (c === "'") innerQuote = null
+      j++
+      continue
+    }
+    if (innerQuote === '"') {
+      if (c === '\\' && j + 1 < raw.length) {
+        j += 2
+        continue
+      }
+      if (c === '`') {
+        j = scanBacktick(raw, j)
+        continue
+      }
+      if (c === '$' && raw[j + 1] === '(') {
+        j = scanBalancedParen(raw, j + 1)
+        continue
+      }
+      if (c === '$' && raw[j + 1] === '{') {
+        j = scanParamExpansion(raw, j + 1, true)
+        continue
+      }
+      if (c === '"') innerQuote = null
+      j++
+      continue
+    }
+    if (c === '\\' && j + 1 < raw.length) {
+      j += 2
+      continue
+    }
+    if (c === '`') {
+      j = scanBacktick(raw, j)
+      continue
+    }
+    if (c === '$' && raw[j + 1] === '(') {
+      j = scanBalancedParen(raw, j + 1)
+      continue
+    }
+    if (!inDoubleQuote && c === '$' && raw[j + 1] === "'") {
+      innerQuote = "$'"
+      j += 2
+      continue
+    }
+    if (c === '"' || (!inDoubleQuote && c === "'")) {
+      innerQuote = c
+      j++
+      continue
+    }
+    if (c === '{') depth++
+    else if (c === '}') depth--
+    j++
+  }
+  return j
+}
+
 /** Scan balanced $(...), <(...), or >(...) starting at the opening `(` index. Returns index after closing `)`. */
 function scanBalancedParen(raw: string, openParenIdx: number): number {
   let depth = 1
@@ -119,6 +205,18 @@ function scanBalancedParen(raw: string, openParenIdx: number): number {
         j += 2
         continue
       }
+      if (c === '`') {
+        j = scanBacktick(raw, j)
+        continue
+      }
+      if (c === '$' && raw[j + 1] === '(') {
+        j = scanBalancedParen(raw, j + 1)
+        continue
+      }
+      if (c === '$' && raw[j + 1] === '{') {
+        j = scanParamExpansion(raw, j + 1, true)
+        continue
+      }
       if (c === '"') innerQuote = null
       j++
       continue
@@ -133,6 +231,16 @@ function scanBalancedParen(raw: string, openParenIdx: number): number {
     if (c === '\\' && j + 1 < raw.length) {
       if (raw[j + 1] !== '\n') atWordStart = false
       j += 2
+      continue
+    }
+    if (c === '`') {
+      j = scanBacktick(raw, j)
+      atWordStart = false
+      continue
+    }
+    if (c === '$' && raw[j + 1] === '{') {
+      j = scanParamExpansion(raw, j + 1, false)
+      atWordStart = false
       continue
     }
     if (c === '$' && raw[j + 1] === "'") {
@@ -210,6 +318,18 @@ function extractHeredocs(raw: string): {
         i++
         continue
       }
+      if (ch === '`') {
+        const end = scanBacktick(raw, i)
+        stripped += raw.slice(i, end)
+        i = Math.max(i, end - 1)
+        continue
+      }
+      if (ch === '$' && next === '{') {
+        const end = scanParamExpansion(raw, i + 1, true)
+        stripped += raw.slice(i, end)
+        i = Math.max(i, end - 1)
+        continue
+      }
       if (ch === '$' && next === '(' && raw[i + 2] === '(') {
         subshellStack.push({ outerQuote: '"', parenDepth: 2, isArith: true })
         quote = null
@@ -243,6 +363,20 @@ function extractHeredocs(raw: string): {
       if (next !== '\n') atWordStart = false
       stripped += ch + next
       i++
+      continue
+    }
+    if (ch === '`') {
+      const end = scanBacktick(raw, i)
+      stripped += raw.slice(i, end)
+      atWordStart = false
+      i = Math.max(i, end - 1)
+      continue
+    }
+    if (ch === '$' && next === '{') {
+      const end = scanParamExpansion(raw, i + 1, false)
+      stripped += raw.slice(i, end)
+      atWordStart = false
+      i = Math.max(i, end - 1)
       continue
     }
     if (ch === '$' && next === "'") {
@@ -403,8 +537,8 @@ function extractHeredocs(raw: string): {
 }
 
 /**
- * Extract $(...) and `...` from an unquoted heredoc body where Bash expands
- * substitutions even inside single or double quotes (only `\` escapes `$` / `` ` ``).
+ * Extract $(...) and `...` from an unquoted heredoc body (or double-quoted ${...})
+ * where Bash expands substitutions even inside single or double quotes (only `\` escapes `$` / `` ` ``).
  */
 function extractUnquotedHeredocSubstitutions(body: string): string[] {
   const found: string[] = []
@@ -478,6 +612,20 @@ function extractSubshells(raw: string): string[] {
         quote = null
         continue
       }
+      if (ch === '$' && next === '{') {
+        const end = scanParamExpansion(raw, i + 1, true)
+        const inner = raw.slice(i + 2, Math.max(i + 2, end - 1))
+        found.push(...extractUnquotedHeredocSubstitutions(inner))
+        i = Math.max(i, end - 1)
+        continue
+      }
+    } else if (ch === '$' && next === '{') {
+      const end = scanParamExpansion(raw, i + 1, false)
+      const inner = raw.slice(i + 2, Math.max(i + 2, end - 1))
+      found.push(...extractSubshells(inner))
+      atWordStart = false
+      i = Math.max(i, end - 1)
+      continue
     } else if (ch === '$' && next === "'") {
       quote = "$'"
       atWordStart = false
@@ -561,6 +709,18 @@ export function splitShellSegments(
         i++
         continue
       }
+      if (ch === '`') {
+        const end = scanBacktick(stripped, i)
+        cur += stripped.slice(i, end)
+        i = Math.max(i, end - 1)
+        continue
+      }
+      if (ch === '$' && next === '{') {
+        const end = scanParamExpansion(stripped, i + 1, true)
+        cur += stripped.slice(i, end)
+        i = Math.max(i, end - 1)
+        continue
+      }
       if (ch === '$' && next === '(') {
         const end = scanBalancedParen(stripped, i + 1)
         cur += stripped.slice(i, end)
@@ -582,6 +742,20 @@ export function splitShellSegments(
       push()
       atWordStart = true
       i = nl
+      continue
+    }
+    if (ch === '`') {
+      const end = scanBacktick(stripped, i)
+      cur += stripped.slice(i, end)
+      atWordStart = false
+      i = Math.max(i, end - 1)
+      continue
+    }
+    if (ch === '$' && next === '{') {
+      const end = scanParamExpansion(stripped, i + 1, false)
+      cur += stripped.slice(i, end)
+      atWordStart = false
+      i = Math.max(i, end - 1)
       continue
     }
     if (ch === '$' && next === "'") {
