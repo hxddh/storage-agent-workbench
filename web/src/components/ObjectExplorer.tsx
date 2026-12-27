@@ -28,7 +28,15 @@ import {
   X,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { apiJson, qs } from '../api'
+import {
+  apiJson,
+  batchSetStorageClass,
+  copyToClipboard,
+  createFolder,
+  deleteObjects,
+  qs,
+  searchObjects,
+} from '../api'
 import { formatBytes, formatTimeAgo, type Lang, t } from '../i18n'
 import type { ListPage, ObjectEntry } from '../types'
 import { isQueryableKey, ObjectInspector } from './ObjectInspector'
@@ -166,6 +174,7 @@ export function ObjectExplorer(props: {
   bucket: string
   prefix: string
   selectedKeys: string[]
+  modalOpen?: boolean
   providerBadge?: ReactNode
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
@@ -184,7 +193,11 @@ export function ObjectExplorer(props: {
   const [filter, setFilter] = useState('')
   const [searchFocused, setSearchFocused] = useState(false)
   const [recursiveMode, setRecursiveMode] = useState(false)
-  const [searchResults, setSearchResults] = useState<ObjectEntry[] | null>(null)
+  const [searchState, setSearchState] = useState<{
+    objects: ObjectEntry[]
+    scanned: number
+    truncated: boolean
+  } | null>(null)
   const [searching, setSearching] = useState(false)
 
   const [sortKey, setSortKey] = useState<SortKey>('name')
@@ -206,7 +219,7 @@ export function ObjectExplorer(props: {
   const [inspectorInitTab, setInspectorInitTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
     'preview',
   )
-  const [presignNonce, setPresignNonce] = useState(0)
+  const [presignRequest, setPresignRequest] = useState<{ key: string; nonce: number } | null>(null)
   const [inspectorExpanded, setInspectorExpanded] = useState(false)
   const [inspectorWidth, setInspectorWidth] = useState(660)
 
@@ -241,7 +254,7 @@ export function ObjectExplorer(props: {
     (key: string, tab: 'preview' | 'sql' | 'meta' | 'versions' = 'preview', presign = false) => {
       setInspectorInitTab(tab)
       setInspectedKey(key)
-      if (presign) setPresignNonce((n) => n + 1)
+      setPresignRequest(presign ? { key, nonce: Date.now() } : null)
     },
     [],
   )
@@ -250,11 +263,11 @@ export function ObjectExplorer(props: {
     if (!props.bucket) return
     setLoading(true)
     setError('')
-    setSearchResults(null)
+    setSearchState(null)
     setFocusedIndex(-1)
     try {
       const res = await apiJson<ListPage>(
-        `/api/objects${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix, limit: 200 })}`,
+        `/api/objects${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix, maxKeys: 200 })}`,
       )
       setPage(res)
     } catch (err) {
@@ -273,7 +286,7 @@ export function ObjectExplorer(props: {
           conn: props.conn,
           bucket: props.bucket,
           prefix: props.prefix,
-          limit: 200,
+          maxKeys: 200,
           cursor: page.nextCursor,
         })}`,
       )
@@ -294,19 +307,22 @@ export function ObjectExplorer(props: {
   }
 
   const runRecursiveSearch = async (query: string) => {
-    if (!query.trim() || !props.bucket) return
+    const clean = query.trim()
+    if (!clean || !props.bucket) return
     setSearching(true)
     try {
-      const res = await apiJson<{ matches: ObjectEntry[] }>(
-        `/api/objects/search${qs({
-          conn: props.conn,
-          bucket: props.bucket,
-          prefix: props.prefix,
-          query: query.trim(),
-          maxResults: 250,
-        })}`,
-      )
-      setSearchResults(res.matches || [])
+      const res = await searchObjects({
+        conn: props.conn,
+        bucket: props.bucket,
+        prefix: props.prefix,
+        q: clean,
+        maxScan: 3000,
+      })
+      setSearchState({
+        objects: res.objects || [],
+        scanned: res.scanned ?? 0,
+        truncated: Boolean(res.truncated),
+      })
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
     } finally {
@@ -317,6 +333,7 @@ export function ObjectExplorer(props: {
   useEffect(() => {
     void loadList()
     setInspectedKey(null)
+    setPresignRequest(null)
     setInspectorExpanded(false)
     setConfirmDelete(false)
   }, [loadList])
@@ -336,8 +353,8 @@ export function ObjectExplorer(props: {
   }
 
   const rows = useMemo<ObjectEntry[]>(() => {
-    const baseFolders = recursiveMode && searchResults ? [] : page?.folders || []
-    const baseObjects = recursiveMode && searchResults ? searchResults : page?.objects || []
+    const baseFolders = recursiveMode && searchState ? [] : page?.folders || []
+    const baseObjects = recursiveMode && searchState ? searchState.objects : page?.objects || []
     const q = !recursiveMode ? filter.trim().toLowerCase() : ''
 
     const filtFolders = q
@@ -359,7 +376,7 @@ export function ObjectExplorer(props: {
     })
 
     return [...sortedFolders, ...sortedObjects]
-  }, [page, filter, recursiveMode, searchResults, sortKey, sortDir])
+  }, [page, filter, recursiveMode, searchState, sortKey, sortDir])
 
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
@@ -374,9 +391,11 @@ export function ObjectExplorer(props: {
     onInspectedRef.current?.(inspectedKey)
   }, [inspectedKey])
 
-  // Native macOS Finder / TablePlus keyboard ergonomics
+  // Native macOS Finder / TablePlus keyboard ergonomics (isolated from modals & interactive controls)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (props.modalOpen) return
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault()
         searchInputRef.current?.focus()
@@ -393,22 +412,34 @@ export function ObjectExplorer(props: {
           target.isContentEditable)
       if (typing) return
 
+      const interactiveFocus =
+        target &&
+        Boolean(target.closest('button, a, [role="button"], [role="menuitem"], [role="dialog"]'))
+
       if (e.key === '/' && !e.metaKey && !e.ctrlKey) {
         e.preventDefault()
         searchInputRef.current?.focus()
-      } else if (e.key === ' ' && !e.metaKey && !e.ctrlKey) {
+      } else if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !interactiveFocus) {
         if (focusedIndex >= 0 && rows[focusedIndex] && !rows[focusedIndex]!.isFolder) {
           e.preventDefault()
           const targetKey = rows[focusedIndex]!.key
-          if (inspectedKey === targetKey) setInspectedKey(null)
-          else openInspector(targetKey)
+          if (inspectedKey === targetKey) {
+            setInspectedKey(null)
+            setPresignRequest(null)
+          } else {
+            openInspector(targetKey)
+          }
         } else if (inspectedKey) {
           e.preventDefault()
           setInspectedKey(null)
+          setPresignRequest(null)
         }
       } else if (e.key === 'Escape' && inspectedKey) {
         if (inspectorExpanded) setInspectorExpanded(false)
-        else setInspectedKey(null)
+        else {
+          setInspectedKey(null)
+          setPresignRequest(null)
+        }
       } else if (e.key === 'ArrowDown' && rows.length > 0) {
         e.preventDefault()
         setFocusedIndex((idx) => {
@@ -423,11 +454,17 @@ export function ObjectExplorer(props: {
           rowVirtualizer.scrollToIndex(next, { align: 'auto' })
           return next
         })
-      } else if (e.key === 'Enter' && focusedIndex >= 0 && rows[focusedIndex]) {
+      } else if (
+        e.key === 'Enter' &&
+        !interactiveFocus &&
+        focusedIndex >= 0 &&
+        rows[focusedIndex]
+      ) {
+        e.preventDefault()
         const entry = rows[focusedIndex]!
         if (entry.isFolder) props.onPrefixChange(entry.key)
         else openInspector(entry.key)
-      } else if (e.key === 'Backspace' && props.prefix) {
+      } else if (e.key === 'Backspace' && !interactiveFocus && props.prefix) {
         e.preventDefault()
         const segs = props.prefix.split('/').filter(Boolean)
         segs.pop()
@@ -437,6 +474,7 @@ export function ObjectExplorer(props: {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [
+    props.modalOpen,
     rows,
     focusedIndex,
     inspectedKey,
@@ -485,13 +523,10 @@ export function ObjectExplorer(props: {
     const clean = newFolderName.trim().replace(/^\/+|\/+$/g, '')
     if (!clean) return
     try {
-      await apiJson('/api/objects/folder', {
-        method: 'POST',
-        body: JSON.stringify({
-          conn: props.conn,
-          bucket: props.bucket,
-          prefix: `${props.prefix}${clean}/`,
-        }),
+      await createFolder({
+        conn: props.conn,
+        bucket: props.bucket,
+        prefix: `${props.prefix}${clean}/`,
       })
       setNewFolderName('')
       setNewFolderOpen(false)
@@ -505,16 +540,27 @@ export function ObjectExplorer(props: {
   const handleDeleteKeys = async (keys: string[]) => {
     if (keys.length === 0) return
     try {
-      await apiJson('/api/objects/delete', {
-        method: 'POST',
-        body: JSON.stringify({ conn: props.conn, bucket: props.bucket, keys }),
+      const res = await deleteObjects({
+        conn: props.conn,
+        bucket: props.bucket,
+        items: keys.map((key) => ({ key })),
       })
+      if (res.errors && res.errors.length > 0 && res.deleted === 0) {
+        props.onNotify(res.errors[0]!.message || 'Delete failed', 'err')
+        return
+      }
       props.onNotify(
-        props.lang === 'zh' ? `已删除 ${keys.length} 个对象` : `Deleted ${keys.length} object(s)`,
+        props.lang === 'zh'
+          ? `已删除 ${res.deleted} 个对象${res.errors?.length ? `（${res.errors.length} 个失败）` : ''}`
+          : `Deleted ${res.deleted} object(s)${res.errors?.length ? ` (${res.errors.length} failed)` : ''}`,
+        res.errors?.length ? 'err' : 'ok',
       )
       props.onSelectedKeysChange([])
       setConfirmDelete(false)
-      if (inspectedKey && keys.includes(inspectedKey)) setInspectedKey(null)
+      if (inspectedKey && keys.includes(inspectedKey)) {
+        setInspectedKey(null)
+        setPresignRequest(null)
+      }
       void loadList()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
@@ -524,21 +570,18 @@ export function ObjectExplorer(props: {
   const handleBatchStorageClass = async () => {
     if (props.selectedKeys.length === 0) return
     try {
-      await apiJson('/api/objects/storage-class', {
-        method: 'POST',
-        body: JSON.stringify({
-          conn: props.conn,
-          bucket: props.bucket,
-          keys: props.selectedKeys,
-          storageClass: batchClass,
-        }),
+      await batchSetStorageClass({
+        conn: props.conn,
+        bucket: props.bucket,
+        keys: props.selectedKeys,
+        storageClass: batchClass,
       })
       props.onNotify(
         props.lang === 'zh'
-          ? `已将 ${props.selectedKeys.length} 个对象转为 ${batchClass}`
-          : `Updated ${props.selectedKeys.length} object(s) to ${batchClass}`,
+          ? `已提交 ${props.selectedKeys.length} 个对象的存储类型变更 (${batchClass})`
+          : `Started storage class update for ${props.selectedKeys.length} object(s) -> ${batchClass}`,
       )
-      void loadList()
+      setTimeout(() => void loadList(), 500)
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
     }
@@ -629,12 +672,29 @@ export function ObjectExplorer(props: {
               </span>
             )
           })}
-          {page && !searchResults && (
+          {page && !searchState && (
             <span
               className="ml-1.5 hidden shrink-0 rounded-full px-2 py-0.5 font-mono-num text-[11px] sm:inline"
               style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
             >
               {page.folders.length + page.objects.length}
+            </span>
+          )}
+          {recursiveMode && searchState && (
+            <span className="ml-1.5 inline-flex shrink-0 items-center gap-1.5">
+              <span
+                className="rounded-full px-2 py-0.5 font-mono-num text-[11px]"
+                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+              >
+                {zh
+                  ? `${searchState.objects.length} 命中 · 已扫 ${searchState.scanned}`
+                  : `${searchState.objects.length} found · ${searchState.scanned} scanned`}
+              </span>
+              {searchState.truncated && (
+                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                  {zh ? '已截断' : 'Truncated'}
+                </span>
+              )}
             </span>
           )}
           {props.onOpenLakehouse &&
@@ -659,8 +719,12 @@ export function ObjectExplorer(props: {
             type="button"
             title={t(props.lang, 'copyUri')}
             onClick={() => {
-              void navigator.clipboard.writeText(`s3://${props.bucket}/${props.prefix}`)
-              props.onNotify(t(props.lang, 'copied'))
+              void copyToClipboard(`s3://${props.bucket}/${props.prefix}`).then((ok) =>
+                props.onNotify(
+                  ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
+                  ok ? 'ok' : 'err',
+                ),
+              )
             }}
             className="btn-ghost ml-0.5 shrink-0 rounded-md p-1 opacity-0 transition group-hover:opacity-100"
           >
@@ -668,7 +732,7 @@ export function ObjectExplorer(props: {
           </button>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {/* Whisper-Quiet Search Capsule (reveals All-Bucket toggle on focus or active) */}
           <div
             className="flex items-center overflow-hidden rounded-xl border transition focus-within:border-indigo-500/60"
@@ -685,7 +749,7 @@ export function ObjectExplorer(props: {
               onBlur={() => setSearchFocused(false)}
               onChange={(e) => {
                 setFilter(e.target.value)
-                if (!e.target.value.trim()) setSearchResults(null)
+                if (!e.target.value.trim()) setSearchState(null)
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && recursiveMode) void runRecursiveSearch(filter)
@@ -696,7 +760,7 @@ export function ObjectExplorer(props: {
                   ? t(props.lang, 'searchAllPlaceholder')
                   : t(props.lang, 'searchPlaceholder')
               }
-              className="w-36 bg-transparent px-2 py-1 text-[12px] outline-none transition-[width] focus:w-44"
+              className="w-24 bg-transparent px-2 py-1 text-[12px] outline-none transition-[width] sm:w-36 focus:w-40 sm:focus:w-44"
               style={{ color: 'var(--text-primary)' }}
             />
             {(searchFocused || recursiveMode || filter.length > 0) && (
@@ -708,7 +772,7 @@ export function ObjectExplorer(props: {
                   const next = !recursiveMode
                   setRecursiveMode(next)
                   if (next && filter.trim()) void runRecursiveSearch(filter)
-                  if (!next) setSearchResults(null)
+                  if (!next) setSearchState(null)
                 }}
                 className={`flex items-center gap-1 border-l px-2 py-1 text-[11px] font-medium transition ${
                   recursiveMode
@@ -740,15 +804,16 @@ export function ObjectExplorer(props: {
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="btn-primary flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12px] font-medium"
+            title={t(props.lang, 'upload')}
+            className="btn-primary flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium sm:px-3"
           >
             <Upload className="h-3.5 w-3.5" />
-            {t(props.lang, 'upload')}
+            <span className="hidden sm:inline">{t(props.lang, 'upload')}</span>
           </button>
 
           {/* Compact Secondary Action Pill */}
           <div
-            className="inline-flex items-center rounded-xl border p-0.5"
+            className="hidden items-center rounded-xl border p-0.5 sm:inline-flex"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
           >
             <button
@@ -820,12 +885,12 @@ export function ObjectExplorer(props: {
       <div className="relative flex flex-1 overflow-hidden">
         {!inspectorExpanded && (
           <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-            {/* Whisper-Quiet Column Headers */}
+            {/* Whisper-Quiet Responsive Column Headers */}
             <div
-              className={`grid items-center px-6 pt-3 pb-1.5 text-[11px] font-medium select-none ${
+              className={`grid items-center px-4 pt-3 pb-1.5 text-[11px] font-medium select-none sm:px-6 ${
                 inspectedKey
-                  ? 'grid-cols-[26px_1fr_84px]'
-                  : 'grid-cols-[26px_1fr_92px_120px_108px_88px]'
+                  ? 'grid-cols-[26px_minmax(0,1fr)_78px]'
+                  : 'grid-cols-[26px_minmax(0,1fr)_78px] sm:grid-cols-[26px_minmax(0,1fr)_88px_108px] lg:grid-cols-[26px_minmax(0,1fr)_92px_120px_108px_88px]'
               }`}
               style={{ color: 'var(--text-muted)' }}
             >
@@ -848,7 +913,7 @@ export function ObjectExplorer(props: {
                 <button
                   type="button"
                   onClick={() => toggleSort('class')}
-                  className="flex items-center justify-center gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400"
+                  className="hidden items-center justify-center gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400 sm:flex"
                 >
                   {t(props.lang, 'colClass')} {renderSortIcon('class')}
                 </button>
@@ -857,18 +922,18 @@ export function ObjectExplorer(props: {
                 <button
                   type="button"
                   onClick={() => toggleSort('modified')}
-                  className="flex items-center justify-end gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400"
+                  className="hidden items-center justify-end gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400 lg:flex"
                 >
                   {t(props.lang, 'colModified')} {renderSortIcon('modified')}
                 </button>
               )}
-              {!inspectedKey && <div />}
+              {!inspectedKey && <div className="hidden lg:block" />}
             </div>
 
             {error ? (
               <div className="p-6 text-xs text-rose-600 dark:text-rose-400">{error}</div>
             ) : (
-              <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 pb-16">
+              <div ref={scrollRef} className="flex-1 overflow-y-auto px-2 pb-16 sm:px-3">
                 {rows.length === 0 && !loading ? (
                   <div
                     className="flex h-64 flex-col items-center justify-center gap-2.5 text-xs"
@@ -876,9 +941,7 @@ export function ObjectExplorer(props: {
                   >
                     <Folder className="h-9 w-9 opacity-25" />
                     <div>
-                      {searchResults
-                        ? t(props.lang, 'noSearchMatch')
-                        : t(props.lang, 'emptyPrefix')}
+                      {searchState ? t(props.lang, 'noSearchMatch') : t(props.lang, 'emptyPrefix')}
                     </div>
                   </div>
                 ) : (
@@ -906,10 +969,10 @@ export function ObjectExplorer(props: {
                                 ? 'var(--bg-hover)'
                                 : 'transparent',
                           }}
-                          className={`group grid cursor-pointer items-center rounded-xl px-3 text-[13px] transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.035] ${
+                          className={`group grid cursor-pointer items-center rounded-xl px-2.5 text-[13px] transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.035] sm:px-3 ${
                             inspectedKey
-                              ? 'grid-cols-[26px_1fr_84px]'
-                              : 'grid-cols-[26px_1fr_92px_120px_108px_88px]'
+                              ? 'grid-cols-[26px_minmax(0,1fr)_78px]'
+                              : 'grid-cols-[26px_minmax(0,1fr)_78px] sm:grid-cols-[26px_minmax(0,1fr)_88px_108px] lg:grid-cols-[26px_minmax(0,1fr)_92px_120px_108px_88px]'
                           }`}
                           onClick={() => {
                             setFocusedIndex(vRow.index)
@@ -956,20 +1019,20 @@ export function ObjectExplorer(props: {
                             {entry.isFolder ? '—' : formatBytes(entry.size)}
                           </div>
                           {!inspectedKey && (
-                            <div className="flex justify-center">
+                            <div className="hidden justify-center sm:flex">
                               {entry.isFolder ? null : classBadge(entry.storageClass)}
                             </div>
                           )}
                           {!inspectedKey && (
                             <div
-                              className="font-mono-num text-right text-[11.5px]"
+                              className="hidden font-mono-num text-right text-[11.5px] lg:block"
                               style={{ color: 'var(--text-muted)' }}
                             >
                               {formatTimeAgo(entry.lastModified, props.lang)}
                             </div>
                           )}
                           {!inspectedKey && (
-                            <div className="flex items-center justify-end gap-0.5 opacity-0 transition group-hover:opacity-100">
+                            <div className="hidden items-center justify-end gap-0.5 opacity-0 transition group-hover:opacity-100 lg:flex">
                               {!entry.isFolder && (
                                 <>
                                   <a
@@ -1012,7 +1075,7 @@ export function ObjectExplorer(props: {
                   </div>
                 )}
 
-                {page?.truncated && page.nextCursor && !searchResults && (
+                {page?.truncated && page.nextCursor && !searchState && (
                   <div className="flex justify-center p-4">
                     <button
                       type="button"
@@ -1137,7 +1200,7 @@ export function ObjectExplorer(props: {
           <div
             onMouseDown={startResize}
             title={zh ? '拖拽调整预览宽度' : 'Drag to resize inspector'}
-            className="group relative z-10 w-1.5 shrink-0 cursor-col-resize"
+            className="group relative z-10 hidden w-1.5 shrink-0 cursor-col-resize sm:block"
           >
             <div
               className="mx-auto h-full w-px transition-colors group-hover:w-[2px] group-hover:bg-indigo-500/70"
@@ -1154,13 +1217,14 @@ export function ObjectExplorer(props: {
             bucket={props.bucket}
             objectKey={inspectedKey}
             initialTab={inspectorInitTab}
-            autoPresignNonce={presignNonce}
+            presignRequest={presignRequest}
             width={inspectorWidth}
             expanded={inspectorExpanded}
             onToggleExpanded={() => setInspectorExpanded((v) => !v)}
             onClose={() => {
               setInspectorExpanded(false)
               setInspectedKey(null)
+              setPresignRequest(null)
             }}
             onAskCopilot={props.onAskCopilot}
             onMutated={() => void loadList()}
@@ -1205,8 +1269,12 @@ export function ObjectExplorer(props: {
           <button
             type="button"
             onClick={() => {
-              void navigator.clipboard.writeText(`s3://${props.bucket}/${ctxMenu.entry.key}`)
-              props.onNotify(t(props.lang, 'copied'))
+              void copyToClipboard(`s3://${props.bucket}/${ctxMenu.entry.key}`).then((ok) =>
+                props.onNotify(
+                  ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
+                  ok ? 'ok' : 'err',
+                ),
+              )
             }}
             className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left"
           >

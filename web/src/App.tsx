@@ -141,7 +141,10 @@ export function App() {
     readPref('sagent.lang', 'zh') === 'en' ? 'en' : 'zh',
   )
   const [dark, setDark] = useState(() => readPref('sagent.dark', '1') !== '0')
-  const [sidebarOpen, setSidebarOpen] = useState(() => readPref('sagent.sidebar', '1') !== '0')
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 768) return false
+    return readPref('sagent.sidebar', '1') !== '0'
+  })
 
   const [activeConn, setActiveConn] = useState('sandbox')
   const [activeBucket, setActiveBucket] = useState('')
@@ -158,6 +161,7 @@ export function App() {
     xrayUrl?: string
     nonce: number
   } | null>(null)
+  const [govRefreshNonce, setGovRefreshNonce] = useState(0)
 
   const [bucketsByConn, setBucketsByConn] = useState<Record<string, BucketInfo[]>>({})
   const [loadingConn, setLoadingConn] = useState<Record<string, boolean>>({})
@@ -202,7 +206,9 @@ export function App() {
   }, [lang])
 
   useEffect(() => {
-    writePref('sagent.sidebar', sidebarOpen ? '1' : '0')
+    if (typeof window === 'undefined' || window.innerWidth >= 768) {
+      writePref('sagent.sidebar', sidebarOpen ? '1' : '0')
+    }
   }, [sidebarOpen])
 
   useEffect(() => {
@@ -258,8 +264,10 @@ export function App() {
           setActiveBucket(list[0]!.name)
           setPrefix('')
         }
+        return list
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'err')
+        return []
       } finally {
         setLoadingConn((m) => ({ ...m, [connId]: false }))
       }
@@ -328,34 +336,87 @@ export function App() {
     )
   }
 
-  const jumpToUri = (uri: string) => {
-    const clean = uri.replace(/^(s3|oss|cos):\/\//i, '')
+  const jumpToUri = async (uri: string) => {
+    const schemeMatch = /^(s3|oss|cos):\/\//i.exec(uri.trim())
+    const scheme = schemeMatch ? schemeMatch[1]!.toLowerCase() : 's3'
+    const clean = uri.trim().replace(/^(s3|oss|cos):\/\//i, '')
     const slash = clean.indexOf('/')
-    const b = slash >= 0 ? clean.slice(0, slash) : clean
+    const targetBucket = slash >= 0 ? clean.slice(0, slash) : clean
     const rest = slash >= 0 ? clean.slice(slash + 1) : ''
     const lastSlash = rest.lastIndexOf('/')
-    if (b) {
-      setActiveBucket(b)
-      setPrefix(lastSlash >= 0 ? rest.slice(0, lastSlash + 1) : '')
-      setActiveTab('objects')
+    const targetPrefix = lastSlash >= 0 ? rest.slice(0, lastSlash + 1) : ''
+    if (!targetBucket) return
+
+    const preferredOrder = [...state.connections].sort((a, b) => {
+      const score = (c: typeof a) => {
+        if (scheme === 'oss' && c.provider === 'oss') return 0
+        if (scheme === 'cos' && c.provider === 'cos') return 0
+        if (c.id === activeConn) return 1
+        return c.builtIn ? 3 : 2
+      }
+      return score(a) - score(b)
+    })
+
+    let matchedConn: string | null = null
+    for (const c of preferredOrder) {
+      const loaded = bucketsByConn[c.id]
+      if (loaded?.some((b) => b.name === targetBucket) || c.defaultBucket === targetBucket) {
+        matchedConn = c.id
+        break
+      }
+    }
+
+    if (!matchedConn) {
+      for (const c of preferredOrder) {
+        if (bucketsByConn[c.id]) continue
+        const list = await loadBuckets(c.id, false)
+        if (list.some((b) => b.name === targetBucket)) {
+          matchedConn = c.id
+          break
+        }
+      }
+    }
+
+    const nextConn = matchedConn || activeConn
+    setExpandedConns((m) => ({ ...m, [nextConn]: true }))
+    setActiveConn(nextConn)
+    setActiveBucket(targetBucket)
+    setPrefix(targetPrefix)
+    setInspectedKey(null)
+    setSelectedKeys([])
+    setActiveTab('objects')
+    if (!matchedConn) {
+      notify(
+        lang === 'zh'
+          ? `未在已配置连接中发现桶「${targetBucket}」，已尝试在当前连接打开`
+          : `Bucket "${targetBucket}" not found in connected accounts; opening in active connection`,
+        'err',
+      )
     }
   }
 
   const activeJobs = transfers.filter((j) => j.status === 'running' || j.status === 'queued')
   const totalSpeed = activeJobs.reduce((s, j) => s + j.speedBytesPerSec, 0)
+  const anyModalOpen =
+    connectModal.open ||
+    modelModalOpen ||
+    copyModal.open ||
+    Boolean(fixModal.snap) ||
+    snapshotsOpen ||
+    paletteOpen
 
-  const headerLeading = !sidebarOpen ? (
+  const headerLeading = (
     <button
       type="button"
-      onClick={() => setSidebarOpen(true)}
+      onClick={() => setSidebarOpen((v) => !v)}
       title={`${t(lang, 'toggleSidebar')} (⌘B)`}
       className={`btn-ghost mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
-        IS_TAURI_MAC ? 'ml-[66px]' : ''
-      }`}
+        sidebarOpen ? 'md:hidden' : ''
+      } ${!sidebarOpen && IS_TAURI_MAC ? 'ml-[66px]' : ''}`}
     >
       <PanelLeft className="h-4 w-4" />
     </button>
-  ) : null
+  )
 
   const copilotTrigger = (
     <>
@@ -369,7 +430,7 @@ export function App() {
         }`}
       >
         <Sparkles className="h-3.5 w-3.5" />
-        <span>{t(lang, 'copilot')}</span>
+        <span className="hidden sm:inline">{t(lang, 'copilot')}</span>
         {state.configured && (
           <span
             className="h-1.5 w-1.5 rounded-full bg-emerald-500"
@@ -401,77 +462,117 @@ export function App() {
     </span>
   ) : null
 
+  const closeSidebarOnMobile = () => {
+    if (typeof window !== 'undefined' && window.innerWidth < 768) setSidebarOpen(false)
+  }
+
   return (
-    <div className="ambient-mesh flex h-screen w-screen overflow-hidden">
-      {/* Recessed macOS Left Rail */}
+    <div className="ambient-mesh relative flex h-screen w-screen overflow-hidden">
+      {/* Mobile Drawer Backdrop */}
       {sidebarOpen && (
-        <Sidebar
-          lang={lang}
-          dark={dark}
-          isTauriMac={IS_TAURI_MAC}
-          activeTab={activeTab}
-          connections={state.connections}
-          bucketsByConn={bucketsByConn}
-          loadingConn={loadingConn}
-          expandedConns={expandedConns}
-          activeConn={activeConn}
-          activeBucket={activeBucket}
-          activeTransferCount={activeJobs.length}
-          totalTransferSpeed={totalSpeed}
-          totalTransfers={transfers.length}
-          snapshotsCount={state.snapshotsCount ?? 0}
-          version={state.version || '57.0.0'}
-          onSelectTab={setActiveTab}
-          onCollapse={() => setSidebarOpen(false)}
-          onOpenPalette={() => setPaletteOpen(true)}
-          onToggleLang={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
-          onToggleTheme={() => setDark((d) => !d)}
-          onToggleTransfers={() => setTransfersOpen((v) => !v)}
-          onOpenSnapshots={() => setSnapshotsOpen(true)}
-          onToggleConn={(id) => {
-            const nextOpen = !expandedConns[id]
-            setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
-            if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
-          }}
-          onRefreshConn={(id) => void loadBuckets(id)}
-          onCreateBucket={async (connId, name) => {
-            try {
-              const res = await apiJson<{ bucket: string; bucketDetails: BucketInfo[] }>(
-                '/api/buckets',
-                { method: 'POST', body: JSON.stringify({ conn: connId, name }) },
-              )
-              setBucketsByConn((m) => ({ ...m, [connId]: res.bucketDetails || [] }))
+        <div
+          className="fixed inset-0 z-30 bg-black/45 backdrop-blur-xs md:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
+      {/* Recessed macOS Left Rail (Overlay drawer on <768px so narrow screens never clip) */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-y-0 left-0 z-40 h-full shadow-2xl md:static md:z-auto md:shadow-none"
+          style={{ backgroundColor: 'var(--bg-canvas)' }}
+        >
+          <Sidebar
+            lang={lang}
+            dark={dark}
+            isTauriMac={IS_TAURI_MAC}
+            activeTab={activeTab}
+            connections={state.connections}
+            bucketsByConn={bucketsByConn}
+            loadingConn={loadingConn}
+            expandedConns={expandedConns}
+            activeConn={activeConn}
+            activeBucket={activeBucket}
+            activeTransferCount={activeJobs.length}
+            totalTransferSpeed={totalSpeed}
+            totalTransfers={transfers.length}
+            snapshotsCount={state.snapshotsCount ?? 0}
+            version={state.version || '58.0.0'}
+            onSelectTab={(tab) => {
+              setActiveTab(tab)
+              closeSidebarOnMobile()
+            }}
+            onCollapse={() => setSidebarOpen(false)}
+            onOpenPalette={() => {
+              closeSidebarOnMobile()
+              setPaletteOpen(true)
+            }}
+            onToggleLang={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
+            onToggleTheme={() => setDark((d) => !d)}
+            onToggleTransfers={() => setTransfersOpen((v) => !v)}
+            onOpenSnapshots={() => {
+              closeSidebarOnMobile()
+              setSnapshotsOpen(true)
+            }}
+            onToggleConn={(id) => {
+              const nextOpen = !expandedConns[id]
+              setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
+              if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
+            }}
+            onRefreshConn={(id) => void loadBuckets(id)}
+            onCreateBucket={async (connId, name) => {
+              try {
+                const res = await apiJson<{ bucket: string; bucketDetails: BucketInfo[] }>(
+                  '/api/buckets',
+                  { method: 'POST', body: JSON.stringify({ conn: connId, name }) },
+                )
+                setBucketsByConn((m) => ({ ...m, [connId]: res.bucketDetails || [] }))
+                setActiveConn(connId)
+                setActiveBucket(res.bucket)
+                setPrefix('')
+                setInspectedKey(null)
+                notify(
+                  lang === 'zh'
+                    ? `已创建存储桶「${res.bucket}」`
+                    : `Created bucket "${res.bucket}"`,
+                )
+                return true
+              } catch (err) {
+                notify(err instanceof Error ? err.message : String(err), 'err')
+                return false
+              }
+            }}
+            onSelectBucket={(connId, bucket) => {
               setActiveConn(connId)
-              setActiveBucket(res.bucket)
+              setActiveBucket(bucket)
               setPrefix('')
               setInspectedKey(null)
-              notify(
-                lang === 'zh' ? `已创建存储桶「${res.bucket}」` : `Created bucket "${res.bucket}"`,
-              )
-            } catch (err) {
-              notify(err instanceof Error ? err.message : String(err), 'err')
-            }
-          }}
-          onSelectBucket={(connId, bucket) => {
-            setActiveConn(connId)
-            setActiveBucket(bucket)
-            setPrefix('')
-            setInspectedKey(null)
-            setSelectedKeys([])
-          }}
-          onDeleteConn={async (connId) => {
-            await apiJson(`/api/connections/${encodeURIComponent(connId)}`, { method: 'DELETE' })
-            notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
-            void refreshState(false)
-          }}
-          onOpenConnect={(tab = 'new') => setConnectModal({ open: true, tab })}
-        />
+              setSelectedKeys([])
+              closeSidebarOnMobile()
+            }}
+            onDeleteConn={async (connId) => {
+              try {
+                await apiJson(`/api/connections/${encodeURIComponent(connId)}`, {
+                  method: 'DELETE',
+                })
+                notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
+                void refreshState(false)
+              } catch (err) {
+                notify(err instanceof Error ? err.message : String(err), 'err')
+              }
+            }}
+            onOpenConnect={(tab = 'new') => {
+              closeSidebarOnMobile()
+              setConnectModal({ open: true, tab })
+            }}
+          />
+        </div>
       )}
 
       {/* Floating Workspace Sheet Container */}
       <div
         className={`flex min-w-0 flex-1 gap-2 overflow-hidden py-2 pr-2 ${
-          sidebarOpen ? 'pl-0' : 'pl-2'
+          sidebarOpen ? 'pl-2 md:pl-0' : 'pl-2'
         }`}
       >
         <main className="workspace-sheet flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -513,6 +614,7 @@ export function App() {
               bucket={activeBucket}
               prefix={prefix}
               selectedKeys={selectedKeys}
+              modalOpen={anyModalOpen}
               providerBadge={providerBadge}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
@@ -557,6 +659,7 @@ export function App() {
               conn={activeConn}
               bucket={activeBucket}
               prefix={prefix}
+              refreshNonce={govRefreshNonce}
               focusTool={govFocusTool}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
@@ -585,7 +688,7 @@ export function App() {
           queuedPrompt={queuedPrompt}
           onConsumeQueuedPrompt={() => setQueuedPrompt(null)}
           onOpenModelSetup={() => setModelModalOpen(true)}
-          onJumpUri={jumpToUri}
+          onJumpUri={(u) => void jumpToUri(u)}
           onClose={() => setCopilotOpen(false)}
         />
       </div>
@@ -624,6 +727,7 @@ export function App() {
           setTransfersOpen(true)
           notify(lang === 'zh' ? '已启动流式传输任务' : 'Streaming transfer started')
         }}
+        onNotify={notify}
       />
 
       <SafeFixDiffModal
@@ -642,7 +746,10 @@ export function App() {
         lang={lang}
         open={snapshotsOpen}
         onClose={() => setSnapshotsOpen(false)}
-        onRolledBack={() => void refreshState(false)}
+        onRolledBack={() => {
+          void refreshState(false)
+          setGovRefreshNonce((n) => n + 1)
+        }}
         onNotify={notify}
       />
 
@@ -661,7 +768,7 @@ export function App() {
         onSelectTab={setActiveTab}
         onOpenInsightsMode={(mode) => setInsightsMode({ mode, nonce: Date.now() })}
         onOpenGovTool={(tool, xrayUrl) => setGovFocusTool({ tool, xrayUrl, nonce: Date.now() })}
-        onJumpUri={jumpToUri}
+        onJumpUri={(u) => void jumpToUri(u)}
         onAskCopilot={(prompt) => {
           setCopilotOpen(true)
           setQueuedPrompt(prompt)

@@ -27,10 +27,23 @@ jobs:
         with:
           bun-version: 1.2.14
       - run: pnpm install --frozen-lockfile
+      - run: pnpm check:version
       - run: pnpm lint
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Install Playwright Chromium & run E2E regression gate
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report-release
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
       - run: sh -n scripts/install.sh
 
       - name: Build standalone binaries (linux-x64, linux-arm64, windows-x64)
@@ -95,6 +108,13 @@ jobs:
           tar -czf "$GITHUB_WORKSPACE/release-artifacts/sagent-darwin-arm64.tar.gz" -C dist-bin/darwin-arm64 sagent
 
       - name: Build Native macOS Desktop App (.dmg via Tauri v2)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           mkdir -p apps/desktop/src-tauri/binaries
           cp dist-bin/darwin-arm64/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
@@ -106,13 +126,39 @@ jobs:
           for bin in "$APP_BUNDLE/Contents/MacOS/"*; do
             file "$bin" | grep -q "arm64"
           done
-          codesign --force --deep --sign - "$APP_BUNDLE"
+
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "Importing Apple Developer ID certificate for hardened runtime signing..."
+            KEYCHAIN_PATH="$RUNNER_TEMP/sagent-signing.keychain-db"
+            KEYCHAIN_PASS="sagent_ci_$(date +%s)"
+            echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH"
+            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
+          else
+            echo "APPLE_CERTIFICATE not set; applying verified ad-hoc signature."
+            codesign --force --deep --sign - "$APP_BUNDLE"
+          fi
           codesign --verify --deep --strict "$APP_BUNDLE"
+
           rm -rf /tmp/dmg-stage
           mkdir -p /tmp/dmg-stage
           cp -R "$APP_BUNDLE" /tmp/dmg-stage/
           ln -s /Applications /tmp/dmg-stage/Applications
-          hdiutil create -volname "Storage Agent" -srcfolder /tmp/dmg-stage -ov -format UDZO "$GITHUB_WORKSPACE/release-artifacts/Storage-Agent-darwin-arm64.dmg"
+          DMG_OUT="$GITHUB_WORKSPACE/release-artifacts/Storage-Agent-darwin-arm64.dmg"
+          hdiutil create -volname "Storage Agent" -srcfolder /tmp/dmg-stage -ov -format UDZO "$DMG_OUT"
+
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_OUT"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              echo "Submitting DMG to Apple notarization service..."
+              xcrun notarytool submit "$DMG_OUT" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+              xcrun stapler staple "$DMG_OUT"
+            fi
+          fi
           ls -lh "$GITHUB_WORKSPACE/release-artifacts"
 
       - uses: actions/upload-artifact@v4

@@ -21,10 +21,23 @@ jobs:
         with:
           bun-version: 1.2.14
       - run: pnpm install --frozen-lockfile
+      - run: pnpm check:version
       - run: pnpm lint
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Install Playwright Chromium & run E2E suite
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report-ci
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
       - run: sh -n scripts/install.sh
       - name: Build & smoke-test standalone binary
         env:

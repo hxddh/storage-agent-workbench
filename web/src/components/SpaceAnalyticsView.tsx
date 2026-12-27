@@ -183,8 +183,9 @@ export function SpaceAnalyticsView(props: {
             lang={props.lang}
             conn={props.conn}
             bucket={props.bucket}
-            prefix=""
+            prefix={props.prefix}
             onCountChange={setLakehouseCount}
+            onScanWholeBucket={props.prefix ? () => props.onDrillPrefix('') : undefined}
             onNotify={(m) => props.onNotify?.(m)}
           />
         ) : loading && !report ? (

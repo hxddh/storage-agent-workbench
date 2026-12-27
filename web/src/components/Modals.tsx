@@ -15,7 +15,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { apiJson } from '../api'
+import { apiJson, copyToClipboard } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
   BucketInfo,
@@ -49,6 +49,7 @@ export function ConnectCloudModal(props: {
   const [defaultBucket, setDefaultBucket] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [importingName, setImportingName] = useState<string | null>(null)
   const [testRes, setTestRes] = useState<{ ok: boolean; msg: string } | null>(null)
   const [discovered, setDiscovered] = useState<
     Array<{ suggestedName: string; provider: string; region: string; detail: string }>
@@ -59,6 +60,7 @@ export function ConnectCloudModal(props: {
     if (props.open) {
       setTestRes(null)
       setAdvancedOpen(false)
+      setImportingName(null)
       void apiJson<{ discovered: typeof discovered }>('/api/connections/discover')
         .then((r) => setDiscovered(r.discovered || []))
         .catch(() => setDiscovered([]))
@@ -230,18 +232,26 @@ export function ConnectCloudModal(props: {
                   </div>
                   <button
                     type="button"
+                    disabled={importingName === d.suggestedName}
                     onClick={async () => {
-                      await apiJson('/api/connections/import', {
-                        method: 'POST',
-                        body: JSON.stringify({ suggestedName: d.suggestedName }),
-                      })
-                      props.onNotify(
-                        props.lang === 'zh'
-                          ? `已导入 ${d.suggestedName}`
-                          : `Imported ${d.suggestedName}`,
-                      )
-                      props.onSaved()
-                      props.onClose()
+                      setImportingName(d.suggestedName)
+                      try {
+                        await apiJson('/api/connections/import', {
+                          method: 'POST',
+                          body: JSON.stringify({ suggestedName: d.suggestedName }),
+                        })
+                        props.onNotify(
+                          props.lang === 'zh'
+                            ? `已导入 ${d.suggestedName}`
+                            : `Imported ${d.suggestedName}`,
+                        )
+                        props.onSaved()
+                        props.onClose()
+                      } catch (err) {
+                        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+                      } finally {
+                        setImportingName(null)
+                      }
                     }}
                     className="btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium"
                   >
@@ -496,22 +506,26 @@ export function ModelSetupModal(props: {
 
   const handleSave = async () => {
     if (!preset) return
-    await apiJson('/api/config', {
-      method: 'POST',
-      body: JSON.stringify({
-        provider: preset.provider,
-        model: modelId.trim() || preset.defaultModel,
-        apiKey: apiKey.trim() || undefined,
-        baseUrl: baseUrl.trim() || undefined,
-      }),
-    })
-    props.onNotify(
-      props.lang === 'zh'
-        ? `已保存模型：${preset.label} (${modelId})`
-        : `AI Model saved: ${preset.label} (${modelId})`,
-    )
-    props.onSaved()
-    props.onClose()
+    try {
+      await apiJson('/api/config', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: preset.provider,
+          model: modelId.trim() || preset.defaultModel,
+          apiKey: apiKey.trim() || undefined,
+          baseUrl: baseUrl.trim() || undefined,
+        }),
+      })
+      props.onNotify(
+        props.lang === 'zh'
+          ? `已保存模型：${preset.label} (${modelId})`
+          : `AI Model saved: ${preset.label} (${modelId})`,
+      )
+      props.onSaved()
+      props.onClose()
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    }
   }
 
   return (
@@ -659,11 +673,13 @@ export function CopySyncModal(props: {
   bucketsByConn: Record<string, BucketInfo[]>
   onClose: () => void
   onStarted: (job: TransferJob) => void
+  onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [destConn, setDestConn] = useState(props.sourceConn)
   const [destBucket, setDestBucket] = useState(props.sourceBucket)
   const [destPrefix, setDestPrefix] = useState('backups/')
   const [storageClass, setStorageClass] = useState('')
+  const [starting, setStarting] = useState(false)
 
   useEffect(() => {
     if (props.open) {
@@ -671,6 +687,7 @@ export function CopySyncModal(props: {
       const list = props.bucketsByConn[props.sourceConn] || []
       const alt = list.find((b) => b.name !== props.sourceBucket)?.name || props.sourceBucket
       setDestBucket(alt)
+      setStarting(false)
     }
   }, [props.open, props.sourceConn, props.sourceBucket, props.bucketsByConn])
 
@@ -678,33 +695,49 @@ export function CopySyncModal(props: {
   const isCopy = props.sourceKeys.length > 0
 
   const handleStart = async () => {
-    const res = isCopy
-      ? await apiJson<{ job: TransferJob }>('/api/transfers/copy', {
-          method: 'POST',
-          body: JSON.stringify({
-            sourceConn: props.sourceConn,
-            sourceBucket: props.sourceBucket,
-            sourceKeys: props.sourceKeys,
-            destConn,
-            destBucket,
-            destPrefix,
-            storageClass: storageClass || undefined,
-          }),
-        })
-      : await apiJson<{ job: TransferJob }>('/api/transfers/sync', {
-          method: 'POST',
-          body: JSON.stringify({
-            sourceConn: props.sourceConn,
-            sourceBucket: props.sourceBucket,
-            sourcePrefix: props.sourcePrefix,
-            destConn,
-            destBucket,
-            destPrefix,
-            storageClass: storageClass || undefined,
-          }),
-        })
-    props.onStarted(res.job)
-    props.onClose()
+    if (starting) return
+    const targetBucket = destBucket.trim()
+    if (!targetBucket) {
+      props.onNotify(
+        props.lang === 'zh' ? '请填写目标存储桶名称' : 'Destination bucket is required',
+        'err',
+      )
+      return
+    }
+    setStarting(true)
+    try {
+      const res = isCopy
+        ? await apiJson<{ job: TransferJob }>('/api/transfers/copy', {
+            method: 'POST',
+            body: JSON.stringify({
+              sourceConn: props.sourceConn,
+              sourceBucket: props.sourceBucket,
+              sourceKeys: props.sourceKeys,
+              destConn,
+              destBucket: targetBucket,
+              destPrefix,
+              storageClass: storageClass || undefined,
+            }),
+          })
+        : await apiJson<{ job: TransferJob }>('/api/transfers/sync', {
+            method: 'POST',
+            body: JSON.stringify({
+              sourceConn: props.sourceConn,
+              sourceBucket: props.sourceBucket,
+              sourcePrefix: props.sourcePrefix,
+              destConn,
+              destBucket: targetBucket,
+              destPrefix,
+              storageClass: storageClass || undefined,
+            }),
+          })
+      props.onStarted(res.job)
+      props.onClose()
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setStarting(false)
+    }
   }
 
   return (
@@ -808,6 +841,7 @@ export function CopySyncModal(props: {
             </button>
             <button
               type="button"
+              disabled={starting}
               onClick={() => void handleStart()}
               className="btn-accent rounded-lg px-4 py-1.5 font-medium"
             >
@@ -932,9 +966,17 @@ export function SafeFixDiffModal(props: {
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText(snap.terraformHcl)
-                  setCopiedTf(true)
-                  setTimeout(() => setCopiedTf(false), 1500)
+                  void copyToClipboard(snap.terraformHcl).then((ok) => {
+                    if (ok) {
+                      setCopiedTf(true)
+                      setTimeout(() => setCopiedTf(false), 1500)
+                    } else {
+                      props.onNotify(
+                        props.lang === 'zh' ? '剪贴板写入失败' : 'Clipboard copy failed',
+                        'err',
+                      )
+                    }
+                  })
                 }}
                 className="flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
               >
@@ -987,15 +1029,21 @@ export function SnapshotsModal(props: {
 }) {
   const [snaps, setSnaps] = useState<OpsSnapshot[]>([])
   const [confirmId, setConfirmId] = useState<string | null>(null)
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null)
 
   const load = useCallback(async () => {
-    const res = await apiJson<{ opsSnapshots: OpsSnapshot[] }>('/api/ops/snapshots')
-    setSnaps(res.opsSnapshots || [])
-  }, [])
+    try {
+      const res = await apiJson<{ opsSnapshots: OpsSnapshot[] }>('/api/ops/snapshots')
+      setSnaps(res.opsSnapshots || [])
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    }
+  }, [props.onNotify])
 
   useEffect(() => {
     if (props.open) {
       setConfirmId(null)
+      setRollingBackId(null)
       void load()
     }
   }, [props.open, load])
@@ -1055,21 +1103,29 @@ export function SnapshotsModal(props: {
                 {s.applied && !s.rolledBackAt && (
                   <button
                     type="button"
+                    disabled={rollingBackId === s.id}
                     onClick={async () => {
                       if (confirmId !== s.id) {
                         setConfirmId(s.id)
                         return
                       }
-                      await apiJson(`/api/ops/snapshots/${encodeURIComponent(s.id)}/rollback`, {
-                        method: 'POST',
-                        body: JSON.stringify({ conn: s.connectionId }),
-                      })
-                      props.onNotify(
-                        props.lang === 'zh' ? `已回滚快照 ${s.id}` : `Rolled back ${s.id}`,
-                      )
-                      setConfirmId(null)
-                      void load()
-                      props.onRolledBack()
+                      setRollingBackId(s.id)
+                      try {
+                        await apiJson(`/api/ops/snapshots/${encodeURIComponent(s.id)}/rollback`, {
+                          method: 'POST',
+                          body: JSON.stringify({ conn: s.connectionId }),
+                        })
+                        props.onNotify(
+                          props.lang === 'zh' ? `已回滚快照 ${s.id}` : `Rolled back ${s.id}`,
+                        )
+                        setConfirmId(null)
+                        void load()
+                        props.onRolledBack()
+                      } catch (err) {
+                        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+                      } finally {
+                        setRollingBackId(null)
+                      }
                     }}
                     className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
                       confirmId === s.id

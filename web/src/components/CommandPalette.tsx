@@ -1,5 +1,5 @@
 import { Search, Sparkles } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { type Lang, t } from '../i18n'
 import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
 
@@ -24,6 +24,7 @@ export function CommandPaletteModal(props: {
 }) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   useEffect(() => {
     if (props.open) {
@@ -31,8 +32,6 @@ export function CommandPaletteModal(props: {
       setActiveIndex(0)
     }
   }, [props.open])
-
-  if (!props.open) return null
 
   const zh = props.lang === 'zh'
   const raw = query.trim()
@@ -203,6 +202,13 @@ export function CommandPaletteModal(props: {
       : [...smartItems, ...askAiItem]
   const safeIdx = Math.min(activeIndex, Math.max(0, filtered.length - 1))
 
+  useEffect(() => {
+    if (!props.open) return
+    itemRefs.current[safeIdx]?.scrollIntoView({ block: 'nearest' })
+  }, [props.open, safeIdx])
+
+  if (!props.open) return null
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-24 backdrop-blur-md"
@@ -263,6 +269,9 @@ export function CommandPaletteModal(props: {
               return (
                 <button
                   key={it.id}
+                  ref={(el) => {
+                    itemRefs.current[i] = el
+                  }}
                   type="button"
                   onMouseEnter={() => setActiveIndex(i)}
                   onClick={() => {

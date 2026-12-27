@@ -10,7 +10,7 @@
  * - Time-Travel Undelete (Delete Marker scan + restore)
  * - CORS Preflight Probe + Full Workbench REST API & static Vite bundle serving
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -212,14 +212,77 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       expect(sqlRes.rows.length).toBeGreaterThan(0)
       expect(Number(sqlRes.rows[0]!.reqs)).toBeGreaterThan(0)
 
-      // Recursive bucket search
+      // Recursive bucket search (verifies q, objects, scanned, truncated contract)
       const searchRes = (await (
         await fetch(`${srv.url}/api/objects/search?conn=sandbox&bucket=prod-datalake&q=.parquet`, {
           headers,
         })
-      ).json()) as { objects: Array<{ key: string }> }
+      ).json()) as { objects: Array<{ key: string }>; scanned: number; truncated: boolean }
       expect(searchRes.objects.length).toBeGreaterThanOrEqual(4)
+      expect(searchRes.scanned).toBeGreaterThan(0)
+      expect(typeof searchRes.truncated).toBe('boolean')
       expect(searchRes.objects.every((o) => o.key.endsWith('.parquet'))).toBe(true)
+
+      // Create folder (/api/objects/folder) + Delete object (/api/objects/delete with items)
+      const folderRes = await fetch(`${srv.url}/api/objects/folder`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          conn: 'sandbox',
+          bucket: 'prod-datalake',
+          prefix: 'v58-new-folder/',
+        }),
+      })
+      expect(folderRes.status).toBe(201)
+      const folderJson = (await folderRes.json()) as { ok: boolean; prefix: string }
+      expect(folderJson.ok).toBe(true)
+      expect(folderJson.prefix).toBe('v58-new-folder/')
+
+      const delRes = (await (
+        await fetch(`${srv.url}/api/objects/delete`, {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            conn: 'sandbox',
+            bucket: 'prod-datalake',
+            items: [{ key: 'v58-new-folder/' }],
+          }),
+        })
+      ).json()) as { deleted: number; errors: unknown[] }
+      expect(delRes.deleted).toBe(1)
+      expect(delRes.errors.length).toBe(0)
+
+      // Batch Storage Class (/api/transfers/storage-class)
+      const scRes = await fetch(`${srv.url}/api/transfers/storage-class`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          conn: 'sandbox',
+          bucket: 'prod-datalake',
+          keys: ['reports/storage-cost-summary.csv'],
+          storageClass: 'STANDARD_IA',
+        }),
+      })
+      expect(scRes.status).toBe(200)
+      const scJson = (await scRes.json()) as { ok: boolean; job: { id: string } }
+      expect(scJson.ok).toBe(true)
+      expect(scJson.job.id).toBeTruthy()
+
+      // Presign URL (/api/objects/presign)
+      const psRes = (await (
+        await fetch(`${srv.url}/api/objects/presign`, {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            conn: 'sandbox',
+            bucket: 'prod-datalake',
+            key: 'reports/storage-cost-summary.csv',
+            expiresInSec: 900,
+          }),
+        })
+      ).json()) as { url: string; expiresInSec: number }
+      expect(psRes.url).toContain('prod-datalake')
+      expect(psRes.expiresInSec).toBe(900)
 
       // Create Bucket
       const createRes = await fetch(`${srv.url}/api/buckets`, {
@@ -261,5 +324,36 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       else process.env.SAGENT_HOME = prevHome
       rmSync(tmpHome, { recursive: true, force: true })
     }
+  })
+
+  it('Every /api/* endpoint referenced by web/src exists in src/web/server.ts (zero 404 drift)', () => {
+    const serverSrc = readFileSync(join(process.cwd(), 'src/web/server.ts'), 'utf8')
+    const walkTs = (dir: string): string[] => {
+      const out: string[] = []
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, ent.name)
+        if (ent.isDirectory()) out.push(...walkTs(full))
+        else if (/\.(ts|tsx)$/.test(ent.name)) out.push(full)
+      }
+      return out
+    }
+    const routeRe = /['"`](\/api\/[a-zA-Z0-9/_.-]+)(?:\$\{|\?|['"`])/g
+    const missing: string[] = []
+    for (const file of walkTs(join(process.cwd(), 'web/src'))) {
+      const content = readFileSync(file, 'utf8')
+      for (const m of content.matchAll(routeRe)) {
+        const route = m[1]!.replace(/\/$/, '')
+        const existsStatic = serverSrc.includes(`'${route}'`) || serverSrc.includes(`"${route}"`)
+        const existsRegex =
+          (route === '/api/connections' && serverSrc.includes('/api\\/(?:connections|storage)/')) ||
+          (route === '/api/ops/snapshots' && serverSrc.includes('/api\\/ops\\/snapshots\\/')) ||
+          (route === '/api/transfers' && serverSrc.includes('/api\\/transfers\\/')) ||
+          (route === '/api/sessions' && serverSrc.includes('/api\\/sessions\\/'))
+        if (!existsStatic && !existsRegex) {
+          missing.push(`${route} (in ${file.replace(`${process.cwd()}/`, '')})`)
+        }
+      }
+    }
+    expect(missing).toEqual([])
   })
 })

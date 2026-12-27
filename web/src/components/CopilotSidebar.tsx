@@ -76,6 +76,7 @@ export function CopilotSidebar(props: {
   const [approval, setApproval] = useState<PendingApproval | null>(null)
   const [tokenUsage, setTokenUsage] = useState<{ inTok: number; outTok: number } | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
+  const streamingRef = useRef(false)
 
   const loadSessions = useCallback(async () => {
     try {
@@ -93,11 +94,12 @@ export function CopilotSidebar(props: {
   const sendPrompt = useCallback(
     async (text: string) => {
       const clean = text.trim()
-      if (!clean) return
+      if (!clean || streamingRef.current) return
       if (!props.configured) {
         props.onOpenModelSetup()
         return
       }
+      streamingRef.current = true
       setInput('')
       setMessages((m) => [...m, { id: `u_${Date.now()}`, role: 'user', text: clean }])
       setStreaming(true)
@@ -216,8 +218,14 @@ export function CopilotSidebar(props: {
           },
         ])
       } finally {
+        streamingRef.current = false
         setStreaming(false)
         setApproval(null)
+        setMessages((prev) =>
+          prev.filter(
+            (msg) => !(msg.id === assistantId && !msg.text.trim() && !msg.thinking?.trim()),
+          ),
+        )
       }
     },
     [

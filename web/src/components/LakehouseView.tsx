@@ -9,7 +9,7 @@ import {
   Table2,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
-import { apiJson, qs } from '../api'
+import { apiJson, copyToClipboard, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { LakehouseTableReport } from '../types'
 
@@ -22,6 +22,7 @@ export function LakehouseView(props: {
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onCountChange?: (count: number) => void
+  onScanWholeBucket?: () => void
   onNotify: (msg: string) => void
 }) {
   const [tables, setTables] = useState<LakehouseTableReport[]>([])
@@ -104,11 +105,21 @@ export function LakehouseView(props: {
               <Table2 className="h-5 w-5" />
             </div>
             <div className="text-[13.5px] font-semibold">
-              {t(props.lang, 'noLakehouse')} ({props.bucket})
+              {t(props.lang, 'noLakehouse')} ({props.bucket}
+              {props.prefix ? `/${props.prefix}` : ''})
             </div>
             <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
               {t(props.lang, 'noLakehouseHint')}
             </div>
+            {props.prefix && props.onScanWholeBucket && (
+              <button
+                type="button"
+                onClick={props.onScanWholeBucket}
+                className="btn-primary mt-1 rounded-xl px-3.5 py-1.5 text-xs font-medium"
+              >
+                {props.lang === 'zh' ? '扫描整个存储桶 →' : 'Scan entire bucket →'}
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-4">
@@ -285,10 +296,13 @@ export function LakehouseView(props: {
                         <button
                           type="button"
                           onClick={() => {
-                            void navigator.clipboard.writeText(sql)
-                            setCopiedSql(sql)
-                            props.onNotify(t(props.lang, 'copied'))
-                            setTimeout(() => setCopiedSql(null), 1500)
+                            void copyToClipboard(sql).then((ok) => {
+                              if (ok) {
+                                setCopiedSql(sql)
+                                props.onNotify(t(props.lang, 'copied'))
+                                setTimeout(() => setCopiedSql(null), 1500)
+                              }
+                            })
                           }}
                           className="btn-ghost shrink-0 rounded-md p-1.5"
                         >

@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{
-  menu::{Menu, MenuItemBuilder, SubmenuBuilder},
+  menu::{Menu, MenuItemBuilder, SubmenuBuilder, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID},
   Manager, PhysicalPosition, PhysicalSize, RunEvent,
 };
 #[cfg(target_os = "macos")]
@@ -153,7 +153,7 @@ fn setup_native_menu(app: &tauri::App) {
   let connect = MenuItemBuilder::with_id("sagent-connect", "Connect Cloud Storage...")
     .accelerator("CmdOrCtrl+N")
     .build(app);
-  let palette = MenuItemBuilder::with_id("sagent-palette", "Command & AI...")
+  let palette = MenuItemBuilder::with_id("sagent-palette", "Command && AI...")
     .accelerator("CmdOrCtrl+K")
     .build(app);
   let sidebar = MenuItemBuilder::with_id("sagent-sidebar", "Toggle Sidebar")
@@ -172,7 +172,20 @@ fn setup_native_menu(app: &tauri::App) {
       .item(&ai)
       .build()
     {
-      let _ = menu.append(&workspace);
+      let insert_pos = menu.items().ok().and_then(|items| {
+        items
+          .iter()
+          .position(|it| {
+            let id = it.id().0.as_str();
+            id == WINDOW_SUBMENU_ID || id == HELP_SUBMENU_ID
+          })
+          .or_else(|| Some(items.len().saturating_sub(2)))
+      });
+      if let Some(pos) = insert_pos {
+        let _ = menu.insert(&workspace, pos);
+      } else {
+        let _ = menu.append(&workspace);
+      }
     }
   }
   let _ = app.set_menu(menu);

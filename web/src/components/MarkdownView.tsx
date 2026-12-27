@@ -1,5 +1,6 @@
 import { Check, Copy } from 'lucide-react'
 import { Fragment, useState } from 'react'
+import { copyToClipboard } from '../api'
 
 function CodeBlock(props: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false)
@@ -20,9 +21,12 @@ function CodeBlock(props: { lang: string; code: string }) {
         <button
           type="button"
           onClick={() => {
-            void navigator.clipboard.writeText(props.code)
-            setCopied(true)
-            setTimeout(() => setCopied(false), 1500)
+            void copyToClipboard(props.code).then((ok) => {
+              if (ok) {
+                setCopied(true)
+                setTimeout(() => setCopied(false), 1500)
+              }
+            })
           }}
           className="btn-ghost flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px]"
         >

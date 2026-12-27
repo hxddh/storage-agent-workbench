@@ -17,21 +17,19 @@ import {
   Tag,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { apiJson, qs } from '../api'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  apiJson,
+  copyToClipboard,
+  qs,
+  queryObjectSql,
+  restoreDeletedItems,
+  type SqlQueryResponse,
+} from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { ObjectPreviewResult, ObjectStat, ObjectVersion } from '../types'
 
-interface SqlResult {
-  sql: string
-  columns: string[]
-  rows: Array<Record<string, unknown>>
-  totalMatched: number
-  scannedRows: number
-  truncatedSource: boolean
-  elapsedMs: number
-  engine: string
-}
+type SqlResult = SqlQueryResponse
 
 export function isQueryableKey(key: string): boolean {
   return /\.(parquet|csv|tsv|jsonl|ndjson)(\.gz)?$/i.test(key)
@@ -158,7 +156,7 @@ export function ObjectInspector(props: {
   bucket: string
   objectKey: string
   initialTab?: 'preview' | 'sql' | 'meta' | 'versions'
-  autoPresignNonce?: number
+  presignRequest?: { key: string; nonce: number } | null
   width: number
   expanded: boolean
   onToggleExpanded: () => void
@@ -193,19 +191,45 @@ export function ObjectInspector(props: {
   const [sqlRunning, setSqlRunning] = useState(false)
   const [sqlError, setSqlError] = useState('')
 
+  const sqlTextRef = useRef(sqlText)
+  sqlTextRef.current = sqlText
+  const presignTtlRef = useRef(presignTtl)
+  presignTtlRef.current = presignTtl
+  const handledPresignNonceRef = useRef<number>(0)
+  const loadSeqRef = useRef(0)
+  const onNotifyRef = useRef(props.onNotify)
+  onNotifyRef.current = props.onNotify
+
   const zh = props.lang === 'zh'
   const fileName = props.objectKey.split('/').pop() || props.objectKey
+  const isGzipped =
+    /\.gz$/i.test(props.objectKey) || stat?.contentEncoding?.toLowerCase() === 'gzip'
+
+  const copySafe = useCallback(
+    async (text: string, okMsg?: string) => {
+      const ok = await copyToClipboard(text)
+      if (ok) {
+        if (okMsg) onNotifyRef.current(okMsg)
+      } else {
+        onNotifyRef.current(zh ? '剪贴板写入失败，请手动复制' : 'Clipboard copy failed', 'err')
+      }
+      return ok
+    },
+    [zh],
+  )
 
   const runSql = useCallback(
     async (key: string, sqlOverride?: string) => {
-      const q = (sqlOverride ?? sqlText).trim()
+      const q = (sqlOverride ?? sqlTextRef.current).trim()
       if (!q) return
       setSqlRunning(true)
       setSqlError('')
       try {
-        const res = await apiJson<SqlResult>('/api/sql/query', {
-          method: 'POST',
-          body: JSON.stringify({ conn: props.conn, bucket: props.bucket, key, sql: q }),
+        const res = await queryObjectSql({
+          conn: props.conn,
+          bucket: props.bucket,
+          key,
+          sql: q,
         })
         setSqlResult(res)
       } catch (err) {
@@ -214,20 +238,23 @@ export function ObjectInspector(props: {
         setSqlRunning(false)
       }
     },
-    [props.conn, props.bucket, sqlText],
+    [props.conn, props.bucket],
   )
 
   const loadObject = useCallback(
     async (key: string, tab: 'preview' | 'sql' | 'meta' | 'versions' = 'preview') => {
+      const seq = ++loadSeqRef.current
       setInspectorTab(tab)
       setParquetSubTab('data')
       setPreviewFilter('')
       setEditing(false)
+      setEditDraft('')
       setPresignedUrl(null)
       setSqlResult(null)
       setSqlError('')
       const defaultSql = 'SELECT * FROM data LIMIT 50'
       setSqlText(defaultSql)
+      sqlTextRef.current = defaultSql
       setLoading(true)
       try {
         const [statRes, prevRes] = await Promise.all([
@@ -238,6 +265,7 @@ export function ObjectInspector(props: {
             `/api/objects/preview${qs({ conn: props.conn, bucket: props.bucket, key, maxRows: 100 })}`,
           ),
         ])
+        if (seq !== loadSeqRef.current) return
         setStat(statRes.stat)
         setVersions(statRes.versions || [])
         setPreview(prevRes)
@@ -245,12 +273,13 @@ export function ObjectInspector(props: {
           void runSql(key, defaultSql)
         }
       } catch (err) {
-        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+        if (seq !== loadSeqRef.current) return
+        onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
       } finally {
-        setLoading(false)
+        if (seq === loadSeqRef.current) setLoading(false)
       }
     },
-    [props.conn, props.bucket, props.onNotify, runSql],
+    [props.conn, props.bucket, runSql],
   )
 
   useEffect(() => {
@@ -258,7 +287,8 @@ export function ObjectInspector(props: {
   }, [props.objectKey, props.initialTab, loadObject])
 
   const handlePresign = useCallback(
-    async (ttl = presignTtl) => {
+    async (ttl?: number) => {
+      const expiresInSec = ttl ?? presignTtlRef.current
       try {
         const res = await apiJson<{ url: string }>('/api/objects/presign', {
           method: 'POST',
@@ -266,27 +296,39 @@ export function ObjectInspector(props: {
             conn: props.conn,
             bucket: props.bucket,
             key: props.objectKey,
-            expiresInSec: ttl,
+            expiresInSec,
           }),
         })
         setPresignedUrl(res.url)
-        void navigator.clipboard.writeText(res.url)
-        props.onNotify(zh ? '已生成并复制临时分享链接' : 'Generated and copied presigned share URL')
+        const copied = await copyToClipboard(res.url)
+        onNotifyRef.current(
+          copied
+            ? zh
+              ? '已生成并复制临时分享链接'
+              : 'Generated and copied presigned share URL'
+            : zh
+              ? '已生成临时分享链接（请手动复制）'
+              : 'Generated presigned share URL',
+        )
       } catch (err) {
-        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+        onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
       }
     },
-    [props.conn, props.bucket, props.objectKey, props.onNotify, presignTtl, zh],
+    [props.conn, props.bucket, props.objectKey, zh],
   )
 
   useEffect(() => {
-    if (props.autoPresignNonce) {
+    const req = props.presignRequest
+    if (req && req.key === props.objectKey && req.nonce !== handledPresignNonceRef.current) {
+      handledPresignNonceRef.current = req.nonce
       void handlePresign()
     }
-  }, [props.autoPresignNonce, handlePresign])
+  }, [props.presignRequest, props.objectKey, handlePresign])
 
   const handleSaveInlineEdit = async () => {
-    if (!preview || (preview.kind !== 'json' && preview.kind !== 'text')) return
+    if (editSaving || isGzipped) return
+    if (!preview || (preview.kind !== 'json' && preview.kind !== 'text') || preview.truncated)
+      return
     const isJson = preview.kind === 'json' || props.objectKey.toLowerCase().endsWith('.json')
     if (isJson) {
       try {
@@ -352,24 +394,24 @@ export function ObjectInspector(props: {
   }
 
   const handleRestoreDeleteMarker = async (v: ObjectVersion) => {
-    await apiJson('/api/ops/restore', {
-      method: 'POST',
-      body: JSON.stringify({
+    try {
+      await restoreDeletedItems({
         conn: props.conn,
         bucket: props.bucket,
         items: [{ key: v.key, deleteMarkerVersionId: v.versionId }],
-      }),
-    })
-    props.onNotify(zh ? `已恢复 ${v.key}` : `Restored ${v.key}`)
-    void loadObject(props.objectKey, 'versions')
-    props.onMutated()
+      })
+      props.onNotify(zh ? `已恢复 ${v.key}` : `Restored ${v.key}`)
+      void loadObject(props.objectKey, 'versions')
+      props.onMutated()
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    }
   }
 
   const copyCell = (val: unknown) => {
     const s = rawCellString(val)
     if (!s) return
-    void navigator.clipboard.writeText(s)
-    props.onNotify(zh ? `已复制：${s.slice(0, 36)}` : `Copied: ${s.slice(0, 36)}`)
+    void copySafe(s, zh ? `已复制：${s.slice(0, 36)}` : `Copied: ${s.slice(0, 36)}`)
   }
 
   const filteredPreviewRows = useMemo(() => {
@@ -448,10 +490,9 @@ export function ObjectInspector(props: {
           >
             <button
               type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(`s3://${props.bucket}/${props.objectKey}`)
-                props.onNotify(t(props.lang, 'copied'))
-              }}
+              onClick={() =>
+                void copySafe(`s3://${props.bucket}/${props.objectKey}`, t(props.lang, 'copied'))
+              }
               title={t(props.lang, 'copyUri')}
               className="btn-ghost rounded-lg p-1.5"
             >
@@ -519,6 +560,7 @@ export function ObjectInspector(props: {
             onChange={(e) => {
               const sec = Number(e.target.value)
               setPresignTtl(sec)
+              presignTtlRef.current = sec
               void handlePresign(sec)
             }}
             className="rounded-md border px-1.5 py-0.5 font-mono-num text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
@@ -540,9 +582,12 @@ export function ObjectInspector(props: {
           <button
             type="button"
             onClick={() => {
-              void navigator.clipboard.writeText(presignedUrl)
-              setCopiedUrl(true)
-              setTimeout(() => setCopiedUrl(false), 1500)
+              void copySafe(presignedUrl).then((ok) => {
+                if (ok) {
+                  setCopiedUrl(true)
+                  setTimeout(() => setCopiedUrl(false), 1500)
+                }
+              })
             }}
             className="flex items-center gap-1 rounded-md bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
           >
@@ -620,6 +665,7 @@ export function ObjectInspector(props: {
                   type="button"
                   onClick={() => {
                     setSqlText(pr.sql)
+                    sqlTextRef.current = pr.sql
                     void runSql(props.objectKey, pr.sql)
                   }}
                   className="btn-ghost rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
@@ -653,20 +699,34 @@ export function ObjectInspector(props: {
                 className="w-full resize-none bg-transparent p-3 font-mono-num text-[12px] leading-relaxed outline-none"
               />
               <div
-                className="flex items-center justify-between border-t px-3 py-2 text-[11px]"
+                className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-[11px]"
                 style={{
                   borderColor: 'var(--border-subtle)',
                   backgroundColor: 'var(--bg-panel)',
                 }}
               >
-                <span className="font-mono-num" style={{ color: 'var(--text-muted)' }}>
-                  {sqlResult
-                    ? zh
-                      ? `返回 ${sqlResult.rows.length}/${sqlResult.totalMatched} 行 · ${sqlResult.elapsedMs}ms`
-                      : `${sqlResult.rows.length}/${sqlResult.totalMatched} rows · ${sqlResult.elapsedMs}ms`
-                    : zh
-                      ? '表名: data · ⌘↵ 执行'
-                      : 'Table: data · ⌘↵'}
+                <span
+                  className="flex flex-wrap items-center gap-1.5 font-mono-num"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {sqlResult ? (
+                    <>
+                      <span>
+                        {zh
+                          ? `返回 ${sqlResult.rows.length}/${sqlResult.totalMatched} 行 · 扫描 ${sqlResult.scannedRows.toLocaleString()} 行 · ${sqlResult.elapsedMs}ms`
+                          : `${sqlResult.rows.length}/${sqlResult.totalMatched} rows · scanned ${sqlResult.scannedRows.toLocaleString()} · ${sqlResult.elapsedMs}ms`}
+                      </span>
+                      {sqlResult.truncatedSource && (
+                        <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                          {zh ? '源数据已截断' : 'Source truncated'}
+                        </span>
+                      )}
+                    </>
+                  ) : zh ? (
+                    '表名: data · ⌘↵ 执行'
+                  ) : (
+                    'Table: data · ⌘↵'
+                  )}
                 </span>
                 <div className="flex items-center gap-1.5">
                   {sqlResult && sqlResult.rows.length > 0 && (
@@ -1047,14 +1107,25 @@ export function ObjectInspector(props: {
                 <span className="font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   {preview.kind === 'json' ? 'JSON' : preview.language.toUpperCase()} ·{' '}
                   {formatBytes(preview.size)}
-                  {preview.truncated ? (zh ? ' (已截断，只读)' : ' (truncated, read-only)') : ''}
+                  {isGzipped
+                    ? zh
+                      ? ' (gzip, 只读)'
+                      : ' (gzip, read-only)'
+                    : preview.truncated
+                      ? zh
+                        ? ' (已截断，只读)'
+                        : ' (truncated, read-only)'
+                      : ''}
                 </span>
                 <div className="flex items-center gap-1.5">
                   {editing ? (
                     <>
                       <button
                         type="button"
-                        onClick={() => setEditing(false)}
+                        onClick={() => {
+                          setEditing(false)
+                          setEditDraft('')
+                        }}
                         className="btn-ghost rounded-lg border px-2.5 py-1 text-[11px] font-medium"
                         style={{ borderColor: 'var(--border-subtle)' }}
                       >
@@ -1076,7 +1147,7 @@ export function ObjectInspector(props: {
                     </>
                   ) : (
                     <>
-                      {!preview.truncated && (
+                      {!preview.truncated && !isGzipped && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1092,10 +1163,7 @@ export function ObjectInspector(props: {
                       )}
                       <button
                         type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(preview.text)
-                          props.onNotify(t(props.lang, 'copied'))
-                        }}
+                        onClick={() => void copySafe(preview.text, t(props.lang, 'copied'))}
                         className="btn-ghost flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px]"
                         style={{ borderColor: 'var(--border-subtle)' }}
                       >
@@ -1117,7 +1185,10 @@ export function ObjectInspector(props: {
                       e.preventDefault()
                       void handleSaveInlineEdit()
                     } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      e.stopPropagation()
                       setEditing(false)
+                      setEditDraft('')
                     }
                   }}
                   className="w-full rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"

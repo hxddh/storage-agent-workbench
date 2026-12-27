@@ -104,14 +104,30 @@ export function Sidebar(props: {
   onOpenSnapshots: () => void
   onToggleConn: (connId: string) => void
   onRefreshConn: (connId: string) => void
-  onCreateBucket: (connId: string, name: string) => Promise<void>
+  onCreateBucket: (connId: string, name: string) => Promise<boolean>
   onSelectBucket: (connId: string, bucket: string) => void
   onDeleteConn: (connId: string) => void
   onOpenConnect: (tab?: 'new' | 'discover') => void
 }) {
   const [creatingFor, setCreatingFor] = useState<string | null>(null)
   const [newBucketName, setNewBucketName] = useState('')
+  const [creatingBusy, setCreatingBusy] = useState(false)
   const onlySandbox = props.connections.length <= 1 && props.connections[0]?.builtIn
+
+  const submitCreateBucket = async (connId: string) => {
+    const trimmed = newBucketName.trim()
+    if (!trimmed || creatingBusy) return
+    setCreatingBusy(true)
+    try {
+      const ok = await props.onCreateBucket(connId, trimmed)
+      if (ok) {
+        setCreatingFor(null)
+        setNewBucketName('')
+      }
+    } finally {
+      setCreatingBusy(false)
+    }
+  }
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: typeof FolderOpen }> = [
     { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen },
@@ -278,11 +294,9 @@ export function Sidebar(props: {
                       autoFocus
                       value={newBucketName}
                       onChange={(e) => setNewBucketName(e.target.value)}
-                      onKeyDown={async (e) => {
-                        if (e.key === 'Enter' && newBucketName.trim()) {
-                          await props.onCreateBucket(conn.id, newBucketName.trim())
-                          setCreatingFor(null)
-                          setNewBucketName('')
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          void submitCreateBucket(conn.id)
                         } else if (e.key === 'Escape') {
                           setCreatingFor(null)
                         }
@@ -296,12 +310,8 @@ export function Sidebar(props: {
                     />
                     <button
                       type="button"
-                      onClick={async () => {
-                        if (!newBucketName.trim()) return
-                        await props.onCreateBucket(conn.id, newBucketName.trim())
-                        setCreatingFor(null)
-                        setNewBucketName('')
-                      }}
+                      disabled={creatingBusy}
+                      onClick={() => void submitCreateBucket(conn.id)}
                       className="btn-primary rounded-lg px-2 py-1 text-[11px] font-medium"
                     >
                       OK

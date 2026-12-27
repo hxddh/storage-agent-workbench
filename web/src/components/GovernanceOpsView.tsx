@@ -199,6 +199,7 @@ export function GovernanceOpsView(props: {
   conn: string
   bucket: string
   prefix: string
+  refreshNonce?: number
   focusTool?: { tool: 'undelete' | 'cors' | 'xray'; xrayUrl?: string; nonce: number } | null
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
@@ -286,6 +287,13 @@ export function GovernanceOpsView(props: {
   useEffect(() => {
     void runAudit()
   }, [runAudit])
+
+  useEffect(() => {
+    if (props.refreshNonce && props.refreshNonce > 0) {
+      void runAudit()
+      if (subTab === 'config') void loadGovernance()
+    }
+  }, [props.refreshNonce, runAudit, loadGovernance, subTab])
 
   useEffect(() => {
     if (subTab === 'undelete') void loadDeleted()

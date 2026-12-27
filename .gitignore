@@ -14,3 +14,5 @@ dist-bin/
 dist-web/
 .tmp-bun-stage/
 src/generated/
+playwright-report/
+test-results/

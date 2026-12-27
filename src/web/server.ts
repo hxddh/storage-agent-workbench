@@ -527,14 +527,19 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             cursor,
             maxKeys: Math.min(1000, maxScan - scanned),
           })
-          for (const o of page.objects) {
+          for (let i = 0; i < page.objects.length; i++) {
+            const o = page.objects[i]!
             scanned++
             if (o.isFolder) continue
             if (!q || o.key.toLowerCase().includes(q)) {
               matches.push({ ...o, name: o.key.slice(prefix.length) || o.key })
-              if (matches.length >= 500) break
+              if (matches.length >= 500) {
+                if (i + 1 < page.objects.length || page.truncated) truncated = true
+                break
+              }
             }
           }
+          if (matches.length >= 500) break
           if (!page.truncated || !page.nextCursor) break
           cursor = page.nextCursor
           if (scanned >= maxScan) truncated = true
@@ -698,6 +703,25 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         return
       }
 
+      if (req.method === 'POST' && path === '/api/objects/folder') {
+        const body = await readJsonBody(req)
+        const bucket = String(body.bucket || '').trim()
+        const rawPrefix = String(body.prefix || '')
+          .trim()
+          .replace(/^\/+/, '')
+        if (!bucket || !rawPrefix) {
+          sendJson(res, 400, { error: 'bucket and prefix are required' })
+          return
+        }
+        const folderKey = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`
+        const driver = getDriver(body.conn)
+        await driver.putObject(bucket, folderKey, Buffer.alloc(0), {
+          contentType: 'application/x-directory',
+        })
+        sendJson(res, 201, { ok: true, prefix: folderKey })
+        return
+      }
+
       if (req.method === 'POST' && path === '/api/objects/upload') {
         const conn = String(req.headers['x-sagent-conn'] || 'sandbox')
         const bucket = decodeURIComponent(String(req.headers['x-sagent-bucket'] || ''))
@@ -738,9 +762,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/objects/delete') {
         const body = await readJsonBody(req)
+        const bucket = String(body.bucket || '').trim()
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket is required' })
+          return
+        }
         const driver = getDriver(body.conn)
-        const items = Array.isArray(body.items) ? body.items : []
-        const result = await driver.deleteObjects(String(body.bucket), items)
+        const items: Array<{ key: string; versionId?: string }> = Array.isArray(body.items)
+          ? body.items
+          : Array.isArray(body.keys)
+            ? body.keys.map((k: unknown) => ({ key: String(k) }))
+            : []
+        const result = await driver.deleteObjects(bucket, items)
         sendJson(res, 200, result)
         return
       }
