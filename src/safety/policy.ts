@@ -90,11 +90,14 @@ const mk = (risk: RiskLevel, category: string, reason: string) => ({ risk, categ
 
 type QuoteState = '"' | "'" | "$'" | null
 
+const WORD_DELIM_RE = /[\s;|&(]/
+
 /** Scan balanced $(...), <(...), or >(...) starting at the opening `(` index. Returns index after closing `)`. */
 function scanBalancedParen(raw: string, openParenIdx: number): number {
   let depth = 1
   let j = openParenIdx + 1
   let innerQuote: QuoteState = null
+  let atWordStart = true
   while (j < raw.length && depth > 0) {
     const c = raw[j]!
     if (innerQuote === "$'") {
@@ -120,22 +123,39 @@ function scanBalancedParen(raw: string, openParenIdx: number): number {
       j++
       continue
     }
+    if (c === '#' && atWordStart) {
+      const nl = raw.indexOf('\n', j)
+      if (nl === -1) return raw.length
+      j = nl + 1
+      atWordStart = true
+      continue
+    }
+    if (c === '\\' && j + 1 < raw.length) {
+      if (raw[j + 1] !== '\n') atWordStart = false
+      j += 2
+      continue
+    }
     if (c === '$' && raw[j + 1] === "'") {
       innerQuote = "$'"
+      atWordStart = false
       j += 2
       continue
     }
     if (c === '"' || c === "'") {
       innerQuote = c
+      atWordStart = false
       j++
       continue
     }
-    if (c === '\\' && j + 1 < raw.length) {
-      j += 2
-      continue
+    if (c === '(') {
+      depth++
+      atWordStart = true
+    } else if (c === ')') {
+      depth--
+      atWordStart = false
+    } else {
+      atWordStart = WORD_DELIM_RE.test(c)
     }
-    if (c === '(') depth++
-    else if (c === ')') depth--
     j++
   }
   return j
@@ -161,6 +181,7 @@ function extractHeredocs(raw: string): {
   const unquotedBodies: string[] = []
   let hasUnsafeHeredoc = false
   let quote: QuoteState = null
+  let atWordStart = true
   const subshellStack: Array<{ outerQuote: QuoteState; parenDepth: number; isArith?: boolean }> = []
   const pending: PendingHeredoc[] = []
 
@@ -192,6 +213,7 @@ function extractHeredocs(raw: string): {
       if (ch === '$' && next === '(' && raw[i + 2] === '(') {
         subshellStack.push({ outerQuote: '"', parenDepth: 2, isArith: true })
         quote = null
+        atWordStart = true
         stripped += '$(('
         i += 2
         continue
@@ -199,6 +221,7 @@ function extractHeredocs(raw: string): {
       if (ch === '$' && next === '(') {
         subshellStack.push({ outerQuote: '"', parenDepth: 1 })
         quote = null
+        atWordStart = true
         stripped += '$('
         i++
         continue
@@ -208,8 +231,8 @@ function extractHeredocs(raw: string): {
       continue
     }
 
-    // Outside quotes: skip # comments so `# <<EOF` or `# '` cannot corrupt parsing
-    if (ch === '#' && (i === 0 || /[\s;|&(\n]/.test(raw[i - 1]!))) {
+    // Outside quotes: only discard `#` comments at a true shell word boundary
+    if (ch === '#' && atWordStart) {
       const nl = raw.indexOf('\n', i)
       if (nl === -1) break
       i = nl - 1
@@ -217,18 +240,21 @@ function extractHeredocs(raw: string): {
     }
 
     if (ch === '\\' && next) {
+      if (next !== '\n') atWordStart = false
       stripped += ch + next
       i++
       continue
     }
     if (ch === '$' && next === "'") {
       quote = "$'"
+      atWordStart = false
       stripped += "$'"
       i++
       continue
     }
     if (ch === '"' || ch === "'") {
       quote = ch
+      atWordStart = false
       stripped += ch
       continue
     }
@@ -236,24 +262,28 @@ function extractHeredocs(raw: string): {
     // Track arithmetic $((...)) and ((...)) so bit-shift `<<` is never mistaken for a heredoc
     if (ch === '$' && next === '(' && raw[i + 2] === '(') {
       subshellStack.push({ outerQuote: null, parenDepth: 2, isArith: true })
+      atWordStart = true
       stripped += '$(('
       i += 2
       continue
     }
     if (ch === '(' && next === '(') {
       subshellStack.push({ outerQuote: null, parenDepth: 2, isArith: true })
+      atWordStart = true
       stripped += '(('
       i++
       continue
     }
     if (ch === '$' && next === '(') {
       subshellStack.push({ outerQuote: null, parenDepth: 1 })
+      atWordStart = true
       stripped += '$('
       i++
       continue
     }
     if (ch === '(' && subshellStack.length > 0) {
       subshellStack[subshellStack.length - 1]!.parenDepth++
+      atWordStart = true
       stripped += ch
       continue
     }
@@ -264,6 +294,7 @@ function extractHeredocs(raw: string): {
         subshellStack.pop()
         quote = top.outerQuote
       }
+      atWordStart = false
       stripped += ch
       continue
     }
@@ -332,12 +363,14 @@ function extractHeredocs(raw: string): {
       } else {
         pending.push({ delimiter, stripTabs, quoted })
       }
+      atWordStart = false
       stripped += raw.slice(i, k)
       i = k - 1
       continue
     }
 
     stripped += ch
+    atWordStart = WORD_DELIM_RE.test(ch)
     if (ch === '\n' && pending.length > 0) {
       let pos = i + 1
       for (const hd of pending) {
@@ -361,6 +394,7 @@ function extractHeredocs(raw: string): {
         }
       }
       pending.length = 0
+      atWordStart = true
       i = pos - 1
     }
   }
@@ -411,6 +445,7 @@ function extractUnquotedHeredocSubstitutions(body: string): string[] {
 function extractSubshells(raw: string): string[] {
   const found: string[] = []
   let quote: QuoteState = null
+  let atWordStart = true
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!
     const next = raw[i + 1]
@@ -426,13 +461,15 @@ function extractSubshells(raw: string): string[] {
       if (ch === "'") quote = null
       continue
     }
-    if (quote === null && ch === '#' && (i === 0 || /[\s;|&(\n]/.test(raw[i - 1]!))) {
+    if (quote === null && ch === '#' && atWordStart) {
       const nl = raw.indexOf('\n', i)
       if (nl === -1) break
       i = nl
+      atWordStart = true
       continue
     }
     if (ch === '\\' && next) {
+      if (quote === null && next !== '\n') atWordStart = false
       i++
       continue
     }
@@ -443,10 +480,12 @@ function extractSubshells(raw: string): string[] {
       }
     } else if (ch === '$' && next === "'") {
       quote = "$'"
+      atWordStart = false
       i++
       continue
     } else if (ch === '"' || ch === "'") {
       quote = ch
+      atWordStart = false
       continue
     }
     if (ch === '`') {
@@ -462,6 +501,7 @@ function extractSubshells(raw: string): string[] {
         j++
       }
       if (body.trim()) found.push(body)
+      if (quote === null) atWordStart = false
       i = j
       continue
     }
@@ -469,8 +509,11 @@ function extractSubshells(raw: string): string[] {
       const end = scanBalancedParen(raw, i + 1)
       const body = raw.slice(i + 2, Math.max(i + 2, end - 1))
       if (body.trim()) found.push(body)
+      if (quote === null) atWordStart = false
       i = Math.max(i, end - 1)
+      continue
     }
+    if (quote === null) atWordStart = WORD_DELIM_RE.test(ch)
   }
   return found
 }
@@ -491,6 +534,7 @@ export function splitShellSegments(
   const segments: string[] = []
   let cur = ''
   let quote: QuoteState = null
+  let atWordStart = true
   let hasRedirect = hasUnsafeHeredoc
   const push = () => {
     if (cur.trim()) segments.push(cur.trim())
@@ -532,49 +576,57 @@ export function splitShellSegments(
       cur += ch
       continue
     }
-    if (ch === '#' && (i === 0 || /[\s;|&(\n]/.test(prev ?? ''))) {
+    if (ch === '#' && atWordStart) {
       const nl = stripped.indexOf('\n', i)
       if (nl === -1) break
       push()
+      atWordStart = true
       i = nl
       continue
     }
     if (ch === '$' && next === "'") {
       quote = "$'"
+      atWordStart = false
       cur += "$'"
       i++
       continue
     }
     if (ch === '"' || ch === "'") {
       quote = ch
+      atWordStart = false
       cur += ch
       continue
     }
     if (ch === '\\' && next) {
+      if (next !== '\n') atWordStart = false
       cur += ch + next
       i++
       continue
     }
     if (ch === ';' || ch === '\n' || ch === '|') {
       push()
+      atWordStart = true
       if (ch === '|' && next === '|') i++
       continue
     }
     if (ch === '&') {
       if (next === '&') {
         push()
+        atWordStart = true
         i++
         continue
       }
       if (next === '>') {
         const after = stripped.slice(i + (stripped[i + 2] === '>' ? 3 : 2)).trimStart()
         if (!isDevNullTarget(after)) hasRedirect = true
+        atWordStart = false
         cur += ch
         continue
       }
       if (prev !== '>' && prev !== '<') {
         // Standalone background separator `&` starts a new command segment
         push()
+        atWordStart = true
         continue
       }
     }
@@ -583,11 +635,13 @@ export function splitShellSegments(
       const after = stripped.slice(i + skip).trimStart()
       if (!isDevNullTarget(after)) hasRedirect = true
       if (skip === 2) {
+        atWordStart = false
         cur += '>>'
         i++
         continue
       }
     }
+    atWordStart = WORD_DELIM_RE.test(ch)
     cur += ch
   }
   push()
