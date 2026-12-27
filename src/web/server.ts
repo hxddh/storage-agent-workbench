@@ -5,10 +5,11 @@
  * and exposes the complete Multi-Cloud Object Storage + Analytics + Lakehouse + Transfer + Ops
  * + Context-Aware AI Copilot REST & SSE API.
  */
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { extname, join, resolve } from 'node:path'
+import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runAgentTurn } from '../agent/loop.js'
 import {
@@ -51,6 +52,7 @@ import {
   PermissionGate,
   type SafetyMode,
 } from '../safety/policy.js'
+import { registerRuntimeSecret } from '../safety/redact.js'
 import {
   createSession,
   deleteSession,
@@ -72,7 +74,7 @@ import {
 import { listSnapshots, rollbackBucketSnapshot } from '../storage/mutate.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
 import { listSafeStorageProfiles } from '../storage/s3.js'
-import { connectMcpServers } from '../tools/mcp.js'
+import { type ConnectedMcp, connectMcpServers } from '../tools/mcp.js'
 
 const MIME_BY_EXT: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -84,14 +86,21 @@ const MIME_BY_EXT: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
 }
 
+function safeInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
 function resolveDiskWebAsset(pathname: string): { contentType: string; buf: Buffer } | null {
   try {
     const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
-    const distWeb = join(root, 'dist-web')
+    const distWeb = resolve(join(root, 'dist-web'))
     if (!existsSync(distWeb)) return null
     const rel = pathname === '/' ? '/index.html' : pathname
     const safe = resolve(distWeb, `.${rel}`)
-    if (!safe.startsWith(distWeb) || !existsSync(safe)) return null
+    if (safe !== distWeb && !safe.startsWith(`${distWeb}${sep}`)) return null
+    if (!existsSync(safe) || !statSync(safe).isFile()) return null
     const buf = readFileSync(safe)
     const ct = MIME_BY_EXT[extname(safe).toLowerCase()] || 'application/octet-stream'
     return { contentType: ct, buf }
@@ -238,7 +247,13 @@ function parseCookies(header?: string): Record<string, string> {
   for (const part of header.split(';')) {
     const eq = part.indexOf('=')
     if (eq <= 0) continue
-    out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim())
+    const k = part.slice(0, eq).trim()
+    const rawVal = part.slice(eq + 1).trim()
+    try {
+      out[k] = decodeURIComponent(rawVal)
+    } catch {
+      out[k] = rawVal
+    }
   }
   return out
 }
@@ -259,6 +274,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 }> {
   const host = opts.host ?? '127.0.0.1'
   const token = opts.token || randomBytes(24).toString('hex')
+  registerRuntimeSecret(token)
   const tokenBuf = Buffer.from(token)
   const cookieName = 'sagent_auth'
   let actualPort = opts.port ?? 7420
@@ -273,14 +289,15 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     if (!origin) return true
     try {
       const u = new URL(origin)
+      if (u.protocol === 'tauri:') return true
+      const reqHost = (req.headers.host || '').toLowerCase()
+      if ((host === '0.0.0.0' || host === '::') && reqHost && u.host.toLowerCase() === reqHost) {
+        return true
+      }
       const allowedHost =
         u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === host
       return (
-        allowedHost &&
-        (u.port === String(actualPort) ||
-          u.port === '5173' ||
-          u.port === '1420' ||
-          u.protocol === 'tauri:')
+        allowedHost && (u.port === String(actualPort) || u.port === '5173' || u.port === '1420')
       )
     } catch {
       return false
@@ -307,7 +324,9 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
   const pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>()
   const activeTurns = new Map<string, { ac: AbortController; steerQueue: string[] }>()
-  const mcp = await connectMcpServers(opts.cwd, new PermissionGate('plan', opts.cwd))
+  const sseClosers = new Set<() => void>()
+  const turnGateStore = new AsyncLocalStorage<PermissionGate>()
+  let mcp: ConnectedMcp = { tools: {}, names: [], close: async () => {} }
 
   const buildConnectionsList = () => {
     const saved = listSafeStorageProfiles().map((p) => ({
@@ -454,10 +473,23 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       ) {
         const body = await readJsonBody(req)
         const provider = String(body.provider || 'aws') as StorageProfile['provider']
+        const rawName = String(body.name || `${provider}-default`).trim()
+        let safeName = rawName
+          .replace(/[^a-zA-Z0-9._-]/g, '-')
+          .replace(/-+/g, '-')
+          .replace(/^-|-$/g, '')
+        if (!safeName || safeName !== rawName.replace(/\s+/g, '-')) {
+          const suffix = createHash('sha256').update(rawName).digest('hex').slice(0, 6)
+          safeName = safeName ? `${safeName}-${suffix}` : `${provider}-${suffix}`
+        }
+        if (safeName.toLowerCase() === 'sandbox') {
+          sendJson(res, 400, {
+            error: 'Connection name "sandbox" is reserved for the built-in Sandbox.',
+          })
+          return
+        }
         const profile: StorageProfile = {
-          name: String(body.name || `${provider}-default`)
-            .trim()
-            .replace(/[^a-zA-Z0-9._-]/g, '-'),
+          name: safeName,
           provider,
           region: String(
             body.region ||
@@ -554,9 +586,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           })
           return
         }
+        const beforeNames = new Set((await driver.listBuckets()).map((b) => b.name))
         await driver.createBucket(name)
         const buckets = await driver.listBuckets()
-        sendJson(res, 201, { ok: true, bucket: name, bucketDetails: buckets })
+        const createdBucket =
+          buckets.find((b) => b.name === name)?.name ||
+          buckets.find((b) => !beforeNames.has(b.name))?.name ||
+          name
+        sendJson(res, 201, { ok: true, bucket: createdBucket, bucketDetails: buckets })
         return
       }
 
@@ -565,10 +602,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const bucket = url.searchParams.get('bucket') || ''
         const prefix = url.searchParams.get('prefix') || ''
         const q = (url.searchParams.get('q') || '').trim().toLowerCase()
-        const maxScan = Math.min(
-          5000,
-          Math.max(100, Number(url.searchParams.get('maxScan') || '3000')),
-        )
+        const maxScan = safeInt(url.searchParams.get('maxScan'), 3000, 100, 5000)
         if (!bucket) {
           sendJson(res, 400, { error: 'bucket is required' })
           return
@@ -629,7 +663,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           bucket,
           key,
           sql,
-          Number(body.maxScanRows || 5000),
+          safeInt(body.maxScanRows, 5000, 10, 50000),
         )
         sendJson(res, 200, resSql)
         return
@@ -697,7 +731,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         }
         const prefix = url.searchParams.get('prefix') || ''
         const cursor = url.searchParams.get('cursor') || undefined
-        const maxKeys = Number(url.searchParams.get('maxKeys') || '500')
+        const maxKeys = safeInt(url.searchParams.get('maxKeys'), 500, 1, 1000)
         const driver = getDriver(conn)
         const page = await driver.listObjects(bucket, { prefix, delimiter: '/', cursor, maxKeys })
         sendJson(res, 200, page)
@@ -725,7 +759,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const conn = url.searchParams.get('conn') || undefined
         const bucket = url.searchParams.get('bucket') || ''
         const key = url.searchParams.get('key') || ''
-        const maxRows = Number(url.searchParams.get('maxRows') || '100')
+        const maxRows = safeInt(url.searchParams.get('maxRows'), 100, 1, 1000)
         if (!bucket || !key) {
           sendJson(res, 400, { error: 'bucket and key are required' })
           return
@@ -746,11 +780,19 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         }
         const driver = getDriver(conn)
         const { stream, size, contentType } = await driver.getObjectStream(bucket, key)
-        const fileName = encodeURIComponent(key.split('/').pop() || 'download')
+        const rawBase = (key.split('/').pop() || 'download').replace(/[\r\n]/g, '')
+        const asciiBase = rawBase.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download'
+        const encodedName = encodeURIComponent(rawBase)
         res.writeHead(200, {
           'content-type': contentType || 'application/octet-stream',
           ...(size > 0 ? { 'content-length': String(size) } : {}),
-          'content-disposition': `attachment; filename*=UTF-8''${fileName}`,
+          'content-disposition': `attachment; filename="${asciiBase}"; filename*=UTF-8''${encodedName}`,
+        })
+        stream.on('error', () => {
+          if (!res.writableEnded) res.destroy()
+        })
+        res.on('close', () => {
+          if (!res.writableEnded) stream.destroy()
         })
         stream.pipe(res)
         return
@@ -759,13 +801,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       if (req.method === 'POST' && path === '/api/objects/presign') {
         const body = await readJsonBody(req)
         const driver = getDriver(body.conn)
+        const expiresInSec = safeInt(body.expiresInSec, 3600, 60, 604800)
         const shareUrl = await driver.getPresignedUrl(
           String(body.bucket || ''),
           String(body.key || ''),
-          Number(body.expiresInSec || 3600),
+          expiresInSec,
           body.method === 'PUT' ? 'PUT' : 'GET',
         )
-        sendJson(res, 200, { url: shareUrl, expiresInSec: Number(body.expiresInSec || 3600) })
+        sendJson(res, 200, { url: shareUrl, expiresInSec })
         return
       }
 
@@ -852,6 +895,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         })
         sendJson(res, job.status === 'completed' ? 200 : 500, {
           ok: job.status === 'completed',
+          ...(job.status !== 'completed' ? { error: job.error || 'Upload failed' } : {}),
           job,
         })
         return
@@ -892,7 +936,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const conn = url.searchParams.get('conn') || undefined
         const bucket = url.searchParams.get('bucket') || ''
         const prefix = url.searchParams.get('prefix') || ''
-        const maxObjects = Number(url.searchParams.get('maxObjects') || '5000')
+        const maxObjects = safeInt(url.searchParams.get('maxObjects'), 5000, 100, 20000)
         if (!bucket) {
           sendJson(res, 400, { error: 'bucket is required' })
           return
@@ -1060,11 +1104,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const ping = setInterval(() => {
           if (!res.writableEnded) res.write(': ping\n\n')
         }, 20_000)
-        req.on('close', () => {
+        const cleanup = () => {
           clearInterval(ping)
           transferManager.off('update', onUpdate)
           transferManager.off('cleared', onCleared)
-        })
+          sseClosers.delete(closeStream)
+        }
+        const closeStream = () => {
+          cleanup()
+          if (!res.writableEnded) res.end()
+        }
+        sseClosers.add(closeStream)
+        res.on('close', cleanup)
         return
       }
 
@@ -1164,12 +1215,16 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           const patch: Parameters<typeof updateUserConfig>[0] = {}
           if (provider) patch.provider = provider
           if (model) {
-            patch.model = model
-            currentModel = provider && !model.includes('/') ? `${provider}/${model}` : model
+            const qualified =
+              provider && !model.toLowerCase().startsWith(`${provider}/`)
+                ? `${provider}/${model}`
+                : model
+            patch.model = qualified
+            currentModel = qualified
           }
           if (provider && apiKey) patch.apiKeys = { [provider]: apiKey }
           if (provider && baseUrl !== undefined) {
-            patch.baseUrl = baseUrl || undefined
+            patch.baseUrl = baseUrl
             patch.baseUrls = { [provider]: baseUrl || undefined }
           }
           updateUserConfig(patch)
@@ -1298,36 +1353,45 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const ac = new AbortController()
         const steerQueue: string[] = []
         activeTurns.set(session.meta.id, { ac, steerQueue })
-        req.on('close', () => {
+        // Node 22 destroys `req` once body is consumed; watch `res` for real client disconnect.
+        res.on('close', () => {
           if (!res.writableEnded) ac.abort('Client disconnected')
         })
 
-        try {
-          const result = await runAgentTurn({
-            session,
-            prompt,
-            cwd: opts.cwd,
-            mode: currentMode,
-            modelSpec: currentModel,
-            signal: ac.signal,
-            extraTools: mcp.tools,
-            steerQueue,
-            onEvent: (ev) => sendEvent(ev.type, ev),
-            prompter: async (approvalReq: ApprovalRequest) => {
-              const id = `ap_${randomUUID().slice(0, 8)}`
-              sendEvent('approval_request', { ...approvalReq, id })
-              return new Promise<ApprovalDecision>((resolveDecision) => {
-                pendingApprovals.set(id, resolveDecision)
-                ac.signal.addEventListener(
-                  'abort',
-                  () => {
-                    if (pendingApprovals.delete(id)) resolveDecision('deny')
-                  },
-                  { once: true },
-                )
-              })
-            },
+        const prompter = async (approvalReq: ApprovalRequest) => {
+          const id = `ap_${randomUUID().slice(0, 8)}`
+          sendEvent('approval_request', { ...approvalReq, id })
+          return new Promise<ApprovalDecision>((resolveDecision) => {
+            pendingApprovals.set(id, resolveDecision)
+            ac.signal.addEventListener(
+              'abort',
+              () => {
+                if (pendingApprovals.delete(id)) resolveDecision('deny')
+              },
+              { once: true },
+            )
           })
+        }
+        const turnGate = new PermissionGate(currentMode, opts.cwd, prompter)
+
+        try {
+          const result = await turnGateStore.run(turnGate, () =>
+            runAgentTurn({
+              session,
+              prompt,
+              cwd: opts.cwd,
+              mode: currentMode,
+              modelSpec: currentModel,
+              signal: ac.signal,
+              extraTools: mcp.tools,
+              steerQueue,
+              onEvent: (ev) => {
+                if (ev.type === 'done' || ev.type === 'error') return
+                sendEvent(ev.type, ev)
+              },
+              prompter,
+            }),
+          )
           sendEvent('done', { sessionId: session.meta.id, ...result })
         } catch (err) {
           sendEvent('error', { message: formatFriendlyError(err) })
@@ -1340,7 +1404,11 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       sendJson(res, 404, { error: 'Not found' })
     } catch (err) {
-      sendJson(res, 500, { error: formatFriendlyError(err) })
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: formatFriendlyError(err) })
+      } else if (!res.writableEnded) {
+        res.end()
+      }
     }
   })
 
@@ -1352,16 +1420,24 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   actualPort = addr.port
   const urlHost = host.includes(':') ? `[${host}]` : host === '0.0.0.0' ? '127.0.0.1' : host
 
+  // Connect optional external MCP servers only after port bind succeeds (prevents orphan spawns on EADDRINUSE)
+  mcp = await connectMcpServers(
+    opts.cwd,
+    () => turnGateStore.getStore() ?? new PermissionGate(currentMode, opts.cwd),
+  )
+
   return {
     url: `http://${urlHost}:${actualPort}`,
     token,
     close: async () => {
+      for (const closeStream of [...sseClosers]) closeStream()
       for (const { ac } of activeTurns.values()) ac.abort('shutdown')
       for (const [id, fn] of pendingApprovals) {
         pendingApprovals.delete(id)
         fn('deny')
       }
       await mcp.close().catch(() => {})
+      server.closeAllConnections?.()
       await new Promise<void>((resolveClose) => {
         server.close(() => resolveClose())
       })

@@ -14,7 +14,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, copyToClipboard } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
@@ -49,6 +49,7 @@ export function ConnectCloudModal(props: {
   const [defaultBucket, setDefaultBucket] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [importingName, setImportingName] = useState<string | null>(null)
   const [testRes, setTestRes] = useState<{ ok: boolean; msg: string } | null>(null)
   const [discovered, setDiscovered] = useState<
@@ -57,10 +58,12 @@ export function ConnectCloudModal(props: {
 
   useEffect(() => {
     setTab(props.initialTab)
+    setSecretAccessKey('')
+    setTestRes(null)
     if (props.open) {
-      setTestRes(null)
       setAdvancedOpen(false)
       setImportingName(null)
+      setSaving(false)
       void apiJson<{ discovered: typeof discovered }>('/api/connections/discover')
         .then((r) => setDiscovered(r.discovered || []))
         .catch(() => setDiscovered([]))
@@ -93,6 +96,7 @@ export function ConnectCloudModal(props: {
   })
 
   const handleTest = async () => {
+    if (testing) return
     setTesting(true)
     setTestRes(null)
     try {
@@ -119,17 +123,21 @@ export function ConnectCloudModal(props: {
   }
 
   const handleSave = async () => {
+    if (saving) return
+    setSaving(true)
     try {
-      await apiJson('/api/connections', { method: 'POST', body: JSON.stringify(payload()) })
+      const data = payload()
+      await apiJson('/api/connections', { method: 'POST', body: JSON.stringify(data) })
+      setSecretAccessKey('')
       props.onNotify(
-        props.lang === 'zh'
-          ? `已保存连接「${payload().name}」`
-          : `Saved connection "${payload().name}"`,
+        props.lang === 'zh' ? `已保存连接「${data.name}」` : `Saved connection "${data.name}"`,
       )
       props.onSaved()
       props.onClose()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -139,12 +147,15 @@ export function ConnectCloudModal(props: {
       onClick={props.onClose}
     >
       <div
-        className="surface-modal animate-modal w-full max-w-xl overflow-hidden rounded-2xl border"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t(props.lang, 'connectModalTitle')}
+        className="surface-modal animate-modal flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border"
         style={{ borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-4"
+          className="flex shrink-0 items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div>
@@ -166,7 +177,7 @@ export function ConnectCloudModal(props: {
         </div>
 
         <div
-          className="flex items-center border-b px-5 py-2.5"
+          className="flex shrink-0 items-center border-b px-5 py-2.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div
@@ -204,7 +215,7 @@ export function ConnectCloudModal(props: {
         </div>
 
         {tab === 'discover' ? (
-          <div className="space-y-2.5 p-5">
+          <div className="flex-1 space-y-2.5 overflow-y-auto p-5">
             {discovered.length === 0 ? (
               <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
                 {t(props.lang, 'noCredsFound')}
@@ -213,14 +224,14 @@ export function ConnectCloudModal(props: {
               discovered.map((d) => (
                 <div
                   key={d.suggestedName}
-                  className="flex items-center justify-between rounded-xl border p-3.5"
+                  className="flex items-center justify-between gap-3 rounded-xl border p-3.5"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     backgroundColor: 'var(--bg-canvas)',
                   }}
                 >
-                  <div>
-                    <div className="font-semibold text-[12.5px]">
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-[12.5px]">
                       {d.suggestedName}{' '}
                       <span className="font-mono-num text-[11px] text-indigo-600 dark:text-indigo-400">
                         ({d.provider.toUpperCase()} · {d.region})
@@ -253,7 +264,7 @@ export function ConnectCloudModal(props: {
                         setImportingName(null)
                       }
                     }}
-                    className="btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium"
+                    className="btn-primary shrink-0 rounded-lg px-3.5 py-1.5 text-xs font-medium"
                   >
                     {t(props.lang, 'importBtn')}
                   </button>
@@ -262,7 +273,7 @@ export function ConnectCloudModal(props: {
             )}
           </div>
         ) : (
-          <div className="space-y-3.5 p-5">
+          <div className="flex-1 space-y-3.5 overflow-y-auto p-5">
             {discovered.length > 0 && (
               <button
                 type="button"
@@ -279,7 +290,7 @@ export function ConnectCloudModal(props: {
               </button>
             )}
 
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
               {props.catalog.map((c) => {
                 const active = provider === c.id
                 return (
@@ -309,7 +320,7 @@ export function ConnectCloudModal(props: {
               })}
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -342,7 +353,7 @@ export function ConnectCloudModal(props: {
               />
             )}
 
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <input
                 value={accessKeyId}
                 onChange={(e) => setAccessKeyId(e.target.value)}
@@ -425,7 +436,7 @@ export function ConnectCloudModal(props: {
                 ) : (
                   <XCircle className="h-4 w-4 shrink-0" />
                 )}
-                <span>{testRes.msg}</span>
+                <span className="break-words">{testRes.msg}</span>
               </div>
             )}
 
@@ -433,7 +444,7 @@ export function ConnectCloudModal(props: {
               <button
                 type="button"
                 onClick={() => void handleTest()}
-                disabled={testing}
+                disabled={testing || saving}
                 className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
@@ -441,10 +452,11 @@ export function ConnectCloudModal(props: {
               </button>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => void handleSave()}
                 className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
               >
-                {t(props.lang, 'saveConn')}
+                {saving ? t(props.lang, 'saving') : t(props.lang, 'saveConn')}
               </button>
             </div>
           </div>
@@ -469,6 +481,19 @@ export function ModelSetupModal(props: {
   const [apiKey, setApiKey] = useState('')
   const [testRes, setTestRes] = useState<{ ok: boolean; msg: string } | null>(null)
   const [testing, setTesting] = useState(false)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (!props.open) {
+      setApiKey('')
+      setTestRes(null)
+      setTesting(false)
+      setSaving(false)
+    } else {
+      setApiKey('')
+      setTestRes(null)
+    }
+  }, [props.open])
 
   if (!props.open) return null
   const preset = props.presets.find((p) => p.id === selectedId) || props.presets[0]
@@ -481,26 +506,37 @@ export function ModelSetupModal(props: {
   }
 
   const handleTest = async () => {
-    if (!preset) return
+    if (!preset || testing) return
     setTesting(true)
     setTestRes(null)
     try {
-      const r = await apiJson<{ ok: boolean; message?: string; error?: string; hint?: string }>(
-        '/api/test-model',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            provider: preset.provider,
-            apiKey: apiKey.trim() || undefined,
-            baseUrl: baseUrl.trim() || undefined,
-          }),
-        },
-      )
+      const r = await apiJson<{
+        ok: boolean
+        latencyMs?: number
+        models?: string[]
+        message?: string
+        error?: string
+        hint?: string
+      }>('/api/test-model', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: preset.provider,
+          apiKey: apiKey.trim() || undefined,
+          baseUrl: preset.provider === 'compatible' ? baseUrl.trim() || undefined : undefined,
+        }),
+      })
+      const okMsg =
+        r.message ||
+        (props.lang === 'zh'
+          ? `连通性校验通过${typeof r.latencyMs === 'number' ? ` (${r.latencyMs}ms)` : ''}${
+              r.models && r.models.length > 0 ? ` · 可用模型 ${r.models.length} 个` : ''
+            }`
+          : `Verified${typeof r.latencyMs === 'number' ? ` (${r.latencyMs}ms)` : ''}${
+              r.models && r.models.length > 0 ? ` · ${r.models.length} model(s) visible` : ''
+            }`)
       setTestRes({
         ok: r.ok,
-        msg: r.ok
-          ? r.message || 'Verified'
-          : `${r.error || r.message || 'Failed'}${r.hint ? ` — ${r.hint}` : ''}`,
+        msg: r.ok ? okMsg : `${r.error || r.message || 'Failed'}${r.hint ? ` — ${r.hint}` : ''}`,
       })
     } catch (err) {
       setTestRes({ ok: false, msg: err instanceof Error ? err.message : String(err) })
@@ -510,26 +546,31 @@ export function ModelSetupModal(props: {
   }
 
   const handleSave = async () => {
-    if (!preset) return
+    if (!preset || saving) return
+    setSaving(true)
+    const finalModel = modelId.trim() || preset.defaultModel
     try {
       await apiJson('/api/config', {
         method: 'POST',
         body: JSON.stringify({
           provider: preset.provider,
-          model: modelId.trim() || preset.defaultModel,
+          model: finalModel,
           apiKey: apiKey.trim() || undefined,
-          baseUrl: baseUrl.trim() || undefined,
+          baseUrl: preset.provider === 'compatible' ? baseUrl.trim() : '',
         }),
       })
+      setApiKey('')
       props.onNotify(
         props.lang === 'zh'
-          ? `已保存模型：${preset.label} (${modelId})`
-          : `AI Model saved: ${preset.label} (${modelId})`,
+          ? `已保存模型：${preset.label} (${finalModel})`
+          : `AI Model saved: ${preset.label} (${finalModel})`,
       )
       props.onSaved()
       props.onClose()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -539,12 +580,15 @@ export function ModelSetupModal(props: {
       onClick={props.onClose}
     >
       <div
-        className="surface-modal animate-modal w-full max-w-2xl overflow-hidden rounded-2xl border"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t(props.lang, 'modelModalTitle')}
+        className="surface-modal animate-modal flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border"
         style={{ borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-4"
+          className="flex shrink-0 items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
@@ -561,7 +605,7 @@ export function ModelSetupModal(props: {
           </button>
         </div>
 
-        <div className="space-y-4 p-5">
+        <div className="flex-1 space-y-4 overflow-y-auto p-5">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {props.presets.map((p) => {
               const active = selectedId === p.id
@@ -592,7 +636,7 @@ export function ModelSetupModal(props: {
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <input
               value={modelId}
               onChange={(e) => setModelId(e.target.value)}
@@ -632,7 +676,7 @@ export function ModelSetupModal(props: {
 
           {testRes && (
             <div
-              className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+              className={`rounded-xl border px-3.5 py-2.5 text-xs break-words ${
                 testRes.ok
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
                   : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
@@ -646,7 +690,7 @@ export function ModelSetupModal(props: {
             <button
               type="button"
               onClick={() => void handleTest()}
-              disabled={testing}
+              disabled={testing || saving}
               className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
@@ -654,10 +698,11 @@ export function ModelSetupModal(props: {
             </button>
             <button
               type="button"
+              disabled={saving}
               onClick={() => void handleSave()}
               className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
             >
-              {t(props.lang, 'saveModel')}
+              {saving ? t(props.lang, 'saving') : t(props.lang, 'saveModel')}
             </button>
           </div>
         </div>
@@ -676,6 +721,7 @@ export function CopySyncModal(props: {
   sourceKeys: string[]
   connections: ConnectionSummary[]
   bucketsByConn: Record<string, BucketInfo[]>
+  onEnsureBuckets?: (connId: string) => void
   onClose: () => void
   onStarted: (job: TransferJob) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
@@ -685,9 +731,12 @@ export function CopySyncModal(props: {
   const [destPrefix, setDestPrefix] = useState('backups/')
   const [storageClass, setStorageClass] = useState('')
   const [starting, setStarting] = useState(false)
+  const wasOpenRef = useRef(false)
 
   useEffect(() => {
-    if (props.open) {
+    const opening = props.open && !wasOpenRef.current
+    wasOpenRef.current = props.open
+    if (opening) {
       setDestConn(props.sourceConn)
       const list = props.bucketsByConn[props.sourceConn] || []
       const alt = list.find((b) => b.name !== props.sourceBucket)?.name || props.sourceBucket
@@ -695,6 +744,18 @@ export function CopySyncModal(props: {
       setStarting(false)
     }
   }, [props.open, props.sourceConn, props.sourceBucket, props.bucketsByConn])
+
+  useEffect(() => {
+    if (!props.open || !destConn) return
+    const list = props.bucketsByConn[destConn]
+    if (list && list.length > 0 && !destBucket.trim()) {
+      const alt =
+        destConn === props.sourceConn
+          ? list.find((b) => b.name !== props.sourceBucket)?.name || list[0]!.name
+          : list[0]!.name
+      setDestBucket(alt)
+    }
+  }, [props.open, destConn, props.bucketsByConn, props.sourceConn, props.sourceBucket, destBucket])
 
   if (!props.open) return null
   const isCopy = props.sourceKeys.length > 0
@@ -751,12 +812,15 @@ export function CopySyncModal(props: {
       onClick={props.onClose}
     >
       <div
-        className="surface-modal animate-modal w-full max-w-lg overflow-hidden rounded-2xl border"
+        role="dialog"
+        aria-modal="true"
+        aria-label={isCopy ? t(props.lang, 'copySelectedTitle') : t(props.lang, 'copySyncTitle')}
+        className="surface-modal animate-modal flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border"
         style={{ borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-4"
+          className="flex shrink-0 items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
@@ -775,19 +839,29 @@ export function CopySyncModal(props: {
           </button>
         </div>
 
-        <div className="space-y-3.5 p-5 text-xs">
+        <div className="flex-1 space-y-3.5 overflow-y-auto p-5 text-xs">
           <div
-            className="rounded-xl border p-3 font-mono-num"
+            className="break-all rounded-xl border p-3 font-mono-num"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
           >
             {props.lang === 'zh' ? '源路径' : 'Source'}: {props.sourceConn}/{props.sourceBucket}/
             {isCopy ? `(${props.sourceKeys.length})` : props.sourcePrefix || '*'}
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <select
               value={destConn}
-              onChange={(e) => setDestConn(e.target.value)}
+              onChange={(e) => {
+                const nextConn = e.target.value
+                setDestConn(nextConn)
+                props.onEnsureBuckets?.(nextConn)
+                const list = props.bucketsByConn[nextConn] || []
+                const nextBucket =
+                  nextConn === props.sourceConn
+                    ? list.find((b) => b.name !== props.sourceBucket)?.name || props.sourceBucket
+                    : list[0]?.name || ''
+                setDestBucket(nextBucket)
+              }}
               className={INPUT_CLS}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             >
@@ -812,7 +886,7 @@ export function CopySyncModal(props: {
             </datalist>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <input
               value={destPrefix}
               onChange={(e) => setDestPrefix(e.target.value)}
@@ -864,6 +938,7 @@ export function SafeFixDiffModal(props: {
   lang: Lang
   snapshot: OpsSnapshot | null
   conn: string
+  provider?: string
   onClose: () => void
   onApplied: () => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
@@ -872,13 +947,15 @@ export function SafeFixDiffModal(props: {
   const [copiedTf, setCopiedTf] = useState(false)
   if (!props.snapshot) return null
   const snap = props.snapshot
+  const uriScheme = props.provider === 'oss' ? 'oss' : props.provider === 'cos' ? 'cos' : 's3'
 
   const handleApply = async () => {
+    if (applying) return
     setApplying(true)
     try {
       await apiJson('/api/ops/fix/apply', {
         method: 'POST',
-        body: JSON.stringify({ conn: props.conn, snapshotId: snap.id }),
+        body: JSON.stringify({ conn: snap.connectionId || props.conn, snapshotId: snap.id }),
       })
       props.onNotify(
         props.lang === 'zh'
@@ -900,12 +977,15 @@ export function SafeFixDiffModal(props: {
       onClick={props.onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t(props.lang, 'safeFixTitle')}
         className="surface-modal animate-modal flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border"
         style={{ borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-4"
+          className="flex shrink-0 items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div>
@@ -916,7 +996,7 @@ export function SafeFixDiffModal(props: {
               className="mt-0.5 font-mono-num text-[11px]"
               style={{ color: 'var(--text-muted)' }}
             >
-              {snap.id} · s3://{snap.bucket}
+              {snap.id} · {uriScheme}://{snap.bucket}
             </div>
           </div>
           <button
@@ -999,7 +1079,7 @@ export function SafeFixDiffModal(props: {
         </div>
 
         <div
-          className="flex justify-end gap-2 border-t px-5 py-3.5"
+          className="flex shrink-0 justify-end gap-2 border-t px-5 py-3.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <button
@@ -1038,8 +1118,10 @@ export function SnapshotsModal(props: {
 
   const load = useCallback(async () => {
     try {
-      const res = await apiJson<{ opsSnapshots: OpsSnapshot[] }>('/api/ops/snapshots')
-      setSnaps(res.opsSnapshots || [])
+      const res = await apiJson<{ opsSnapshots?: OpsSnapshot[]; snapshots?: OpsSnapshot[] }>(
+        '/api/ops/snapshots',
+      )
+      setSnaps(res.opsSnapshots || res.snapshots || [])
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
     }
@@ -1061,12 +1143,15 @@ export function SnapshotsModal(props: {
       onClick={props.onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t(props.lang, 'snapshotsTitle')}
         className="surface-modal animate-modal flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border"
         style={{ borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className="flex items-center justify-between border-b px-5 py-4"
+          className="flex shrink-0 items-center justify-between border-b px-5 py-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 font-semibold text-[14.5px] tracking-tight">
@@ -1102,7 +1187,17 @@ export function SnapshotsModal(props: {
                     style={{ color: 'var(--text-muted)' }}
                   >
                     {s.id} · {s.connectionId}/{s.bucket} · {s.createdAt.slice(0, 19)}
-                    {s.rolledBackAt ? ' · ROLLED BACK' : s.applied ? ' · APPLIED' : ' · PREVIEW'}
+                    {s.rolledBackAt
+                      ? props.lang === 'zh'
+                        ? ' · 已回滚'
+                        : ' · ROLLED BACK'
+                      : s.applied
+                        ? props.lang === 'zh'
+                          ? ' · 已应用'
+                          : ' · APPLIED'
+                        : props.lang === 'zh'
+                          ? ' · 仅预览'
+                          : ' · PREVIEW'}
                   </div>
                 </div>
                 {s.applied && !s.rolledBackAt && (
@@ -1158,11 +1253,26 @@ export function TransfersDrawer(props: {
   lang: Lang
   open: boolean
   jobs: TransferJob[]
+  onNotify?: (msg: string, tone?: 'ok' | 'err') => void
   onClose: () => void
 }) {
   if (!props.open) return null
+  const statusLabel = (status: TransferJob['status']) => {
+    if (props.lang !== 'zh') return status
+    const map: Record<TransferJob['status'], string> = {
+      queued: '排队中',
+      running: '进行中',
+      completed: '已完成',
+      failed: '失败',
+      cancelled: '已取消',
+    }
+    return map[status] || status
+  }
+
   return (
     <div
+      role="dialog"
+      aria-label={t(props.lang, 'transferQueueTitle')}
       className="surface-glass animate-modal fixed bottom-12 left-4 z-40 w-[420px] max-w-[92vw] overflow-hidden rounded-2xl border"
       style={{ borderColor: 'var(--border-strong)' }}
     >
@@ -1176,7 +1286,13 @@ export function TransfersDrawer(props: {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void apiJson('/api/transfers/clear', { method: 'POST' })}
+            onClick={async () => {
+              try {
+                await apiJson('/api/transfers/clear', { method: 'POST' })
+              } catch (err) {
+                props.onNotify?.(err instanceof Error ? err.message : String(err), 'err')
+              }
+            }}
             className="btn-ghost flex items-center gap-1 rounded-md px-2 py-1 text-[11px]"
           >
             <Trash2 className="h-3 w-3" /> {t(props.lang, 'clearQueue')}
@@ -1215,7 +1331,7 @@ export function TransfersDrawer(props: {
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-semibold">{j.title}</span>
                   <span
-                    className={`font-mono-num text-[10.5px] font-semibold uppercase ${
+                    className={`shrink-0 font-mono-num text-[10.5px] font-semibold uppercase ${
                       j.status === 'completed'
                         ? 'text-emerald-600 dark:text-emerald-400'
                         : j.status === 'failed'
@@ -1223,7 +1339,7 @@ export function TransfersDrawer(props: {
                           : 'text-indigo-600 dark:text-indigo-400'
                     }`}
                   >
-                    {j.status}
+                    {statusLabel(j.status)}
                   </span>
                 </div>
                 <div
@@ -1249,14 +1365,18 @@ export function TransfersDrawer(props: {
                     {j.itemsDone}/{j.itemsTotal} · {formatBytes(j.bytesDone)}
                     {j.speedBytesPerSec > 0 ? ` · ${formatBytes(j.speedBytesPerSec)}/s` : ''}
                   </span>
-                  {j.status === 'running' && (
+                  {(j.status === 'running' || j.status === 'queued') && (
                     <button
                       type="button"
-                      onClick={() =>
-                        void apiJson(`/api/transfers/${encodeURIComponent(j.id)}/cancel`, {
-                          method: 'POST',
-                        })
-                      }
+                      onClick={async () => {
+                        try {
+                          await apiJson(`/api/transfers/${encodeURIComponent(j.id)}/cancel`, {
+                            method: 'POST',
+                          })
+                        } catch (err) {
+                          props.onNotify?.(err instanceof Error ? err.message : String(err), 'err')
+                        }
+                      }}
                       className="text-rose-600 hover:underline dark:text-rose-400"
                     >
                       {t(props.lang, 'cancel')}

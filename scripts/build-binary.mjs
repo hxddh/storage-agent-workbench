@@ -6,7 +6,7 @@
  *   bun scripts/build-binary.mjs [--target host|darwin-arm64|linux-x64|linux-arm64|windows-x64] [--outfile dist-bin/sagent]
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -36,6 +36,13 @@ const outfile = resolve(
   getArg('--outfile') || join('dist-bin', isWin ? 'sagent.exe' : 'sagent'),
 )
 mkdirSync(dirname(outfile), { recursive: true })
+
+// 0. Ensure built web bundle exists (never silently ship placeholder HTML)
+const webEntry = join(root, 'dist-web', 'index.html')
+if (!existsSync(webEntry)) {
+  console.error(`Missing ${webEntry}. Run "pnpm build:web" before building standalone binaries.`)
+  process.exit(1)
+}
 
 // 1. Refresh embedded assets (version, ui.html, built-in skills)
 execFileSync('node', [join(root, 'scripts', 'embed-assets.mjs')], { stdio: 'inherit', cwd: root })

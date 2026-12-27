@@ -7,6 +7,8 @@ import {
   AbortMultipartUploadCommand,
   CopyObjectCommand,
   CreateBucketCommand,
+  DeleteBucketCorsCommand,
+  DeleteBucketLifecycleCommand,
   DeleteBucketPolicyCommand,
   DeleteObjectsCommand,
   GetBucketCorsCommand,
@@ -58,6 +60,17 @@ import type {
 
 function cleanEtag(etag?: string): string | undefined {
   return etag ? etag.replace(/^"+|"+$/g, '') : undefined
+}
+
+function isS3NotConfiguredOrUnsupported(err: unknown): boolean {
+  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } }
+  const code = String(e?.Code || e?.name || '')
+  if (code === 'NoSuchBucket') return false
+  const status = e?.$metadata?.httpStatusCode
+  if (status === 404 || status === 501) return true
+  return /^(NoSuch(PublicAccessBlockConfiguration|BucketPolicy|LifecycleConfiguration|CORSConfiguration|WebsiteConfiguration)|ServerSideEncryptionConfigurationNotFoundError|OwnershipControlsNotFoundError|NotImplemented|MethodNotAllowed)$/i.test(
+    code,
+  )
 }
 
 function toReadable(body: unknown): Readable {
@@ -114,9 +127,13 @@ export class S3StorageDriver implements StorageDriver {
 
     const forcePathStyle =
       profile.forcePathStyle ??
-      (profile.provider === 'minio' ||
+      (profile.provider === 'r2' ||
+        profile.provider === 'minio' ||
         profile.provider === 's3-compatible' ||
-        Boolean(this.endpoint && /localhost|127\.0\.0\.1|:\d+/.test(this.endpoint)))
+        Boolean(
+          this.endpoint &&
+            /localhost|127\.0\.0\.1|:\d+|\.r2\.cloudflarestorage\.com/i.test(this.endpoint),
+        ))
 
     this.client = new S3Client({
       region: this.region,
@@ -130,6 +147,10 @@ export class S3StorageDriver implements StorageDriver {
       },
       maxAttempts: 3,
     })
+  }
+
+  destroy(): void {
+    this.client.destroy()
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
@@ -483,16 +504,42 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
+    const swallowNotConfigured = <T>(p: Promise<T>): Promise<T | null> =>
+      p.catch((err) => {
+        if (isS3NotConfiguredOrUnsupported(err)) return null
+        throw err
+      })
+
     const [bpa, pol, enc, ver, own, lc, cors, log, mpu] = await Promise.all([
-      this.client.send(new GetPublicAccessBlockCommand({ Bucket: bucket })).catch(() => null),
-      this.client.send(new GetBucketPolicyCommand({ Bucket: bucket })).catch(() => null),
-      this.client.send(new GetBucketEncryptionCommand({ Bucket: bucket })).catch(() => null),
-      this.client.send(new GetBucketVersioningCommand({ Bucket: bucket })).catch(() => null),
+      swallowNotConfigured(
+        this.client.send(new GetPublicAccessBlockCommand({ Bucket: bucket })),
+      ).catch((err) => {
+        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
+          return null
+        throw err
+      }),
+      swallowNotConfigured(this.client.send(new GetBucketPolicyCommand({ Bucket: bucket }))).catch(
+        (err) => {
+          if (
+            (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403
+          )
+            return null
+          throw err
+        },
+      ),
+      swallowNotConfigured(
+        this.client.send(new GetBucketEncryptionCommand({ Bucket: bucket })),
+      ).catch((err) => {
+        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
+          return null
+        throw err
+      }),
+      this.client.send(new GetBucketVersioningCommand({ Bucket: bucket })),
       this.client.send(new GetBucketOwnershipControlsCommand({ Bucket: bucket })).catch(() => null),
-      this.client
-        .send(new GetBucketLifecycleConfigurationCommand({ Bucket: bucket }))
-        .catch(() => null),
-      this.client.send(new GetBucketCorsCommand({ Bucket: bucket })).catch(() => null),
+      swallowNotConfigured(
+        this.client.send(new GetBucketLifecycleConfigurationCommand({ Bucket: bucket })),
+      ),
+      swallowNotConfigured(this.client.send(new GetBucketCorsCommand({ Bucket: bucket }))),
       this.client.send(new GetBucketLoggingCommand({ Bucket: bucket })).catch(() => null),
       this.listMultipartUploads(bucket, 200),
     ])
@@ -588,6 +635,10 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
+    if (rules.length === 0) {
+      await this.client.send(new DeleteBucketCorsCommand({ Bucket: bucket }))
+      return
+    }
     await this.client.send(
       new PutBucketCorsCommand({
         Bucket: bucket,
@@ -606,6 +657,10 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async putBucketLifecycle(bucket: string, rules: LifecycleRuleView[]): Promise<void> {
+    if (rules.length === 0) {
+      await this.client.send(new DeleteBucketLifecycleCommand({ Bucket: bucket }))
+      return
+    }
     await this.client.send(
       new PutBucketLifecycleConfigurationCommand({
         Bucket: bucket,

@@ -41,6 +41,7 @@ export function CommandPaletteModal(props: {
     id: string
     label: string
     hint?: string
+    kbd?: string
     group: string
     accent?: boolean
     run: () => void
@@ -48,12 +49,14 @@ export function CommandPaletteModal(props: {
     {
       id: 'tab-objects',
       label: zh ? '文件浏览 (Files)' : 'Switch to Files',
+      kbd: '⌘1',
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('objects'),
     },
     {
       id: 'tab-analytics',
       label: zh ? '洞察：空间与成本热图' : 'Insights: Space & Cost Treemap',
+      kbd: '⌘2',
       group: zh ? '视图' : 'Views',
       run: () => {
         props.onSelectTab('insights')
@@ -74,6 +77,7 @@ export function CommandPaletteModal(props: {
     {
       id: 'tab-gov',
       label: zh ? '治理：安全与成本体检' : 'Guard: Security & Cost Audit',
+      kbd: '⌘3',
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('governance'),
     },
@@ -107,8 +111,9 @@ export function CommandPaletteModal(props: {
     {
       id: 'act-connect',
       label: zh
-        ? '连接云存储 (AWS / OSS / COS / R2 / MinIO) (⌘N)'
-        : 'Connect Cloud Storage (AWS / OSS / COS / R2 / MinIO) (⌘N)',
+        ? '连接云存储 (AWS / OSS / COS / R2 / MinIO)'
+        : 'Connect Cloud Storage (AWS / OSS / COS / R2 / MinIO)',
+      kbd: '⌘N',
       group: zh ? '操作' : 'Actions',
       run: props.onOpenConnect,
     },
@@ -117,18 +122,21 @@ export function CommandPaletteModal(props: {
       label: zh
         ? '配置 AI Copilot 模型 (DeepSeek / Qwen / Claude / Ollama)'
         : 'Configure AI Copilot Model (DeepSeek / Qwen / Claude / Ollama)',
+      kbd: '⌘,',
       group: zh ? '操作' : 'Actions',
       run: props.onOpenModel,
     },
     {
       id: 'act-copilot',
-      label: zh ? '展开 / 收起 AI Copilot (⌘L)' : 'Toggle AI Copilot Sidebar (⌘L)',
+      label: zh ? '展开 / 收起 AI Copilot' : 'Toggle AI Copilot Sidebar',
+      kbd: '⌘L',
       group: zh ? '操作' : 'Actions',
       run: props.onToggleCopilot,
     },
     {
       id: 'act-sidebar',
-      label: zh ? '展开 / 收起左侧边栏 (⌘B)' : 'Toggle Left Sidebar (⌘B)',
+      label: zh ? '展开 / 收起左侧边栏' : 'Toggle Left Sidebar',
+      kbd: '⌘B',
       group: zh ? '操作' : 'Actions',
       run: props.onToggleSidebar,
     },
@@ -183,7 +191,7 @@ export function CommandPaletteModal(props: {
     ? items.filter((it) => it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q))
     : items
 
-  const askAiItem =
+  const askAiItem: typeof items =
     raw.length >= 2 && props.onAskCopilot
       ? [
           {
@@ -211,10 +219,13 @@ export function CommandPaletteModal(props: {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-24 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-20 backdrop-blur-md sm:pt-24"
       onClick={props.onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t(props.lang, 'commandHint')}
         className="surface-modal animate-modal w-full max-w-lg overflow-hidden rounded-2xl border"
         style={{ borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
@@ -236,6 +247,7 @@ export function CommandPaletteModal(props: {
               setActiveIndex(0)
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === 'ArrowDown') {
                 e.preventDefault()
                 setActiveIndex((i) => Math.min(filtered.length - 1, i + 1))
@@ -288,19 +300,33 @@ export function CommandPaletteModal(props: {
                     {it.accent && <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-500" />}
                     <span className="truncate font-medium">{it.label}</span>
                   </span>
-                  <span
-                    className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono-num text-[10px] ${
-                      it.accent
-                        ? 'bg-indigo-500/15 font-semibold text-indigo-600 dark:text-indigo-300'
-                        : ''
-                    }`}
-                    style={
-                      it.accent
-                        ? undefined
-                        : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }
-                    }
-                  >
-                    {it.group}
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    {it.kbd && (
+                      <kbd
+                        className="rounded-md border px-1.5 py-0.5 font-mono-num text-[10px]"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: 'var(--bg-canvas)',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        {it.kbd}
+                      </kbd>
+                    )}
+                    <span
+                      className={`rounded-md px-1.5 py-0.5 font-mono-num text-[10px] ${
+                        it.accent
+                          ? 'bg-indigo-500/15 font-semibold text-indigo-600 dark:text-indigo-300'
+                          : ''
+                      }`}
+                      style={
+                        it.accent
+                          ? undefined
+                          : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }
+                      }
+                    >
+                      {it.group}
+                    </span>
                   </span>
                 </button>
               )

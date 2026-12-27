@@ -184,8 +184,10 @@ export async function collectDroppedFiles(
 export function ObjectExplorer(props: {
   lang: Lang
   conn: string
+  provider?: string
   bucket: string
   prefix: string
+  refreshNonce?: number
   selectedKeys: string[]
   transfers?: TransferJob[]
   modalOpen?: boolean
@@ -228,8 +230,12 @@ export function ObjectExplorer(props: {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [newFolderOpen, setNewFolderOpen] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
+  const [creatingFolder, setCreatingFolder] = useState(false)
+  const [deletingBusy, setDeletingBusy] = useState(false)
+  const [batchClassBusy, setBatchClassBusy] = useState(false)
   const [batchClass, setBatchClass] = useState('STANDARD_IA')
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; entry: ObjectEntry } | null>(null)
+  const [ctxConfirmDelete, setCtxConfirmDelete] = useState(false)
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false)
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false)
   const [pendingClassJobIds, setPendingClassJobIds] = useState<string[]>([])
@@ -247,6 +253,13 @@ export function ObjectExplorer(props: {
   const mobileSearchInputRef = useRef<HTMLInputElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const draggingRef = useRef(false)
+  const listSeqRef = useRef(0)
+  const searchSeqRef = useRef(0)
+  const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
+  const activeScopeRef = useRef({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })
+  activeScopeRef.current = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
+
+  const uriScheme = props.provider === 'oss' ? 'oss' : props.provider === 'cos' ? 'cos' : 's3'
 
   const startResize = useCallback(
     (e: React.MouseEvent) => {
@@ -281,7 +294,11 @@ export function ObjectExplorer(props: {
 
   const loadList = useCallback(async () => {
     if (!props.bucket) return
+    const seq = ++listSeqRef.current
+    searchSeqRef.current += 1
     setLoading(true)
+    setLoadingMore(false)
+    setSearching(false)
     setError('')
     setSearchState(null)
     setFocusedIndex(-1)
@@ -289,27 +306,39 @@ export function ObjectExplorer(props: {
       const res = await apiJson<ListPage>(
         `/api/objects${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix, maxKeys: 200 })}`,
       )
+      if (listSeqRef.current !== seq) return
       setPage(res)
     } catch (err) {
+      if (listSeqRef.current !== seq) return
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (listSeqRef.current === seq) setLoading(false)
     }
   }, [props.conn, props.bucket, props.prefix])
 
   const loadMore = async () => {
     if (!page?.nextCursor || loadingMore) return
+    const seq = listSeqRef.current
+    const scope = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
     setLoadingMore(true)
     try {
       const res = await apiJson<ListPage>(
         `/api/objects${qs({
-          conn: props.conn,
-          bucket: props.bucket,
-          prefix: props.prefix,
+          conn: scope.conn,
+          bucket: scope.bucket,
+          prefix: scope.prefix,
           maxKeys: 200,
           cursor: page.nextCursor,
         })}`,
       )
+      if (
+        listSeqRef.current !== seq ||
+        activeScopeRef.current.conn !== scope.conn ||
+        activeScopeRef.current.bucket !== scope.bucket ||
+        activeScopeRef.current.prefix !== scope.prefix
+      ) {
+        return
+      }
       setPage((prev) =>
         prev
           ? {
@@ -320,43 +349,68 @@ export function ObjectExplorer(props: {
           : res,
       )
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      if (listSeqRef.current === seq) {
+        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      }
     } finally {
-      setLoadingMore(false)
+      if (listSeqRef.current === seq) setLoadingMore(false)
     }
   }
 
   const runRecursiveSearch = async (query: string) => {
     const clean = query.trim()
     if (!clean || !props.bucket) return
+    const seq = ++searchSeqRef.current
+    const scope = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
     setSearching(true)
     try {
       const res = await searchObjects({
-        conn: props.conn,
-        bucket: props.bucket,
-        prefix: props.prefix,
+        conn: scope.conn,
+        bucket: scope.bucket,
+        prefix: scope.prefix,
         q: clean,
         maxScan: 3000,
       })
+      if (
+        searchSeqRef.current !== seq ||
+        activeScopeRef.current.conn !== scope.conn ||
+        activeScopeRef.current.bucket !== scope.bucket ||
+        activeScopeRef.current.prefix !== scope.prefix
+      ) {
+        return
+      }
       setSearchState({
         objects: res.objects || [],
         scanned: res.scanned ?? 0,
         truncated: Boolean(res.truncated),
       })
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      if (searchSeqRef.current === seq) {
+        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      }
     } finally {
-      setSearching(false)
+      if (searchSeqRef.current === seq) setSearching(false)
     }
   }
 
   useEffect(() => {
+    setPage(null)
     void loadList()
     setInspectedKey(null)
     setPresignRequest(null)
     setInspectorExpanded(false)
     setConfirmDelete(false)
+    setCtxMenu(null)
+    setCtxConfirmDelete(false)
   }, [loadList])
+
+  useEffect(() => {
+    const nextNonce = props.refreshNonce ?? 0
+    if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = nextNonce
+      void loadList()
+    }
+  }, [props.refreshNonce, loadList])
 
   // Refresh object list reactively as soon as tracked async storage-class transfer jobs settle
   // (also reconciles terminal SSE updates that arrived before the POST response returned)
@@ -393,6 +447,7 @@ export function ObjectExplorer(props: {
   useEffect(() => {
     const closeMenus = () => {
       setCtxMenu(null)
+      setCtxConfirmDelete(false)
       setMobileActionsOpen(false)
     }
     window.addEventListener('click', closeMenus)
@@ -446,14 +501,14 @@ export function ObjectExplorer(props: {
     onInspectedRef.current?.(inspectedKey)
   }, [inspectedKey])
 
-  // Native macOS Finder / TablePlus keyboard ergonomics (isolated from modals & interactive controls)
+  // Native macOS Finder / TablePlus keyboard ergonomics (isolated from modals, inspector, copilot & inputs)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (props.modalOpen) return
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault()
-        if (window.innerWidth < 640) {
+        if (window.innerWidth < 1024) {
           setMobileSearchOpen(true)
           setTimeout(() => mobileSearchInputRef.current?.focus(), 20)
         } else {
@@ -461,6 +516,16 @@ export function ObjectExplorer(props: {
           searchInputRef.current?.select()
         }
         return
+      }
+
+      if (e.key === 'Escape') {
+        if (ctxMenu || mobileActionsOpen) {
+          e.preventDefault()
+          setCtxMenu(null)
+          setCtxConfirmDelete(false)
+          setMobileActionsOpen(false)
+          return
+        }
       }
 
       const target = e.target as HTMLElement | null
@@ -472,13 +537,29 @@ export function ObjectExplorer(props: {
           target.isContentEditable)
       if (typing) return
 
+      const insideSecondaryPanel = Boolean(
+        target?.closest('[data-inspector-panel="true"], [data-copilot-panel="true"]'),
+      )
+
+      if (e.key === 'Escape' && inspectedKey) {
+        e.preventDefault()
+        if (inspectorExpanded) setInspectorExpanded(false)
+        else {
+          setInspectedKey(null)
+          setPresignRequest(null)
+        }
+        return
+      }
+
+      if (insideSecondaryPanel) return
+
       const interactiveFocus =
         target &&
         Boolean(target.closest('button, a, [role="button"], [role="menuitem"], [role="dialog"]'))
 
-      if (e.key === '/' && !e.metaKey && !e.ctrlKey) {
+      if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault()
-        if (window.innerWidth < 640) {
+        if (window.innerWidth < 1024) {
           setMobileSearchOpen(true)
           setTimeout(() => mobileSearchInputRef.current?.focus(), 20)
         } else {
@@ -496,12 +577,6 @@ export function ObjectExplorer(props: {
           }
         } else if (inspectedKey) {
           e.preventDefault()
-          setInspectedKey(null)
-          setPresignRequest(null)
-        }
-      } else if (e.key === 'Escape' && inspectedKey) {
-        if (inspectorExpanded) setInspectorExpanded(false)
-        else {
           setInspectedKey(null)
           setPresignRequest(null)
         }
@@ -540,6 +615,8 @@ export function ObjectExplorer(props: {
     return () => window.removeEventListener('keydown', onKey)
   }, [
     props.modalOpen,
+    ctxMenu,
+    mobileActionsOpen,
     rows,
     focusedIndex,
     inspectedKey,
@@ -552,10 +629,11 @@ export function ObjectExplorer(props: {
 
   const uploadEntries = async (entries: Array<{ file: File; relPath: string }>) => {
     if (entries.length === 0 || !props.bucket) return
+    const target = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
     const uploadedNames: string[] = []
     for (let i = 0; i < entries.length; i++) {
       const { file, relPath } = entries[i]!
-      const key = `${props.prefix}${relPath.replace(/^\/+/, '')}`
+      const key = `${target.prefix}${relPath.replace(/^\/+/, '')}`
       setUploadProgress({
         done: i,
         total: entries.length,
@@ -565,8 +643,8 @@ export function ObjectExplorer(props: {
       })
       try {
         await uploadObjectStream({
-          conn: props.conn,
-          bucket: props.bucket,
+          conn: target.conn,
+          bucket: target.bucket,
           key,
           file,
           onProgress: (loadedBytes, totalBytes) => {
@@ -585,22 +663,27 @@ export function ObjectExplorer(props: {
       }
     }
     setUploadProgress(null)
+    const stillOnTarget =
+      activeScopeRef.current.conn === target.conn &&
+      activeScopeRef.current.bucket === target.bucket &&
+      activeScopeRef.current.prefix === target.prefix
     if (uploadedNames.length === 1) {
       props.onNotify(
         props.lang === 'zh' ? `已上传 ${uploadedNames[0]}` : `Uploaded ${uploadedNames[0]}`,
       )
-      void loadList()
+      if (stillOnTarget) void loadList()
     } else if (uploadedNames.length > 1) {
       props.onNotify(
         props.lang === 'zh'
           ? `已上传 ${uploadedNames.length} 个对象`
           : `Uploaded ${uploadedNames.length} objects`,
       )
-      void loadList()
+      if (stillOnTarget) void loadList()
     }
   }
 
   const handleCreateFolder = async () => {
+    if (creatingFolder) return
     const clean = newFolderName.trim().replace(/^\/+|\/+$/g, '')
     if (!clean) return
     if (
@@ -616,6 +699,7 @@ export function ObjectExplorer(props: {
       )
       return
     }
+    setCreatingFolder(true)
     try {
       await createFolder({
         conn: props.conn,
@@ -628,11 +712,14 @@ export function ObjectExplorer(props: {
       void loadList()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setCreatingFolder(false)
     }
   }
 
   const handleDeleteKeys = async (keys: string[]) => {
-    if (keys.length === 0) return
+    if (keys.length === 0 || deletingBusy) return
+    setDeletingBusy(true)
     try {
       const res = await deleteObjects({
         conn: props.conn,
@@ -651,6 +738,8 @@ export function ObjectExplorer(props: {
       )
       props.onSelectedKeysChange([])
       setConfirmDelete(false)
+      setCtxMenu(null)
+      setCtxConfirmDelete(false)
       if (inspectedKey && keys.includes(inspectedKey)) {
         setInspectedKey(null)
         setPresignRequest(null)
@@ -658,11 +747,14 @@ export function ObjectExplorer(props: {
       void loadList()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setDeletingBusy(false)
     }
   }
 
   const handleBatchStorageClass = async () => {
-    if (props.selectedKeys.length === 0) return
+    if (props.selectedKeys.length === 0 || batchClassBusy) return
+    setBatchClassBusy(true)
     try {
       const res = await batchSetStorageClass({
         conn: props.conn,
@@ -689,6 +781,8 @@ export function ObjectExplorer(props: {
       }
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      setBatchClassBusy(false)
     }
   }
 
@@ -747,7 +841,7 @@ export function ObjectExplorer(props: {
 
       {/* ONE Unified, Ultra-Clean 52px Workspace Header */}
       <header
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b px-3 sm:gap-3 sm:px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
@@ -826,22 +920,23 @@ export function ObjectExplorer(props: {
           <button
             type="button"
             title={t(props.lang, 'copyUri')}
+            aria-label={t(props.lang, 'copyUri')}
             onClick={() => {
-              void copyToClipboard(`s3://${props.bucket}/${props.prefix}`).then((ok) =>
+              void copyToClipboard(`${uriScheme}://${props.bucket}/${props.prefix}`).then((ok) =>
                 props.onNotify(
                   ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
                   ok ? 'ok' : 'err',
                 ),
               )
             }}
-            className="btn-ghost ml-0.5 hidden shrink-0 rounded-md p-1 opacity-0 transition group-hover:opacity-100 sm:inline-flex"
+            className="btn-ghost ml-0.5 hidden shrink-0 rounded-md p-1 opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 sm:inline-flex"
           >
             <Copy className="h-3 w-3" />
           </button>
         </div>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-          {/* Mobile Search Toggle (keeps 390px header clean & prevents bucket truncation) */}
+          {/* Compact Search Toggle (<lg keeps 390px mobile & 768px tablet headers clean with zero bucket truncation) */}
           <button
             type="button"
             onClick={() => {
@@ -851,7 +946,7 @@ export function ObjectExplorer(props: {
             }}
             title={t(props.lang, 'searchPlaceholder')}
             aria-label={zh ? '搜索对象' : 'Search objects'}
-            className={`flex h-8 w-8 items-center justify-center rounded-xl transition sm:hidden ${
+            className={`flex h-8 w-8 items-center justify-center rounded-xl transition lg:hidden ${
               mobileSearchOpen || filter || recursiveMode
                 ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
                 : 'btn-ghost'
@@ -862,7 +957,7 @@ export function ObjectExplorer(props: {
 
           {/* Desktop Whisper-Quiet Search Capsule (reveals All-Bucket toggle on focus or active) */}
           <div
-            className="hidden items-center overflow-hidden rounded-xl border transition focus-within:border-indigo-500/60 sm:flex"
+            className="hidden items-center overflow-hidden rounded-xl border transition focus-within:border-indigo-500/60 lg:flex"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
           >
             <Search
@@ -879,8 +974,11 @@ export function ObjectExplorer(props: {
                 if (!e.target.value.trim()) setSearchState(null)
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && recursiveMode) void runRecursiveSearch(filter)
-                else if (e.key === 'Escape') searchInputRef.current?.blur()
+                if (e.key === 'Enter' && recursiveMode && !e.nativeEvent.isComposing) {
+                  void runRecursiveSearch(filter)
+                } else if (e.key === 'Escape') {
+                  searchInputRef.current?.blur()
+                }
               }}
               placeholder={
                 recursiveMode
@@ -1033,10 +1131,10 @@ export function ObjectExplorer(props: {
         </div>
       </header>
 
-      {/* Expandable Mobile Search Bar (<sm) */}
+      {/* Expandable Compact Search Bar (<lg) */}
       {(mobileSearchOpen || (recursiveMode && Boolean(searchState))) && (
         <div
-          className="flex flex-wrap items-center gap-2 border-b px-3 py-2 sm:hidden"
+          className="flex flex-wrap items-center gap-2 border-b px-3 py-2 lg:hidden"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
         >
           <div
@@ -1055,8 +1153,11 @@ export function ObjectExplorer(props: {
                 if (!e.target.value.trim()) setSearchState(null)
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && recursiveMode) void runRecursiveSearch(filter)
-                else if (e.key === 'Escape') setMobileSearchOpen(false)
+                if (e.key === 'Enter' && recursiveMode && !e.nativeEvent.isComposing) {
+                  void runRecursiveSearch(filter)
+                } else if (e.key === 'Escape') {
+                  setMobileSearchOpen(false)
+                }
               }}
               placeholder={
                 recursiveMode
@@ -1116,7 +1217,7 @@ export function ObjectExplorer(props: {
             value={newFolderName}
             onChange={(e) => setNewFolderName(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') void handleCreateFolder()
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleCreateFolder()
               else if (e.key === 'Escape') setNewFolderOpen(false)
             }}
             placeholder={zh ? '输入新目录名...' : 'folder-name'}
@@ -1125,10 +1226,11 @@ export function ObjectExplorer(props: {
           />
           <button
             type="button"
+            disabled={creatingFolder}
             onClick={() => void handleCreateFolder()}
             className="btn-primary rounded-xl px-3.5 py-1.5 text-xs font-medium"
           >
-            {t(props.lang, 'create')}
+            {creatingFolder ? t(props.lang, 'saving') : t(props.lang, 'create')}
           </button>
           <button
             type="button"
@@ -1190,7 +1292,18 @@ export function ObjectExplorer(props: {
             </div>
 
             {error ? (
-              <div className="p-6 text-xs text-rose-600 dark:text-rose-400">{error}</div>
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+                <div className="max-w-md text-xs text-rose-600 dark:text-rose-400">{error}</div>
+                <button
+                  type="button"
+                  onClick={() => void loadList()}
+                  className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {zh ? '重试加载' : 'Retry'}
+                </button>
+              </div>
             ) : (
               <div ref={scrollRef} className="flex-1 overflow-y-auto px-2 pb-16 sm:px-3">
                 {loading && rows.length === 0 ? (
@@ -1218,7 +1331,9 @@ export function ObjectExplorer(props: {
                   >
                     <Folder className="h-9 w-9 opacity-25" />
                     <div>
-                      {searchState ? t(props.lang, 'noSearchMatch') : t(props.lang, 'emptyPrefix')}
+                      {searchState || filter.trim()
+                        ? t(props.lang, 'noSearchMatch')
+                        : t(props.lang, 'emptyPrefix')}
                     </div>
                   </div>
                 ) : (
@@ -1244,9 +1359,11 @@ export function ObjectExplorer(props: {
                               ? 'var(--accent-soft)'
                               : isSelected || isFocused
                                 ? 'var(--bg-hover)'
-                                : 'transparent',
+                                : undefined,
                           }}
-                          className={`group grid cursor-pointer items-center rounded-xl px-2 text-[13px] transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.035] sm:px-3 ${
+                          className={`group grid cursor-pointer items-center rounded-xl px-2 text-[13px] transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.045] sm:px-3 ${
+                            isFocused ? 'ring-1 ring-inset ring-indigo-500/35' : ''
+                          } ${
                             inspectedKey
                               ? 'grid-cols-[26px_minmax(0,1fr)_72px]'
                               : 'grid-cols-[26px_minmax(0,1fr)_68px_32px] sm:grid-cols-[26px_minmax(0,1fr)_82px_104px_32px] lg:grid-cols-[26px_minmax(0,1fr)_92px_120px_108px_88px]'
@@ -1259,6 +1376,7 @@ export function ObjectExplorer(props: {
                           onContextMenu={(e) => {
                             if (entry.isFolder) return
                             e.preventDefault()
+                            setCtxConfirmDelete(false)
                             setCtxMenu({ x: e.clientX, y: e.clientY, entry })
                           }}
                         >
@@ -1272,9 +1390,12 @@ export function ObjectExplorer(props: {
                               <input
                                 type="checkbox"
                                 checked={isSelected}
+                                aria-label={zh ? `选择 ${entry.name}` : `Select ${entry.name}`}
                                 onChange={() => {}}
                                 className={`h-3.5 w-3.5 rounded accent-indigo-500 transition ${
-                                  isSelected ? 'opacity-100' : 'opacity-30 group-hover:opacity-100'
+                                  isSelected
+                                    ? 'opacity-100'
+                                    : 'opacity-30 group-hover:opacity-100 focus-visible:opacity-100'
                                 }`}
                               />
                             )}
@@ -1309,7 +1430,7 @@ export function ObjectExplorer(props: {
                             </div>
                           )}
                           {!inspectedKey && (
-                            <div className="flex items-center justify-end gap-0.5 lg:opacity-0 lg:transition lg:group-hover:opacity-100">
+                            <div className="flex items-center justify-end gap-0.5 lg:opacity-0 lg:transition lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
                               {!entry.isFolder && (
                                 <>
                                   <a
@@ -1336,8 +1457,9 @@ export function ObjectExplorer(props: {
                                     onClick={(e) => {
                                       e.stopPropagation()
                                       const rect = e.currentTarget.getBoundingClientRect()
+                                      setCtxConfirmDelete(false)
                                       setCtxMenu({
-                                        x: rect.right,
+                                        x: rect.right - 192,
                                         y: rect.bottom + 4,
                                         entry,
                                       })
@@ -1365,10 +1487,7 @@ export function ObjectExplorer(props: {
                       disabled={loadingMore}
                       onClick={() => void loadMore()}
                       className="btn-ghost rounded-xl border px-4 py-1.5 text-xs font-medium"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        backgroundColor: 'var(--bg-panel)',
-                      }}
+                      style={{ borderColor: 'var(--border-subtle)' }}
                     >
                       {loadingMore ? t(props.lang, 'loadingMore') : t(props.lang, 'loadMore')}
                     </button>
@@ -1446,6 +1565,7 @@ export function ObjectExplorer(props: {
                   </select>
                   <button
                     type="button"
+                    disabled={batchClassBusy}
                     onClick={() => void handleBatchStorageClass()}
                     className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium"
                   >
@@ -1462,6 +1582,7 @@ export function ObjectExplorer(props: {
                   </button>
                   <button
                     type="button"
+                    disabled={deletingBusy}
                     onClick={() => {
                       if (!confirmDelete) setConfirmDelete(true)
                       else void handleDeleteKeys(props.selectedKeys)
@@ -1512,6 +1633,7 @@ export function ObjectExplorer(props: {
           <ObjectInspector
             lang={props.lang}
             conn={props.conn}
+            provider={props.provider}
             bucket={props.bucket}
             objectKey={inspectedKey}
             initialTab={inspectorInitTab}
@@ -1534,9 +1656,10 @@ export function ObjectExplorer(props: {
       {/* Frosted Glass Native Right-Click Context Menu */}
       {ctxMenu && (
         <div
+          role="menu"
           style={{
             top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 260)),
-            left: Math.max(8, Math.min(ctxMenu.x - 160, window.innerWidth - 204)),
+            left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 204)),
           }}
           className="surface-glass animate-modal fixed z-50 w-48 overflow-hidden rounded-xl p-1 text-xs"
         >
@@ -1567,11 +1690,12 @@ export function ObjectExplorer(props: {
           <button
             type="button"
             onClick={() => {
-              void copyToClipboard(`s3://${props.bucket}/${ctxMenu.entry.key}`).then((ok) =>
-                props.onNotify(
-                  ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
-                  ok ? 'ok' : 'err',
-                ),
+              void copyToClipboard(`${uriScheme}://${props.bucket}/${ctxMenu.entry.key}`).then(
+                (ok) =>
+                  props.onNotify(
+                    ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
+                    ok ? 'ok' : 'err',
+                  ),
               )
             }}
             className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left"
@@ -1595,10 +1719,23 @@ export function ObjectExplorer(props: {
           <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
           <button
             type="button"
-            onClick={() => void handleDeleteKeys([ctxMenu.entry.key])}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+            disabled={deletingBusy}
+            onClick={(e) => {
+              e.stopPropagation()
+              if (!ctxConfirmDelete) {
+                setCtxConfirmDelete(true)
+                return
+              }
+              void handleDeleteKeys([ctxMenu.entry.key])
+            }}
+            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium transition ${
+              ctxConfirmDelete
+                ? 'bg-rose-600 text-white hover:bg-rose-500'
+                : 'text-rose-600 hover:bg-rose-500/10 dark:text-rose-400'
+            }`}
           >
-            <Trash2 className="h-3.5 w-3.5" /> {t(props.lang, 'delete')}
+            <Trash2 className="h-3.5 w-3.5" />{' '}
+            {ctxConfirmDelete ? t(props.lang, 'confirmDelete') : t(props.lang, 'delete')}
           </button>
         </div>
       )}

@@ -257,10 +257,10 @@ export class OssStorageDriver implements StorageDriver {
     if (opts?.storageClass) headers['x-oss-storage-class'] = opts.storageClass
     if (opts?.contentType) headers['Content-Type'] = opts.contentType
     if (opts?.metadata || opts?.contentType) headers['x-oss-metadata-directive'] = 'REPLACE'
-    for (const [k, v] of Object.entries(opts?.metadata || {})) {
-      headers[`x-oss-meta-${k}`] = v
-    }
-    const res = await c.copy(destKey, sourceKey, sourceBucket, { headers })
+    const res = await c.copy(destKey, sourceKey, sourceBucket, {
+      headers,
+      ...(opts?.metadata ? { meta: opts.metadata } : {}),
+    } as never)
     return { etag: cleanEtag(res.data?.etag) }
   }
 
@@ -275,7 +275,7 @@ export class OssStorageDriver implements StorageDriver {
       const batch = items.slice(i, i + 1000)
       try {
         const res = await c.deleteMulti(
-          batch.map((b) => b.key),
+          batch.map((b) => (b.versionId ? { key: b.key, versionId: b.versionId } : b.key)) as never,
           { quiet: false },
         )
         deleted += res.deleted?.length ?? batch.length
@@ -345,14 +345,33 @@ export class OssStorageDriver implements StorageDriver {
       getBucketPolicy?: (b: string) => Promise<{ policy?: Record<string, unknown> }>
     }
 
+    const isOssNotConfigured = (err: unknown): boolean => {
+      const e = err as { status?: number; code?: string; name?: string }
+      const code = String(e?.code || e?.name || '')
+      if (code === 'NoSuchBucket') return false
+      return (
+        e?.status === 404 ||
+        /^NoSuch(CORSConfiguration|Lifecycle|BucketPolicy|Referer|Logging)/i.test(code)
+      )
+    }
+    const swallowNotConfigured = <T>(p: Promise<T>): Promise<T | null> =>
+      p.catch((err) => {
+        if (isOssNotConfigured(err)) return null
+        throw err
+      })
+    const toStrArr = (v: unknown): string[] | undefined =>
+      Array.isArray(v) ? v.map(String) : typeof v === 'string' && v ? [v] : undefined
+
     const [info, acl, cors, lc, ref, log, pol, mpu] = await Promise.all([
-      c.getBucketInfo(bucket).catch(() => null),
+      c.getBucketInfo(bucket),
       c.getBucketACL(bucket).catch(() => null),
-      c.getBucketCORS(bucket).catch(() => null),
-      c.getBucketLifecycle(bucket).catch(() => null),
+      swallowNotConfigured(c.getBucketCORS(bucket)),
+      swallowNotConfigured(c.getBucketLifecycle(bucket)),
       c.getBucketReferer(bucket).catch(() => null),
       c.getBucketLogging(bucket).catch(() => null),
-      c.getBucketPolicy?.(bucket).catch(() => null) ?? Promise.resolve(null),
+      c.getBucketPolicy
+        ? swallowNotConfigured(c.getBucketPolicy(bucket)).catch(() => null)
+        : Promise.resolve(null),
       this.listMultipartUploads(bucket, 200),
     ])
 
@@ -361,32 +380,50 @@ export class OssStorageDriver implements StorageDriver {
     const verStr = String(bInfo.Versioning || '')
 
     const corsRules: CorsRule[] = (cors?.rules || []).map((r) => ({
-      allowedOrigins: Array.isArray(r.allowedOrigin)
-        ? r.allowedOrigin.map(String)
-        : r.allowedOrigin
-          ? [String(r.allowedOrigin)]
-          : [],
-      allowedMethods: Array.isArray(r.allowedMethod)
-        ? r.allowedMethod.map(String)
-        : r.allowedMethod
-          ? [String(r.allowedMethod)]
-          : [],
-      allowedHeaders: Array.isArray(r.allowedHeader) ? r.allowedHeader.map(String) : undefined,
-      exposeHeaders: Array.isArray(r.exposeHeader) ? r.exposeHeader.map(String) : undefined,
+      allowedOrigins: toStrArr(r.allowedOrigin) || [],
+      allowedMethods: toStrArr(r.allowedMethod) || [],
+      allowedHeaders: toStrArr(r.allowedHeader),
+      exposeHeaders: toStrArr(r.exposeHeader),
       maxAgeSeconds: r.maxAgeSeconds ? Number(r.maxAgeSeconds) : undefined,
     }))
 
-    const lifecycleRules: LifecycleRuleView[] = (lc?.rules || []).map((r, idx) => ({
-      id: String(r.id || `rule-${idx + 1}`),
-      status: r.status === 'Enabled' ? 'Enabled' : 'Disabled',
-      prefix: String(r.prefix || ''),
-      expirationDays:
-        r.days !== undefined
-          ? Number(r.days)
-          : (r.expiration as { days?: number } | undefined)?.days,
-      abortIncompleteMultipartDays: (r.abortMultipartUpload as { days?: number } | undefined)?.days,
-      raw: r,
-    }))
+    const lifecycleRules: LifecycleRuleView[] = (lc?.rules || []).map((r, idx) => {
+      const rawTrans = r.transition
+      const transList = Array.isArray(rawTrans) ? rawTrans : rawTrans ? [rawTrans] : []
+      const transitions = transList
+        .map((t: Record<string, unknown>) => ({
+          days: t.days !== undefined ? Number(t.days) : undefined,
+          storageClass: String(t.storageClass || ''),
+        }))
+        .filter((t) => Boolean(t.storageClass))
+      const ncExp = r.noncurrentVersionExpiration as
+        | { noncurrentDays?: number | string }
+        | undefined
+      return {
+        id: String(r.id || `rule-${idx + 1}`),
+        status: r.status === 'Enabled' ? 'Enabled' : 'Disabled',
+        prefix: String(r.prefix || ''),
+        ...(transitions.length > 0 ? { transitions } : {}),
+        expirationDays:
+          r.days !== undefined
+            ? Number(r.days)
+            : (r.expiration as { days?: number } | undefined)?.days,
+        noncurrentExpirationDays:
+          ncExp?.noncurrentDays !== undefined ? Number(ncExp.noncurrentDays) : undefined,
+        abortIncompleteMultipartDays: (r.abortMultipartUpload as { days?: number } | undefined)
+          ?.days,
+        raw: r,
+      }
+    })
+
+    const rawAclObj = bInfo.AccessControlList as { Grant?: string } | string | undefined
+    const resolvedAcl =
+      acl?.acl ||
+      (typeof rawAclObj === 'string'
+        ? rawAclObj
+        : rawAclObj && typeof rawAclObj === 'object' && typeof rawAclObj.Grant === 'string'
+          ? rawAclObj.Grant
+          : 'private')
 
     return {
       bucket,
@@ -396,7 +433,7 @@ export class OssStorageDriver implements StorageDriver {
         verStr === 'Enabled' ? 'Enabled' : verStr === 'Suspended' ? 'Suspended' : 'Disabled',
       encryption:
         sseRule?.SSEAlgorithm && sseRule.SSEAlgorithm !== 'None' ? sseRule.SSEAlgorithm : 'None',
-      acl: acl?.acl || String(bInfo.AccessControlList || 'private'),
+      acl: resolvedAcl,
       referer: ref ? { allowEmpty: Boolean(ref.allowEmpty), referers: ref.referers || [] } : null,
       policy: pol?.policy || null,
       lifecycleRules,
@@ -408,6 +445,10 @@ export class OssStorageDriver implements StorageDriver {
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
     const c = this.clientFor(bucket)
+    if (rules.length === 0) {
+      await c.deleteBucketCORS(bucket)
+      return
+    }
     await c.putBucketCORS(
       bucket,
       rules.map((r) => ({
@@ -427,17 +468,35 @@ export class OssStorageDriver implements StorageDriver {
 
   async putBucketLifecycle(bucket: string, rules: LifecycleRuleView[]): Promise<void> {
     const c = this.clientFor(bucket)
+    if (rules.length === 0) {
+      await c.deleteBucketLifecycle(bucket)
+      return
+    }
     await c.putBucketLifecycle(
       bucket,
-      rules.map((r) => ({
-        id: r.id,
-        status: r.status,
-        prefix: r.prefix ?? '',
-        ...(r.expirationDays ? { days: r.expirationDays } : {}),
-        ...(r.abortIncompleteMultipartDays
-          ? { abortMultipartUpload: { days: r.abortIncompleteMultipartDays } }
-          : {}),
-      })) as never,
+      rules.map((r) => {
+        if (r.raw && typeof r.raw === 'object') return r.raw
+        return {
+          id: r.id,
+          status: r.status,
+          prefix: r.prefix ?? '',
+          ...(r.expirationDays ? { days: r.expirationDays } : {}),
+          ...(r.transitions?.length
+            ? {
+                transition: r.transitions.map((t) => ({
+                  ...(t.days !== undefined ? { days: t.days } : {}),
+                  storageClass: t.storageClass,
+                })),
+              }
+            : {}),
+          ...(r.noncurrentExpirationDays
+            ? { noncurrentVersionExpiration: { noncurrentDays: r.noncurrentExpirationDays } }
+            : {}),
+          ...(r.abortIncompleteMultipartDays
+            ? { abortMultipartUpload: { days: r.abortIncompleteMultipartDays } }
+            : {}),
+        }
+      }) as never,
     )
   }
 }

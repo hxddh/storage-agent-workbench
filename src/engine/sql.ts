@@ -85,18 +85,107 @@ function compareValues(a: unknown, b: unknown): number {
 }
 
 function likeMatch(val: unknown, pattern: string): boolean {
-  const escaped = pattern
-    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
-    .replace(/%/g, '.*')
-    .replace(/_/g, '.')
-  return new RegExp(`^${escaped}$`, 'i').test(String(val ?? ''))
+  const s = String(val ?? '').toLowerCase()
+  const p = pattern.toLowerCase().replace(/%+/g, '%')
+  const n = s.length
+  const m = p.length
+  let prev = new Uint8Array(m + 1)
+  let curr = new Uint8Array(m + 1)
+  prev[0] = 1
+  for (let j = 1; j <= m; j++) {
+    if (p[j - 1] === '%') prev[j] = prev[j - 1]!
+  }
+  for (let i = 1; i <= n; i++) {
+    curr.fill(0)
+    for (let j = 1; j <= m; j++) {
+      const pc = p[j - 1]
+      if (pc === '%') {
+        curr[j] = prev[j]! || curr[j - 1]! ? 1 : 0
+      } else if (pc === '_' || pc === s[i - 1]) {
+        curr[j] = prev[j - 1]!
+      }
+    }
+    const tmp = prev
+    prev = curr
+    curr = tmp
+  }
+  return prev[m] === 1
+}
+
+function stripOuterParens(expr: string): string {
+  let s = expr.trim()
+  while (s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0
+    let quote: string | null = null
+    let wrapsAll = true
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i]!
+      if (quote) {
+        if (ch === quote && s[i - 1] !== '\\') quote = null
+        continue
+      }
+      if (ch === "'" || ch === '"') quote = ch
+      else if (ch === '(') depth++
+      else if (ch === ')') {
+        depth--
+        if (depth === 0 && i < s.length - 1) {
+          wrapsAll = false
+          break
+        }
+      }
+    }
+    if (!wrapsAll) break
+    s = s.slice(1, -1).trim()
+  }
+  return s
+}
+
+function splitTopLevelLogical(expr: string, keyword: 'AND' | 'OR'): string[] {
+  const out: string[] = []
+  let depth = 0
+  let quote: string | null = null
+  let start = 0
+  const upper = expr.toUpperCase()
+  const kwLen = keyword.length
+  const isBoundary = (ch: string | undefined) => !ch || /[\s()]/.test(ch)
+
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]!
+    if (quote) {
+      if (ch === quote && expr[i - 1] !== '\\') quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === '(') {
+      depth++
+      continue
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1)
+      continue
+    }
+    if (
+      depth === 0 &&
+      upper.startsWith(keyword, i) &&
+      isBoundary(expr[i - 1]) &&
+      isBoundary(expr[i + kwLen])
+    ) {
+      const part = expr.slice(start, i).trim()
+      if (part) out.push(part)
+      i += kwLen - 1
+      start = i + 1
+    }
+  }
+  const tail = expr.slice(start).trim()
+  if (tail) out.push(tail)
+  return out
 }
 
 function evalSimpleCondition(row: Row, cond: string): boolean {
-  const c = cond
-    .trim()
-    .replace(/^\((.*)\)$/, '$1')
-    .trim()
+  const c = stripOuterParens(cond)
   if (!c) return true
 
   // Handle IS NOT NULL / IS NULL
@@ -140,17 +229,21 @@ function evalSimpleCondition(row: Row, cond: string): boolean {
     if (op === '<=') return cmp <= 0
   }
 
-  return true
+  throw new Error(`Unsupported WHERE condition: "${c}"`)
 }
 
 function evalWhere(row: Row, whereClause: string): boolean {
-  if (!whereClause.trim()) return true
-  // Split by top-level OR first, then AND
-  const orParts = whereClause.split(/\s+OR\s+/i)
-  return orParts.some((orPart) => {
-    const andParts = orPart.split(/\s+AND\s+/i)
-    return andParts.every((p) => evalSimpleCondition(row, p))
-  })
+  const cleaned = stripOuterParens(whereClause)
+  if (!cleaned) return true
+  const orParts = splitTopLevelLogical(cleaned, 'OR')
+  if (orParts.length > 1) {
+    return orParts.some((part) => evalWhere(row, part))
+  }
+  const andParts = splitTopLevelLogical(cleaned, 'AND')
+  if (andParts.length > 1) {
+    return andParts.every((part) => evalWhere(row, part))
+  }
+  return evalSimpleCondition(row, cleaned)
 }
 
 function parseSelectList(selectPart: string): SelectExpr[] {
@@ -177,9 +270,16 @@ function parseSelectList(selectPart: string): SelectExpr[] {
 function computeAgg(agg: NonNullable<SelectExpr['agg']>, field: string, group: Row[]): unknown {
   if (agg === 'COUNT') {
     if (field === '*') return group.length
-    return group.filter((r) => r[field] !== null && r[field] !== undefined).length
+    return group.filter((r) => r[field] !== null && r[field] !== undefined && r[field] !== '')
+      .length
   }
-  const nums = group.map((r) => Number(r[field])).filter((n) => Number.isFinite(n))
+  const nums: number[] = []
+  for (const r of group) {
+    const v = r[field]
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') continue
+    const n = Number(v)
+    if (Number.isFinite(n)) nums.push(n)
+  }
   if (nums.length === 0) return null
   if (agg === 'SUM') return Math.round(nums.reduce((a, b) => a + b, 0) * 10000) / 10000
   if (agg === 'AVG') return Math.round((nums.reduce((a, b) => a + b, 0) / nums.length) * 100) / 100

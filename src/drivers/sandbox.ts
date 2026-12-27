@@ -565,7 +565,6 @@ export class SandboxStorageDriver implements StorageDriver {
       JSON.stringify({ engine: 'postgres-17', encrypted: 'aws:kms', verified: true }, null, 2),
       {
         storageClass: 'GLACIER_IR',
-        virtualSize: 64 * 1024 * 1024,
       },
     )
 
@@ -663,7 +662,7 @@ export class SandboxStorageDriver implements StorageDriver {
       objects.push({
         key,
         name: rest || key,
-        isFolder: false,
+        isFolder: key.endsWith('/') && latest.size === 0,
         size: latest.size,
         lastModified: latest.lastModified,
         storageClass: latest.storageClass,

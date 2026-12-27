@@ -54,8 +54,17 @@ export async function inspectCloudLakehouseTables(
   bucket: string,
   prefix = '',
 ): Promise<LakehouseTableReport[]> {
-  const page = await driver.listObjects(bucket, { prefix, delimiter: '', maxKeys: 1000 })
-  const allObjects = page.objects.filter((o) => !o.isFolder)
+  const allObjects: Array<{ key: string; size: number; isFolder: boolean; lastModified?: string }> =
+    []
+  let cursor: string | undefined
+  for (let p = 0; p < 5; p++) {
+    const page = await driver.listObjects(bucket, { prefix, delimiter: '', cursor, maxKeys: 1000 })
+    for (const o of page.objects) {
+      if (!o.isFolder) allObjects.push(o)
+    }
+    if (!page.truncated || !page.nextCursor) break
+    cursor = page.nextCursor
+  }
 
   // Detect Delta tables (`.../_delta_log/<n>.json`) and Iceberg tables (`.../metadata/*.metadata.json`)
   const deltaRoots = new Set<string>()
@@ -79,11 +88,24 @@ export async function inspectCloudLakehouseTables(
 
   // 1. Inspect Delta Lake tables
   for (const root of deltaRoots) {
-    const commitKeys = allObjects
+    const allDeltaCommits = allObjects
       .filter((o) => o.key.startsWith(`${root}_delta_log/`) && /\/\d+\.json$/.test(`/${o.key}`))
       .map((o) => o.key)
       .sort()
-      .slice(-30)
+    const hasCheckpoints = allObjects.some(
+      (o) => o.key.startsWith(`${root}_delta_log/`) && o.key.includes('.checkpoint.'),
+    )
+    const firstCommitNum = Number(allDeltaCommits[0]?.split('/').pop()?.replace('.json', '') ?? '0')
+    const completeHistory = allDeltaCommits.length <= 30 && !hasCheckpoints && firstCommitNum === 0
+    const commitKeys = allDeltaCommits.slice(-30)
+
+    const decodeDeltaPath = (p: string) => {
+      try {
+        return decodeURIComponent(p)
+      } catch {
+        return p
+      }
+    }
 
     const activeFiles = new Map<string, number>()
     let schema: LakehouseColumn[] = []
@@ -119,14 +141,14 @@ export async function inspectCloudLakehouseTables(
             }
           }
           if (entry.add?.path) {
-            activeFiles.set(String(entry.add.path), Number(entry.add.size || 0))
+            activeFiles.set(decodeDeltaPath(String(entry.add.path)), Number(entry.add.size || 0))
             added++
             if (entry.add.modificationTime) {
               commitTs = new Date(Number(entry.add.modificationTime)).toISOString()
             }
           }
           if (entry.remove?.path) {
-            activeFiles.delete(String(entry.remove.path))
+            activeFiles.delete(decodeDeltaPath(String(entry.remove.path)))
             removed++
             if (entry.remove.deletionTimestamp) {
               commitTs = new Date(Number(entry.remove.deletionTimestamp)).toISOString()
@@ -151,9 +173,12 @@ export async function inspectCloudLakehouseTables(
         !o.key.startsWith(`${root}_delta_log/`) &&
         o.key.endsWith('.parquet'),
     )
-    const orphanCandidates = dataFiles
-      .filter((o) => !activeFiles.has(o.key.slice(root.length)))
-      .map((o) => ({ key: o.key, size: o.size }))
+    // Fail-closed: only flag orphan Parquet files when full Delta log history from v0 was replayed without checkpoints
+    const orphanCandidates = completeHistory
+      ? dataFiles
+          .filter((o) => !activeFiles.has(o.key.slice(root.length)))
+          .map((o) => ({ key: o.key, size: o.size }))
+      : []
 
     let activeBytes = 0
     let smallFiles = 0
@@ -164,6 +189,11 @@ export async function inspectCloudLakehouseTables(
 
     const tableName = root.replace(/\/$/, '').split('/').pop() || bucket
     const recs: string[] = []
+    if (!completeHistory) {
+      recs.push(
+        'Delta log contains checkpoints or >30 commits; orphan file detection skipped to avoid false positives (run VACUUM DRY RUN in Spark/Databricks for full state).',
+      )
+    }
     if (orphanCandidates.length > 0) {
       recs.push(
         `Detected ${orphanCandidates.length} unreferenced Parquet file(s) outside active Delta state — run VACUUM (never raw s3 rm) after verifying retention window.`,
@@ -185,7 +215,9 @@ export async function inspectCloudLakehouseTables(
       schema,
       partitions,
       snapshots: snapshots.reverse(),
-      activeDataFiles: activeFiles.size,
+      activeDataFiles: completeHistory
+        ? activeFiles.size
+        : Math.max(activeFiles.size, dataFiles.length),
       activeBytes,
       smallFilesUnder32MiB: smallFiles,
       orphanCandidates,
@@ -204,8 +236,20 @@ export async function inspectCloudLakehouseTables(
   }
 
   // 2. Inspect Apache Iceberg tables
+  const parseIcebergMetaVersion = (key: string): number => {
+    const file = key.split('/').pop() || ''
+    const m = /^v?(\d+)(?:[-.].*)?\.metadata\.json$/i.exec(file)
+    return m ? Number(m[1]) : -1
+  }
   for (const [root, metaKeys] of icebergRoots.entries()) {
-    const latestMetaKey = [...metaKeys].sort().pop()!
+    const latestMetaKey = [...metaKeys]
+      .sort((a, b) => {
+        const va = parseIcebergMetaVersion(a)
+        const vb = parseIcebergMetaVersion(b)
+        if (va !== vb) return va - vb
+        return a.localeCompare(b)
+      })
+      .pop()!
     const text = await readCloudText(driver, bucket, latestMetaKey).catch(() => '')
     let parsed: Record<string, any> = {}
     try {
@@ -215,7 +259,11 @@ export async function inspectCloudLakehouseTables(
     }
 
     const schemas = Array.isArray(parsed.schemas) ? parsed.schemas : []
-    const curSchema = schemas[schemas.length - 1] || parsed.schema || {}
+    const curSchema =
+      schemas.find((s: any) => s['schema-id'] === parsed['current-schema-id']) ||
+      schemas[schemas.length - 1] ||
+      parsed.schema ||
+      {}
     const schema: LakehouseColumn[] = (curSchema.fields || []).map((f: any) => ({
       name: String(f.name || ''),
       type: typeof f.type === 'string' ? f.type : JSON.stringify(f.type),
@@ -223,7 +271,10 @@ export async function inspectCloudLakehouseTables(
     }))
 
     const specs = Array.isArray(parsed['partition-specs']) ? parsed['partition-specs'] : []
-    const curSpec = specs[specs.length - 1] || {}
+    const curSpec =
+      specs.find((s: any) => s['spec-id'] === parsed['default-spec-id']) ||
+      specs[specs.length - 1] ||
+      {}
     const partitions: string[] = (curSpec.fields || []).map(
       (f: any) => `${f.name} (${f.transform})`,
     )

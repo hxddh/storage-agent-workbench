@@ -137,10 +137,16 @@ jobs:
             security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
             security import "$RUNNER_TEMP/cert.p12" -P "${SAGENT_APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
             security list-keychains -d user -s "$KEYCHAIN_PATH"
-            codesign --force --deep --options runtime --timestamp --sign "$SAGENT_APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
+            if [ -f "$APP_BUNDLE/Contents/MacOS/sagent" ]; then
+              codesign --force --options runtime --timestamp --entitlements apps/desktop/src-tauri/entitlements.plist --sign "$SAGENT_APPLE_SIGNING_IDENTITY" "$APP_BUNDLE/Contents/MacOS/sagent"
+            fi
+            codesign --force --options runtime --timestamp --sign "$SAGENT_APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
           else
             echo "APPLE_CERTIFICATE not set; applying verified ad-hoc signature."
-            codesign --force --deep --sign - "$APP_BUNDLE"
+            if [ -f "$APP_BUNDLE/Contents/MacOS/sagent" ]; then
+              codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/sagent"
+            fi
+            codesign --force --sign - "$APP_BUNDLE"
           fi
           codesign --verify --deep --strict "$APP_BUNDLE"
 

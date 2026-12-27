@@ -1,5 +1,5 @@
 import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw, Sparkles } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, checkForUpdate, qs } from './api'
 import { CommandPaletteModal } from './components/CommandPalette'
 import { CopilotSidebar } from './components/CopilotSidebar'
@@ -49,6 +49,29 @@ function detectDesktopMac(): boolean {
 }
 
 const IS_TAURI_MAC = detectDesktopMac()
+const IS_TAURI_RUNTIME = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+const IS_TAURI_BOOT_ORIGIN =
+  typeof window !== 'undefined' &&
+  (window.location.protocol === 'tauri:' || window.location.hostname === 'tauri.localhost')
+
+async function invokeTauri<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T | null> {
+  try {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__?: { invoke?: (c: string, a?: Record<string, unknown>) => Promise<T> }
+      }
+    ).__TAURI_INTERNALS__
+    if (typeof internals?.invoke === 'function') {
+      return await internals.invoke(cmd, args)
+    }
+  } catch {
+    // Not in Tauri IPC context or command unavailable
+  }
+  return null
+}
 
 function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => void }) {
   const [timedOut, setTimedOut] = useState(false)
@@ -60,6 +83,11 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
       if (msg) setNativeErr(msg)
     }
     readNative()
+    if (IS_TAURI_BOOT_ORIGIN) {
+      void invokeTauri<string | null>('get_boot_error').then((msg) => {
+        if (msg) setNativeErr(msg)
+      })
+    }
     const onNativeErr = (ev: Event) => {
       const detail = (ev as CustomEvent<string>).detail
       if (detail) setNativeErr(detail)
@@ -73,7 +101,7 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
       setTimedOut(false)
       return
     }
-    const timer = window.setTimeout(() => setTimedOut(true), 8000)
+    const timer = window.setTimeout(() => setTimedOut(true), 12_000)
     return () => window.clearTimeout(timer)
   }, [props.error, nativeErr])
 
@@ -88,7 +116,7 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
 
   return (
     <div
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       className="ambient-mesh flex h-screen w-screen flex-col items-center justify-center gap-4 select-none"
     >
       <div
@@ -129,7 +157,7 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
       </div>
       <div className="text-center">
         <div className="text-[14px] font-semibold tracking-[-0.02em]">Storage Agent</div>
-        <div className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+        <div className="mt-1 max-w-sm px-4 text-[12px]" style={{ color: 'var(--text-muted)' }}>
           {effectiveError || t(props.lang, 'bootingEngine')}
         </div>
       </div>
@@ -139,7 +167,11 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
           onClick={() => {
             setTimedOut(false)
             setNativeErr('')
-            props.onRetry()
+            if (IS_TAURI_BOOT_ORIGIN) {
+              void invokeTauri('retry_sidecar')
+            } else {
+              props.onRetry()
+            }
           }}
           className="btn-primary mt-1 flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-medium"
         >
@@ -158,6 +190,7 @@ export function App() {
     readPref('sagent.lang', 'zh') === 'en' ? 'en' : 'zh',
   )
   const [dark, setDark] = useState(() => readPref('sagent.dark', '1') !== '0')
+  const [isFullscreen, setIsFullscreen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(() => {
     if (typeof window !== 'undefined' && window.innerWidth < 768) return false
     return readPref('sagent.sidebar', '1') !== '0'
@@ -179,6 +212,8 @@ export function App() {
     nonce: number
   } | null>(null)
   const [govRefreshNonce, setGovRefreshNonce] = useState(0)
+  const [viewRefreshNonce, setViewRefreshNonce] = useState(0)
+  const userNavigatedRef = useRef(false)
 
   const [bucketsByConn, setBucketsByConn] = useState<Record<string, BucketInfo[]>>({})
   const [loadingConn, setLoadingConn] = useState<Record<string, boolean>>({})
@@ -216,14 +251,36 @@ export function App() {
     }, 3400)
   }, [])
 
+  const navigateLocation = useCallback((connId: string, bucketName: string, nextPrefix = '') => {
+    userNavigatedRef.current = true
+    setActiveConn(connId)
+    setActiveBucket(bucketName)
+    setPrefix(nextPrefix)
+    setInspectedKey(null)
+    setSelectedKeys([])
+  }, [])
+
+  const handlePrefixChange = useCallback((nextPrefix: string) => {
+    userNavigatedRef.current = true
+    setPrefix(nextPrefix)
+    setSelectedKeys([])
+  }, [])
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
     writePref('sagent.dark', dark ? '1' : '0')
+    if (IS_TAURI_RUNTIME) {
+      void invokeTauri('set_window_theme', { dark })
+    }
   }, [dark])
 
   useEffect(() => {
     writePref('sagent.lang', lang)
   }, [lang])
+
+  useEffect(() => {
+    document.title = activeBucket ? `${activeBucket} — Storage Agent` : 'Storage Agent'
+  }, [activeBucket])
 
   useEffect(() => {
     if (typeof window === 'undefined' || window.innerWidth >= 768) {
@@ -232,54 +289,176 @@ export function App() {
   }, [sidebarOpen])
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        setPaletteOpen((v) => !v)
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'l') {
-        e.preventDefault()
-        setCopilotOpen((v) => !v)
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
-        e.preventDefault()
-        setSidebarOpen((v) => !v)
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
-        e.preventDefault()
-        setConnectModal({ open: true, tab: 'new' })
-      } else if (
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        ['1', '2', '3'].includes(e.key)
-      ) {
-        const target = e.target as HTMLElement | null
-        const typing =
-          target &&
+    const onFullscreen = (ev: Event) => {
+      setIsFullscreen(Boolean((ev as CustomEvent<boolean>).detail))
+    }
+    window.addEventListener('sagent:fullscreen', onFullscreen)
+    return () => window.removeEventListener('sagent:fullscreen', onFullscreen)
+  }, [])
+
+  const overlayStateRef = useRef({
+    paletteOpen: false,
+    connectOpen: false,
+    modelOpen: false,
+    copyOpen: false,
+    fixOpen: false,
+    snapshotsOpen: false,
+    transfersOpen: false,
+    copilotOpen: false,
+    sidebarOpen: false,
+  })
+  overlayStateRef.current = {
+    paletteOpen,
+    connectOpen: connectModal.open,
+    modelOpen: modelModalOpen,
+    copyOpen: copyModal.open,
+    fixOpen: Boolean(fixModal.snap),
+    snapshotsOpen,
+    transfersOpen,
+    copilotOpen,
+    sidebarOpen,
+  }
+
+  useEffect(() => {
+    const isTypingTarget = (target: HTMLElement | null) =>
+      Boolean(
+        target &&
           (target.tagName === 'INPUT' ||
             target.tagName === 'TEXTAREA' ||
             target.tagName === 'SELECT' ||
-            target.isContentEditable)
-        if (!typing) {
+            target.isContentEditable),
+      )
+
+    const onKey = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey
+      const keyLower = e.key.toLowerCase()
+      const plainMod = mod && !e.shiftKey && !e.altKey
+
+      // Browser-friendly Copilot alias (Cmd/Ctrl+Shift+L doesn't collide with browser address bar)
+      if (mod && e.shiftKey && !e.altKey && keyLower === 'l') {
+        e.preventDefault()
+        setCopilotOpen((v) => !v)
+        return
+      }
+
+      // In desktop Tauri runtime, native NSMenu/Menu accelerators own these shortcuts via `sagent:menu`
+      if (plainMod && !IS_TAURI_RUNTIME) {
+        if (keyLower === 'k') {
           e.preventDefault()
-          setActiveTab(e.key === '1' ? 'objects' : e.key === '2' ? 'insights' : 'governance')
+          setPaletteOpen((v) => !v)
+          return
         }
-      } else if (e.key === 'Escape') {
-        setPaletteOpen(false)
-        setConnectModal((m) => (m.open ? { ...m, open: false } : m))
-        setModelModalOpen(false)
-        setCopyModal((m) => (m.open ? { open: false, keys: [] } : m))
-        setSnapshotsOpen(false)
-        setFixModal((m) => (m.snap ? { snap: null, onApplied: () => {} } : m))
+        if (keyLower === 'l') {
+          e.preventDefault()
+          setCopilotOpen((v) => !v)
+          return
+        }
+        if (keyLower === 'b') {
+          e.preventDefault()
+          setSidebarOpen((v) => !v)
+          return
+        }
+        if (keyLower === 'n') {
+          e.preventDefault()
+          setConnectModal({ open: true, tab: 'new' })
+          return
+        }
+        if (e.key === ',') {
+          e.preventDefault()
+          setModelModalOpen(true)
+          return
+        }
+        if (['1', '2', '3'].includes(e.key)) {
+          const ov = overlayStateRef.current
+          const modalUp =
+            ov.paletteOpen ||
+            ov.connectOpen ||
+            ov.modelOpen ||
+            ov.copyOpen ||
+            ov.fixOpen ||
+            ov.snapshotsOpen
+          if (!modalUp && !isTypingTarget(e.target as HTMLElement | null)) {
+            e.preventDefault()
+            setActiveTab(e.key === '1' ? 'objects' : e.key === '2' ? 'insights' : 'governance')
+          }
+          return
+        }
+      }
+
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented) return
+        const ov = overlayStateRef.current
+        if (ov.paletteOpen) {
+          setPaletteOpen(false)
+          return
+        }
+        if (ov.fixOpen) {
+          setFixModal({ snap: null, onApplied: () => {} })
+          return
+        }
+        if (ov.copyOpen) {
+          setCopyModal({ open: false, keys: [] })
+          return
+        }
+        if (ov.modelOpen) {
+          setModelModalOpen(false)
+          return
+        }
+        if (ov.connectOpen) {
+          setConnectModal((m) => ({ ...m, open: false }))
+          return
+        }
+        if (ov.snapshotsOpen) {
+          setSnapshotsOpen(false)
+          return
+        }
+        if (ov.transfersOpen) {
+          setTransfersOpen(false)
+          return
+        }
+        if (ov.copilotOpen && window.innerWidth < 1280) {
+          setCopilotOpen(false)
+          return
+        }
+        if (ov.sidebarOpen && window.innerWidth < 768) {
+          setSidebarOpen(false)
+        }
       }
     }
+
     const onMenu = (ev: Event) => {
       const action = (ev as CustomEvent<string>).detail
       if (action === 'connect') setConnectModal({ open: true, tab: 'new' })
       else if (action === 'palette') setPaletteOpen((v) => !v)
-      else if (action === 'sidebar') setSidebarOpen((v) => !v)
+      else if (action === 'settings') setModelModalOpen(true)
+      else if (action === 'refresh') {
+        setViewRefreshNonce((n) => n + 1)
+        setGovRefreshNonce((n) => n + 1)
+      } else if (action === 'sidebar') setSidebarOpen((v) => !v)
       else if (action === 'copilot') setCopilotOpen((v) => !v)
-      else if (action === 'tab:objects') setActiveTab('objects')
-      else if (action === 'tab:insights') setActiveTab('insights')
-      else if (action === 'tab:governance') setActiveTab('governance')
+      else if (
+        action === 'tab:objects' ||
+        action === 'tab:insights' ||
+        action === 'tab:governance'
+      ) {
+        const ov = overlayStateRef.current
+        const modalUp =
+          ov.paletteOpen ||
+          ov.connectOpen ||
+          ov.modelOpen ||
+          ov.copyOpen ||
+          ov.fixOpen ||
+          ov.snapshotsOpen
+        if (!modalUp && !isTypingTarget(document.activeElement as HTMLElement | null)) {
+          setActiveTab(
+            action === 'tab:objects'
+              ? 'objects'
+              : action === 'tab:insights'
+                ? 'insights'
+                : 'governance',
+          )
+        }
+      }
     }
     window.addEventListener('keydown', onKey)
     window.addEventListener('sagent:menu', onMenu)
@@ -299,9 +478,9 @@ export function App() {
         const list = res.bucketDetails || []
         setBucketsByConn((m) => ({ ...m, [connId]: list }))
         if (!res.ok && res.error) notify(res.error, 'err')
-        if (autoSelectFirst && list.length > 0) {
+        if (autoSelectFirst && list.length > 0 && !userNavigatedRef.current) {
           setActiveConn(connId)
-          setActiveBucket(list[0]!.name)
+          setActiveBucket((cur) => cur || list[0]!.name)
           setPrefix('')
         }
         return list
@@ -317,6 +496,7 @@ export function App() {
 
   const refreshState = useCallback(
     async (init = false): Promise<WorkbenchState | null> => {
+      if (IS_TAURI_BOOT_ORIGIN) return null
       try {
         setBootError('')
         const s = await apiJson<WorkbenchState>('/api/state')
@@ -339,11 +519,14 @@ export function App() {
   )
 
   useEffect(() => {
-    void refreshState(true)
+    if (!IS_TAURI_BOOT_ORIGIN) {
+      void refreshState(true)
+    }
   }, [refreshState])
 
+  const hasBooted = Boolean(state)
   useEffect(() => {
-    if (!state) return
+    if (!hasBooted) return
     const es = new EventSource('/api/transfers/stream')
     es.addEventListener('init', (ev) => {
       try {
@@ -370,7 +553,7 @@ export function App() {
       }
     })
     return () => es.close()
-  }, [state])
+  }, [hasBooted])
 
   useEffect(() => {
     const onDownloadDone = (ev: Event) => {
@@ -389,7 +572,6 @@ export function App() {
     return () => window.removeEventListener('sagent:download-done', onDownloadDone)
   }, [lang, notify])
 
-  const hasBooted = Boolean(state)
   useEffect(() => {
     if (!hasBooted) return
     let cancelled = false
@@ -454,11 +636,7 @@ export function App() {
 
     const nextConn = matchedConn || activeConn
     setExpandedConns((m) => ({ ...m, [nextConn]: true }))
-    setActiveConn(nextConn)
-    setActiveBucket(targetBucket)
-    setPrefix(targetPrefix)
-    setInspectedKey(null)
-    setSelectedKeys([])
+    navigateLocation(nextConn, targetBucket, targetPrefix)
     setActiveTab('objects')
     if (!matchedConn) {
       notify(
@@ -478,16 +656,17 @@ export function App() {
     copyModal.open ||
     Boolean(fixModal.snap) ||
     snapshotsOpen ||
-    paletteOpen
+    paletteOpen ||
+    transfersOpen
 
   const headerLeading = (
     <button
       type="button"
       onClick={() => setSidebarOpen((v) => !v)}
       title={`${t(lang, 'toggleSidebar')} (⌘B)`}
-      className={`btn-ghost mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
+      className={`btn-ghost mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-[margin] duration-150 ${
         sidebarOpen ? 'md:hidden' : ''
-      } ${!sidebarOpen && IS_TAURI_MAC ? 'ml-[66px]' : ''}`}
+      } ${!sidebarOpen && IS_TAURI_MAC && !isFullscreen ? 'ml-[66px]' : ''}`}
     >
       <PanelLeft className="h-4 w-4" />
     </button>
@@ -553,14 +732,12 @@ export function App() {
 
       {/* Recessed macOS Left Rail (Overlay drawer on <768px so narrow screens never clip) */}
       {sidebarOpen && (
-        <div
-          className="fixed inset-y-0 left-0 z-40 h-full shadow-2xl md:static md:z-auto md:shadow-none"
-          style={{ backgroundColor: 'var(--bg-canvas)' }}
-        >
+        <div className="fixed inset-y-0 left-0 z-40 h-full bg-[var(--bg-sidebar)] shadow-2xl md:static md:z-auto md:bg-transparent md:shadow-none">
           <Sidebar
             lang={lang}
             dark={dark}
             isTauriMac={IS_TAURI_MAC}
+            isFullscreen={isFullscreen}
             activeTab={activeTab}
             connections={state.connections}
             bucketsByConn={bucketsByConn}
@@ -572,7 +749,7 @@ export function App() {
             totalTransferSpeed={totalSpeed}
             totalTransfers={transfers.length}
             snapshotsCount={state.snapshotsCount ?? 0}
-            version={state.version || '58.1.0'}
+            version={state.version || '58.2.0'}
             availableUpdate={availableUpdate}
             onSelectTab={(tab) => {
               setActiveTab(tab)
@@ -603,10 +780,7 @@ export function App() {
                   { method: 'POST', body: JSON.stringify({ conn: connId, name }) },
                 )
                 setBucketsByConn((m) => ({ ...m, [connId]: res.bucketDetails || [] }))
-                setActiveConn(connId)
-                setActiveBucket(res.bucket)
-                setPrefix('')
-                setInspectedKey(null)
+                navigateLocation(connId, res.bucket, '')
                 notify(
                   lang === 'zh'
                     ? `已创建存储桶「${res.bucket}」`
@@ -619,11 +793,7 @@ export function App() {
               }
             }}
             onSelectBucket={(connId, bucket) => {
-              setActiveConn(connId)
-              setActiveBucket(bucket)
-              setPrefix('')
-              setInspectedKey(null)
-              setSelectedKeys([])
+              navigateLocation(connId, bucket, '')
               closeSidebarOnMobile()
             }}
             onDeleteConn={async (connId) => {
@@ -651,6 +821,7 @@ export function App() {
                   const fallback =
                     nextState?.connections.find((c) => c.isDefault) || nextState?.connections[0]
                   if (fallback) {
+                    userNavigatedRef.current = false
                     setActiveConn(fallback.id)
                     setExpandedConns((m) => ({ ...m, [fallback.id]: true }))
                     void loadBuckets(fallback.id, true)
@@ -672,6 +843,7 @@ export function App() {
 
       {/* Floating Workspace Sheet Container */}
       <div
+        data-tauri-drag-region
         className={`flex min-w-0 flex-1 gap-2 overflow-hidden py-2 pr-2 ${
           sidebarOpen ? 'pl-2 md:pl-0' : 'pl-2'
         }`}
@@ -680,7 +852,7 @@ export function App() {
           {!activeBucket ? (
             <div className="flex h-full flex-col">
               <div
-                data-tauri-drag-region
+                data-tauri-drag-region="deep"
                 className="flex h-[52px] shrink-0 items-center justify-between border-b px-5"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
@@ -712,15 +884,17 @@ export function App() {
             <ObjectExplorer
               lang={lang}
               conn={activeConn}
+              provider={activeConnInfo?.provider}
               bucket={activeBucket}
               prefix={prefix}
+              refreshNonce={viewRefreshNonce}
               selectedKeys={selectedKeys}
               transfers={transfers}
               modalOpen={anyModalOpen}
               providerBadge={providerBadge}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
-              onPrefixChange={setPrefix}
+              onPrefixChange={handlePrefixChange}
               onSelectedKeysChange={setSelectedKeys}
               onInspectedKeyChange={setInspectedKey}
               onOpenLakehouse={() => {
@@ -738,15 +912,17 @@ export function App() {
             <SpaceAnalyticsView
               lang={lang}
               conn={activeConn}
+              provider={activeConnInfo?.provider}
               bucket={activeBucket}
               prefix={prefix}
+              refreshNonce={viewRefreshNonce}
               initialMode={insightsMode}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
-              onDrillPrefix={(p) => setPrefix(p)}
+              onDrillPrefix={handlePrefixChange}
               onJumpToObject={(key) => {
                 const slash = key.lastIndexOf('/')
-                setPrefix(slash >= 0 ? key.slice(0, slash + 1) : '')
+                handlePrefixChange(slash >= 0 ? key.slice(0, slash + 1) : '')
                 setActiveTab('objects')
               }}
               onAskCopilot={(p) => {
@@ -824,6 +1000,9 @@ export function App() {
         sourceKeys={copyModal.keys}
         connections={state.connections}
         bucketsByConn={bucketsByConn}
+        onEnsureBuckets={(connId) => {
+          if (!bucketsByConn[connId]) void loadBuckets(connId, false)
+        }}
         onClose={() => setCopyModal({ open: false, keys: [] })}
         onStarted={() => {
           setTransfersOpen(true)
@@ -836,6 +1015,7 @@ export function App() {
         lang={lang}
         snapshot={fixModal.snap}
         conn={activeConn}
+        provider={activeConnInfo?.provider}
         onClose={() => setFixModal({ snap: null, onApplied: () => {} })}
         onApplied={() => {
           fixModal.onApplied()
@@ -861,12 +1041,7 @@ export function App() {
         connections={state.connections}
         bucketsByConn={bucketsByConn}
         onClose={() => setPaletteOpen(false)}
-        onSelectBucket={(c, b) => {
-          setActiveConn(c)
-          setActiveBucket(b)
-          setPrefix('')
-          setInspectedKey(null)
-        }}
+        onSelectBucket={(c, b) => navigateLocation(c, b, '')}
         onSelectTab={setActiveTab}
         onOpenInsightsMode={(mode) => setInsightsMode({ mode, nonce: Date.now() })}
         onOpenGovTool={(tool, xrayUrl) => setGovFocusTool({ tool, xrayUrl, nonce: Date.now() })}
@@ -886,22 +1061,23 @@ export function App() {
         lang={lang}
         open={transfersOpen}
         jobs={transfers}
+        onNotify={notify}
         onClose={() => setTransfersOpen(false)}
       />
 
       {/* Frosted Glass Floating Toasts */}
-      <div className="pointer-events-none fixed right-5 bottom-5 z-50 flex flex-col gap-2">
+      <div className="pointer-events-none fixed right-4 bottom-4 z-50 flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2 sm:right-5 sm:bottom-5 sm:max-w-md">
         {toasts.map((toast) => (
           <div
             key={toast.id}
-            className="surface-glass animate-modal flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium"
+            className="surface-glass animate-modal flex max-w-full items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium"
           >
             {toast.tone === 'err' ? (
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
             ) : (
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
             )}
-            <span>{toast.msg}</span>
+            <span className="break-words">{toast.msg}</span>
           </div>
         ))}
       </div>

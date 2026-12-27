@@ -60,7 +60,6 @@ const READ_POSIX = new Set([
   'sort',
   'uniq',
   'tr',
-  'awk',
   'stat',
   'file',
   'du',
@@ -76,7 +75,6 @@ const READ_POSIX = new Set([
   'dig',
   'nslookup',
   'host',
-  'openssl',
   'base64',
   'sha256sum',
   'shasum',
@@ -90,8 +88,89 @@ const READ_POSIX = new Set([
 
 const mk = (risk: RiskLevel, category: string, reason: string) => ({ risk, category, reason })
 
+/** Extract balanced subshell bodies for $(...), <(...), >(...), and `...` outside single quotes. */
+function extractSubshells(raw: string): string[] {
+  const found: string[] = []
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    const next = raw[i + 1]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      continue
+    }
+    if (ch === '\\' && next) {
+      i++
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = quote === ch ? null : ch
+      continue
+    }
+    if (ch === '`') {
+      let j = i + 1
+      let body = ''
+      while (j < raw.length && raw[j] !== '`') {
+        if (raw[j] === '\\' && j + 1 < raw.length) {
+          body += raw[j + 1]
+          j += 2
+          continue
+        }
+        body += raw[j]
+        j++
+      }
+      if (body.trim()) found.push(body)
+      i = j
+      continue
+    }
+    if ((ch === '$' || ch === '<' || ch === '>') && next === '(') {
+      let depth = 1
+      let j = i + 2
+      let innerQuote: '"' | "'" | null = null
+      while (j < raw.length && depth > 0) {
+        const c = raw[j]!
+        if (innerQuote) {
+          if (c === '\\' && innerQuote === '"' && j + 1 < raw.length) {
+            j += 2
+            continue
+          }
+          if (c === innerQuote) innerQuote = null
+          j++
+          continue
+        }
+        if (c === '"' || c === "'") {
+          innerQuote = c
+          j++
+          continue
+        }
+        if (c === '\\' && j + 1 < raw.length) {
+          j += 2
+          continue
+        }
+        if (c === '(') depth++
+        else if (c === ')') depth--
+        j++
+      }
+      const body = raw.slice(i + 2, Math.max(i + 2, j - 1))
+      if (body.trim()) found.push(body)
+      i = Math.max(i, j - 1)
+    }
+  }
+  return found
+}
+
+function isDevNullTarget(after: string): boolean {
+  if (after.startsWith('&')) return true
+  const m = after.match(/^([^\s;|&<>()]+)/)
+  const target = m?.[1]?.replace(/^["']|["']$/g, '')
+  return target === '/dev/null'
+}
+
 /** Split compound shell command into executable segments while honoring quotes. */
-export function splitShellSegments(raw: string): { segments: string[]; hasRedirect: boolean } {
+export function splitShellSegments(
+  raw: string,
+  depth = 0,
+): { segments: string[]; hasRedirect: boolean } {
   const segments: string[] = []
   let cur = ''
   let quote: '"' | "'" | null = null
@@ -103,6 +182,7 @@ export function splitShellSegments(raw: string): { segments: string[]; hasRedire
 
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!
+    const prev = raw[i - 1]
     const next = raw[i + 1]
     if (quote) {
       if (ch === '\\' && quote === '"' && next) {
@@ -129,22 +209,43 @@ export function splitShellSegments(raw: string): { segments: string[]; hasRedire
       if (ch === '|' && next === '|') i++
       continue
     }
-    if (ch === '&' && next === '&') {
-      push()
-      i++
-      continue
+    if (ch === '&') {
+      if (next === '&') {
+        push()
+        i++
+        continue
+      }
+      if (next === '>') {
+        const after = raw.slice(i + (raw[i + 2] === '>' ? 3 : 2)).trimStart()
+        if (!isDevNullTarget(after)) hasRedirect = true
+        cur += ch
+        continue
+      }
+      if (prev !== '>' && prev !== '<') {
+        // Standalone background separator `&` starts a new command segment
+        push()
+        continue
+      }
     }
-    if (ch === '>' && raw[i - 1] !== '2') {
-      const after = raw.slice(i + 1).trimStart()
-      if (!after.startsWith('&') && !after.startsWith('/dev/null')) hasRedirect = true
+    if (ch === '>' && next !== '(') {
+      const skip = next === '>' ? 2 : 1
+      const after = raw.slice(i + skip).trimStart()
+      if (!isDevNullTarget(after)) hasRedirect = true
+      if (skip === 2) {
+        cur += '>>'
+        i++
+        continue
+      }
     }
     cur += ch
   }
   push()
 
-  for (const re of [/\$\(([^)]+)\)/g, /`([^`]+)`/g]) {
-    for (const m of raw.matchAll(re)) {
-      if (m[1]?.trim()) segments.push(...splitShellSegments(m[1]).segments)
+  if (depth < 6) {
+    for (const sub of extractSubshells(raw)) {
+      const nested = splitShellSegments(sub, depth + 1)
+      segments.push(...nested.segments)
+      if (nested.hasRedirect) hasRedirect = true
     }
   }
   return { segments, hasRedirect }

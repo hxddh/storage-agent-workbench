@@ -2,7 +2,7 @@ import { Check, Copy } from 'lucide-react'
 import { Fragment, useState } from 'react'
 import { copyToClipboard } from '../api'
 
-function CodeBlock(props: { lang: string; code: string }) {
+function CodeBlock(props: { lang: string; code: string; uiLang?: 'zh' | 'en' }) {
   const [copied, setCopied] = useState(false)
   return (
     <div
@@ -35,7 +35,13 @@ function CodeBlock(props: { lang: string; code: string }) {
           ) : (
             <Copy className="h-3 w-3" />
           )}
-          {copied ? 'Copied' : 'Copy'}
+          {copied
+            ? props.uiLang === 'zh'
+              ? '已复制'
+              : 'Copied'
+            : props.uiLang === 'zh'
+              ? '复制'
+              : 'Copy'}
         </button>
       </div>
       <pre className="overflow-x-auto p-3 font-mono-num text-[11px] leading-relaxed">
@@ -46,14 +52,16 @@ function CodeBlock(props: { lang: string; code: string }) {
 }
 
 function renderInline(text: string, onJumpUri?: (uri: string) => void) {
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|(?:s3|oss|cos):\/\/[^\s)`"']+)/g)
+  const parts = text.split(
+    /(`[^`]+`|\*\*[^*]+\*\*|(?:s3|oss|cos):\/\/[^\s)`"'，。；：！？）》】]+)/g,
+  )
   return parts.map((part, idx) => {
     if (!part) return null
     if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
       return (
         <code
           key={idx}
-          className="rounded-md px-1.5 py-0.5 font-mono-num text-[11px] text-indigo-700 dark:text-indigo-300"
+          className="break-all rounded-md px-1.5 py-0.5 font-mono-num text-[11px] text-indigo-700 dark:text-indigo-300"
           style={{ backgroundColor: 'var(--bg-elevated)' }}
         >
           {part.slice(1, -1)}
@@ -68,22 +76,30 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
       )
     }
     if (/^(?:s3|oss|cos):\/\//i.test(part) && onJumpUri) {
+      const cleaned = part.replace(/[.,;:!?]+$/, '')
+      const trailing = part.slice(cleaned.length)
       return (
-        <button
-          key={idx}
-          type="button"
-          onClick={() => onJumpUri(part)}
-          className="font-mono-num text-[11.5px] text-indigo-600 underline decoration-indigo-500/35 hover:decoration-indigo-500 dark:text-indigo-400"
-        >
-          {part}
-        </button>
+        <Fragment key={idx}>
+          <button
+            type="button"
+            onClick={() => onJumpUri(cleaned)}
+            className="break-all font-mono-num text-[11.5px] text-indigo-600 underline decoration-indigo-500/35 hover:decoration-indigo-500 dark:text-indigo-400"
+          >
+            {cleaned}
+          </button>
+          {trailing}
+        </Fragment>
       )
     }
     return <Fragment key={idx}>{part}</Fragment>
   })
 }
 
-export function MarkdownView(props: { text: string; onJumpUri?: (uri: string) => void }) {
+export function MarkdownView(props: {
+  text: string
+  uiLang?: 'zh' | 'en'
+  onJumpUri?: (uri: string) => void
+}) {
   const lines = props.text.split('\n')
   const blocks: Array<
     | { kind: 'code'; lang: string; code: string }
@@ -182,6 +198,12 @@ export function MarkdownView(props: { text: string; onJumpUri?: (uri: string) =>
       i < lines.length &&
       lines[i]!.trim() &&
       !lines[i]!.trim().startsWith('```') &&
+      !lines[i]!.trim().startsWith('> ') &&
+      !(
+        lines[i]!.includes('|') &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]!)
+      ) &&
       !/^#{1,3}\s+/.test(lines[i]!.trim()) &&
       !/^\s*[-*]\s+/.test(lines[i]!) &&
       !/^\s*\d+\.\s+/.test(lines[i]!)
@@ -193,9 +215,10 @@ export function MarkdownView(props: { text: string; onJumpUri?: (uri: string) =>
   }
 
   return (
-    <div className="space-y-2 text-[12.5px] leading-relaxed">
+    <div className="space-y-2 break-words text-[12.5px] leading-relaxed">
       {blocks.map((b, idx) => {
-        if (b.kind === 'code') return <CodeBlock key={idx} lang={b.lang} code={b.code} />
+        if (b.kind === 'code')
+          return <CodeBlock key={idx} lang={b.lang} code={b.code} uiLang={props.uiLang} />
         if (b.kind === 'heading') {
           const cls =
             b.level === 1

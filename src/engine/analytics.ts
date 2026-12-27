@@ -177,7 +177,9 @@ export async function analyzeBucketSpace(
   let cursor: string | undefined
   let truncated = false
 
-  while (objects.length < maxObjects) {
+  let pages = 0
+  while (objects.length < maxObjects && pages < 50) {
+    pages++
     const page = await driver.listObjects(bucket, {
       prefix,
       delimiter: '',
@@ -195,16 +197,17 @@ export async function analyzeBucketSpace(
     }
     if (!page.truncated || !page.nextCursor) break
     cursor = page.nextCursor
-    if (objects.length >= maxObjects) {
+    if (objects.length >= maxObjects || pages >= 50) {
       truncated = true
       break
     }
   }
 
-  const [versions, mpus] = await Promise.all([
+  const [versions, rawMpus] = await Promise.all([
     driver.listObjectVersions(bucket, { prefix, maxKeys: 1000 }).catch(() => []),
     driver.listMultipartUploads(bucket, 200).catch(() => []),
   ])
+  const mpus = prefix ? rawMpus.filter((u) => u.key.startsWith(prefix)) : rawMpus
 
   const GB = 1024 ** 3
   let totalBytes = 0

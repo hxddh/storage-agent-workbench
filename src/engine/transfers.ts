@@ -235,11 +235,29 @@ export class TransferManager extends EventEmitter {
         const dstDriver = getDriver(params.destConnectionId)
         const destPrefix = (params.destPrefix || '').replace(/^\/+/, '')
 
+        // Compute common directory prefix so keys from distinct folders never overwrite each other
+        const dirs = params.sourceKeys.map((k) => {
+          const idx = k.lastIndexOf('/')
+          return idx >= 0 ? k.slice(0, idx + 1) : ''
+        })
+        let commonDir = dirs[0] || ''
+        for (const d of dirs.slice(1)) {
+          while (commonDir && !d.startsWith(commonDir)) {
+            const cut = commonDir.slice(0, -1).lastIndexOf('/')
+            commonDir = cut >= 0 ? commonDir.slice(0, cut + 1) : ''
+          }
+        }
+
         for (const srcKey of params.sourceKeys) {
           if (ac.signal.aborted) return
-          const fileName = srcKey.split('/').pop() || srcKey
+          const relPath =
+            commonDir && srcKey.startsWith(commonDir)
+              ? srcKey.slice(commonDir.length)
+              : params.sourceKeys.length === 1
+                ? srcKey.split('/').pop() || srcKey
+                : srcKey.replace(/^\/+/, '')
           const destKey = destPrefix
-            ? `${destPrefix.endsWith('/') ? destPrefix : `${destPrefix}/`}${fileName}`
+            ? `${destPrefix.endsWith('/') ? destPrefix : `${destPrefix}/`}${relPath}`
             : srcKey
 
           if (sameConn) {
@@ -255,30 +273,43 @@ export class TransferManager extends EventEmitter {
               params.sourceBucket,
               srcKey,
             )
+            const onAbort = () => stream.destroy(new Error('Transfer cancelled'))
+            ac.signal.addEventListener('abort', onAbort, { once: true })
             job.bytesTotal += size
-            await dstDriver.putObject(params.destBucket, destKey, stream, {
-              contentType,
-              storageClass: params.storageClass,
-              onProgress: (loaded) => {
-                const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000)
-                job.speedBytesPerSec = Math.round((job.bytesDone + loaded) / elapsed)
-                job.updatedAt = new Date().toISOString()
-                this.emit('update', job)
-              },
-            })
+            try {
+              await dstDriver.putObject(params.destBucket, destKey, stream, {
+                contentType,
+                contentLength: size,
+                storageClass: params.storageClass,
+                onProgress: (loaded) => {
+                  const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000)
+                  job.speedBytesPerSec = Math.round((job.bytesDone + loaded) / elapsed)
+                  job.updatedAt = new Date().toISOString()
+                  this.emit('update', job)
+                },
+              })
+            } catch (err) {
+              stream.destroy()
+              throw err
+            } finally {
+              ac.signal.removeEventListener('abort', onAbort)
+            }
             job.bytesDone += size
           }
+          if (ac.signal.aborted) return
           job.itemsDone++
           const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000)
           job.speedBytesPerSec = Math.round(job.bytesDone / elapsed)
           job.updatedAt = new Date().toISOString()
           this.emit('update', job)
         }
-        this.finishJob(job, 'completed')
+        if (!ac.signal.aborted) this.finishJob(job, 'completed')
       } catch (err) {
         if (!ac.signal.aborted) {
           this.finishJob(job, 'failed', err instanceof Error ? err.message : String(err))
         }
+      } finally {
+        this.controllers.delete(job.id)
       }
     })()
 
@@ -313,21 +344,39 @@ export class TransferManager extends EventEmitter {
       try {
         const srcDriver = getDriver(params.sourceConnectionId)
         const dstDriver = getDriver(params.destConnectionId)
-        const srcPage = await srcDriver.listObjects(params.sourceBucket, {
-          prefix: params.sourcePrefix,
-          delimiter: '',
-          maxKeys: Math.min(1000, params.maxObjects ?? 500),
-        })
-        const dstPage = await dstDriver
-          .listObjects(params.destBucket, {
-            prefix: params.destPrefix,
-            delimiter: '',
-            maxKeys: 1000,
-          })
-          .catch(() => ({ objects: [] }))
+        const maxItems = Math.min(10_000, Math.max(1, params.maxObjects ?? 5000))
 
-        const existingMap = new Map(dstPage.objects.map((o) => [o.key, o.size]))
-        const srcItems = srcPage.objects.filter((o) => !o.isFolder)
+        const listAll = async (
+          drv: ReturnType<typeof getDriver>,
+          bucket: string,
+          prefix: string,
+          cap: number,
+        ) => {
+          const out: Array<{ key: string; size: number; isFolder: boolean }> = []
+          let cursor: string | undefined
+          for (let pageIdx = 0; pageIdx < 30 && out.length < cap; pageIdx++) {
+            if (ac.signal.aborted) break
+            const page = await drv.listObjects(bucket, {
+              prefix,
+              delimiter: '',
+              cursor,
+              maxKeys: Math.min(1000, cap - out.length),
+            })
+            out.push(...page.objects)
+            if (!page.truncated || !page.nextCursor) break
+            cursor = page.nextCursor
+          }
+          return out
+        }
+
+        const [srcAll, dstAll] = await Promise.all([
+          listAll(srcDriver, params.sourceBucket, params.sourcePrefix, maxItems),
+          listAll(dstDriver, params.destBucket, params.destPrefix, maxItems * 2).catch(() => []),
+        ])
+        if (ac.signal.aborted) return
+
+        const existingMap = new Map(dstAll.map((o) => [o.key, o.size]))
+        const srcItems = srcAll.filter((o) => !o.isFolder)
         job.itemsTotal = srcItems.length
         job.bytesTotal = srcItems.reduce((s, o) => s + o.size, 0)
         this.emit('update', job)
@@ -353,15 +402,26 @@ export class TransferManager extends EventEmitter {
               storageClass: params.storageClass,
             })
           } else {
-            const { stream, contentType } = await srcDriver.getObjectStream(
+            const { stream, size, contentType } = await srcDriver.getObjectStream(
               params.sourceBucket,
               item.key,
             )
-            await dstDriver.putObject(params.destBucket, destKey, stream, {
-              contentType,
-              storageClass: params.storageClass,
-            })
+            const onAbort = () => stream.destroy(new Error('Transfer cancelled'))
+            ac.signal.addEventListener('abort', onAbort, { once: true })
+            try {
+              await dstDriver.putObject(params.destBucket, destKey, stream, {
+                contentType,
+                contentLength: size,
+                storageClass: params.storageClass,
+              })
+            } catch (err) {
+              stream.destroy()
+              throw err
+            } finally {
+              ac.signal.removeEventListener('abort', onAbort)
+            }
           }
+          if (ac.signal.aborted) return
           job.itemsDone++
           job.bytesDone += item.size
           const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000)
@@ -369,11 +429,13 @@ export class TransferManager extends EventEmitter {
           job.updatedAt = new Date().toISOString()
           this.emit('update', job)
         }
-        this.finishJob(job, 'completed')
+        if (!ac.signal.aborted) this.finishJob(job, 'completed')
       } catch (err) {
         if (!ac.signal.aborted) {
           this.finishJob(job, 'failed', err instanceof Error ? err.message : String(err))
         }
+      } finally {
+        this.controllers.delete(job.id)
       }
     })()
 
@@ -405,15 +467,18 @@ export class TransferManager extends EventEmitter {
           await driver.copyObject(params.bucket, key, params.bucket, key, {
             storageClass: params.storageClass,
           })
+          if (ac.signal.aborted) return
           job.itemsDone++
           job.updatedAt = new Date().toISOString()
           this.emit('update', job)
         }
-        this.finishJob(job, 'completed')
+        if (!ac.signal.aborted) this.finishJob(job, 'completed')
       } catch (err) {
         if (!ac.signal.aborted) {
           this.finishJob(job, 'failed', err instanceof Error ? err.message : String(err))
         }
+      } finally {
+        this.controllers.delete(job.id)
       }
     })()
 

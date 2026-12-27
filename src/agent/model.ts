@@ -195,7 +195,7 @@ const DEFAULT_MODELS: Record<ProviderName, string> = {
   compatible: 'qwen2.5-coder:14b',
 }
 
-function getProviderApiKey(provider: ProviderName): string {
+function getProviderApiKey(provider: ProviderName, baseURL?: string): string {
   const cfg = readUserConfig()
   const saved = cfg.apiKeys?.[provider]?.trim() || ''
   if (provider === 'anthropic') {
@@ -212,7 +212,13 @@ function getProviderApiKey(provider: ProviderName): string {
       saved
     )
   }
-  return process.env.SAGENT_API_KEY || process.env.OPENAI_API_KEY || saved
+  // For OpenAI-compatible third-party gateways (DeepSeek / Qwen / OpenRouter / Ollama),
+  // prefer explicit SAGENT_API_KEY or saved compatible key; never leak OPENAI_API_KEY to foreign hosts.
+  if (process.env.SAGENT_API_KEY) return process.env.SAGENT_API_KEY
+  if (saved) return saved
+  const targetUrl = (baseURL || cfg.baseUrls?.compatible || cfg.baseUrl || '').toLowerCase()
+  const isThirdPartyHost = Boolean(targetUrl && !targetUrl.includes('api.openai.com'))
+  return isThirdPartyHost ? '' : process.env.OPENAI_API_KEY || ''
 }
 
 export function parseModelSpec(
@@ -233,7 +239,12 @@ export function parseModelSpec(
     if (/^claude-/i.test(spec)) return { provider: 'anthropic', modelId: spec }
     if (/^gemini-/i.test(spec)) return { provider: 'gemini', modelId: spec }
     if (/^(gpt-|o1|o3|o4|codex)/i.test(spec)) return { provider: 'openai', modelId: spec }
-    if (process.env.SAGENT_BASE_URL || userCfg.baseUrl || userCfg.provider === 'compatible') {
+    if (
+      process.env.SAGENT_BASE_URL ||
+      userCfg.baseUrls?.compatible ||
+      userCfg.baseUrl ||
+      userCfg.provider === 'compatible'
+    ) {
       return { provider: 'compatible', modelId: spec }
     }
   }
@@ -252,7 +263,12 @@ export function parseModelSpec(
   if (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || userCfg.apiKeys?.gemini) {
     return { provider: 'gemini', modelId: spec || DEFAULT_MODELS.gemini }
   }
-  if (process.env.SAGENT_BASE_URL || process.env.OLLAMA_HOST || userCfg.baseUrl) {
+  if (
+    process.env.SAGENT_BASE_URL ||
+    process.env.OLLAMA_HOST ||
+    userCfg.baseUrls?.compatible ||
+    userCfg.baseUrl
+  ) {
     return { provider: 'compatible', modelId: spec || DEFAULT_MODELS.compatible }
   }
   return null
@@ -276,9 +292,9 @@ export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
 
   const userCfg = readUserConfig()
   const { provider, modelId } = parsed
+  const hasScopedBase = Boolean(userCfg.baseUrls && Object.keys(userCfg.baseUrls).length > 0)
   const legacyBaseForProvider =
-    userCfg.baseUrl &&
-    ((userCfg.provider || 'compatible') === provider || provider === 'compatible')
+    !hasScopedBase && userCfg.baseUrl && (userCfg.provider || 'compatible') === provider
       ? userCfg.baseUrl
       : undefined
   const baseURL =
@@ -338,7 +354,7 @@ export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
 
   const compatUrl =
     baseURL || `${(process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '')}/v1`
-  const apiKey = getProviderApiKey('compatible') || 'ollama'
+  const apiKey = getProviderApiKey('compatible', compatUrl) || 'ollama'
   const compat = createOpenAICompatible({ name: 'compatible', baseURL: compatUrl, apiKey })
   return {
     provider: 'compatible',

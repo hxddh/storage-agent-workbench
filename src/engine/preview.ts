@@ -6,10 +6,48 @@
  * - CSV / TSV / JSON / JSONL / Gzip: bounded Range peek + structured table / pretty JSON rendering.
  * - Images / SVG / Text / Logs / Code: instant preview with byte/line safety limits.
  */
-import { gunzipSync } from 'node:zlib'
+import { createGunzip, constants as zlibConstants } from 'node:zlib'
 import { parquetMetadataAsync, parquetReadObjects } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
 import type { StorageDriver } from '../drivers/types.js'
+
+function boundedGunzip(
+  raw: Uint8Array,
+  maxBytes: number,
+): Promise<{ bytes: Uint8Array; truncated: boolean } | null> {
+  return new Promise((resolve) => {
+    const gunzip = createGunzip({ finishFlush: zlibConstants.Z_SYNC_FLUSH })
+    const chunks: Buffer[] = []
+    let total = 0
+    let truncated = false
+    let settled = false
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      if (!ok && total === 0) {
+        resolve(null)
+        return
+      }
+      resolve({ bytes: new Uint8Array(Buffer.concat(chunks).subarray(0, maxBytes)), truncated })
+    }
+    gunzip.on('data', (chunk: Buffer) => {
+      const remaining = maxBytes - total
+      if (chunk.length > remaining) {
+        if (remaining > 0) chunks.push(chunk.subarray(0, remaining))
+        total = maxBytes
+        truncated = true
+        gunzip.destroy()
+        finish(true)
+        return
+      }
+      chunks.push(chunk)
+      total += chunk.length
+    })
+    gunzip.on('end', () => finish(true))
+    gunzip.on('error', () => finish(total > 0))
+    gunzip.end(Buffer.from(raw))
+  })
+}
 
 export interface ParquetColumnSchema {
   name: string
@@ -229,12 +267,10 @@ export async function previewObject(
   let truncated = stat.size > fetchLimit
 
   if (isGz && rawBytes.byteLength >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b) {
-    try {
-      const gunzipped = gunzipSync(Buffer.from(rawBytes))
-      bytes = new Uint8Array(gunzipped.subarray(0, maxBytes))
-      if (gunzipped.byteLength > maxBytes) truncated = true
-    } catch {
-      // Partial gzip chunk or invalid gzip; fall through to binary/text
+    const gunzipped = await boundedGunzip(rawBytes, maxBytes)
+    if (gunzipped) {
+      bytes = gunzipped.bytes
+      if (gunzipped.truncated) truncated = true
     }
   }
 
@@ -302,13 +338,13 @@ export async function previewObject(
     const delim = effectiveLower.endsWith('.tsv') ? '\t' : ','
     const lines = text.split(/\r?\n/).filter((l) => l.trim())
     if (lines.length >= 1) {
-      const columns = parseCsvLine(lines[0]!, delim)
+      const columns = parseCsvLine(lines[0]!, delim).map((c, i) => c || `col_${i + 1}`)
       const rows: Array<Record<string, unknown>> = []
       for (const ln of lines.slice(1, 1 + maxRows)) {
         const vals = parseCsvLine(ln, delim)
         const rec: Record<string, unknown> = {}
         columns.forEach((col, i) => {
-          rec[col || `col_${i + 1}`] = vals[i] ?? ''
+          rec[col] = vals[i] ?? ''
         })
         rows.push(rec)
       }

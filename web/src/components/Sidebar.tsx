@@ -83,6 +83,7 @@ export function Sidebar(props: {
   lang: Lang
   dark: boolean
   isTauriMac?: boolean
+  isFullscreen?: boolean
   activeTab: ActiveTab
   connections: ConnectionSummary[]
   bucketsByConn: Record<string, BucketInfo[]>
@@ -137,12 +138,12 @@ export function Sidebar(props: {
   ]
 
   return (
-    <aside className="flex h-full w-[236px] shrink-0 flex-col px-2.5 py-2 select-none">
+    <aside className="flex h-full w-[248px] shrink-0 flex-col px-2.5 py-2 select-none">
       {/* Brand Row (draggable macOS titlebar zone aligned to 52px sheet header) */}
       <div
-        data-tauri-drag-region
-        className={`flex h-[52px] shrink-0 items-center justify-between gap-1 pr-1 ${
-          props.isTauriMac ? 'pl-[74px]' : 'pl-2'
+        data-tauri-drag-region="deep"
+        className={`flex h-[52px] shrink-0 items-center justify-between gap-1 pr-1 transition-[padding] duration-150 ${
+          props.isTauriMac && !props.isFullscreen ? 'pl-[76px]' : 'pl-2'
         }`}
       >
         <div className="pointer-events-none flex min-w-0 items-center gap-2">
@@ -165,11 +166,8 @@ export function Sidebar(props: {
       <button
         type="button"
         onClick={props.onOpenPalette}
-        className="mt-1 flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12px] transition hover:bg-black/[0.06] dark:hover:bg-white/[0.07]"
-        style={{
-          backgroundColor: 'var(--bg-hover)',
-          color: 'var(--text-muted)',
-        }}
+        className="mt-1 flex w-full items-center justify-between rounded-xl bg-[var(--bg-hover)] px-2.5 py-1.5 text-[12px] transition hover:bg-black/[0.075] dark:hover:bg-white/[0.085]"
+        style={{ color: 'var(--text-muted)' }}
       >
         <span className="flex items-center gap-2 truncate">
           <Search className="h-3.5 w-3.5 shrink-0 opacity-75" />
@@ -209,7 +207,7 @@ export function Sidebar(props: {
               />
               <span className="truncate">{item.label}</span>
               <span
-                className="ml-auto font-mono-num text-[10px] opacity-0 transition-opacity group-hover:opacity-55"
+                className="ml-auto font-mono-num text-[10px] opacity-0 transition-opacity group-hover:opacity-65 group-focus-visible:opacity-65"
                 style={{ color: 'var(--text-muted)' }}
               >
                 {item.kbd}
@@ -264,7 +262,7 @@ export function Sidebar(props: {
                     <span className="truncate font-medium">{conn.name}</span>
                   </button>
 
-                  <div className="hidden items-center gap-0.5 group-hover:flex">
+                  <div className="flex items-center gap-0.5 md:hidden md:group-hover:flex md:group-focus-within:flex">
                     <button
                       type="button"
                       onClick={() => {
@@ -304,13 +302,14 @@ export function Sidebar(props: {
                       value={newBucketName}
                       onChange={(e) => setNewBucketName(e.target.value)}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return
                         if (e.key === 'Enter') {
                           void submitCreateBucket(conn.id)
                         } else if (e.key === 'Escape') {
                           setCreatingFor(null)
                         }
                       }}
-                      placeholder="new-bucket-name"
+                      placeholder={props.lang === 'zh' ? '输入新桶名称' : 'new-bucket-name'}
                       className="min-w-0 flex-1 rounded-lg border px-2 py-1 font-mono-num text-[11px] outline-none focus:border-indigo-500"
                       style={{
                         backgroundColor: 'var(--bg-panel)',
@@ -321,9 +320,9 @@ export function Sidebar(props: {
                       type="button"
                       disabled={creatingBusy}
                       onClick={() => void submitCreateBucket(conn.id)}
-                      className="btn-primary rounded-lg px-2 py-1 text-[11px] font-medium"
+                      className="btn-primary rounded-lg px-2 py-1 text-[11px] font-medium disabled:opacity-50"
                     >
-                      OK
+                      {props.lang === 'zh' ? '创建' : 'Create'}
                     </button>
                   </div>
                 )}
