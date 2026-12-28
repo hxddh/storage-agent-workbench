@@ -31,21 +31,19 @@ export class UploadTooLargeError extends Error {
 
 export function getMaxUploadBytes(connectionId?: string): number {
   const envRaw = process.env.SAGENT_MAX_UPLOAD_BYTES?.trim()
-  if (envRaw && /^\d+$/.test(envRaw)) {
-    const parsed = Number(envRaw)
-    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed
-  }
+  const envVal = envRaw && /^\d+$/.test(envRaw) ? Number(envRaw) : Number.NaN
   const cfgVal = readUserConfig().maxUploadBytes
   const globalMax =
-    typeof cfgVal === 'number' && Number.isSafeInteger(cfgVal) && cfgVal > 0
-      ? cfgVal
-      : DEFAULT_MAX_UPLOAD_BYTES
+    Number.isSafeInteger(envVal) && envVal > 0
+      ? envVal
+      : typeof cfgVal === 'number' && Number.isSafeInteger(cfgVal) && cfgVal > 0
+        ? cfgVal
+        : DEFAULT_MAX_UPLOAD_BYTES
   if ((connectionId || '').trim().toLowerCase() === 'sandbox') {
     const sbRaw = process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES?.trim()
+    const sbVal = sbRaw && /^\d+$/.test(sbRaw) ? Number(sbRaw) : Number.NaN
     const sbCap =
-      sbRaw && /^\d+$/.test(sbRaw) && Number(sbRaw) > 0
-        ? Number(sbRaw)
-        : DEFAULT_SANDBOX_MAX_UPLOAD_BYTES
+      Number.isSafeInteger(sbVal) && sbVal > 0 ? sbVal : DEFAULT_SANDBOX_MAX_UPLOAD_BYTES
     return Math.min(globalMax, sbCap)
   }
   return globalMax

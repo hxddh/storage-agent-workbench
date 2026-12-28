@@ -46,11 +46,10 @@ fn parse_http_url(url: &str) -> Option<ParsedHttpUrl<'_>> {
     let rem = &authority[host_end..];
     if rem.is_empty() {
       (host, None)
-    } else if let Some(p_str) = rem.strip_prefix(':') {
+    } else {
+      let p_str = rem.strip_prefix(':')?;
       let p = p_str.parse::<u16>().ok()?;
       (host, Some(p))
-    } else {
-      return None;
     }
   } else if let Some(colon) = authority.rfind(':') {
     let host = &authority[..colon];

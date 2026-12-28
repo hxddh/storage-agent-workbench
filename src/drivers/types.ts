@@ -102,6 +102,16 @@ export interface RefererConfig {
   referers: string[]
 }
 
+export type GovernanceSection =
+  | 'publicAccessBlock'
+  | 'policy'
+  | 'cors'
+  | 'lifecycle'
+  | 'versioning'
+  | 'encryption'
+  | 'acl'
+  | 'referer'
+
 export interface BucketGovernance {
   bucket: string
   provider: CloudProvider
@@ -117,6 +127,8 @@ export interface BucketGovernance {
   corsRules: CorsRule[]
   loggingEnabled?: boolean
   incompleteMultiparts: MultipartUploadInfo[]
+  /** Sections denied with 403 AccessDenied so audit & Safe Fix never overwrite unseen rules. */
+  unreadableSections?: GovernanceSection[]
 }
 
 export interface ConnectionTestResult {

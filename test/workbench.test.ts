@@ -1064,6 +1064,55 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
             f.code === 'PUBLIC_BUCKET_POLICY' && f.fixActionId === 'remove_public_policy_wildcard',
         ),
       ).toBe(true)
+
+      // 9. Codex P1: 403-denied governance sections must never offer or apply destructive Safe Fixes
+      const restrictedDriver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
+        async getBucketGovernance(bucket: string) {
+          const base = await drv.getBucketGovernance(bucket)
+          return {
+            ...base,
+            lifecycleRules: [],
+            corsRules: [],
+            encryption: 'Unknown',
+            versioning: 'Unknown' as const,
+            unreadableSections: ['lifecycle', 'cors', 'encryption', 'versioning'] as const,
+          }
+        },
+      })
+      const restrictedAudit = await runDriverAudit(restrictedDriver, 'prod-datalake')
+      expect(
+        restrictedAudit.actionableFindings.some(
+          (f) =>
+            f.fixActionId === 'add_abort_mpu_7d' ||
+            f.fixActionId === 'fix_128kib_lifecycle' ||
+            f.fixActionId === 'add_noncurrent_expire_90d' ||
+            f.fixActionId === 'enable_encryption_aes256',
+        ),
+      ).toBe(false)
+      await expect(
+        previewSafeFix(restrictedDriver, 'prod-datalake', 'add_abort_mpu_7d'),
+      ).rejects.toThrow(/read permission \(403 AccessDenied\) is missing/i)
+      await expect(
+        previewSafeFix(restrictedDriver, 'prod-datalake', 'apply_cors_rule', {
+          corsRule: { allowedOrigins: ['https://app.example.com'], allowedMethods: ['GET'] },
+        }),
+      ).rejects.toThrow(/read permission \(403 AccessDenied\) is missing/i)
+
+      // 10. Codex P2: SAGENT_MAX_UPLOAD_BYTES global override must still respect Sandbox ceiling
+      const prevMax = process.env.SAGENT_MAX_UPLOAD_BYTES
+      const prevSbMax = process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES
+      try {
+        process.env.SAGENT_MAX_UPLOAD_BYTES = String(512 * 1024 * 1024)
+        process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES = String(1024 * 1024)
+        const { getMaxUploadBytes } = await import('../src/engine/transfers.js')
+        expect(getMaxUploadBytes('prod-s3')).toBe(512 * 1024 * 1024)
+        expect(getMaxUploadBytes('sandbox')).toBe(1024 * 1024)
+      } finally {
+        if (prevMax === undefined) delete process.env.SAGENT_MAX_UPLOAD_BYTES
+        else process.env.SAGENT_MAX_UPLOAD_BYTES = prevMax
+        if (prevSbMax === undefined) delete process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES
+        else process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES = prevSbMax
+      }
     } finally {
       clearDriverCache()
       await srv.close()

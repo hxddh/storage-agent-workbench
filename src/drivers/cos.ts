@@ -422,31 +422,43 @@ export class CosStorageDriver implements StorageDriver {
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
     const p = { Bucket: bucket, Region: this.region }
     const cosAny = this.cos as any
-    const isCosNotConfiguredOrForbidden = (err: unknown): boolean => {
+    const unreadable = new Set<NonNullable<BucketGovernance['unreadableSections']>[number]>()
+    const isCosNotConfigured = (err: unknown): boolean => {
       const e = err as { statusCode?: number; code?: string; error?: { Code?: string } }
       const code = String(e?.code || e?.error?.Code || '')
       if (code === 'NoSuchBucket') return false
       return (
         e?.statusCode === 404 ||
-        e?.statusCode === 403 ||
         /^NoSuch(CORSConfiguration|LifecycleConfiguration|BucketPolicy|ServerSideEncryptionConfiguration)/i.test(
           code,
         )
       )
     }
-    const swallowNotConfigured = (pr: Promise<any>): Promise<any> =>
+    const isCosForbidden = (err: unknown): boolean => {
+      const e = err as { statusCode?: number; code?: string; error?: { Code?: string } }
+      const code = String(e?.code || e?.error?.Code || '')
+      return e?.statusCode === 403 || code === 'AccessDenied' || code === 'Forbidden'
+    }
+    const readSection = (
+      section: NonNullable<BucketGovernance['unreadableSections']>[number],
+      pr: Promise<any>,
+    ): Promise<any> =>
       pr.catch((err) => {
-        if (isCosNotConfiguredOrForbidden(err)) return null
+        if (isCosNotConfigured(err)) return null
+        if (isCosForbidden(err)) {
+          unreadable.add(section)
+          return null
+        }
         throw err
       })
 
     const [acl, pol, cors, lc, ver, enc, mpu] = await Promise.all([
-      cosAny.getBucketAcl(p).catch(() => null),
-      swallowNotConfigured(cosAny.getBucketPolicy(p)).catch(() => null),
-      swallowNotConfigured(cosAny.getBucketCors(p)),
-      swallowNotConfigured(cosAny.getBucketLifecycle(p)),
-      swallowNotConfigured(cosAny.getBucketVersioning(p)),
-      swallowNotConfigured(cosAny.getBucketEncryption(p)).catch(() => null),
+      readSection('acl', cosAny.getBucketAcl(p)).catch(() => null),
+      readSection('policy', cosAny.getBucketPolicy(p)).catch(() => null),
+      readSection('cors', cosAny.getBucketCors(p)),
+      readSection('lifecycle', cosAny.getBucketLifecycle(p)),
+      readSection('versioning', cosAny.getBucketVersioning(p)),
+      readSection('encryption', cosAny.getBucketEncryption(p)).catch(() => null),
       this.listMultipartUploads(bucket, 200),
     ])
 
@@ -491,12 +503,14 @@ export class CosStorageDriver implements StorageDriver {
       raw: r,
     }))
 
-    const encAlgo =
-      enc?.EncryptionConfiguration?.Rules?.[0]?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm ||
-      enc?.ServerSideEncryptionConfiguration?.Rule?.[0]?.ApplyServerSideEncryptionByDefault
-        ?.SSEAlgorithm ||
-      enc?.Rule?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm ||
-      'None'
+    const encAlgo = unreadable.has('encryption')
+      ? 'Unknown'
+      : enc?.EncryptionConfiguration?.Rules?.[0]?.ApplyServerSideEncryptionByDefault
+          ?.SSEAlgorithm ||
+        enc?.ServerSideEncryptionConfiguration?.Rule?.[0]?.ApplyServerSideEncryptionByDefault
+          ?.SSEAlgorithm ||
+        enc?.Rule?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm ||
+        'None'
 
     const verStatus = ver?.VersioningConfiguration?.Status ?? ver?.Status
 
@@ -504,14 +518,20 @@ export class CosStorageDriver implements StorageDriver {
       bucket,
       provider: 'cos',
       region: this.region,
-      versioning:
-        verStatus === 'Enabled' ? 'Enabled' : verStatus === 'Suspended' ? 'Suspended' : 'Disabled',
+      versioning: unreadable.has('versioning')
+        ? 'Unknown'
+        : verStatus === 'Enabled'
+          ? 'Enabled'
+          : verStatus === 'Suspended'
+            ? 'Suspended'
+            : 'Disabled',
       encryption: encAlgo,
       acl: acl?.ACL || 'private',
       policy: parsedPolicy,
       lifecycleRules,
       corsRules,
       incompleteMultiparts: mpu,
+      ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
     }
   }
 
