@@ -54,7 +54,7 @@ jobs:
 
   desktop-check:
     name: Desktop Rust Check (macOS arm64)
-    runs-on: macos-15-intel
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
