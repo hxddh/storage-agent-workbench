@@ -390,8 +390,8 @@ export async function inspectCloudLakehouseTables(
     const hintKey = `${root}metadata/version-hint.text`
     if (allObjectKeys.has(hintKey)) {
       const hintTxt = await readCloudText(driver, bucket, hintKey, 1024).catch(() => '')
-      const parsedHint = Number(hintTxt.trim())
-      if (Number.isInteger(parsedHint) && parsedHint >= 0) hintedVer = parsedHint
+      const trimmed = hintTxt.trim()
+      if (/^\d+$/.test(trimmed)) hintedVer = Number(trimmed)
     }
 
     const ranked = [...metaEntries].sort((a, b) => {

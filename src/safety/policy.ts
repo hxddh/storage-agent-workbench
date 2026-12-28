@@ -481,6 +481,7 @@ function tokenizeSegment(segment: string): string[] {
 
 const CURL_MUTATING_LONG_FLAGS = new Set([
   '--output',
+  '--output-dir',
   '--remote-name',
   '--remote-name-all',
   '--remote-header-name',
@@ -488,6 +489,12 @@ const CURL_MUTATING_LONG_FLAGS = new Set([
   '--dump-header',
   '--trace',
   '--trace-ascii',
+  '--stderr',
+  '--etag-save',
+  '--hsts',
+  '--alt-svc',
+  '--libcurl',
+  '--quote',
   '--config',
   '--upload-file',
   '--data',
@@ -505,6 +512,24 @@ const CURL_MUTATING_LONG_FLAGS = new Set([
   '--append',
   '--create-dirs',
   '--next',
+])
+
+const CURL_READONLY_VALUE_LONG_FLAGS = new Set([
+  '--header',
+  '--user-agent',
+  '--referer',
+  '--user',
+  '--cookie',
+  '--max-time',
+  '--connect-timeout',
+  '--range',
+  '--resolve',
+  '--proxy',
+  '--cacert',
+  '--cert',
+  '--key',
+  '--write-out',
+  '--url',
 ])
 
 const CURL_READONLY_VALUE_SHORT_FLAGS = new Set([
@@ -537,6 +562,10 @@ function isReadOnlyCurl(args: string[]): boolean {
       if (flag === '--request') {
         const method = inlineVal !== undefined ? inlineVal : args[++i]
         if (!method || !/^(GET|HEAD)$/i.test(method)) return false
+        continue
+      }
+      if (CURL_READONLY_VALUE_LONG_FLAGS.has(flag) && inlineVal === undefined) {
+        i++
       }
       continue
     }
@@ -544,7 +573,7 @@ function isReadOnlyCurl(args: string[]): boolean {
       const cluster = tok.slice(1)
       for (let j = 0; j < cluster.length; j++) {
         const ch = cluster[j]!
-        if ('oOJcDdTFKa'.includes(ch)) return false
+        if ('oOJcDdTFKaQ'.includes(ch)) return false
         if (ch === 'X') {
           const rest = cluster.slice(j + 1).replace(/^=/, '')
           const method = rest || args[++i]
@@ -561,25 +590,47 @@ function isReadOnlyCurl(args: string[]): boolean {
   return true
 }
 
-const WGET_MUTATING_LONG_FLAGS = new Set([
-  '--post-data',
-  '--post-file',
-  '--body-data',
-  '--body-file',
-  '--save-cookies',
-  '--save-headers',
-  '--directory-prefix',
-  '--output-file',
-  '--append-output',
-  '--config',
-  '--mirror',
-  '--recursive',
-  '--page-requisites',
-  '--convert-links',
-  '--input-file',
-  '--warc-file',
+const WGET_READONLY_BOOL_LONG_FLAGS = new Set([
+  '--quiet',
+  '--no-verbose',
+  '--verbose',
+  '--server-response',
+  '--no-check-certificate',
+  '--no-clobber',
+  '--no-cache',
+  '--no-cookies',
+  '--no-dns-cache',
+  '--inet4-only',
+  '--inet6-only',
+  '--https-only',
 ])
 
+const WGET_READONLY_VALUE_LONG_FLAGS = new Set([
+  '--header',
+  '--user-agent',
+  '--referer',
+  '--timeout',
+  '--dns-timeout',
+  '--connect-timeout',
+  '--read-timeout',
+  '--tries',
+  '--wait',
+  '--max-redirect',
+  '--user',
+  '--password',
+  '--http-user',
+  '--http-password',
+])
+
+const WGET_READONLY_BOOL_SHORT_FLAGS = new Set(['q', 'v', 'S', '4', '6'])
+const WGET_READONLY_VALUE_SHORT_FLAGS = new Set(['U', 't', 'T', 'w'])
+
+/**
+ * Fail-closed read-only allowlist for `wget` (which writes to disk by default).
+ * Unknown flags (such as `-e`/`--execute`, `--hsts-file`, `--post-data`, `-P`)
+ * immediately return `false`, and value-taking flags consume their argument so
+ * option-argument smuggling (`wget -U -O- url`) cannot spoof stdout-only mode.
+ */
 function isReadOnlyWget(args: string[]): boolean {
   let noFileWrite = false
   for (let i = 0; i < args.length; i++) {
@@ -589,14 +640,13 @@ function isReadOnlyWget(args: string[]): boolean {
       const eq = tok.indexOf('=')
       const flag = eq >= 0 ? tok.slice(0, eq) : tok
       const inlineVal = eq >= 0 ? tok.slice(eq + 1) : undefined
-      if (WGET_MUTATING_LONG_FLAGS.has(flag)) return false
+      if (flag === '--spider') {
+        noFileWrite = true
+        continue
+      }
       if (flag === '--method') {
         const method = inlineVal !== undefined ? inlineVal : args[++i]
         if (!method || !/^(GET|HEAD)$/i.test(method)) return false
-        continue
-      }
-      if (flag === '--spider') {
-        noFileWrite = true
         continue
       }
       if (flag === '--output-document') {
@@ -607,13 +657,18 @@ function isReadOnlyWget(args: string[]): boolean {
         }
         return false
       }
-      continue
+      if (WGET_READONLY_BOOL_LONG_FLAGS.has(flag)) continue
+      if (WGET_READONLY_VALUE_LONG_FLAGS.has(flag)) {
+        if (inlineVal === undefined) i++
+        continue
+      }
+      return false
     }
     if (tok.startsWith('-') && tok.length > 1) {
+      if (tok === '-nv') continue
       const cluster = tok.slice(1)
       for (let j = 0; j < cluster.length; j++) {
         const ch = cluster[j]!
-        if ('Pmrpkoai'.includes(ch)) return false
         if (ch === 'O') {
           const rest = cluster.slice(j + 1).replace(/^=/, '')
           const dest = rest || args[++i]
@@ -623,6 +678,12 @@ function isReadOnlyWget(args: string[]): boolean {
           }
           return false
         }
+        if (WGET_READONLY_BOOL_SHORT_FLAGS.has(ch)) continue
+        if (WGET_READONLY_VALUE_SHORT_FLAGS.has(ch)) {
+          if (j === cluster.length - 1) i++
+          break
+        }
+        return false
       }
     }
   }

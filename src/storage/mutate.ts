@@ -556,6 +556,12 @@ export async function proposeBucketMutation(opts: {
     for (const st of stmts) {
       const eff = String(st.Effect || '').toLowerCase()
       const isWild = isWildcardPrincipal(st.Principal)
+      const hasAnyCond = Boolean(
+        st.Condition &&
+          typeof st.Condition === 'object' &&
+          !Array.isArray(st.Condition) &&
+          Object.keys(st.Condition as object).length > 0,
+      )
       const hasRestrictive = hasRestrictiveCondition(st.Condition)
       if (eff === 'allow' && isWild && !hasRestrictive) {
         risk = 'destructive'
@@ -565,14 +571,14 @@ export async function proposeBucketMutation(opts: {
           message: `Statement "${String(st.Sid || 'unnamed')}" grants unrestricted public Principal "*" with no restrictive Condition!`,
         })
       }
-      if (eff === 'deny' && isWild && !hasRestrictive && !st.NotPrincipal) {
+      if (eff === 'deny' && isWild && !hasAnyCond && !st.NotPrincipal) {
         const acts = JSON.stringify(st.Action ?? '')
         if (acts.includes('"s3:*"') || acts.includes('"*"') || acts.includes('PutBucketPolicy')) {
           risk = 'destructive'
           warnings.push({
             severity: 'critical',
             code: 'POLICY_SELF_LOCKOUT',
-            message: `Statement "${String(st.Sid || 'unnamed')}" denies s3:* for Principal "*" with no restrictive Condition/NotPrincipal — WILL LOCK YOU OUT of the bucket!`,
+            message: `Statement "${String(st.Sid || 'unnamed')}" denies s3:* for Principal "*" with no Condition/NotPrincipal — WILL LOCK YOU OUT of the bucket!`,
           })
         }
       }

@@ -5,7 +5,7 @@
  */
 import { PassThrough, Readable } from 'node:stream'
 import COS from 'cos-nodejs-sdk-v5'
-import { assertSafeExternalUrl } from '../safety/url.js'
+import { assertSafeCosEndpoint } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
 import type {
   BucketGovernance,
@@ -82,14 +82,10 @@ export class CosStorageDriver implements StorageDriver {
     this.id = profile.name
     this.region = profile.region || 'ap-guangzhou'
     this.endpoint = profile.endpoint?.trim() || undefined
-    if (this.endpoint) {
-      const normalized = this.endpoint.replace(/\{\{?(?:Bucket|Region|AppId)\}\}?/gi, 'placeholder')
-      assertSafeExternalUrl(
-        normalized.includes('://') ? normalized : `https://${normalized}`,
-        'COS endpoint',
-      )
-    }
     this.defaultBucket = profile.defaultBucket?.trim() || undefined
+    if (this.endpoint) {
+      assertSafeCosEndpoint(this.endpoint, this.region, this.defaultBucket)
+    }
     const domainOpts = this.endpoint ? resolveCosDomainOptions(this.endpoint) : {}
     this.cos = new COS({
       SecretId: profile.accessKeyId,

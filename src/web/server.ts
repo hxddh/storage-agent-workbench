@@ -53,7 +53,12 @@ import {
   type SafetyMode,
 } from '../safety/policy.js'
 import { registerRuntimeSecret } from '../safety/redact.js'
-import { assertSafeExternalUrl, parseStrictBpaConfig, validateBucketName } from '../safety/url.js'
+import {
+  assertSafeCosEndpoint,
+  assertSafeExternalUrl,
+  parseStrictBpaConfig,
+  validateBucketName,
+} from '../safety/url.js'
 import {
   createSession,
   deleteSession,
@@ -598,10 +603,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         }
         if (profile.endpoint) {
           try {
-            assertSafeExternalUrl(
-              profile.endpoint.includes('://') ? profile.endpoint : `https://${profile.endpoint}`,
-              'storage endpoint',
-            )
+            if (profile.provider === 'cos') {
+              assertSafeCosEndpoint(profile.endpoint, profile.region, profile.defaultBucket)
+            } else {
+              assertSafeExternalUrl(
+                profile.endpoint.includes('://') ? profile.endpoint : `https://${profile.endpoint}`,
+                'storage endpoint',
+              )
+            }
           } catch (err) {
             sendJson(res, 400, { error: formatFriendlyError(err) })
             return
@@ -1244,7 +1253,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           const msg = formatFriendlyError(err)
           if (/not found/i.test(msg)) sendJson(res, 404, { error: msg })
           else if (/belongs to connection/i.test(msg)) sendJson(res, 403, { error: msg })
-          else if (/already applied|already rolled back/i.test(msg))
+          else if (/already(?: been)? applied|already rolled back/i.test(msg))
             sendJson(res, 409, { error: msg })
           else throw err
         }
@@ -1271,7 +1280,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           const msg = formatFriendlyError(err)
           if (/not found/i.test(msg)) sendJson(res, 404, { error: msg })
           else if (/belongs to connection/i.test(msg)) sendJson(res, 403, { error: msg })
-          else if (/not applied|already rolled back/i.test(msg)) sendJson(res, 409, { error: msg })
+          else if (/(?:not|never) applied|already rolled back/i.test(msg))
+            sendJson(res, 409, { error: msg })
           else throw err
         }
         return

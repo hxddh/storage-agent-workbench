@@ -58,8 +58,8 @@ function isConcreteRestrictiveValue(keyLower: string, value: unknown): boolean {
   if (/^[*?]+$/.test(v)) return false
   if (IP_CONDITION_KEYS.has(keyLower)) {
     const low = v.toLowerCase()
-    // 0.0.0.0/0, ::/0, or wildcard CIDR allows the entire internet
-    if (low === '0.0.0.0/0' || low === '::/0' || low === '0:0:0:0:0:0:0:0/0' || low.includes('*')) {
+    // Any /0 CIDR (0.0.0.0/0, 1.2.3.4/0, ::/0, ::1/0) or wildcard allows the entire internet
+    if (/\/0+$/.test(low) || low.includes('*')) {
       return false
     }
     return true

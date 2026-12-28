@@ -63,8 +63,46 @@ export function assertSafeExternalUrl(rawUrl: string, label = 'URL'): URL {
     .toLowerCase()
     .replace(/^\[|\]$/g, '')
     .replace(/\.+$/, '')
+  if (host.includes('{') || host.includes('}') || host.includes('%7b') || host.includes('%7d')) {
+    throw new Error(`Blocked ${label}: host template placeholders are not permitted in "${host}".`)
+  }
   if (isMetadataOrLinkLocalHost(host)) {
     throw new Error(`Blocked ${label} to link-local/metadata host "${host}".`)
+  }
+  return parsed
+}
+
+/**
+ * Validates a Tencent COS endpoint, allowing ONLY `{Bucket}`/`{Region}`/`{AppId}`
+ * placeholders scoped to a fixed domain suffix (rejecting unknown `{...}` placeholders,
+ * top-level placeholder hosts like `http://{Region}`, and any expanded metadata/link-local host).
+ */
+export function assertSafeCosEndpoint(
+  endpoint: string,
+  region: string,
+  defaultBucket?: string,
+): URL {
+  const rawUrl = endpoint.includes('://') ? endpoint.trim() : `https://${endpoint.trim()}`
+  const hostPart = rawUrl.replace(/^https?:\/\//i, '').split('/')[0] || ''
+  const placeholders = hostPart.match(/\{[^}]*\}/g) || []
+  const allowedCosPlaceholder = /^\{\{?(?:Bucket|Region|AppId)\}\}?$/i
+  if (placeholders.some((p) => !allowedCosPlaceholder.test(p))) {
+    throw new Error(`Blocked COS endpoint with disallowed host placeholder in "${hostPart}".`)
+  }
+  const strippedHost = hostPart.replace(/\{[^}]*\}/g, '')
+  if (placeholders.length > 0 && !strippedHost.replace(/^\.+/, '').includes('.')) {
+    throw new Error(
+      `Blocked COS endpoint "${hostPart}": template placeholders must be scoped to a fixed domain.`,
+    )
+  }
+  const expanded = rawUrl
+    .replace(/\{\{?Bucket\}\}?/gi, defaultBucket || 'bucket')
+    .replace(/\{\{?Region\}\}?/gi, region || 'ap-guangzhou')
+    .replace(/\{\{?AppId\}\}?/gi, '0')
+  const parsed = assertSafeExternalUrl(expanded, 'COS endpoint')
+  const cleanStripped = strippedHost.replace(/^\.+/, '')
+  if (cleanStripped) {
+    assertSafeExternalUrl(`https://${cleanStripped}`, 'COS endpoint')
   }
   return parsed
 }

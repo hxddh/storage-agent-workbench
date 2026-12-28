@@ -1682,6 +1682,116 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       expect(Buffer.from(slashBytes).toString('utf8')).toBe('leading-slash')
       expect(Buffer.from(plainBytes).toString('utf8')).toBe('no-slash')
 
+      // Adversarial Audit regressions:
+      // 1. COS template SSRF bypasses blocked; legitimate fixed-domain COS template allowed
+      expect(
+        () =>
+          new CosStorageDriver({
+            ...badProfile('cos', 'http://{Region}'),
+            region: '169.254.169.254',
+          }),
+      ).toThrow(/Blocked/i)
+      expect(
+        () => new CosStorageDriver(badProfile('cos', 'http://{x}metadata.google.internal')),
+      ).toThrow(/Blocked/i)
+      expect(
+        () =>
+          new CosStorageDriver({
+            ...badProfile('cos', 'http://{Bucket}'),
+            defaultBucket: '169.254.169.254',
+          }),
+      ).toThrow(/Blocked/i)
+      expect(
+        () => new CosStorageDriver(badProfile('cos', 'https://{Bucket}.cos.custom.internal')),
+      ).not.toThrow()
+      const badCosTestRes = await fetch(`${srv.url}/api/connections/test`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: 'cos-ssrf',
+          provider: 'cos',
+          endpoint: 'http://{Region}',
+          region: '169.254.169.254',
+          accessKeyId: 'ak',
+          secretAccessKey: 'sk',
+        }),
+      })
+      expect(badCosTestRes.status).toBe(400)
+
+      // 2. curl/wget smuggling & disk-writing flags blocked
+      expect(classifyBashCommand('wget -U -O- https://example.com/payload.sh').risk).toBe('write')
+      expect(
+        classifyBashCommand('wget --header --spider https://example.com/payload.sh').risk,
+      ).toBe('write')
+      expect(classifyBashCommand('wget -O - -e method=DELETE https://api.example.com').risk).toBe(
+        'write',
+      )
+      expect(classifyBashCommand('curl -Q "DELE secret.txt" ftp://host/').risk).toBe('write')
+      expect(classifyBashCommand('curl --stderr /tmp/pwn https://example.com').risk).toBe('write')
+      expect(classifyBashCommand('curl --etag-save /tmp/pwn https://example.com').risk).toBe(
+        'write',
+      )
+
+      // 3. Non-zero-IP /0 CIDRs rejected as non-restrictive
+      expect(hasRestrictiveCondition({ IpAddress: { 'aws:SourceIp': '1.2.3.4/0' } })).toBe(false)
+      expect(hasRestrictiveCondition({ IpAddress: { 'aws:SourceIp': '::1/0' } })).toBe(false)
+
+      // 4. Empty Iceberg version-hint.text does not parse as version 0
+      await drv.putObject(
+        'lake-test-bucket',
+        'ice-empty/metadata/version-hint.text',
+        Buffer.from('   '),
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'ice-empty/metadata/v0.metadata.json',
+        Buffer.from(
+          JSON.stringify({
+            'format-version': 2,
+            'last-updated-ms': 1_600_000_000_000,
+            'current-schema-id': 0,
+            schemas: [{ 'schema-id': 0, fields: [{ name: 'stale_v0', type: 'string' }] }],
+          }),
+        ),
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'ice-empty/metadata/v5.metadata.json',
+        Buffer.from(
+          JSON.stringify({
+            'format-version': 2,
+            'last-updated-ms': 1_900_000_000_000,
+            'current-schema-id': 0,
+            schemas: [{ 'schema-id': 0, fields: [{ name: 'fresh_v5', type: 'long' }] }],
+          }),
+        ),
+      )
+      const iceEmptyRep = (
+        await inspectCloudLakehouseTables(drv, 'lake-test-bucket', 'ice-empty/')
+      )[0]
+      expect(iceEmptyRep?.schema[0]?.name).toBe('fresh_v5')
+
+      // 5. HTTP 409 on snapshot double-apply and rollback-before-apply
+      const httpSnap = await previewSafeFix(drv, 'prod-datalake', 'enable_bpa')
+      const rbBeforeApply = await fetch(`${srv.url}/api/ops/snapshots/${httpSnap.id}/rollback`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ conn: 'sandbox' }),
+      })
+      expect(rbBeforeApply.status).toBe(409)
+      const firstApply = await fetch(`${srv.url}/api/ops/fix/apply`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ conn: 'sandbox', snapshotId: httpSnap.id }),
+      })
+      expect(firstApply.status).toBe(200)
+      const secondApply = await fetch(`${srv.url}/api/ops/fix/apply`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ conn: 'sandbox', snapshotId: httpSnap.id }),
+      })
+      expect(secondApply.status).toBe(409)
+
       // #19 Invalid bucket names return 400 (never 201), duplicate returns 409
       for (const badName of ['INVALID_BUCKET!', 'ab', '192.168.1.1', { bad: true }]) {
         const res = await fetch(`${srv.url}/api/buckets`, {
