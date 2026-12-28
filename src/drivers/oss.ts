@@ -16,6 +16,7 @@ import type {
   LifecycleRuleView,
   ListPage,
   MultipartUploadInfo,
+  NativeBucketStat,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
@@ -488,6 +489,76 @@ export class OssStorageDriver implements StorageDriver {
     }
     const serialized = serializeOssLifecycleRules(rules)
     await c.putBucketLifecycle(bucket, serialized as never)
+  }
+
+  async getBucketStat(bucket: string): Promise<NativeBucketStat | null> {
+    try {
+      const c = this.clientFor(bucket) as unknown as {
+        getBucketStat?: (name: string) => Promise<{ stat?: Record<string, string | number> }>
+      }
+      if (typeof c.getBucketStat !== 'function') return null
+      const res = await c.getBucketStat(bucket)
+      const st = res?.stat
+      if (!st) return null
+      const num = (k: string) => {
+        const v = Number(st[k] ?? 0)
+        return Number.isFinite(v) && v >= 0 ? v : 0
+      }
+      const classes: NativeBucketStat['storageClasses'] = []
+      const pushClass = (
+        storageClass: string,
+        countKey: string,
+        billableKey: string,
+        realKey?: string,
+      ) => {
+        const count = num(countKey)
+        const billableBytes = num(billableKey)
+        const bytes = realKey && st[realKey] !== undefined ? num(realKey) : billableBytes
+        if (count > 0 || billableBytes > 0 || bytes > 0) {
+          classes.push({ storageClass, count, bytes, billableBytes })
+        }
+      }
+      pushClass('STANDARD', 'StandardObjectCount', 'StandardStorage')
+      pushClass(
+        'IA',
+        'InfrequentAccessObjectCount',
+        'InfrequentAccessStorage',
+        'InfrequentAccessRealStorage',
+      )
+      pushClass('ARCHIVE', 'ArchiveObjectCount', 'ArchiveStorage', 'ArchiveRealStorage')
+      pushClass(
+        'COLD_ARCHIVE',
+        'ColdArchiveObjectCount',
+        'ColdArchiveStorage',
+        'ColdArchiveRealStorage',
+      )
+      pushClass(
+        'DEEP_COLD_ARCHIVE',
+        'DeepColdArchiveObjectCount',
+        'DeepColdArchiveStorage',
+        'DeepColdArchiveRealStorage',
+      )
+
+      const storageTotal = num('Storage')
+      const totalBillableBytes = Math.max(
+        classes.reduce((s, x) => s + x.billableBytes, 0),
+        storageTotal,
+      )
+      const totalBytes = classes.reduce((s, x) => s + x.bytes, 0) || storageTotal
+      const lmSec = num('LastModifiedTime')
+
+      return {
+        source: 'oss-bucket-stat',
+        totalBytes,
+        totalBillableBytes,
+        objectCount: num('ObjectCount'),
+        multipartUploadCount: num('MultipartUploadCount'),
+        lastModifiedAt: lmSec > 0 ? new Date(lmSec * 1000).toISOString() : undefined,
+        storageClasses: classes,
+      }
+    } catch {
+      return null
+    }
   }
 }
 

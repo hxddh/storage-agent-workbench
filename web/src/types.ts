@@ -112,6 +112,24 @@ export type ObjectPreviewResult =
   | { kind: 'text'; key: string; size: number; language: string; text: string; truncated: boolean }
   | { kind: 'binary'; key: string; size: number; contentType: string; hexPreview: string }
 
+export type SpaceScanMode = 'quick' | 'standard' | 'deep' | 'inventory'
+export type SpaceCoverage = 'exact' | 'provider-stat' | 'stratified-sample' | 'inventory'
+
+export interface SpaceApiCost {
+  listCalls: number
+  getCalls: number
+  elapsedMs: number
+  estimatedUsd: number
+}
+
+export interface DiscoveredInventoryRef {
+  id: string
+  bucket: string
+  manifestKey: string
+  format?: string
+  source: 'bucket-config' | 'prefix-probe'
+}
+
 export interface SpaceAnalyticsReport {
   bucket: string
   prefix: string
@@ -124,8 +142,24 @@ export interface SpaceAnalyticsReport {
     archivePerGbMonth: number
     iaMinBillableBytes: number
   }
+  coverage?: SpaceCoverage
+  scanMode?: SpaceScanMode
+  cached?: boolean
   scannedObjects: number
   truncated: boolean
+  sampledFolders?: number
+  totalTopLevelFolders?: number
+  versionsTimedOut?: boolean
+  apiCost?: SpaceApiCost
+  inventorySource?: {
+    manifestKey: string
+    format: string
+    filesProcessed: number
+    totalFiles: number
+    rowsProcessed: number
+    truncated: boolean
+  }
+  discoveredInventories?: DiscoveredInventoryRef[]
   totalBytes: number
   totalBillableBytes: number
   estimatedMonthlyUsd: number
@@ -172,12 +206,45 @@ export interface SpaceAnalyticsReport {
   }>
 }
 
+export interface LanceIndexSummary {
+  name: string
+  indexType: string
+  columns: string[]
+  indexedFragments: number
+  unindexedFragments: number
+  totalFragments: number
+  sizeBytes: number
+  datasetVersion: number
+}
+
+export interface LanceTableStats {
+  version: number
+  totalVersionsListed: number
+  versionsTruncated: boolean
+  namingScheme: 'v1' | 'v2'
+  writerVersion?: string
+  branch?: string
+  fragmentCount: number
+  physicalRows: number
+  deletedRows: number
+  logicalRows: number
+  deletionRatioPct: number
+  smallFragmentsUnder32MiB: number
+  vectorColumns: string[]
+  blobColumns: string[]
+  indices: LanceIndexSummary[]
+  unindexedFragments: number
+  basePaths: string[]
+  usesFragmentTree: boolean
+}
+
 export interface LakehouseTableReport {
-  format: 'delta' | 'iceberg'
+  format: 'delta' | 'iceberg' | 'lance'
   bucket: string
   tablePath: string
   tableName: string
   formatVersion?: string
+  metricsSource?: 'metadata-exact' | 'listing-scan'
   schema: Array<{ name: string; type: string; nullable: boolean }>
   partitions: string[]
   snapshots: Array<{ id: string; timestamp: string; operation: string; summary: string }>
@@ -188,6 +255,7 @@ export interface LakehouseTableReport {
   healthStatus: 'healthy' | 'needs-compaction' | 'orphan-risk'
   recommendations: string[]
   safeSqlCommands: string[]
+  lanceStats?: LanceTableStats
 }
 
 export interface ActionableAuditFinding {

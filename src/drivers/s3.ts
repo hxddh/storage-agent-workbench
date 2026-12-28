@@ -24,6 +24,7 @@ import {
   GetPublicAccessBlockCommand,
   HeadBucketCommand,
   HeadObjectCommand,
+  ListBucketInventoryConfigurationsCommand,
   ListBucketsCommand,
   ListMultipartUploadsCommand,
   ListObjectsV2Command,
@@ -46,6 +47,7 @@ import type { StorageProfile } from '../state/files.js'
 import type {
   BucketGovernance,
   BucketInfo,
+  BucketInventoryConfig,
   CloudProvider,
   ConnectionTestResult,
   CorsRule,
@@ -719,6 +721,36 @@ export class S3StorageDriver implements StorageDriver {
 
   async deleteBucketEncryption(bucket: string): Promise<void> {
     await this.client.send(new DeleteBucketEncryptionCommand({ Bucket: bucket }))
+  }
+
+  async listBucketInventories(bucket: string): Promise<BucketInventoryConfig[]> {
+    try {
+      const res = await this.client.send(
+        new ListBucketInventoryConfigurationsCommand({ Bucket: bucket }),
+      )
+      const list = res.InventoryConfigurationList || []
+      return list
+        .map((cfg) => {
+          const dest = cfg.Destination?.S3BucketDestination
+          const rawBucket = dest?.Bucket || ''
+          const destBucket = rawBucket.replace(/^arn:aws[^:]*:s3:::/i, '') || bucket
+          const destPrefix = (dest?.Prefix || '').replace(/^\/+/, '')
+          return {
+            id: cfg.Id || 'inventory',
+            destinationBucket: destBucket,
+            destinationPrefix: destPrefix
+              ? destPrefix.endsWith('/')
+                ? destPrefix
+                : `${destPrefix}/`
+              : '',
+            format: dest?.Format,
+            enabled: cfg.IsEnabled !== false,
+          }
+        })
+        .filter((c) => Boolean(c.destinationBucket))
+    } catch {
+      return []
+    }
   }
 }
 

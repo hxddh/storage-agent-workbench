@@ -537,10 +537,10 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await expect(page.getByText('CSV').first()).toBeVisible()
     await page.getByRole('button', { name: 'Close' }).first().click()
 
-    // 4. 768px Tablet: opening Copilot overlays cleanly without crushing <main>
+    // 4. 768px Tablet: opening Agent panel overlays cleanly without crushing <main>
     await page.setViewportSize({ width: 768, height: 900 })
     await page.keyboard.press('ControlOrMeta+l')
-    await expect(page.locator('[data-copilot-panel="true"]')).toBeVisible()
+    await expect(page.locator('[data-agent-panel="true"]')).toBeVisible()
     const mainBox = await page.locator('main').boundingBox()
     expect(mainBox).not.toBeNull()
     expect(mainBox!.width).toBeGreaterThanOrEqual(480)
@@ -750,5 +750,50 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     expect(expected500s.length).toBe(2)
     expect(unexpectedFailures).toEqual([])
     expect(unexpectedConsoleErrors).toEqual([])
+  })
+
+  test('v58.5.0: Agent rename (zero Copilot branding), Lance AI Lakehouse insights, tiered Space Lens telemetry, and 0-LIST Offline Inventory analysis', async ({
+    page,
+  }) => {
+    const { consoleErrors, failedRequests } = attachGuards(page)
+    await openWorkbench(page)
+
+    // 1. Agent rename: top-right button says Agent (⌘L), opens [data-agent-panel="true"], zero visible "Copilot" text
+    const agentBtn = page.locator('button[title="Agent (⌘L)"]').first()
+    await expect(agentBtn).toBeVisible()
+    await agentBtn.click()
+    const agentPanel = page.locator('[data-agent-panel="true"]')
+    await expect(agentPanel).toBeVisible()
+    await expect(agentPanel).not.toContainText(/Copilot/i)
+    await page.locator('button[aria-label="Close Agent"]').click()
+    await expect(agentPanel).toHaveCount(0)
+
+    // 2. Insights -> Space & Cost: confidence badge + API cost telemetry + 1-click 0-LIST Offline Inventory analysis
+    await page.keyboard.press('ControlOrMeta+2')
+    await expect(page.getByText(/精确全量|Exact/i).first()).toBeVisible()
+    await expect(page.getByText(/LIST ·/).first()).toBeVisible()
+
+    // Click discovered 0-LIST Offline Inventory button -> renders inventory Treemap & 0 LIST badge
+    const invBtn = page.getByRole('button', { name: /离线清单分析|Analyze Inventory/i })
+    await expect(invBtn).toBeVisible()
+    await invBtn.click()
+    await expect(page.getByText(/离线清单 · 0 LIST|Offline Inventory · 0 LIST/i)).toBeVisible()
+    await expect(page.getByText('archive-cold').first()).toBeVisible()
+    await expect(page.getByText(/0 LIST ·/).first()).toBeVisible()
+
+    // Return to live scan cleanly
+    await page.getByRole('button', { name: /返回实时扫描|Back to Live Scan/i }).click()
+    await expect(page.getByText(/精确全量|Exact/i).first()).toBeVisible()
+
+    // 3. Insights -> Lakehouse: renders Delta, Iceberg, AND Lance v2.1 (embeddings.lance) with vector & index metrics
+    await page.getByRole('button', { name: /数据湖|Lakehouse/i }).click()
+    await expect(page.getByText('embeddings.lance').first()).toBeVisible()
+    await expect(page.getByText('Lance v2.1').first()).toBeVisible()
+    await expect(page.getByText('vector<float>[1536]').first()).toBeVisible()
+    await expect(page.getByText('embedding_ivf_pq_idx').first()).toBeVisible()
+    await expect(page.getByText(/1 个分片未建索引|1 unindexed frag/i).first()).toBeVisible()
+
+    expect(failedRequests).toEqual([])
+    expect(consoleErrors).toEqual([])
   })
 })

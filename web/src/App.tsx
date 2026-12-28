@@ -497,7 +497,7 @@ export function App() {
         setGovRefreshNonce((n) => n + 1)
       } else if (action === 'sidebar') {
         if (!isBlockingModalOpen()) setSidebarOpen((v) => !v)
-      } else if (action === 'copilot') {
+      } else if (action === 'agent' || action === 'copilot') {
         if (!isBlockingModalOpen()) setCopilotOpen((v) => !v)
       } else if (
         action === 'tab:objects' ||
@@ -758,13 +758,13 @@ export function App() {
       <button
         type="button"
         onClick={() => setCopilotOpen((v) => !v)}
-        title="Copilot (⌘L)"
+        title="Agent (⌘L)"
         className={`relative flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
           copilotOpen ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300' : 'btn-ghost'
         }`}
       >
         <Sparkles className="h-3.5 w-3.5" />
-        <span className="hidden sm:inline">{t(lang, 'copilot')}</span>
+        <span className="hidden sm:inline">{t(lang, 'agent')}</span>
         {state.configured && (
           <span
             className="h-1.5 w-1.5 rounded-full bg-emerald-500"
@@ -858,7 +858,7 @@ export function App() {
             totalTransferSpeed={totalSpeed}
             totalTransfers={transfers.length}
             snapshotsCount={state.snapshotsCount ?? 0}
-            version={state.version || '58.4.0'}
+            version={state.version || '58.5.0'}
             availableUpdate={availableUpdate}
             onSelectTab={(tab) => {
               setActiveTab(tab)

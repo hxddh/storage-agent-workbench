@@ -3,17 +3,19 @@ import {
   BarChart3,
   ChevronRight,
   DollarSign,
+  FileSpreadsheet,
   Folder,
   HardDrive,
   Layers,
   RefreshCw,
   Sparkles,
+  Square,
   Table2,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
-import type { SpaceAnalyticsReport } from '../types'
+import type { DiscoveredInventoryRef, SpaceAnalyticsReport } from '../types'
 import { LakehouseView } from './LakehouseView'
 
 export function SpaceAnalyticsView(props: {
@@ -32,6 +34,14 @@ export function SpaceAnalyticsView(props: {
   onNotify?: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [mode, setMode] = useState<'space' | 'lakehouse'>(props.initialMode?.mode || 'space')
+  const [scanDepth, setScanDepth] = useState<'quick' | 'standard' | 'deep'>('quick')
+  const [activeInventory, setActiveInventory] = useState<{
+    bucket: string
+    manifestKey: string
+    sourceBucketScope: string
+  } | null>(null)
+  const [customInvOpen, setCustomInvOpen] = useState(false)
+  const [customInvKey, setCustomInvKey] = useState('')
   const [lakehouseCount, setLakehouseCount] = useState<number | null>(null)
   const [lakehouseRescanNonce, setLakehouseRescanNonce] = useState(0)
   const [report, setReport] = useState<SpaceAnalyticsReport | null>(null)
@@ -39,66 +49,149 @@ export function SpaceAnalyticsView(props: {
   const [error, setError] = useState('')
 
   const loadSeqRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
   const loadedScopeRef = useRef('')
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
-  const scopeKey = `${props.conn}\0${props.bucket}\0${props.prefix}`
+  const bucketScopeKey = `${props.conn}\0${props.bucket}`
+  const effectiveInventory =
+    activeInventory && activeInventory.sourceBucketScope === bucketScopeKey ? activeInventory : null
+  const invKey = effectiveInventory
+    ? `${effectiveInventory.bucket}\0${effectiveInventory.manifestKey}`
+    : ''
+  const scopeKey = `${props.conn}\0${props.bucket}\0${props.prefix}\0${scanDepth}\0${invKey}`
+  const zh = props.lang === 'zh'
 
   useEffect(() => {
     if (props.initialMode) setMode(props.initialMode.mode)
   }, [props.initialMode])
 
-  const load = useCallback(async () => {
-    if (!props.bucket) return
-    const seq = ++loadSeqRef.current
-    const targetScope = `${props.conn}\0${props.bucket}\0${props.prefix}`
-    setLoading(true)
-    setError('')
-    try {
-      const data = await apiJson<SpaceAnalyticsReport>(
-        `/api/analytics/space${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix, maxObjects: 5000 })}`,
-      )
-      if (loadSeqRef.current !== seq) return
-      loadedScopeRef.current = targetScope
-      setReport(data)
-    } catch (err) {
-      if (loadSeqRef.current !== seq) return
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      if (loadSeqRef.current === seq) setLoading(false)
-    }
-  }, [props.conn, props.bucket, props.prefix])
+  const load = useCallback(
+    async (force = false) => {
+      if (!props.bucket) return
+      abortRef.current?.abort()
+      const ac = new AbortController()
+      abortRef.current = ac
+      const seq = ++loadSeqRef.current
+      const targetScope = scopeKey
+      setLoading(true)
+      setError('')
+      try {
+        const data = effectiveInventory
+          ? await apiJson<SpaceAnalyticsReport>(
+              `/api/analytics/inventory${qs({
+                conn: props.conn,
+                bucket: props.bucket,
+                inventoryBucket:
+                  effectiveInventory.bucket !== props.bucket
+                    ? effectiveInventory.bucket
+                    : undefined,
+                key: effectiveInventory.manifestKey,
+                prefix: props.prefix,
+                force: force ? 1 : undefined,
+              })}`,
+              { signal: ac.signal },
+            )
+          : await apiJson<SpaceAnalyticsReport>(
+              `/api/analytics/space${qs({
+                conn: props.conn,
+                bucket: props.bucket,
+                prefix: props.prefix,
+                mode: scanDepth,
+                force: force ? 1 : undefined,
+              })}`,
+              { signal: ac.signal },
+            )
+        if (loadSeqRef.current !== seq) return
+        loadedScopeRef.current = targetScope
+        setReport(data)
+      } catch (err) {
+        if (loadSeqRef.current !== seq) return
+        if (
+          ac.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          return
+        }
+        setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        if (loadSeqRef.current === seq) setLoading(false)
+      }
+    },
+    [props.conn, props.bucket, props.prefix, scanDepth, effectiveInventory, scopeKey],
+  )
 
-  // Clear stale analytics data immediately when location changes
+  // Reset inventory selection when switching connection/bucket
+  const prevBucketScopeRef = useRef(bucketScopeKey)
+  useEffect(() => {
+    if (prevBucketScopeRef.current === bucketScopeKey) return
+    prevBucketScopeRef.current = bucketScopeKey
+    setActiveInventory(null)
+    setCustomInvOpen(false)
+    setCustomInvKey('')
+    setLakehouseCount(null)
+  }, [bucketScopeKey])
+
+  // Clear stale analytics data immediately when location or mode changes
   const prevScopeRef = useRef(scopeKey)
   useEffect(() => {
     if (prevScopeRef.current === scopeKey) return
     prevScopeRef.current = scopeKey
+    abortRef.current?.abort()
     loadSeqRef.current += 1
     loadedScopeRef.current = ''
     setLoading(false)
     setReport(null)
     setError('')
-    setLakehouseCount(null)
   }, [scopeKey])
 
-  // Load space analytics lazily only when space mode is active
+  // Load space analytics lazily only when space mode is active; abort immediately when switching to Lakehouse
   useEffect(() => {
-    if (mode === 'space' && loadedScopeRef.current !== scopeKey) {
-      void load()
+    if (mode !== 'space') {
+      abortRef.current?.abort()
+      setLoading(false)
+      return
+    }
+    if (loadedScopeRef.current !== scopeKey) {
+      void load(false)
+    }
+    return () => {
+      abortRef.current?.abort()
     }
   }, [mode, scopeKey, load])
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+    }
+  }, [])
 
   useEffect(() => {
     const nextNonce = props.refreshNonce ?? 0
     if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
       lastRefreshNonceRef.current = nextNonce
       if (mode === 'space') {
-        void load()
+        void load(true)
       } else {
         loadedScopeRef.current = ''
       }
     }
   }, [props.refreshNonce, mode, load])
+
+  const stopScan = () => {
+    abortRef.current?.abort()
+    loadSeqRef.current += 1
+    setLoading(false)
+  }
+
+  const runInventory = (inv: DiscoveredInventoryRef) => {
+    setActiveInventory({
+      bucket: inv.bucket,
+      manifestKey: inv.manifestKey,
+      sourceBucketScope: bucketScopeKey,
+    })
+    setCustomInvOpen(false)
+  }
 
   const segments = props.prefix.split('/').filter(Boolean)
   const objUnit = t(props.lang, 'objectsCount')
@@ -114,6 +207,9 @@ export function SpaceAnalyticsView(props: {
     if (usd < 0.01) return '< $0.01/mo'
     return `$${usd.toFixed(2)}/mo`
   }
+
+  const coverage = report?.coverage || (report?.truncated ? 'stratified-sample' : 'exact')
+  const discoveredInvs = report?.discoveredInventories || []
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -198,28 +294,55 @@ export function SpaceAnalyticsView(props: {
                 style={{ color: 'var(--text-muted)' }}
               >
                 {report.scannedObjects.toLocaleString()} {objUnit}
-                {report.truncated ? (props.lang === 'zh' ? ' · 抽样' : ' · sampled') : ''}
               </span>
             )}
           </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              if (mode === 'space') void load()
-              else setLakehouseRescanNonce((n) => n + 1)
-            }}
-            title={t(props.lang, 'rescan')}
-            className="btn-ghost flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[12px] font-medium sm:px-3"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${mode === 'space' && loading ? 'animate-spin' : ''}`}
-            />
-            <span className="hidden sm:inline">{t(props.lang, 'rescan')}</span>
-          </button>
+          {mode === 'space' && !effectiveInventory && (
+            <select
+              aria-label={zh ? '扫描档位' : 'Scan tier'}
+              value={scanDepth}
+              onChange={(e) => setScanDepth(e.target.value as 'quick' | 'standard' | 'deep')}
+              className="rounded-xl border px-2 py-1.5 text-[11.5px] font-medium outline-none"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                backgroundColor: 'var(--bg-canvas)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <option value="quick">{zh ? '快速' : 'Quick'}</option>
+              <option value="standard">{zh ? '标准' : 'Standard'}</option>
+              <option value="deep">{zh ? '深度' : 'Deep'}</option>
+            </select>
+          )}
+          {mode === 'space' && loading ? (
+            <button
+              type="button"
+              onClick={stopScan}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border border-rose-500/30 px-2.5 py-1.5 text-[12px] font-medium text-rose-600 dark:text-rose-400"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              <span className="hidden sm:inline">{zh ? '停止' : 'Stop'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                if (mode === 'space') void load(true)
+                else setLakehouseRescanNonce((n) => n + 1)
+              }}
+              title={t(props.lang, 'rescan')}
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[12px] font-medium sm:px-3"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${mode === 'space' && loading ? 'animate-spin' : ''}`}
+              />
+              <span className="hidden sm:inline">{t(props.lang, 'rescan')}</span>
+            </button>
+          )}
           {props.headerTrailing}
         </div>
       </header>
@@ -263,23 +386,181 @@ export function SpaceAnalyticsView(props: {
           <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
             <AlertTriangle className="h-6 w-6 text-rose-500" />
             <div className="text-[13.5px] font-semibold text-rose-700 dark:text-rose-300">
-              {props.lang === 'zh' ? '空间分析失败' : 'Space analytics failed'}
+              {zh ? '空间分析失败' : 'Space analytics failed'}
             </div>
             <div className="max-w-md text-xs" style={{ color: 'var(--text-secondary)' }}>
               {error}
             </div>
-            <button
-              type="button"
-              onClick={() => void load()}
-              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
-              style={{ borderColor: 'var(--border-subtle)' }}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              {props.lang === 'zh' ? '重试扫描' : 'Retry scan'}
-            </button>
+            <div className="flex items-center gap-2">
+              {effectiveInventory && (
+                <button
+                  type="button"
+                  onClick={() => setActiveInventory(null)}
+                  className="btn-ghost rounded-xl border px-3 py-1.5 text-xs font-medium"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  {zh ? '返回实时扫描' : 'Back to live scan'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void load(true)}
+                className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {zh ? '重试扫描' : 'Retry scan'}
+              </button>
+            </div>
           </div>
         ) : report ? (
-          <div className="space-y-5">
+          <div className="space-y-4">
+            {/* Compact Confidence, Cost Telemetry & Zero-LIST Inventory Bar */}
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-[11.5px]"
+              style={{
+                borderColor:
+                  coverage === 'stratified-sample'
+                    ? 'rgba(245, 158, 11, 0.35)'
+                    : 'var(--border-subtle)',
+                backgroundColor:
+                  coverage === 'stratified-sample'
+                    ? 'rgba(245, 158, 11, 0.06)'
+                    : 'var(--bg-elevated)',
+              }}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                {coverage === 'inventory' ? (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-violet-500/14 px-2 py-0.5 font-semibold text-violet-700 dark:text-violet-300">
+                    <FileSpreadsheet className="h-3 w-3" />
+                    {zh ? '离线清单 · 0 LIST' : 'Offline Inventory · 0 LIST'}
+                  </span>
+                ) : coverage === 'provider-stat' ? (
+                  <span className="rounded-md bg-indigo-500/14 px-2 py-0.5 font-semibold text-indigo-700 dark:text-indigo-300">
+                    {report.truncated
+                      ? zh
+                        ? '云原生精确总额 · 明细为分层抽样'
+                        : 'Cloud Native Stat (O(1)) · Sampled Breakdown'
+                      : zh
+                        ? '云原生精确统计 (O(1))'
+                        : 'Cloud Native Stat (O(1))'}
+                  </span>
+                ) : coverage === 'stratified-sample' ? (
+                  <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-800 dark:text-amber-300">
+                    {zh ? '分层抽样（非全桶总额）' : 'Stratified Sample (Not Full Bucket Total)'}
+                  </span>
+                ) : (
+                  <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                    {zh ? '精确全量' : 'Exact'}
+                  </span>
+                )}
+
+                <span
+                  className="break-all font-mono-num"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {coverage === 'inventory' && report.inventorySource
+                    ? `${report.inventorySource.manifestKey} · ${report.inventorySource.rowsProcessed.toLocaleString()} ${zh ? '行' : 'rows'}`
+                    : report.totalTopLevelFolders
+                      ? zh
+                        ? `已覆盖 ${report.sampledFolders ?? report.totalTopLevelFolders}/${report.totalTopLevelFolders} 个一级目录`
+                        : `${report.sampledFolders ?? report.totalTopLevelFolders}/${report.totalTopLevelFolders} top-level folders`
+                      : `${report.scannedObjects.toLocaleString()} ${objUnit}`}
+                </span>
+
+                {report.apiCost && (
+                  <span
+                    className="font-mono-num text-[11px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    · {report.apiCost.listCalls} LIST · {report.apiCost.getCalls} GET ·{' '}
+                    {report.apiCost.elapsedMs}ms
+                  </span>
+                )}
+                {report.cached && (
+                  <span className="rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                    {zh ? '缓存' : 'cached'}
+                  </span>
+                )}
+                {report.versionsTimedOut && (
+                  <span className="rounded-md bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                    {zh ? '版本探测超时已跳过' : 'Version probe timed out'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {effectiveInventory ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveInventory(null)}
+                    className="btn-ghost rounded-lg border px-2 py-0.5 text-[11px] font-medium"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    {zh ? '返回实时扫描' : 'Back to Live Scan'}
+                  </button>
+                ) : (
+                  <>
+                    {discoveredInvs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => runInventory(discoveredInvs[0]!)}
+                        className="flex items-center gap-1 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-0.5 text-[11px] font-medium text-violet-700 transition hover:bg-violet-500/18 dark:text-violet-300"
+                      >
+                        <FileSpreadsheet className="h-3 w-3" />
+                        {zh ? '离线清单分析 (0 LIST)' : 'Analyze Inventory (0 LIST)'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCustomInvOpen((v) => !v)}
+                      className="btn-ghost rounded-lg px-2 py-0.5 text-[11px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {zh ? '指定清单路径' : 'Custom Inventory'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {customInvOpen && !effectiveInventory && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const trimmed = customInvKey.trim()
+                  if (!trimmed) return
+                  setActiveInventory({
+                    bucket: props.bucket,
+                    manifestKey: trimmed,
+                    sourceBucketScope: bucketScopeKey,
+                  })
+                  setCustomInvOpen(false)
+                }}
+                className="flex flex-wrap items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-panel)',
+                }}
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-violet-500" />
+                <input
+                  type="text"
+                  value={customInvKey}
+                  onChange={(e) => setCustomInvKey(e.target.value)}
+                  placeholder={
+                    zh
+                      ? '输入 S3/OSS/COS 清单 manifest.json 或 .csv.gz / .parquet 路径...'
+                      : 'Enter S3/OSS/COS Inventory manifest.json, .csv.gz, or .parquet key...'
+                  }
+                  className="min-w-[220px] flex-1 bg-transparent font-mono-num text-[11.5px] outline-none"
+                />
+                <button type="submit" className="btn-primary rounded-lg px-3 py-1 text-[11.5px]">
+                  {zh ? '零 LIST 分析' : 'Analyze (0 LIST)'}
+                </button>
+              </form>
+            )}
+
             {/* Serene Linear-Style Metric Strip — hairline dividers, signal color reserved strictly for anomalies */}
             <div
               className="surface-card grid grid-cols-1 divide-y overflow-hidden rounded-2xl sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x"
@@ -291,7 +572,10 @@ export function SpaceAnalyticsView(props: {
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <HardDrive className="h-3.5 w-3.5 opacity-65" />
-                  <span>{t(props.lang, 'actualBillable')}</span>
+                  <span>
+                    {t(props.lang, 'actualBillable')}
+                    {coverage === 'stratified-sample' ? (zh ? ' (抽样)' : ' (Sample)') : ''}
+                  </span>
                 </div>
                 <div className="mt-2 font-mono-num text-[20px] font-semibold tracking-tight">
                   {formatBytes(report.totalBytes)}
@@ -365,15 +649,14 @@ export function SpaceAnalyticsView(props: {
                     hasWasteAlert ? 'text-rose-600 dark:text-rose-400' : ''
                   }`}
                 >
-                  {report.hiddenWaste.noncurrentVersionCount} {props.lang === 'zh' ? '旧版' : 'old'}{' '}
-                  · {report.hiddenWaste.incompleteMultipartCount} MPU
+                  {report.hiddenWaste.noncurrentVersionCount} {zh ? '旧版' : 'old'} ·{' '}
+                  {report.hiddenWaste.incompleteMultipartCount} MPU
                 </div>
                 <div
                   className="mt-0.5 font-mono-num text-[11px]"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  {report.hiddenWaste.deleteMarkerCount}{' '}
-                  {props.lang === 'zh' ? '删除标记' : 'delete marker(s)'} ·{' '}
+                  {report.hiddenWaste.deleteMarkerCount} {zh ? '删除标记' : 'delete marker(s)'} ·{' '}
                   {formatBytes(report.hiddenWaste.noncurrentVersionBytes)}
                 </div>
               </div>
@@ -395,7 +678,7 @@ export function SpaceAnalyticsView(props: {
                     type="button"
                     onClick={() =>
                       props.onAskCopilot?.(
-                        props.lang === 'zh'
+                        zh
                           ? `请结合当前桶 ${props.bucket}${props.prefix ? `/${props.prefix}` : ''} 的空间统计（${report.smallObjectCount} 个小文件，低频计费膨胀 +${formatBytes(report.smallFileIaPenaltyBytes)}，${report.hiddenWaste.noncurrentVersionCount} 个历史旧版，${report.hiddenWaste.incompleteMultipartCount} 个未完成分片），给出 Top 3 可直接落地的降本与生命周期优化方案。`
                           : `Based on ${props.bucket}${props.prefix ? `/${props.prefix}` : ''} analytics (${report.smallObjectCount} small files with +${formatBytes(report.smallFileIaPenaltyBytes)} IA billing penalty, ${report.hiddenWaste.noncurrentVersionCount} noncurrent versions, ${report.hiddenWaste.incompleteMultipartCount} incomplete MPUs), recommend the top 3 concrete cost-saving lifecycle actions.`,
                       )
@@ -407,7 +690,7 @@ export function SpaceAnalyticsView(props: {
                     }}
                   >
                     <Sparkles className="h-3.5 w-3.5" />
-                    {props.lang === 'zh' ? 'AI 降本建议' : 'AI Cost Plan'}
+                    {zh ? 'Agent 降本建议' : 'Agent Cost Plan'}
                   </button>
                 )}
               </div>
@@ -547,7 +830,7 @@ export function SpaceAnalyticsView(props: {
                   {report.storageClasses.map((sc) => (
                     <div
                       key={sc.storageClass}
-                      className="flex items-center justify-between rounded-xl border px-3 py-2 font-mono-num text-[11.5px]"
+                      className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-xl border px-3 py-2 font-mono-num text-[11.5px]"
                       style={{
                         borderColor: 'var(--border-subtle)',
                         backgroundColor: 'var(--bg-canvas)',
@@ -555,7 +838,7 @@ export function SpaceAnalyticsView(props: {
                     >
                       <span className="font-semibold">{sc.storageClass}</span>
                       <span style={{ color: 'var(--text-secondary)' }}>
-                        {sc.count} {objUnit} · {formatBytes(sc.bytes)} ·{' '}
+                        {sc.count.toLocaleString()} {objUnit} · {formatBytes(sc.bytes)} ·{' '}
                         <strong style={{ color: 'var(--text-primary)' }}>
                           ${sc.estimatedMonthlyUsd.toFixed(4)}/mo
                         </strong>

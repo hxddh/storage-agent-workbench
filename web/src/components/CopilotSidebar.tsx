@@ -454,7 +454,7 @@ export function CopilotSidebar(props: {
         onClick={props.onClose}
       />
       <aside
-        data-copilot-panel="true"
+        data-agent-panel="true"
         className={`workspace-sheet animate-drawer fixed inset-y-2 right-2 left-2 z-40 flex shrink-0 flex-col overflow-hidden transition-[width] duration-200 sm:left-auto sm:w-[372px] xl:static xl:inset-auto xl:z-auto xl:h-full ${
           wide ? 'xl:w-[500px]' : 'xl:w-[372px]'
         }`}
@@ -469,7 +469,7 @@ export function CopilotSidebar(props: {
             <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
               <Sparkles className="h-3.5 w-3.5" />
             </span>
-            <span className="text-[13px]">{t(props.lang, 'copilot')}</span>
+            <span className="text-[13px]">{t(props.lang, 'agent')}</span>
           </div>
           <div className="flex items-center gap-0.5">
             <button
@@ -527,7 +527,7 @@ export function CopilotSidebar(props: {
               type="button"
               onClick={props.onClose}
               className="btn-ghost ml-0.5 rounded-lg p-1.5"
-              aria-label="Close Copilot"
+              aria-label="Close Agent"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -614,7 +614,7 @@ export function CopilotSidebar(props: {
                 <Sparkles className="h-5 w-5" />
               </div>
               <div className="mt-3 text-[14px] font-semibold tracking-[-0.015em]">
-                {props.lang === 'zh' ? '云存储智能助手' : 'Storage Copilot'}
+                {props.lang === 'zh' ? 'Storage Agent 智能体' : 'Storage Agent'}
               </div>
               <p
                 className="mt-1 max-w-[280px] text-[11.5px] leading-relaxed"

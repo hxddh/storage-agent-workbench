@@ -37,7 +37,19 @@ import {
 } from '../src/drivers/registry.js'
 import { S3StorageDriver, serializeS3LifecycleRule } from '../src/drivers/s3.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
-import { inspectCloudLakehouseTables, parseIcebergMetaVersion } from '../src/engine/lakehouse.js'
+import { analyzeBucketInventory, discoverBucketInventories } from '../src/engine/inventory.js'
+import {
+  inspectCloudLakehouseDetailed,
+  inspectCloudLakehouseTables,
+  parseIcebergMetaVersion,
+} from '../src/engine/lakehouse.js'
+import {
+  decodeRoaringBitmap32,
+  encodeRoaringBitmap32,
+  encodeSampleLanceManifest,
+  formatLanceV2ManifestName,
+  parseLanceManifestVersion,
+} from '../src/engine/lance.js'
 import {
   applySafeFix,
   loadOpsSnapshot,
@@ -119,15 +131,18 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
     resetSandboxDriver()
     const drv = getSandboxDriver()
     const tables = await inspectCloudLakehouseTables(drv, 'prod-datalake')
-    expect(tables.length).toBe(2)
+    expect(tables.length).toBe(3)
     const delta = tables.find((t) => t.format === 'delta')
     const iceberg = tables.find((t) => t.format === 'iceberg')
+    const lance = tables.find((t) => t.format === 'lance')
     expect(delta).toBeDefined()
     expect(delta!.schema.length).toBeGreaterThanOrEqual(5)
     expect(delta!.orphanCandidates.length).toBeGreaterThanOrEqual(1)
     expect(delta!.healthStatus).toBe('orphan-risk')
     expect(iceberg).toBeDefined()
     expect(iceberg!.snapshots.length).toBe(2)
+    expect(lance).toBeDefined()
+    expect(lance!.lanceStats?.fragmentCount).toBe(4)
   })
 
   it('1-Click Safe Fix, Health Score jump, Rollback, Time-Travel Undelete, and CORS Probe work end-to-end', async () => {
@@ -1835,6 +1850,369 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
         ).json()) as { messages: Array<{ content: string }> }
         expect(JSON.stringify(sData.messages)).not.toContain('[object Object]')
       }
+    } finally {
+      clearDriverCache()
+      await srv.close()
+      if (prevHome === undefined) delete process.env.SAGENT_HOME
+      else process.env.SAGENT_HOME = prevHome
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('v58.5.0: Lance binary manifest insights, large-bucket BFS/O(1) Lakehouse, stratified Space Lens, OSS native bucket stat, offline 0-LIST Inventory (CSV.GZ & Parquet), and TTL caching', async () => {
+    resetSandboxDriver()
+    const drv = getSandboxDriver()
+
+    // 1. Lance manifest naming V1/V2 & Roaring Bitmap round-trip
+    expect(parseLanceManifestVersion('_versions/42.manifest')).toEqual({
+      version: 42,
+      scheme: 'v1',
+    })
+    const v2Name = formatLanceV2ManifestName(17)
+    expect(v2Name).toHaveLength(20 + '.manifest'.length)
+    expect(parseLanceManifestVersion(`_versions/${v2Name}`)).toEqual({ version: 17, scheme: 'v2' })
+    const bm = encodeRoaringBitmap32([0, 2, 5, 70_000, 70_005])
+    const decodedBm = decodeRoaringBitmap32(bm)
+    expect([...(decodedBm || [])].sort((a, b) => a - b)).toEqual([0, 2, 5, 70_000, 70_005])
+
+    // 2. Sandbox built-in Lance dataset (`warehouse/embeddings.lance/`) discovered via BFS alongside Delta & Iceberg
+    const detailed = await inspectCloudLakehouseDetailed(drv, 'prod-datalake')
+    const formats = new Set(detailed.tables.map((t) => t.format))
+    expect(formats.has('delta')).toBe(true)
+    expect(formats.has('iceberg')).toBe(true)
+    expect(formats.has('lance')).toBe(true)
+    expect(detailed.apiCost.listCalls).toBeLessThanOrEqual(25)
+
+    const lanceTbl = detailed.tables.find((t) => t.format === 'lance')!
+    expect(lanceTbl.tableName).toBe('embeddings.lance')
+    expect(lanceTbl.formatVersion).toBe('Lance v2.1')
+    expect(lanceTbl.metricsSource).toBe('metadata-exact')
+    expect(lanceTbl.lanceStats?.fragmentCount).toBe(4)
+    expect(lanceTbl.lanceStats?.physicalRows).toBe(577_000)
+    expect(lanceTbl.lanceStats?.deletedRows).toBe(86_500)
+    expect(lanceTbl.lanceStats?.logicalRows).toBe(490_500)
+    expect(lanceTbl.lanceStats?.deletionRatioPct).toBe(15)
+    expect(lanceTbl.lanceStats?.vectorColumns).toContain('embedding (vector<float>[1536])')
+    expect(lanceTbl.lanceStats?.blobColumns).toContain('thumbnail')
+    expect(lanceTbl.lanceStats?.unindexedFragments).toBe(1)
+    expect(
+      lanceTbl.lanceStats?.indices.find((i) => i.name === 'embedding_ivf_pq_idx')?.indexedFragments,
+    ).toBe(3)
+    expect(lanceTbl.orphanCandidates.map((o) => o.key)).toContain(
+      'warehouse/embeddings.lance/data/orphan-aborted-write.lance',
+    )
+    expect(lanceTbl.safeSqlCommands.some((c) => c.includes('compact_files'))).toBe(true)
+    expect(lanceTbl.safeSqlCommands.some((c) => c.includes('optimize_indices'))).toBe(true)
+
+    // 3. Large-bucket simulation: 10,000 tiny objects in `a_massive_logs/` MUST NOT blind Space Lens or Lakehouse!
+    const massiveBucket = 'massive-scale-bucket'
+    await drv.createBucket(massiveBucket)
+    // Seed 2,500 tiny logs in `a_massive_logs/` (more than 2 pages / quick per-folder budget 500)
+    // and place Delta (_last_checkpoint), Iceberg (O(1) snapshot summary 120K files / 9.8TB), Lance, and huge files in `z_warehouse/`
+    const logBuf = Buffer.from('{"lvl":"info"}')
+    for (let i = 0; i < 1200; i++) {
+      await drv.putObject(
+        massiveBucket,
+        `a_massive_logs/2026/01/log-${String(i).padStart(5, '0')}.json`,
+        logBuf,
+      )
+    }
+    await drv.putObject(massiveBucket, 'z_training/model-weights.bin', Buffer.alloc(64 * 1024))
+    // Iceberg table with O(1) current-snapshot summary (0 files in data/ needed!)
+    await drv.putObject(
+      massiveBucket,
+      'z_warehouse/huge_iceberg/metadata/v10.metadata.json',
+      Buffer.from(
+        JSON.stringify({
+          'format-version': 2,
+          'current-snapshot-id': 999,
+          schemas: [
+            { 'schema-id': 0, fields: [{ id: 1, name: 'id', type: 'long', required: true }] },
+          ],
+          snapshots: [
+            {
+              'snapshot-id': 999,
+              'timestamp-ms': Date.parse('2026-12-25T10:00:00Z'),
+              summary: {
+                operation: 'append',
+                'total-data-files': '120000',
+                'total-files-size': '9800000000000',
+                'total-records': '50000000000',
+              },
+            },
+          ],
+        }),
+      ),
+    )
+    // Lance table tucked behind `a_massive_logs/`
+    const zLanceManifest = encodeSampleLanceManifest({
+      version: 5,
+      writerLibrary: 'lance',
+      writerVersion: '0.26.0',
+      dataFormatVersion: '2.1',
+      fields: [
+        { id: 0, parentId: -1, name: 'id', logicalType: 'int64', nullable: false },
+        {
+          id: 1,
+          parentId: -1,
+          name: 'vec',
+          logicalType: 'fixed_size_list:float:768',
+          nullable: false,
+        },
+      ],
+      fragments: [
+        {
+          id: 0,
+          physicalRows: 1_000_000,
+          files: [{ path: 'f0.lance', fields: [0, 1], sizeBytes: 256_000_000 }],
+        },
+      ],
+    })
+    await drv.putObject(
+      massiveBucket,
+      `z_warehouse/vecs.lance/_versions/${formatLanceV2ManifestName(5)}`,
+      zLanceManifest,
+    )
+
+    // 3a. Stratified Space Lens sees BOTH `a_massive_logs/` AND `z_training/` AND `z_warehouse/`!
+    const stratSpace = await analyzeBucketSpace(drv, massiveBucket, { mode: 'quick' })
+    expect(stratSpace.coverage).toBe('stratified-sample')
+    expect(stratSpace.truncated).toBe(true)
+    expect(stratSpace.totalTopLevelFolders).toBe(3)
+    expect(stratSpace.sampledFolders).toBe(3)
+    const treemapNames = stratSpace.treemap.map((n) => n.name)
+    expect(treemapNames).toContain('a_massive_logs')
+    expect(treemapNames).toContain('z_training')
+    expect(treemapNames).toContain('z_warehouse')
+    expect(stratSpace.apiCost.listCalls).toBeLessThanOrEqual(15)
+
+    // 3b. Bounded BFS Lakehouse discovers `z_warehouse/huge_iceberg` (O(1) 120K files / 9.8TB!) & `z_warehouse/vecs.lance`
+    // without wasting LIST calls inside `a_massive_logs/`!
+    const massiveLake = await inspectCloudLakehouseDetailed(drv, massiveBucket)
+    expect(massiveLake.apiCost.listCalls).toBeLessThanOrEqual(20)
+    const hugeIce = massiveLake.tables.find((t) => t.tableName === 'huge_iceberg')
+    expect(hugeIce).toBeDefined()
+    expect(hugeIce?.metricsSource).toBe('metadata-exact')
+    expect(hugeIce?.activeDataFiles).toBe(120_000)
+    expect(hugeIce?.activeBytes).toBe(9_800_000_000_000)
+    const zLance = massiveLake.tables.find((t) => t.tableName === 'vecs.lance')
+    expect(zLance?.format).toBe('lance')
+    expect(zLance?.lanceStats?.logicalRows).toBe(1_000_000)
+
+    // 4. Native Cloud Provider O(1) Bucket Stat overlay (simulating Aliyun OSS getBucketStat)
+    const ossStatDriver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
+      provider: 'oss' as const,
+      async getBucketStat() {
+        return {
+          source: 'oss-bucket-stat',
+          totalBytes: 50_000_000_000_000,
+          totalBillableBytes: 50_500_000_000_000,
+          objectCount: 100_000_000,
+          multipartUploadCount: 7,
+          storageClasses: [
+            {
+              storageClass: 'STANDARD',
+              count: 80_000_000,
+              bytes: 40_000_000_000_000,
+              billableBytes: 40_000_000_000_000,
+            },
+            {
+              storageClass: 'IA',
+              count: 20_000_000,
+              bytes: 10_000_000_000_000,
+              billableBytes: 10_500_000_000_000,
+            },
+          ],
+        }
+      },
+    })
+    const ossStatReport = await analyzeBucketSpace(ossStatDriver, massiveBucket, { mode: 'quick' })
+    expect(ossStatReport.coverage).toBe('provider-stat')
+    expect(ossStatReport.scannedObjects).toBe(100_000_000)
+    expect(ossStatReport.totalBytes).toBe(50_000_000_000_000)
+    expect(ossStatReport.smallFileIaPenaltyBytes).toBe(500_000_000_000)
+    expect(ossStatReport.hiddenWaste.incompleteMultipartCount).toBe(7)
+
+    // 5. Offline 0-LIST Bucket Inventory (CSV.GZ manifest + Parquet file)
+    const discovered = await discoverBucketInventories(drv, 'prod-datalake')
+    expect(discovered.some((d) => d.manifestKey === '_inventory/prod-datalake/manifest.json')).toBe(
+      true,
+    )
+    const invReport = await analyzeBucketInventory(
+      drv,
+      'prod-datalake',
+      '_inventory/prod-datalake/manifest.json',
+    )
+    expect(invReport.coverage).toBe('inventory')
+    expect(invReport.apiCost.listCalls).toBe(0)
+    expect(invReport.apiCost.getCalls).toBe(2) // manifest.json + part-000.csv.gz
+    expect(invReport.scannedObjects).toBe(8) // 10 rows minus 1 noncurrent + 1 delete marker
+    expect(invReport.hiddenWaste.noncurrentVersionCount).toBe(1)
+    expect(invReport.hiddenWaste.deleteMarkerCount).toBe(1)
+    expect(invReport.treemap.some((n) => n.name === 'archive-cold')).toBe(true)
+
+    // Direct Parquet Inventory file analysis (0 LIST!)
+    const { parquetWriteBuffer } = await import('hyparquet-writer')
+    const invParquetAb = parquetWriteBuffer({
+      columnData: [
+        {
+          name: 'key',
+          data: ['datasets/train-0.bin', 'datasets/train-1.bin', 'logs/tiny.txt'],
+          type: 'STRING',
+        },
+        { name: 'size', data: [500_000_000n, 300_000_000n, 4096n], type: 'INT64' },
+        { name: 'storage_class', data: ['STANDARD', 'STANDARD', 'STANDARD_IA'], type: 'STRING' },
+        { name: 'is_latest', data: [true, true, true], type: 'BOOLEAN' },
+        { name: 'is_delete_marker', data: [false, false, false], type: 'BOOLEAN' },
+      ],
+    })
+    await drv.putObject(
+      'prod-datalake',
+      '_inventory/parquet-part-000.parquet',
+      new Uint8Array(invParquetAb),
+    )
+    const pqInvReport = await analyzeBucketInventory(
+      drv,
+      'prod-datalake',
+      '_inventory/parquet-part-000.parquet',
+    )
+    expect(pqInvReport.coverage).toBe('inventory')
+    expect(pqInvReport.apiCost.listCalls).toBe(0)
+    expect(pqInvReport.scannedObjects).toBe(3)
+    expect(pqInvReport.totalBytes).toBe(800_004_096)
+
+    // 6. HTTP API: TTL cache hit + force=1 bypass + /api/analytics/inventories + /api/analytics/inventory
+    const tmpHome = mkdtempSync(join(tmpdir(), 'sagent-v585-'))
+    const prevHome = process.env.SAGENT_HOME
+    process.env.SAGENT_HOME = tmpHome
+    const srv = await startWebServer({ cwd: tmpHome, port: 0, mode: 'safe', openBrowser: false })
+    try {
+      const headers = {
+        authorization: `Bearer ${srv.token}`,
+        'content-type': 'application/json',
+      }
+      const sp1 = (await (
+        await fetch(`${srv.url}/api/analytics/space?conn=sandbox&bucket=prod-datalake&mode=quick`, {
+          headers,
+        })
+      ).json()) as { cached?: boolean; discoveredInventories?: Array<{ manifestKey: string }> }
+      expect(sp1.cached).toBe(false)
+      expect(
+        sp1.discoveredInventories?.some(
+          (i) => i.manifestKey === '_inventory/prod-datalake/manifest.json',
+        ),
+      ).toBe(true)
+
+      const sp2 = (await (
+        await fetch(`${srv.url}/api/analytics/space?conn=sandbox&bucket=prod-datalake&mode=quick`, {
+          headers,
+        })
+      ).json()) as { cached?: boolean }
+      expect(sp2.cached).toBe(true)
+
+      const spForce = (await (
+        await fetch(
+          `${srv.url}/api/analytics/space?conn=sandbox&bucket=prod-datalake&mode=quick&force=1`,
+          { headers },
+        )
+      ).json()) as { cached?: boolean }
+      expect(spForce.cached).toBe(false)
+
+      const invListRes = (await (
+        await fetch(`${srv.url}/api/analytics/inventories?conn=sandbox&bucket=prod-datalake`, {
+          headers,
+        })
+      ).json()) as { inventories: Array<{ manifestKey: string }> }
+      expect(invListRes.inventories.length).toBeGreaterThanOrEqual(1)
+
+      const invApiRes = (await (
+        await fetch(
+          `${srv.url}/api/analytics/inventory?conn=sandbox&bucket=prod-datalake&key=${encodeURIComponent('_inventory/prod-datalake/manifest.json')}`,
+          { headers },
+        )
+      ).json()) as { coverage: string; apiCost: { listCalls: number }; scannedObjects: number }
+      expect(invApiRes.coverage).toBe('inventory')
+      expect(invApiRes.apiCost.listCalls).toBe(0)
+      expect(invApiRes.scannedObjects).toBe(8)
+
+      const lhRes = (await (
+        await fetch(`${srv.url}/api/lakehouse/inspect?conn=sandbox&bucket=prod-datalake`, {
+          headers,
+        })
+      ).json()) as { tables: Array<{ format: string }>; apiCost: { listCalls: number } }
+      expect(lhRes.tables.some((t) => t.format === 'lance')).toBe(true)
+      expect(lhRes.apiCost.listCalls).toBeGreaterThan(0)
+
+      // 7. Adversarial audit P0/P1 regressions:
+      // 7a. Invalid inventory manifest JSON returns HTTP 400 (and never triggers ERR_UNHANDLED_REJECTION)
+      await drv.putObject('prod-datalake', '_inventory/bad-null.json', Buffer.from('null'))
+      const badInvRes = await fetch(
+        `${srv.url}/api/analytics/inventory?conn=sandbox&bucket=prod-datalake&key=${encodeURIComponent('_inventory/bad-null.json')}`,
+        { headers },
+      )
+      expect(badInvRes.status).toBe(400)
+
+      // 7b. Root-level `+` URL-encoded key & explicit header row matching fileSchema are handled cleanly
+      await drv.putObject(
+        'prod-datalake',
+        '_inventory/plus-test.csv',
+        Buffer.from(
+          'Bucket,Key,Size,StorageClass\nprod-datalake,my+report.csv,2048,STANDARD\nprod-datalake,sub%2Ffile+2.bin,4096,IA\n',
+        ),
+      )
+      await drv.putObject(
+        'prod-datalake',
+        '_inventory/plus-manifest.json',
+        Buffer.from(
+          JSON.stringify({
+            fileFormat: 'CSV',
+            fileSchema: 'Bucket, Key, Size, StorageClass',
+            files: [{ key: '_inventory/plus-test.csv' }],
+          }),
+        ),
+      )
+      const plusInv = await analyzeBucketInventory(
+        drv,
+        'prod-datalake',
+        '_inventory/plus-manifest.json',
+      )
+      expect(plusInv.scannedObjects).toBe(2)
+      expect(plusInv.topLargestObjects.some((o) => o.key === 'my report.csv')).toBe(true)
+      expect(plusInv.topLargestObjects.some((o) => o.key === 'sub/file 2.bin')).toBe(true)
+
+      // 7c. Roaring Bitmap >4096 bitmap container round-trip & duplicate-key DoS rejection
+      const bigSet = Array.from({ length: 4200 }, (_, i) => i * 2)
+      const bigEncoded = encodeRoaringBitmap32(bigSet)
+      const bigDecoded = decodeRoaringBitmap32(bigEncoded)
+      expect(bigDecoded?.size).toBe(4200)
+      expect(bigDecoded?.has(8398)).toBe(true)
+      const dupKeyBuf = new Uint8Array(24)
+      const dupView = new DataView(dupKeyBuf.buffer)
+      dupView.setUint32(0, 12346, true) // ROARING_COOKIE_NO_RUN
+      dupView.setUint32(4, 2, true) // 2 containers with same key 0 -> must reject!
+      dupView.setUint16(8, 0, true)
+      dupView.setUint16(10, 0, true)
+      dupView.setUint16(12, 0, true)
+      dupView.setUint16(14, 0, true)
+      expect(decodeRoaringBitmap32(dupKeyBuf)).toBeNull()
+
+      // 7d. Corrupt Lance manifest is isolated so healthy tables in the same bucket still return 200
+      await drv.putObject(
+        'prod-datalake',
+        'warehouse/corrupt.lance/_versions/1.manifest',
+        Buffer.from('not-a-valid-lance-manifest'),
+      )
+      const lhResAfterCorrupt = await fetch(
+        `${srv.url}/api/lakehouse/inspect?conn=sandbox&bucket=prod-datalake&force=1`,
+        { headers },
+      )
+      expect(lhResAfterCorrupt.status).toBe(200)
+      const lhCorruptBody = (await lhResAfterCorrupt.json()) as {
+        tables: Array<{ tableName: string; safeSqlCommands: string[] }>
+      }
+      const embTable = lhCorruptBody.tables.find((t) => t.tableName === 'embeddings.lance')
+      expect(embTable).toBeDefined()
+      expect(embTable!.safeSqlCommands[0]).toContain("python3 -c 'import lance")
     } finally {
       clearDriverCache()
       await srv.close()

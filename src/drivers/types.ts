@@ -217,6 +217,33 @@ export interface StorageDriver {
   ): Promise<void>
   deleteBucketEncryption?(bucket: string): Promise<void>
   putBucketReferer?(bucket: string, cfg: RefererConfig): Promise<void>
+  /** O(1) cloud-native bucket statistics (e.g. Aliyun OSS getBucketStat) for billion-object buckets. */
+  getBucketStat?(bucket: string): Promise<NativeBucketStat | null>
+  /** Discover configured offline bucket inventory exports (e.g. AWS S3 Inventory). */
+  listBucketInventories?(bucket: string): Promise<BucketInventoryConfig[]>
+}
+
+export interface NativeBucketStat {
+  source: string
+  totalBytes: number
+  totalBillableBytes: number
+  objectCount: number
+  multipartUploadCount: number
+  lastModifiedAt?: string
+  storageClasses: Array<{
+    storageClass: string
+    count: number
+    bytes: number
+    billableBytes: number
+  }>
+}
+
+export interface BucketInventoryConfig {
+  id: string
+  destinationBucket: string
+  destinationPrefix: string
+  format?: string
+  enabled?: boolean
 }
 
 export interface DiscoveredConnection {

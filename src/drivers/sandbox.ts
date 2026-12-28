@@ -13,6 +13,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import { parquetWriteBuffer } from 'hyparquet-writer'
+import { encodeSampleLanceManifest, formatLanceV2ManifestName } from '../engine/lance.js'
 import { parseStrictBpaConfig, validateBucketName } from '../safety/url.js'
 import type {
   BucketGovernance,
@@ -440,6 +441,196 @@ export class SandboxStorageDriver implements StorageDriver {
     )
     this.putSeed(lake, 'warehouse/metrics_iceberg/metadata/v2.metadata.json', icebergMeta)
     this.putSeed(lake, 'warehouse/metrics_iceberg/data/part-00000.parquet', eventsParquet)
+
+    // Real binary Lance AI-Native Lakehouse dataset (`warehouse/embeddings.lance/`)
+    // Spec-compliant V2 reversed manifests, vector<float>[1536] + blob columns, soft-deletion bloat,
+    // IVF_PQ vector index covering 3/4 fragments, plus 1 unreferenced orphan `.lance` data file.
+    const lanceFields = [
+      { id: 0, parentId: -1, name: 'doc_id', logicalType: 'string', nullable: false },
+      { id: 1, parentId: -1, name: 'title', logicalType: 'string', nullable: true },
+      {
+        id: 2,
+        parentId: -1,
+        name: 'embedding',
+        logicalType: 'fixed_size_list:float:1536',
+        nullable: false,
+      },
+      {
+        id: 3,
+        parentId: -1,
+        name: 'thumbnail',
+        logicalType: 'large_binary',
+        nullable: true,
+        metadata: { 'lance-encoding:blob': 'true' },
+      },
+      { id: 4, parentId: -1, name: 'created_at', logicalType: 'timestamp:us:UTC', nullable: false },
+    ]
+    const lanceManifestV1 = encodeSampleLanceManifest({
+      version: 1,
+      timestampSec: Math.floor(Date.parse('2026-12-23T09:00:00Z') / 1000),
+      writerLibrary: 'lance',
+      writerVersion: '0.25.0',
+      dataFormatVersion: '2.1',
+      fields: lanceFields,
+      fragments: [
+        {
+          id: 0,
+          physicalRows: 250_000,
+          files: [{ path: 'frag-0000.lance', fields: [0, 1, 2, 3, 4], sizeBytes: 48_000_000 }],
+        },
+        {
+          id: 1,
+          physicalRows: 250_000,
+          files: [{ path: 'frag-0001.lance', fields: [0, 1, 2, 3, 4], sizeBytes: 46_500_000 }],
+        },
+      ],
+    })
+    const lanceManifestV2 = encodeSampleLanceManifest({
+      version: 2,
+      timestampSec: Math.floor(Date.parse('2026-12-25T09:30:00Z') / 1000),
+      writerLibrary: 'lance',
+      writerVersion: '0.25.0',
+      dataFormatVersion: '2.1',
+      branch: 'main',
+      fields: lanceFields,
+      fragments: [
+        {
+          id: 0,
+          physicalRows: 250_000,
+          deletedRows: 42_000,
+          files: [{ path: 'frag-0000.lance', fields: [0, 1, 2, 3, 4], sizeBytes: 48_000_000 }],
+        },
+        {
+          id: 1,
+          physicalRows: 250_000,
+          deletedRows: 38_000,
+          files: [{ path: 'frag-0001.lance', fields: [0, 1, 2, 3, 4], sizeBytes: 46_500_000 }],
+        },
+        {
+          id: 2,
+          physicalRows: 45_000,
+          deletedRows: 6_500,
+          files: [{ path: 'frag-0002.lance', fields: [0, 1, 2, 3, 4], sizeBytes: 9_200_000 }],
+        },
+        {
+          id: 3,
+          physicalRows: 32_000,
+          files: [{ path: 'frag-0003.lance', fields: [0, 1, 2, 3, 4], sizeBytes: 6_800_000 }],
+        },
+      ],
+      indices: [
+        {
+          name: 'embedding_ivf_pq_idx',
+          fields: [2],
+          datasetVersion: 2,
+          fragmentIds: [0, 1, 2], // frag 3 unindexed -> triggers optimize_indices() insight!
+          typeUrl: '/lance.table.VectorIndexDetails',
+          sizeBytes: 18_400_000,
+        },
+        {
+          name: 'doc_id_btree_idx',
+          fields: [0],
+          datasetVersion: 2,
+          fragmentIds: [0, 1, 2, 3],
+          typeUrl: '/lance.table.BTreeIndexDetails',
+          sizeBytes: 2_100_000,
+        },
+      ],
+    })
+    this.putSeed(
+      lake,
+      `warehouse/embeddings.lance/_versions/${formatLanceV2ManifestName(1)}`,
+      lanceManifestV1,
+      { lastModified: '2026-12-23T09:00:00.000Z' },
+    )
+    this.putSeed(
+      lake,
+      `warehouse/embeddings.lance/_versions/${formatLanceV2ManifestName(2)}`,
+      lanceManifestV2,
+      { lastModified: '2026-12-25T09:30:00.000Z' },
+    )
+    this.putSeed(
+      lake,
+      'warehouse/embeddings.lance/_versions/latest_version_hint.json',
+      JSON.stringify({ version: 2 }),
+    )
+    this.putSeed(
+      lake,
+      'warehouse/embeddings.lance/data/frag-0000.lance',
+      Buffer.from('LANC_DATA_0'),
+      {
+        virtualSize: 48_000_000,
+      },
+    )
+    this.putSeed(
+      lake,
+      'warehouse/embeddings.lance/data/frag-0001.lance',
+      Buffer.from('LANC_DATA_1'),
+      {
+        virtualSize: 46_500_000,
+      },
+    )
+    this.putSeed(
+      lake,
+      'warehouse/embeddings.lance/data/frag-0002.lance',
+      Buffer.from('LANC_DATA_2'),
+      {
+        virtualSize: 9_200_000,
+      },
+    )
+    this.putSeed(
+      lake,
+      'warehouse/embeddings.lance/data/frag-0003.lance',
+      Buffer.from('LANC_DATA_3'),
+      {
+        virtualSize: 6_800_000,
+      },
+    )
+    this.putSeed(
+      lake,
+      'warehouse/embeddings.lance/data/orphan-aborted-write.lance',
+      Buffer.from('LANC_ORPHAN'),
+      { virtualSize: 4_100_000 },
+    )
+
+    // Real S3/OSS-compatible Offline Bucket Inventory (`_inventory/prod-datalake/manifest.json` + `.csv.gz`)
+    // Demonstrates 0-LIST billion-object offline space & cost analytics!
+    const invCsvLines = [
+      'prod-datalake,warehouse/embeddings.lance/data/frag-0000.lance,v1,true,false,48000000,2026-12-25T09:30:00Z,STANDARD',
+      'prod-datalake,warehouse/embeddings.lance/data/frag-0001.lance,v1,true,false,46500000,2026-12-25T09:30:00Z,STANDARD',
+      'prod-datalake,warehouse/orders_delta/part-00000.parquet,v1,true,false,128000000,2026-12-25T08:00:00Z,STANDARD',
+      'prod-datalake,warehouse/metrics_iceberg/data/part-00000.parquet,v1,true,false,256000000,2026-12-25T08:00:00Z,STANDARD',
+      'prod-datalake,archive-cold/2025/telemetry-bundle-01.tar.zst,v1,true,false,1850000000,2026-06-12T03:00:00Z,GLACIER',
+      'prod-datalake,raw-iot-tiny/device-00/msg-0001.json,v1,true,false,14000,2026-12-25T06:00:00Z,STANDARD_IA',
+      'prod-datalake,raw-iot-tiny/device-01/msg-0002.json,v1,true,false,18000,2026-12-25T06:00:00Z,STANDARD_IA',
+      'prod-datalake,raw-iot-tiny/device-02/msg-0003.json,v1,true,false,12000,2026-12-25T06:00:00Z,STANDARD_IA',
+      'prod-datalake,events/dt=2026-12-25/part-00000.parquet,v_old,false,false,64000000,2026-12-20T04:00:00Z,STANDARD',
+      'prod-datalake,finance/2026-Q4-revenue-ledger.csv,v_dm,true,true,0,2026-12-25T09:45:00Z,STANDARD',
+    ].join('\n')
+    const invGz = gzipSync(Buffer.from(invCsvLines, 'utf8'))
+    const invDataKey = '_inventory/prod-datalake/data/part-000.csv.gz'
+    this.putSeed(lake, invDataKey, invGz, {
+      contentType: 'application/gzip',
+      contentEncoding: 'gzip',
+    })
+    this.putSeed(
+      lake,
+      '_inventory/prod-datalake/manifest.json',
+      JSON.stringify(
+        {
+          sourceBucket: 'prod-datalake',
+          destinationBucket: 'arn:aws:s3:::prod-datalake',
+          version: '2016-11-30',
+          creationTimestamp: String(Date.parse('2026-12-25T10:00:00Z')),
+          fileFormat: 'CSV',
+          fileSchema:
+            'Bucket, Key, VersionId, IsLatest, IsDeleteMarker, Size, LastModifiedDate, StorageClass',
+          files: [{ key: invDataKey, size: invGz.byteLength }],
+        },
+        null,
+        2,
+      ),
+    )
 
     // Small-file prefix so Space & Cost Treemap + Size Histogram show real <128 KiB skew!
     for (let i = 0; i < 36; i++) {
