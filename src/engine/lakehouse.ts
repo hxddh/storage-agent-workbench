@@ -496,10 +496,10 @@ export async function inspectCloudLakehouseDetailed(
 
     let completeHistory = false
     let commitsToReplay = allDeltaCommits
+    const hintedGroup =
+      hintedCheckpointVer !== undefined ? checkpointGroups.get(hintedCheckpointVer) : undefined
     const latestCompleteCheckpointVer =
-      hintedCheckpointVer !== undefined &&
-      checkpointGroups.get(hintedCheckpointVer)?.files.length ===
-        checkpointGroups.get(hintedCheckpointVer)?.expectedParts
+      hintedGroup && hintedGroup.files.length === hintedGroup.expectedParts
         ? hintedCheckpointVer
         : [...checkpointGroups.entries()]
             .filter(([, g]) => g.files.length === g.expectedParts)

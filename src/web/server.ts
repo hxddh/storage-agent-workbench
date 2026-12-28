@@ -1349,18 +1349,13 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             cacheKey,
             force,
             res,
-            async (signal) => {
-              const [rep, invs] = await Promise.all([
-                analyzeBucketInventory(driver, bucket, key, {
-                  inventoryBucket,
-                  prefix,
-                  maxRows,
-                  signal,
-                }),
-                discoverBucketInventories(driver, bucket, signal).catch(() => []),
-              ])
-              return invs.length > 0 ? { ...rep, discoveredInventories: invs } : rep
-            },
+            (signal) =>
+              analyzeBucketInventory(driver, bucket, key, {
+                inventoryBucket,
+                prefix,
+                maxRows,
+                signal,
+              }),
           )
           if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { ...report, cached })
         } catch (err) {

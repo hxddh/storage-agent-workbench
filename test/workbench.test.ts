@@ -2213,6 +2213,80 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       const embTable = lhCorruptBody.tables.find((t) => t.tableName === 'embeddings.lance')
       expect(embTable).toBeDefined()
       expect(embTable!.safeSqlCommands[0]).toContain("python3 -c 'import lance")
+
+      // 7e. Codex P1: Delta _last_checkpoint with >16 parts (not in checkpointGroups) never throws
+      await drv.putObject(
+        'prod-datalake',
+        'warehouse/delta_many_parts/_delta_log/00000000000000000000.json',
+        Buffer.from(
+          `${JSON.stringify({ protocol: { minReaderVersion: 1, minWriterVersion: 2 } })}\n${JSON.stringify({ add: { path: 'p0.parquet', size: 1024, modificationTime: 1700000000000 } })}\n`,
+        ),
+      )
+      await drv.putObject(
+        'prod-datalake',
+        'warehouse/delta_many_parts/_delta_log/_last_checkpoint',
+        Buffer.from(JSON.stringify({ version: 99, parts: 32 })),
+      )
+      const lhManyParts = await inspectCloudLakehouseDetailed(
+        drv,
+        'prod-datalake',
+        'warehouse/delta_many_parts/',
+      )
+      expect(lhManyParts.tables.length).toBe(1)
+      expect(lhManyParts.tables[0]?.activeDataFiles).toBe(1)
+
+      // 7f. Codex P2: Space Lens samples folders discovered on page 2+ after root-only page 1
+      const lateFolderDriver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
+        async listObjects(
+          _bucket: string,
+          opts?: { prefix?: string; delimiter?: string; cursor?: string },
+        ) {
+          if (opts?.prefix === 'late-folder/') {
+            return {
+              bucket: 'late-test',
+              prefix: 'late-folder/',
+              folders: [],
+              objects: [
+                {
+                  key: 'late-folder/nested.parquet',
+                  name: 'nested.parquet',
+                  size: 4096,
+                  isFolder: false,
+                },
+              ],
+              truncated: false,
+            }
+          }
+          if (!opts?.cursor) {
+            return {
+              bucket: 'late-test',
+              prefix: '',
+              folders: [],
+              objects: [{ key: 'a-root.txt', name: 'a-root.txt', size: 100, isFolder: false }],
+              truncated: true,
+              nextCursor: 'p2',
+            }
+          }
+          return {
+            bucket: 'late-test',
+            prefix: '',
+            folders: [{ key: 'late-folder/', name: 'late-folder', size: 0, isFolder: true }],
+            objects: [],
+            truncated: false,
+          }
+        },
+        async listObjectVersions() {
+          return []
+        },
+        async listMultipartUploads() {
+          return []
+        },
+      })
+      const lateReport = await analyzeBucketSpace(lateFolderDriver, 'late-test', { mode: 'quick' })
+      expect(lateReport.scannedObjects).toBe(2)
+      expect(lateReport.totalBytes).toBe(4196)
+      expect(lateReport.coverage).toBe('exact')
+      expect(lateReport.treemap.some((n) => n.name === 'late-folder')).toBe(true)
     } finally {
       clearDriverCache()
       await srv.close()

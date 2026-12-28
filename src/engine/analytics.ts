@@ -578,15 +578,65 @@ export async function analyzeBucketSpace(
     agg.addObject(o.key, o.size, o.storageClass, o.lastModified)
   }
 
-  const folders = firstPage.folders
-    .map((f) => (f.key.endsWith('/') ? f.key : `${f.key}/`))
-    .filter((k) => k.length > prefix.length)
+  const seenFolders = new Set<string>()
+  const folders: string[] = []
+  const collectFolders = (rawFolders: Array<{ key: string }>) => {
+    for (const f of rawFolders) {
+      const fk = f.key.endsWith('/') ? f.key : `${f.key}/`
+      if (fk.length > prefix.length && !seenFolders.has(fk)) {
+        seenFolders.add(fk)
+        folders.push(fk)
+      }
+    }
+  }
+  collectFolders(firstPage.folders)
+  if (firstPage.truncated) truncated = true
+
+  // If page 1 had only root objects and no folders yet, continue root delimiter pages first
+  // (so child folders sorting after page 1 of root files are discovered and sampled too!)
+  if (
+    folders.length === 0 &&
+    firstPage.truncated &&
+    firstPage.nextCursor &&
+    agg.scannedObjects < maxObjects
+  ) {
+    let cursor: string | undefined = firstPage.nextCursor
+    let pages = 1
+    while (agg.scannedObjects < maxObjects && pages < 50 && cursor) {
+      checkAbort()
+      pages++
+      counter.listCalls++
+      const page = await driver.listObjects(bucket, {
+        prefix,
+        delimiter: '/',
+        cursor,
+        maxKeys: Math.min(1000, maxObjects - agg.scannedObjects),
+      })
+      for (const o of page.objects) {
+        if (o.isFolder) continue
+        if (agg.scannedObjects >= maxObjects) {
+          truncated = true
+          break
+        }
+        agg.addObject(o.key, o.size, o.storageClass, o.lastModified)
+      }
+      collectFolders(page.folders)
+      if (!page.truncated) {
+        truncated = false
+        break
+      }
+      if (!page.nextCursor || agg.scannedObjects >= maxObjects || pages >= 50) {
+        truncated = true
+        break
+      }
+      cursor = page.nextCursor
+    }
+  }
+
   const totalTopLevelFolders = folders.length
   let sampledFolders = 0
 
-  if (firstPage.truncated) truncated = true
-
-  // Phase 2: Stratified directory sampling across top-level folders (concurrency 4)
+  // Phase 2: Stratified directory sampling across all discovered top-level folders (concurrency 4)
   if (folders.length > 0) {
     const foldersToSample = folders.slice(0, tierBudget.maxFolders)
     if (folders.length > foldersToSample.length) truncated = true
@@ -636,38 +686,6 @@ export async function analyzeBucketSpace(
         }
       })
       await Promise.all(workers)
-    }
-  } else if (firstPage.truncated && firstPage.nextCursor && agg.scannedObjects < maxObjects) {
-    // Pure flat prefix (no child folders): continue with the SAME delimiter ('/') so S3 ContinuationTokens stay valid
-    let cursor: string | undefined = firstPage.nextCursor
-    let pages = 1
-    while (agg.scannedObjects < maxObjects && pages < 50 && cursor) {
-      checkAbort()
-      pages++
-      counter.listCalls++
-      const page = await driver.listObjects(bucket, {
-        prefix,
-        delimiter: '/',
-        cursor,
-        maxKeys: Math.min(1000, maxObjects - agg.scannedObjects),
-      })
-      for (const o of page.objects) {
-        if (o.isFolder) continue
-        if (agg.scannedObjects >= maxObjects) {
-          truncated = true
-          break
-        }
-        agg.addObject(o.key, o.size, o.storageClass, o.lastModified)
-      }
-      if (!page.truncated) {
-        truncated = false
-        break
-      }
-      if (!page.nextCursor || agg.scannedObjects >= maxObjects || pages >= 50) {
-        truncated = true
-        break
-      }
-      cursor = page.nextCursor
     }
   }
 
