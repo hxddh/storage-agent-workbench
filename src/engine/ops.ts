@@ -12,6 +12,7 @@ import { join, resolve, sep } from 'node:path'
 import type {
   BucketGovernance,
   CorsRule,
+  GovernanceSection,
   LifecycleRuleView,
   PublicAccessBlockConfig,
   StorageDriver,
@@ -45,6 +46,8 @@ export interface DriverAuditReport extends AuditReport {
   healthScore: HealthScoreResult
   governanceByBucket: Record<string, BucketGovernance>
   actionableFindings: ActionableAuditFinding[]
+  incompleteAudit?: boolean
+  unreadableSectionsByBucket?: Record<string, GovernanceSection[]>
 }
 
 function isWildcardPrincipal(principal: unknown): boolean {
@@ -71,6 +74,7 @@ export async function runDriverAudit(
   const buckets = bucketName ? [{ name: bucketName }] : (await driver.listBuckets()).slice(0, 20)
 
   const governanceByBucket: Record<string, BucketGovernance> = {}
+  const unreadableSectionsByBucket: Record<string, GovernanceSection[]> = {}
   const actionableFindings: ActionableAuditFinding[] = []
   const auditedBuckets: AuditReport['buckets'] = []
 
@@ -89,9 +93,28 @@ export async function runDriverAudit(
     governanceByBucket[b.name] = gov
 
     const bucketFindings: ActionableAuditFinding[] = []
+    const unreadable = new Set<GovernanceSection>(gov.unreadableSections || [])
+    if (unreadable.size > 0) {
+      const unreadableList = [...unreadable]
+      unreadableSectionsByBucket[b.name] = unreadableList
+      bucketFindings.push({
+        bucket: b.name,
+        severity: 'medium',
+        category: 'reliability',
+        code: 'AUDIT_COVERAGE_INCOMPLETE',
+        title: `Incomplete audit coverage (${unreadableList.length} governance section${unreadableList.length === 1 ? '' : 's'} unreadable: ${unreadableList.join(', ')})`,
+        detail: `Credentials lacked read permission (403 AccessDenied) for ${unreadableList.join(', ')} on "${b.name}". Checks and destructive Safe Fixes for those sections were skipped.`,
+        remediation:
+          'Grant read-only bucket governance permissions and re-run the audit for a complete health score.',
+      })
+    }
 
     // 1. AWS / Sandbox Public Access Block
-    if (gov.publicAccessBlock && (driver.provider === 'aws' || driver.provider === 'sandbox')) {
+    if (
+      !unreadable.has('publicAccessBlock') &&
+      gov.publicAccessBlock &&
+      (driver.provider === 'aws' || driver.provider === 'sandbox')
+    ) {
       const off = Object.entries(gov.publicAccessBlock)
         .filter(([, v]) => !v)
         .map(([k]) => k)
@@ -112,7 +135,7 @@ export async function runDriverAudit(
     }
 
     // 2. OSS / COS Public ACL exposure
-    if (gov.acl && /public-read/i.test(gov.acl)) {
+    if (!unreadable.has('acl') && gov.acl && /public-read/i.test(gov.acl)) {
       bucketFindings.push({
         bucket: b.name,
         severity: gov.acl.includes('write') ? 'critical' : 'high',
@@ -126,7 +149,11 @@ export async function runDriverAudit(
     }
 
     // 3. OSS Referer (防盗链)
-    if (driver.provider === 'oss' && (!gov.referer || gov.referer.referers.length === 0)) {
+    if (
+      !unreadable.has('referer') &&
+      driver.provider === 'oss' &&
+      (!gov.referer || gov.referer.referers.length === 0)
+    ) {
       bucketFindings.push({
         bucket: b.name,
         severity: 'info',
@@ -140,35 +167,40 @@ export async function runDriverAudit(
     }
 
     // 4. Bucket Policy public wildcard Allow
-    if (gov.policy && Array.isArray(gov.policy.Statement)) {
-      for (const st of gov.policy.Statement as Array<Record<string, unknown>>) {
-        if (
-          st.Effect === 'Allow' &&
-          isWildcardPrincipal(st.Principal) &&
-          !hasRestrictiveCondition(st.Condition)
-        ) {
-          bucketFindings.push({
-            bucket: b.name,
-            severity: 'critical',
-            category: 'security',
-            code: 'PUBLIC_BUCKET_POLICY',
-            title: `Public Allow statement (${String(st.Sid || 'unnamed')})`,
-            detail: `Policy grants Principal "*" without restrictive Condition on ${JSON.stringify(st.Action)}.`,
-            remediation:
-              'Remove wildcard Principal "*" statement or restrict with aws:PrincipalOrgID / SourceVpc.',
-            ...(driver.putBucketPolicy
-              ? {
-                  fixActionId: 'remove_public_policy_wildcard' as const,
-                  fixLabel: 'Remove Public Wildcard Policy',
-                }
-              : {}),
-          })
-        }
+    const policyStatements: Array<Record<string, unknown>> = unreadable.has('policy')
+      ? []
+      : Array.isArray(gov.policy?.Statement)
+        ? (gov.policy!.Statement as Array<Record<string, unknown>>)
+        : gov.policy?.Statement && typeof gov.policy.Statement === 'object'
+          ? [gov.policy.Statement as Record<string, unknown>]
+          : []
+    for (const st of policyStatements) {
+      if (
+        st.Effect === 'Allow' &&
+        isWildcardPrincipal(st.Principal) &&
+        !hasRestrictiveCondition(st.Condition)
+      ) {
+        bucketFindings.push({
+          bucket: b.name,
+          severity: 'critical',
+          category: 'security',
+          code: 'PUBLIC_BUCKET_POLICY',
+          title: `Public Allow statement (${String(st.Sid || 'unnamed')})`,
+          detail: `Policy grants Principal "*" without restrictive Condition on ${JSON.stringify(st.Action)}.`,
+          remediation:
+            'Remove wildcard Principal "*" statement or restrict with aws:PrincipalOrgID / SourceVpc.',
+          ...(driver.putBucketPolicy
+            ? {
+                fixActionId: 'remove_public_policy_wildcard' as const,
+                fixLabel: 'Remove Public Wildcard Policy',
+              }
+            : {}),
+        })
       }
     }
 
     // 5. Default encryption
-    if (!gov.encryption || gov.encryption === 'None') {
+    if (!unreadable.has('encryption') && (!gov.encryption || gov.encryption === 'None')) {
       bucketFindings.push({
         bucket: b.name,
         severity: 'high',
@@ -187,50 +219,59 @@ export async function runDriverAudit(
     }
 
     // 6. CORS wildcard risk
-    for (const c of gov.corsRules) {
-      if (
-        c.allowedOrigins.includes('*') &&
-        c.allowedMethods.some((m) => ['PUT', 'POST', 'DELETE'].includes(m.toUpperCase()))
-      ) {
-        bucketFindings.push({
-          bucket: b.name,
-          severity: 'high',
-          category: 'security',
-          code: 'CORS_WILDCARD_WRITE',
-          title: 'Overly permissive CORS allows wildcard Origin "*" with write methods',
-          detail: `CORS rule allows ${c.allowedMethods.join(', ')} from any website ("*").`,
-          remediation: 'Restrict AllowedOrigins to your exact frontend domain(s).',
-        })
+    if (!unreadable.has('cors')) {
+      for (const c of gov.corsRules) {
+        if (
+          c.allowedOrigins.includes('*') &&
+          c.allowedMethods.some((m) => ['PUT', 'POST', 'DELETE'].includes(m.toUpperCase()))
+        ) {
+          bucketFindings.push({
+            bucket: b.name,
+            severity: 'high',
+            category: 'security',
+            code: 'CORS_WILDCARD_WRITE',
+            title: 'Overly permissive CORS allows wildcard Origin "*" with write methods',
+            detail: `CORS rule allows ${c.allowedMethods.join(', ')} from any website ("*").`,
+            remediation: 'Restrict AllowedOrigins to your exact frontend domain(s).',
+          })
+        }
       }
     }
 
     // 7. Lifecycle 128 KiB IA cost trap & missing AbortIncompleteMultipartUpload
+    const lifecycleReadable = !unreadable.has('lifecycle')
     let hasAbortMpu = false
     let hasNoncurrentExpire = false
-    for (const r of gov.lifecycleRules) {
-      if (r.status !== 'Enabled') continue
-      if (r.abortIncompleteMultipartDays) hasAbortMpu = true
-      if (r.noncurrentExpirationDays) hasNoncurrentExpire = true
-      const hasIa = (r.transitions || []).some((t) => /IA|INFREQUENT/i.test(t.storageClass))
-      if (hasIa && (!r.minObjectSizeBytes || r.minObjectSizeBytes < 65536)) {
-        bucketFindings.push({
-          bucket: b.name,
-          severity: 'high',
-          category: 'cost',
-          code: 'LIFECYCLE_128KIB_TRAP',
-          title: `Lifecycle rule "${r.id}" transitions to IA without 128 KiB size filter`,
-          detail:
-            'Objects smaller than 128 KiB (AWS) / 64 KiB (OSS/COS) are billed at the minimum billable size plus transition fees.',
-          estimatedMonthlyWasteUsd: 184.6,
-          remediation: 'Add ObjectSizeGreaterThan = 131072 bytes to protect small files.',
-          ...(driver.putBucketLifecycle
-            ? { fixActionId: 'fix_128kib_lifecycle' as const, fixLabel: 'Add 128 KiB Size Filter' }
-            : {}),
-        })
+    if (lifecycleReadable) {
+      for (const r of gov.lifecycleRules) {
+        if (r.status !== 'Enabled') continue
+        if (r.abortIncompleteMultipartDays) hasAbortMpu = true
+        if (r.noncurrentExpirationDays) hasNoncurrentExpire = true
+        const hasIa = (r.transitions || []).some((t) => /IA|INFREQUENT/i.test(t.storageClass))
+        if (hasIa && (!r.minObjectSizeBytes || r.minObjectSizeBytes < 65536)) {
+          bucketFindings.push({
+            bucket: b.name,
+            severity: 'high',
+            category: 'cost',
+            code: 'LIFECYCLE_128KIB_TRAP',
+            title: `Lifecycle rule "${r.id}" transitions to IA without 128 KiB size filter`,
+            detail:
+              'Objects smaller than 128 KiB (AWS) / 64 KiB (OSS/COS) are billed at the minimum billable size plus transition fees.',
+            estimatedMonthlyWasteUsd: 184.6,
+            remediation: 'Add ObjectSizeGreaterThan = 131072 bytes to protect small files.',
+            ...(driver.putBucketLifecycle
+              ? {
+                  fixActionId: 'fix_128kib_lifecycle' as const,
+                  fixLabel: 'Add 128 KiB Size Filter',
+                }
+              : {}),
+          })
+        }
       }
     }
 
     if (gov.incompleteMultiparts.length > 0) {
+      const canMutateLifecycle = lifecycleReadable && Boolean(driver.putBucketLifecycle)
       bucketFindings.push({
         bucket: b.name,
         severity: 'high',
@@ -243,13 +284,13 @@ export async function runDriverAudit(
         remediation:
           'Abort stale multipart uploads and add a 7-day AbortIncompleteMultipartUpload rule.',
         fixActionId:
-          hasAbortMpu || !driver.putBucketLifecycle ? 'abort_stale_multiparts' : 'add_abort_mpu_7d',
+          hasAbortMpu || !canMutateLifecycle ? 'abort_stale_multiparts' : 'add_abort_mpu_7d',
         fixLabel:
-          hasAbortMpu || !driver.putBucketLifecycle
+          hasAbortMpu || !canMutateLifecycle
             ? 'Abort Stale Multiparts'
             : 'Add 7-Day Auto-Abort Rule & Clean',
       })
-    } else if (!hasAbortMpu) {
+    } else if (lifecycleReadable && !hasAbortMpu) {
       bucketFindings.push({
         bucket: b.name,
         severity: 'medium',
@@ -266,7 +307,13 @@ export async function runDriverAudit(
 
     // 8. Version bloat check
     const noncurrentCount = versions.filter((v) => !v.isLatest && !v.isDeleteMarker).length
-    if (gov.versioning === 'Enabled' && noncurrentCount > 0 && !hasNoncurrentExpire) {
+    if (
+      lifecycleReadable &&
+      !unreadable.has('versioning') &&
+      gov.versioning === 'Enabled' &&
+      noncurrentCount > 0 &&
+      !hasNoncurrentExpire
+    ) {
       bucketFindings.push({
         bucket: b.name,
         severity: 'medium',
@@ -327,11 +374,23 @@ export async function runDriverAudit(
     buckets: auditedBuckets,
   }
 
+  const incompleteAudit = Object.keys(unreadableSectionsByBucket).length > 0
+  const rawHealth = computeHealthScore(baseReport)
+  const healthScore: HealthScoreResult = incompleteAudit
+    ? {
+        score: Math.min(rawHealth.score, 79),
+        grade: '?',
+        projectedScore: Math.min(rawHealth.projectedScore, 79),
+        incomplete: true,
+      }
+    : rawHealth
+
   return {
     ...baseReport,
-    healthScore: computeHealthScore(baseReport),
+    healthScore,
     governanceByBucket,
     actionableFindings,
+    ...(incompleteAudit ? { incompleteAudit: true, unreadableSectionsByBucket } : {}),
   }
 }
 
@@ -383,17 +442,21 @@ function resolveSafeSnapshotPath(id: string): string | null {
 export function loadOpsSnapshot(id: string): OpsSnapshot | null {
   const p = resolveSafeSnapshotPath(id)
   if (!p || !existsSync(p)) return null
-  const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<OpsSnapshot>
-  if (
-    !parsed ||
-    typeof parsed !== 'object' ||
-    parsed.id !== id ||
-    !parsed.actionId ||
-    !parsed.bucket
-  ) {
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<OpsSnapshot>
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.id !== id ||
+      !parsed.actionId ||
+      !parsed.bucket
+    ) {
+      return null
+    }
+    return parsed as OpsSnapshot
+  } catch {
     return null
   }
-  return parsed as OpsSnapshot
 }
 
 function saveOpsSnapshot(snap: OpsSnapshot): void {
@@ -404,6 +467,17 @@ function saveOpsSnapshot(snap: OpsSnapshot): void {
   })
 }
 
+const REQUIRED_READ_SECTION: Record<SafeFixActionId, GovernanceSection | null> = {
+  enable_bpa: 'publicAccessBlock',
+  remove_public_policy_wildcard: 'policy',
+  fix_128kib_lifecycle: 'lifecycle',
+  add_abort_mpu_7d: 'lifecycle',
+  add_noncurrent_expire_90d: 'lifecycle',
+  enable_encryption_aes256: 'encryption',
+  apply_cors_rule: 'cors',
+  abort_stale_multiparts: null,
+}
+
 export async function previewSafeFix(
   driver: StorageDriver,
   bucket: string,
@@ -411,6 +485,12 @@ export async function previewSafeFix(
   extra?: { corsRule?: CorsRule },
 ): Promise<OpsSnapshot> {
   const gov = await driver.getBucketGovernance(bucket)
+  const requiredSection = REQUIRED_READ_SECTION[actionId]
+  if (requiredSection && gov.unreadableSections?.includes(requiredSection)) {
+    throw new Error(
+      `Cannot safely modify ${requiredSection} on "${bucket}": read permission (403 AccessDenied) is missing, so existing configuration cannot be preserved or snapshotted.`,
+    )
+  }
   let title = ''
   let previousState: unknown = null
   let proposedState: unknown = null
@@ -435,16 +515,19 @@ export async function previewSafeFix(
   } else if (actionId === 'remove_public_policy_wildcard') {
     title = `Remove public wildcard Principal "*" policy statements on ${bucket}`
     previousState = gov.policy
-    const kept = Array.isArray(gov.policy?.Statement)
-      ? (gov.policy!.Statement as Array<Record<string, unknown>>).filter(
-          (st) =>
-            !(
-              st.Effect === 'Allow' &&
-              isWildcardPrincipal(st.Principal) &&
-              !hasRestrictiveCondition(st.Condition)
-            ),
-        )
-      : []
+    const rawStatements: Array<Record<string, unknown>> = Array.isArray(gov.policy?.Statement)
+      ? (gov.policy!.Statement as Array<Record<string, unknown>>)
+      : gov.policy?.Statement && typeof gov.policy.Statement === 'object'
+        ? [gov.policy.Statement as Record<string, unknown>]
+        : []
+    const kept = rawStatements.filter(
+      (st) =>
+        !(
+          st.Effect === 'Allow' &&
+          isWildcardPrincipal(st.Principal) &&
+          !hasRestrictiveCondition(st.Condition)
+        ),
+    )
     proposedState = kept.length > 0 ? { ...(gov.policy || {}), Statement: kept } : null
     terraformHcl = proposedState
       ? `resource "aws_s3_bucket_policy" "${tfName}" {\n  bucket = "${bucket}"\n  policy = jsonencode(${JSON.stringify(proposedState, null, 2)})\n}`
@@ -585,6 +668,9 @@ export async function rollbackSafeFix(
 ): Promise<OpsSnapshot> {
   const snap = loadOpsSnapshot(snapshotId)
   if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (!snap.applied) {
+    throw new Error(`Snapshot "${snapshotId}" was never applied; nothing to roll back.`)
+  }
   if (snap.connectionId && snap.connectionId.toLowerCase() !== driver.id.toLowerCase()) {
     throw new Error(
       `Snapshot "${snapshotId}" belongs to connection "${snap.connectionId}", not "${driver.id}".`,
@@ -686,16 +772,32 @@ export interface CorsProbeResult {
   suggestedRule: CorsRule
 }
 
+function wildcardMatchLinear(pattern: string, input: string): boolean {
+  const p = pattern.toLowerCase()
+  const s = input.toLowerCase()
+  if (!p.includes('*')) return p === s
+  const parts = p.split('*')
+  let pos = 0
+  if (parts[0] && !s.startsWith(parts[0])) return false
+  pos = parts[0]!.length
+  const last = parts[parts.length - 1]!
+  if (last && !s.endsWith(last)) return false
+  const end = s.length - last.length
+  if (end < pos) return false
+  for (let i = 1; i < parts.length - 1; i++) {
+    const seg = parts[i]!
+    if (!seg) continue
+    const idx = s.indexOf(seg, pos)
+    if (idx === -1 || idx + seg.length > end) return false
+    pos = idx + seg.length
+  }
+  return true
+}
+
 function originMatches(ruleOrigins: string[], origin: string): boolean {
   return ruleOrigins.some((o) => {
     if (o === '*' || o === origin) return true
-    if (o.includes('*')) {
-      const re = new RegExp(
-        `^${o.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`,
-        'i',
-      )
-      return re.test(origin)
-    }
+    if (o.includes('*')) return wildcardMatchLinear(o, origin)
     return false
   })
 }
@@ -738,10 +840,15 @@ export async function probeCors(
     if (
       host === '169.254.169.254' ||
       host.startsWith('169.254.') ||
+      host === '100.100.100.200' ||
       host === 'metadata.google.internal' ||
       host === 'metadata.goog' ||
       host === 'fd00:ec2::254' ||
-      host.startsWith('fe80:')
+      host.startsWith('fe80:') ||
+      host.startsWith('::ffff:169.254.') ||
+      host.startsWith('::ffff:a9fe:') ||
+      host === '::ffff:100.100.100.200' ||
+      host === '::ffff:6464:64c8'
     ) {
       throw new Error(`Blocked CORS probe to link-local/metadata host "${host}".`)
     }
@@ -789,8 +896,10 @@ export async function probeCors(
     const resp = await fetch(parsedUrl.toString(), {
       method: 'OPTIONS',
       headers,
+      redirect: 'manual',
       signal: ac.signal,
     })
+    void resp.body?.cancel().catch(() => {})
     const resHeaders: Record<string, string> = {}
     for (const [k, v] of resp.headers.entries()) {
       if (k.startsWith('access-control-') || k === 'vary' || k === 'server') {

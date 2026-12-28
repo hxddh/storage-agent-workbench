@@ -9,6 +9,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { delimiter, dirname, join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { classifyBashCommand, type PermissionGate } from '../safety/policy.js'
 import {
   buildSanitizedChildEnv,
@@ -125,16 +126,21 @@ export async function runBashCommand(params: {
       killTree()
     }, timeoutMs)
 
-    const onData = (buf: Buffer) => {
+    const stdoutDecoder = new StringDecoder('utf8')
+    const stderrDecoder = new StringDecoder('utf8')
+
+    const onData = (decoder: StringDecoder) => (buf: Buffer) => {
       if (capturedBytes >= MAX_CAPTURE_BYTES) return
-      const text = redactSecrets(buf.toString('utf8'))
+      const text = redactSecrets(decoder.write(buf))
       capturedBytes += buf.length
-      combined += text
-      onOutput?.(text)
+      if (text) {
+        combined += text
+        onOutput?.(text)
+      }
     }
 
-    child.stdout?.on('data', onData)
-    child.stderr?.on('data', onData)
+    child.stdout?.on('data', onData(stdoutDecoder))
+    child.stderr?.on('data', onData(stderrDecoder))
 
     child.on('error', (err) => {
       clearTimeout(timer)
@@ -145,6 +151,11 @@ export async function runBashCommand(params: {
     child.on('close', (code) => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
+      const tailText = redactSecrets(stdoutDecoder.end() + stderrDecoder.end())
+      if (tailText && capturedBytes < MAX_CAPTURE_BYTES) {
+        combined += tailText
+        onOutput?.(tailText)
+      }
       const clean = redactSecrets(combined.trimEnd())
       let output = clean
       let spilledTo: string | undefined

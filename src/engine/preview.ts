@@ -179,9 +179,13 @@ export async function previewObject(
 
   // 1. Parquet via zero-download HTTP Range AsyncBuffer (single read for small files <= 256 KiB)
   if (lower.endsWith('.parquet') || stat.contentType?.includes('parquet')) {
+    if (stat.size === 0) {
+      throw new Error('Cannot preview empty (0-byte) Parquet object.')
+    }
+    const MAX_PARQUET_RANGE_BYTES = 16 * 1024 * 1024
     let rangeBytesFetched = 0
     let fullSmallBuf: Uint8Array | null = null
-    if (stat.size > 0 && stat.size <= 256 * 1024) {
+    if (stat.size <= 256 * 1024) {
       fullSmallBuf = await driver.getObjectRange(bucket, key, 0, stat.size - 1)
       rangeBytesFetched = fullSmallBuf.byteLength
     }
@@ -195,8 +199,14 @@ export async function previewObject(
           const sub = fullSmallBuf.subarray(s, e + 1)
           return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength) as ArrayBuffer
         }
+        const reqLen = e - s + 1
+        if (rangeBytesFetched + reqLen > MAX_PARQUET_RANGE_BYTES) {
+          throw new Error(
+            `Parquet preview exceeded ${Math.round(MAX_PARQUET_RANGE_BYTES / 1024 / 1024)} MiB range read safety budget.`,
+          )
+        }
         const chunk = await driver.getObjectRange(bucket, key, s, e)
-        rangeBytesFetched = Math.min(stat.size, rangeBytesFetched + chunk.byteLength)
+        rangeBytesFetched += chunk.byteLength
         return chunk.buffer.slice(
           chunk.byteOffset,
           chunk.byteOffset + chunk.byteLength,
@@ -275,7 +285,9 @@ export async function previewObject(
   }
 
   const effectiveLower = lower.replace(/\.gz$/, '')
-  const text = Buffer.from(bytes).toString('utf8')
+  const text = Buffer.from(bytes)
+    .toString('utf8')
+    .replace(/^\uFEFF/, '')
 
   // Detect non-text binary (null byte in first 4 KiB)
   const probeLen = Math.min(bytes.byteLength, 4096)

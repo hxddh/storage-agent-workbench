@@ -504,42 +504,50 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
-    const swallowNotConfigured = <T>(p: Promise<T>): Promise<T | null> =>
+    const unreadable = new Set<NonNullable<BucketGovernance['unreadableSections']>[number]>()
+    const isS3Forbidden = (err: unknown): boolean => {
+      const e = err as { $metadata?: { httpStatusCode?: number }; name?: string; Code?: string }
+      const code = String(e?.name || e?.Code || '')
+      return (
+        e?.$metadata?.httpStatusCode === 403 ||
+        code === 'AccessDenied' ||
+        code === 'Forbidden' ||
+        code === 'AllAccessDisabled'
+      )
+    }
+    const readSection = <T>(
+      section: NonNullable<BucketGovernance['unreadableSections']>[number],
+      p: Promise<T>,
+    ): Promise<T | null> =>
       p.catch((err) => {
         if (isS3NotConfiguredOrUnsupported(err)) return null
+        if (isS3Forbidden(err)) {
+          unreadable.add(section)
+          return null
+        }
         throw err
       })
 
     const [bpa, pol, enc, ver, own, lc, cors, log, mpu] = await Promise.all([
-      swallowNotConfigured(
+      readSection(
+        'publicAccessBlock',
         this.client.send(new GetPublicAccessBlockCommand({ Bucket: bucket })),
-      ).catch((err) => {
-        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
-          return null
-        throw err
-      }),
-      swallowNotConfigured(this.client.send(new GetBucketPolicyCommand({ Bucket: bucket }))).catch(
-        (err) => {
-          if (
-            (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403
-          )
-            return null
-          throw err
-        },
       ),
-      swallowNotConfigured(
+      readSection('policy', this.client.send(new GetBucketPolicyCommand({ Bucket: bucket }))),
+      readSection(
+        'encryption',
         this.client.send(new GetBucketEncryptionCommand({ Bucket: bucket })),
-      ).catch((err) => {
-        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
-          return null
-        throw err
-      }),
-      swallowNotConfigured(this.client.send(new GetBucketVersioningCommand({ Bucket: bucket }))),
+      ),
+      readSection(
+        'versioning',
+        this.client.send(new GetBucketVersioningCommand({ Bucket: bucket })),
+      ),
       this.client.send(new GetBucketOwnershipControlsCommand({ Bucket: bucket })).catch(() => null),
-      swallowNotConfigured(
+      readSection(
+        'lifecycle',
         this.client.send(new GetBucketLifecycleConfigurationCommand({ Bucket: bucket })),
       ),
-      swallowNotConfigured(this.client.send(new GetBucketCorsCommand({ Bucket: bucket }))),
+      readSection('cors', this.client.send(new GetBucketCorsCommand({ Bucket: bucket }))),
       this.client.send(new GetBucketLoggingCommand({ Bucket: bucket })).catch(() => null),
       this.listMultipartUploads(bucket, 200),
     ])
@@ -553,9 +561,10 @@ export class S3StorageDriver implements StorageDriver {
       }
     }
 
-    const encAlgo =
-      enc?.ServerSideEncryptionConfiguration?.Rules?.[0]?.ApplyServerSideEncryptionByDefault
-        ?.SSEAlgorithm || 'None'
+    const encAlgo = unreadable.has('encryption')
+      ? 'Unknown'
+      : enc?.ServerSideEncryptionConfiguration?.Rules?.[0]?.ApplyServerSideEncryptionByDefault
+          ?.SSEAlgorithm || 'None'
 
     const lifecycleRules: LifecycleRuleView[] = (lc?.Rules || []).map((r, idx) => ({
       id: r.ID || `rule-${idx + 1}`,
@@ -584,8 +593,9 @@ export class S3StorageDriver implements StorageDriver {
       bucket,
       provider: this.provider,
       region: this.region,
-      versioning:
-        ver?.Status === 'Enabled'
+      versioning: unreadable.has('versioning')
+        ? 'Unknown'
+        : ver?.Status === 'Enabled'
           ? 'Enabled'
           : ver?.Status === 'Suspended'
             ? 'Suspended'
@@ -607,6 +617,7 @@ export class S3StorageDriver implements StorageDriver {
       corsRules,
       loggingEnabled: Boolean(log?.LoggingEnabled?.TargetBucket),
       incompleteMultiparts: mpu,
+      ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
     }
   }
 

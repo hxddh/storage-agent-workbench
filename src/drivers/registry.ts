@@ -253,8 +253,8 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
     }
   }
 
-  // 6. ~/.config/rclone/rclone.conf (S3 / R2 / OSS / MinIO remotes)
-  const rclonePath = join(home, '.config', 'rclone', 'rclone.conf')
+  // 6. ~/.config/rclone/rclone.conf (or RCLONE_CONFIG env var)
+  const rclonePath = process.env.RCLONE_CONFIG || join(home, '.config', 'rclone', 'rclone.conf')
   if (existsSync(rclonePath)) {
     try {
       const secs = parseIniSections(readFileSync(rclonePath, 'utf8'))

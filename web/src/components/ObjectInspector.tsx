@@ -25,6 +25,7 @@ import {
   queryObjectSql,
   restoreDeletedItems,
   type SqlQueryResponse,
+  triggerSafeDownload,
 } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { ObjectPreviewResult, ObjectStat, ObjectVersion } from '../types'
@@ -41,6 +42,10 @@ function rawCellString(val: unknown): string {
   return String(val)
 }
 
+function csvEscapeCell(raw: string): string {
+  return /[",\r\n]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw
+}
+
 function exportRowsFile(
   filename: string,
   columns: string[],
@@ -51,15 +56,8 @@ function exportRowsFile(
     fmt === 'json'
       ? JSON.stringify(rows, null, 2)
       : [
-          columns.join(','),
-          ...rows.map((r) =>
-            columns
-              .map((c) => {
-                const raw = rawCellString(r[c])
-                return /[",\n]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw
-              })
-              .join(','),
-          ),
+          columns.map((c) => csvEscapeCell(c)).join(','),
+          ...rows.map((r) => columns.map((c) => csvEscapeCell(rawCellString(r[c]))).join(',')),
         ].join('\n')
   const blob = new Blob([content], {
     type: fmt === 'json' ? 'application/json' : 'text/csv;charset=utf-8',
@@ -206,6 +204,9 @@ export function ObjectInspector(props: {
   const loadSeqRef = useRef(0)
   const sqlSeqRef = useRef(0)
   const presignSeqRef = useRef(0)
+  const loadedIdentityRef = useRef('')
+  const activeObjRef = useRef({ conn: props.conn, bucket: props.bucket, key: props.objectKey })
+  activeObjRef.current = { conn: props.conn, bucket: props.bucket, key: props.objectKey }
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
 
@@ -258,6 +259,7 @@ export function ObjectInspector(props: {
   const loadObject = useCallback(
     async (key: string, tab: 'preview' | 'sql' | 'meta' | 'versions' = 'preview') => {
       const seq = ++loadSeqRef.current
+      loadedIdentityRef.current = `${props.conn}\0${props.bucket}\0${key}`
       presignSeqRef.current++
       sqlSeqRef.current++
       setSqlRunning(false)
@@ -270,7 +272,11 @@ export function ObjectInspector(props: {
       setLoadError('')
       setEditing(false)
       setEditDraft('')
+      setTagDraftKey('')
+      setTagDraftVal('')
+      setRestoringVersionId(null)
       setPresignedUrl(null)
+      setCopiedUrl(false)
       setSqlResult(null)
       setSqlError('')
       const defaultSql = 'SELECT * FROM data LIMIT 50'
@@ -305,9 +311,40 @@ export function ObjectInspector(props: {
     [props.conn, props.bucket, runSql],
   )
 
+  const initialTabRef = useRef(props.initialTab || 'preview')
+  initialTabRef.current = props.initialTab || 'preview'
+
+  const tabSwitchCtxRef = useRef({
+    conn: props.conn,
+    bucket: props.bucket,
+    objectKey: props.objectKey,
+    sqlResult,
+    sqlRunning,
+    runSql,
+  })
+  tabSwitchCtxRef.current = {
+    conn: props.conn,
+    bucket: props.bucket,
+    objectKey: props.objectKey,
+    sqlResult,
+    sqlRunning,
+    runSql,
+  }
+
   useEffect(() => {
-    void loadObject(props.objectKey, props.initialTab || 'preview')
-  }, [props.objectKey, props.initialTab, loadObject])
+    void loadObject(props.objectKey, initialTabRef.current)
+  }, [props.objectKey, loadObject])
+
+  useEffect(() => {
+    const ctx = tabSwitchCtxRef.current
+    const identity = `${ctx.conn}\0${ctx.bucket}\0${ctx.objectKey}`
+    if (loadedIdentityRef.current === identity && props.initialTab) {
+      setInspectorTab(props.initialTab)
+      if (props.initialTab === 'sql' && !ctx.sqlResult && !ctx.sqlRunning) {
+        void ctx.runSql(ctx.objectKey)
+      }
+    }
+  }, [props.initialTab])
 
   const handlePresign = useCallback(
     async (ttl?: number) => {
@@ -355,12 +392,13 @@ export function ObjectInspector(props: {
     if (editSaving || isGzipped || loadError) return
     if (!preview || (preview.kind !== 'json' && preview.kind !== 'text') || preview.truncated)
       return
-    const isJson = preview.kind === 'json' || props.objectKey.toLowerCase().endsWith('.json')
+    const target = { ...activeObjRef.current }
+    const isJson = preview.kind === 'json' || target.key.toLowerCase().endsWith('.json')
     if (isJson) {
       try {
         JSON.parse(editDraft)
       } catch (err) {
-        props.onNotify(
+        onNotifyRef.current(
           zh
             ? `JSON 格式错误：${err instanceof Error ? err.message : String(err)}`
             : `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
@@ -374,24 +412,28 @@ export function ObjectInspector(props: {
       const contentType =
         stat?.contentType ||
         (isJson ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8')
-      const res = await fetch('/api/objects/upload', {
+      await apiJson('/api/objects/upload', {
         method: 'POST',
-        credentials: 'same-origin',
         headers: {
-          'x-sagent-conn': props.conn,
-          'x-sagent-bucket': encodeURIComponent(props.bucket),
-          'x-sagent-key': encodeURIComponent(props.objectKey),
+          'x-sagent-conn': target.conn,
+          'x-sagent-bucket': encodeURIComponent(target.bucket),
+          'x-sagent-key': encodeURIComponent(target.key),
           'content-type': contentType,
         },
-        body: new TextEncoder().encode(editDraft),
+        body: new Blob([editDraft], { type: contentType }),
       })
-      if (!res.ok) throw new Error(`Save failed (${res.status})`)
-      setEditing(false)
-      props.onNotify(zh ? `已保存 ${fileName} 到云端` : `Saved ${fileName} to cloud`)
-      await loadObject(props.objectKey, 'preview')
-      props.onMutated()
+      onNotifyRef.current(zh ? `已保存 ${fileName} 到云端` : `Saved ${fileName} to cloud`)
+      if (
+        activeObjRef.current.conn === target.conn &&
+        activeObjRef.current.bucket === target.bucket &&
+        activeObjRef.current.key === target.key
+      ) {
+        setEditing(false)
+        await loadObject(target.key, 'preview')
+        props.onMutated()
+      }
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
     } finally {
       setEditSaving(false)
     }
@@ -399,24 +441,31 @@ export function ObjectInspector(props: {
 
   const handleAddTag = async () => {
     if (!stat || !tagDraftKey.trim() || tagSaving || loadError) return
+    const target = { ...activeObjRef.current }
     const nextTags = { ...stat.tags, [tagDraftKey.trim()]: tagDraftVal.trim() }
     setTagSaving(true)
     try {
       await apiJson('/api/objects/tags', {
         method: 'POST',
         body: JSON.stringify({
-          conn: props.conn,
-          bucket: props.bucket,
-          key: props.objectKey,
+          conn: target.conn,
+          bucket: target.bucket,
+          key: target.key,
           tags: nextTags,
         }),
       })
-      setStat({ ...stat, tags: nextTags })
-      setTagDraftKey('')
-      setTagDraftVal('')
-      props.onNotify(zh ? '已保存对象标签' : 'Saved object tag')
+      if (
+        activeObjRef.current.conn === target.conn &&
+        activeObjRef.current.bucket === target.bucket &&
+        activeObjRef.current.key === target.key
+      ) {
+        setStat((cur) => (cur ? { ...cur, tags: nextTags } : cur))
+        setTagDraftKey('')
+        setTagDraftVal('')
+      }
+      onNotifyRef.current(zh ? '已保存对象标签' : 'Saved object tag')
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
     } finally {
       setTagSaving(false)
     }
@@ -424,20 +473,33 @@ export function ObjectInspector(props: {
 
   const handleRestoreDeleteMarker = async (v: ObjectVersion) => {
     if (restoringVersionId) return
+    const target = { ...activeObjRef.current }
     setRestoringVersionId(v.versionId)
     try {
       await restoreDeletedItems({
-        conn: props.conn,
-        bucket: props.bucket,
+        conn: target.conn,
+        bucket: target.bucket,
         items: [{ key: v.key, deleteMarkerVersionId: v.versionId }],
       })
-      props.onNotify(zh ? `已恢复 ${v.key}` : `Restored ${v.key}`)
-      void loadObject(props.objectKey, 'versions')
-      props.onMutated()
+      onNotifyRef.current(zh ? `已恢复 ${v.key}` : `Restored ${v.key}`)
+      if (
+        activeObjRef.current.conn === target.conn &&
+        activeObjRef.current.bucket === target.bucket &&
+        activeObjRef.current.key === target.key
+      ) {
+        void loadObject(target.key, 'versions')
+        props.onMutated()
+      }
     } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
     } finally {
-      setRestoringVersionId(null)
+      if (
+        activeObjRef.current.conn === target.conn &&
+        activeObjRef.current.bucket === target.bucket &&
+        activeObjRef.current.key === target.key
+      ) {
+        setRestoringVersionId(null)
+      }
     }
   }
 
@@ -537,13 +599,22 @@ export function ObjectInspector(props: {
             >
               <Copy className="h-3.5 w-3.5" />
             </button>
-            <a
-              href={`/api/objects/download${qs({ conn: props.conn, bucket: props.bucket, key: props.objectKey })}`}
+            <button
+              type="button"
+              onClick={() =>
+                void triggerSafeDownload(
+                  `/api/objects/download${qs({ conn: props.conn, bucket: props.bucket, key: props.objectKey })}`,
+                  {
+                    filename: fileName,
+                    onError: (msg) => onNotifyRef.current(msg, 'err'),
+                  },
+                )
+              }
               className="btn-ghost rounded-lg p-1.5"
               title={t(props.lang, 'download')}
             >
               <Download className="h-3.5 w-3.5" />
-            </a>
+            </button>
             <button
               type="button"
               onClick={() => void handlePresign()}

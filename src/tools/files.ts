@@ -42,6 +42,12 @@ export function execReadFile(params: {
   if (!existsSync(abs)) throw new Error(`File not found: ${abs}`)
   const st = statSync(abs)
   if (st.isDirectory()) throw new Error(`Path is a directory (use bash ls): ${abs}`)
+  const MAX_READ_FILE_BYTES = 10 * 1024 * 1024
+  if (st.size > MAX_READ_FILE_BYTES) {
+    throw new Error(
+      `File is too large for read_file (${(st.size / (1024 * 1024)).toFixed(1)} MiB > 10 MiB limit). Use bash (head/tail/rg/duckdb) instead: ${abs}`,
+    )
+  }
 
   const lines = readFileSync(abs, 'utf8').split(/\r?\n/)
   const start = Math.max(1, params.offset ?? 1)

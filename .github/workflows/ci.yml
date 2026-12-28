@@ -60,13 +60,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
-      - name: Verify Tauri v2 desktop Rust crate compiles cleanly
+      - name: Run macOS Rust unit & integration tests + arm64 Clippy
         run: |
           mkdir -p dist-web apps/desktop/src-tauri/binaries
           touch dist-web/index.html
           touch apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-          chmod +x apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin
+          touch apps/desktop/src-tauri/binaries/sagent-x86_64-apple-darwin
+          chmod +x apps/desktop/src-tauri/binaries/sagent-*
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin --all-targets -- -D warnings

@@ -217,7 +217,14 @@ export interface DriverAuditReport {
     info: number
     estimatedMonthlyWasteUsd: number
   }
-  healthScore: { score: number; grade: 'A' | 'B' | 'C' | 'D' | 'F'; projectedScore: number }
+  healthScore: {
+    score: number
+    grade: 'A' | 'B' | 'C' | 'D' | 'F' | '?'
+    projectedScore: number
+    incomplete?: boolean
+  }
+  incompleteAudit?: boolean
+  unreadableSectionsByBucket?: Record<string, string[]>
   actionableFindings?: ActionableAuditFinding[]
   buckets: Array<{
     bucket: string
@@ -289,6 +296,7 @@ export interface TransferJob {
   createdAt: string
   updatedAt: string
   error?: string
+  errorCode?: string
   skipped?: number
 }
 
@@ -298,6 +306,10 @@ export interface WorkbenchState {
   mode: 'default' | 'plan' | 'auto-edit' | 'yolo'
   model: string | null
   configured: boolean
+  autoUpdateCheck?: boolean
+  updateCheckDisabledByEnv?: boolean
+  maxUploadBytes?: number
+  sandboxMaxUploadBytes?: number
   connections: ConnectionSummary[]
   providerCatalog: ProviderCatalogItem[]
   modelPresets: ModelPreset[]

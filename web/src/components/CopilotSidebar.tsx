@@ -48,6 +48,10 @@ interface SessionSummary {
   updatedAt: string
 }
 
+function uniqueErrId(): string {
+  return `e_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+}
+
 export function CopilotSidebar(props: {
   lang: Lang
   open: boolean
@@ -79,6 +83,11 @@ export function CopilotSidebar(props: {
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const streamingRef = useRef(false)
   const resumingRef = useRef(false)
+  const sessionIdRef = useRef('')
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId
+  }, [sessionId])
 
   const loadSessions = useCallback(async () => {
     try {
@@ -95,6 +104,12 @@ export function CopilotSidebar(props: {
 
   const abortRef = useRef<AbortController | null>(null)
   const [approving, setApproving] = useState(false)
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+    }
+  }, [])
 
   const sendPrompt = useCallback(
     async (text: string) => {
@@ -119,6 +134,10 @@ export function CopilotSidebar(props: {
 
       const handleSseLine = (rawLine: string, stateRef: { curEvent: string }) => {
         const line = rawLine.trimEnd()
+        if (!line) {
+          stateRef.curEvent = ''
+          return
+        }
         if (line.startsWith('event: ')) {
           stateRef.curEvent = line.slice(7).trim()
           return
@@ -132,7 +151,9 @@ export function CopilotSidebar(props: {
         }
         const curEvent = stateRef.curEvent
         if (curEvent === 'session' && payload.sessionId) {
-          setSessionId(String(payload.sessionId))
+          const sid = String(payload.sessionId)
+          sessionIdRef.current = sid
+          setSessionId(sid)
         } else if (curEvent === 'thinking' && payload.delta) {
           setMessages((prev) =>
             prev.map((msg) =>
@@ -183,7 +204,7 @@ export function CopilotSidebar(props: {
           setMessages((prev) => [
             ...prev,
             {
-              id: `e_${Date.now()}`,
+              id: uniqueErrId(),
               role: 'error',
               text: String(payload.message || 'Error'),
             },
@@ -199,7 +220,7 @@ export function CopilotSidebar(props: {
           signal: ac.signal,
           body: JSON.stringify({
             prompt: clean,
-            sessionId: sessionId || undefined,
+            sessionId: sessionIdRef.current || sessionId || undefined,
             workbenchContext: {
               conn: props.conn,
               bucket: props.bucket,
@@ -236,7 +257,7 @@ export function CopilotSidebar(props: {
           setMessages((prev) => [
             ...prev,
             {
-              id: `e_${Date.now()}`,
+              id: uniqueErrId(),
               role: 'error',
               text: err instanceof Error ? err.message : String(err),
             },
@@ -248,9 +269,13 @@ export function CopilotSidebar(props: {
         setStreaming(false)
         setApproval(null)
         setMessages((prev) =>
-          prev.filter(
-            (msg) => !(msg.id === assistantId && !msg.text.trim() && !msg.thinking?.trim()),
-          ),
+          prev
+            .filter((msg) => !(msg.id === assistantId && !msg.text.trim() && !msg.thinking?.trim()))
+            .map((msg) =>
+              msg.role === 'tool' && msg.ok === undefined
+                ? { ...msg, ok: false, text: props.lang === 'zh' ? '已中止' : 'Cancelled' }
+                : msg,
+            ),
         )
       }
     },
@@ -290,6 +315,7 @@ export function CopilotSidebar(props: {
         meta: { id: string }
         messages: Array<{ role: string; content: unknown }>
       }>(`/api/sessions/${encodeURIComponent(id)}`)
+      sessionIdRef.current = data.meta.id
       setSessionId(data.meta.id)
       const parsed: ChatMessage[] = []
       data.messages.forEach((m, i) => {
@@ -320,7 +346,7 @@ export function CopilotSidebar(props: {
       setMessages((prev) => [
         ...prev,
         {
-          id: `e_${Date.now()}`,
+          id: uniqueErrId(),
           role: 'error',
           text: err instanceof Error ? err.message : String(err),
         },
@@ -452,6 +478,7 @@ export function CopilotSidebar(props: {
               title={t(props.lang, 'newChat')}
               onClick={() => {
                 if (streamingRef.current || resumingRef.current) return
+                sessionIdRef.current = ''
                 setSessionId('')
                 setMessages([])
                 setTokenUsage(null)
@@ -551,38 +578,36 @@ export function CopilotSidebar(props: {
           </div>
         )}
 
-        {/* Quiet Live Context Pill */}
+        {/* Quiet Live Context Strip */}
         <div
-          className="flex flex-wrap items-center justify-between gap-1.5 border-b px-3.5 py-2 text-[11px]"
-          style={{ borderColor: 'var(--border-subtle)' }}
+          className="flex items-center justify-between gap-2 border-b px-4 py-1.5 font-mono-num text-[11px]"
+          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
         >
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <span className="max-w-full truncate rounded-md bg-indigo-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
-              @{props.conn}/{props.bucket || '*'}/{props.prefix}
+          <div className="flex min-w-0 items-center gap-1.5 truncate">
+            <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
+              @{props.conn}/{props.bucket || '*'}
+              {props.prefix ? `/${props.prefix}` : ''}
             </span>
             {props.inspectedKey && (
-              <span
-                title={props.inspectedKey}
-                className="max-w-[180px] truncate rounded-md bg-sky-500/10 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-sky-700 dark:text-sky-300"
-              >
-                {t(props.lang, 'inspectingFile')}: {props.inspectedKey.split('/').pop()}
+              <span className="truncate opacity-80" title={props.inspectedKey}>
+                · {props.inspectedKey.split('/').pop()}
               </span>
             )}
             {props.selectedKeys.length > 0 && (
-              <span className="rounded-md bg-violet-500/10 px-2 py-0.5 font-mono-num text-[11px] font-medium text-violet-700 dark:text-violet-300">
-                {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
+              <span className="shrink-0 text-indigo-600 dark:text-indigo-400">
+                · {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
               </span>
             )}
           </div>
           {tokenUsage && (
-            <span className="font-mono-num text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            <span className="shrink-0 text-[10px] opacity-75">
               {tokenUsage.inTok + tokenUsage.outTok} tok
             </span>
           )}
         </div>
 
         {/* Messages Feed */}
-        <div className="flex-1 space-y-3 overflow-y-auto p-4">
+        <div className="flex-1 space-y-3.5 overflow-y-auto p-4">
           {messages.length === 0 && (
             <div className="flex flex-col items-center pt-5 pb-2 text-center">
               <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/18 to-sky-500/12 text-indigo-600 shadow-xs dark:text-indigo-400">
@@ -640,7 +665,7 @@ export function CopilotSidebar(props: {
             m.role === 'user' ? (
               <div
                 key={m.id}
-                className="ml-8 break-words rounded-2xl bg-indigo-500/12 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-900 dark:text-slate-100"
+                className="ml-8 break-words rounded-2xl bg-indigo-500/10 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-900 dark:text-slate-100"
               >
                 {m.text}
               </div>
@@ -673,16 +698,20 @@ export function CopilotSidebar(props: {
                 {m.text}
               </div>
             ) : (
-              <div key={m.id} className="surface-card space-y-2.5 rounded-2xl p-3.5">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
-                  <Bot className="h-3.5 w-3.5" /> Storage Agent
+              <div key={m.id} className="space-y-2 px-1 py-0.5">
+                <div
+                  className="flex items-center gap-1.5 text-[11px] font-medium"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <Bot className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>Storage Agent</span>
                 </div>
                 {m.thinking && (
                   <div
                     className="rounded-xl border p-2.5 text-[11px]"
                     style={{
                       borderColor: 'var(--border-subtle)',
-                      backgroundColor: 'var(--bg-canvas)',
+                      backgroundColor: 'var(--bg-panel)',
                     }}
                   >
                     <button
@@ -764,7 +793,7 @@ export function CopilotSidebar(props: {
                         setMessages((prev) => [
                           ...prev,
                           {
-                            id: `e_${Date.now()}`,
+                            id: uniqueErrId(),
                             role: 'error',
                             text: err instanceof Error ? err.message : String(err),
                           },
@@ -817,10 +846,11 @@ export function CopilotSidebar(props: {
                 type="button"
                 onClick={() => {
                   abortRef.current?.abort()
-                  if (sessionId) {
+                  const sid = sessionIdRef.current || sessionId
+                  if (sid) {
                     void apiJson('/api/cancel', {
                       method: 'POST',
-                      body: JSON.stringify({ sessionId }),
+                      body: JSON.stringify({ sessionId: sid }),
                     }).catch(() => {})
                   }
                 }}

@@ -208,7 +208,7 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await page.getByText('reports').first().click()
     await expect(page.getByText('storage-cost-summary.csv').first()).toBeVisible()
     await page.getByRole('button', { name: /对象操作|Object actions/i }).first().click()
-    await expect(page.getByRole('link', { name: /下载|Download/i })).toBeVisible()
+    await expect(page.getByRole('button', { name: /下载|Download/i })).toBeVisible()
     await expect(page.getByRole('button', { name: /分享链接|Presign/i })).toBeVisible()
 
     expect(consoleErrors).toEqual([])
@@ -427,6 +427,7 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
       .locator('xpath=ancestor::div[contains(@class,"group")]')
     await connRow.hover()
     await connRow.locator('button[title="移除连接"], button[title="Remove connection"]').click()
+    await connRow.getByRole('button', { name: /^移除$|^Remove$/i }).click()
     await expect(
       page.getByText(/已移除连接 temp-e2e-conn|Removed connection temp-e2e-conn/),
     ).toBeVisible()
@@ -435,21 +436,38 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await page.unroute('**/api/buckets?conn=temp-e2e-conn')
     await page.unroute('**/api/objects?conn=temp-e2e-conn**')
 
-    // 8. Quiet update pill & native macOS download completion toast
-    await page.route('**/api/update-check', async (route) => {
+    // 8. Privacy-first zero-outbound update check on startup + manual check & native download toast (#7)
+    let updateCheckHits = 0
+    await page.route('**/api/update-check**', async (route) => {
+      updateCheckHits++
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          currentVersion: '58.0.1',
+          currentVersion: '58.3.0',
           latestVersion: '99.0.0',
           updateAvailable: true,
           releaseUrl: 'https://github.com/hxddh/storage-agent-workbench/releases/tag/v99.0.0',
+          enabled: false,
+          checked: true,
         }),
       })
     })
     await page.goto(`/?token=${TOKEN}`)
+    await expect(page.getByText('prod-datalake').first()).toBeVisible()
+    await page.waitForTimeout(250)
+    expect(updateCheckHits).toBe(0)
+
+    // Manual update check from Settings modal surfaces the release link
+    await page.keyboard.press('ControlOrMeta+,')
+    const settingsDialog = page.locator('[role="dialog"]')
+    await expect(settingsDialog).toBeVisible()
+    await settingsDialog.getByRole('button', { name: /立即检查更新|Check for updates/i }).click()
+    await expect(settingsDialog.getByRole('link', { name: /v99\.0\.0/ })).toBeVisible()
+    expect(updateCheckHits).toBe(1)
+    await page.keyboard.press('Escape')
     await expect(page.getByRole('link', { name: 'v99.0.0' })).toBeVisible()
+
     await page.evaluate(() => {
       window.dispatchEvent(
         new CustomEvent('sagent:download-done', { detail: { ok: true, fileName: 'report.csv' } }),
@@ -458,7 +476,7 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await expect(
       page.getByText(/已保存到下载：report\.csv|Saved to Downloads: report\.csv/),
     ).toBeVisible()
-    await page.unroute('**/api/update-check')
+    await page.unroute('**/api/update-check**')
 
     // Only the 1 intentional 500 mock on /api/lakehouse/inspect is allowed
     const lakehouse500s = failedRequests.filter((f) => f.includes('/api/lakehouse/inspect'))
@@ -558,6 +576,178 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
       (e) => !e.includes('Failed to load resource: the server responded with a status of 500'),
     )
     expect(preview500s.length).toBe(1)
+    expect(unexpectedFailures).toEqual([])
+    expect(unexpectedConsoleErrors).toEqual([])
+  })
+
+  test('v58.3.0 regressions: Governance bucket switch clears stale gov (#1), saveGov syncs drafts (#3), undelete & single restore errors (#2/#4), and Cmd+1/2/3 blocked behind modal & TransfersDrawer (#5)', async ({
+    page,
+  }) => {
+    const { consoleErrors, failedRequests } = attachGuards(page)
+    await openWorkbench(page)
+
+    // 1. Bug #5: Cmd+1/2/3 must NOT switch background tabs when a modal or TransfersDrawer is open (even if focus is not in an input)
+    await page.keyboard.press('ControlOrMeta+,')
+    const modal = page.locator('[role="dialog"]')
+    await expect(modal).toBeVisible()
+    // Blur focus away from any input by clicking dialog header
+    await modal.locator('> div').first().click({ position: { x: 24, y: 20 } })
+    await page.keyboard.press('ControlOrMeta+2')
+    await page.keyboard.press('ControlOrMeta+3')
+    await page.keyboard.press('Escape')
+    await expect(modal).toHaveCount(0)
+    // Still on Objects tab (events folder visible, Governance Health Score NOT visible)
+    await expect(page.getByText('events').first()).toBeVisible()
+    await expect(page.getByText(/健康评分|Health Score/i)).toHaveCount(0)
+
+    // TransfersDrawer also blocks Cmd+2/3
+    await page.locator('button[title*="传输"], button[title*="Transfer"]').first().click()
+    await expect(page.locator('[role="dialog"]')).toBeVisible()
+    await page.keyboard.press('ControlOrMeta+3')
+    await page.keyboard.press('Escape')
+    await expect(page.getByText('events').first()).toBeVisible()
+
+    // 2. Bug #1 & #3: Governance bucket switch clears stale gov immediately, and saveGov syncs policyDraft & corsDraft
+    await page.keyboard.press('ControlOrMeta+3')
+    await expect(page.getByText(/健康评分|Health Score/i)).toBeVisible()
+    await page.getByRole('button', { name: /桶配置|Bucket Config/i }).click()
+    const policyArea = page.locator('textarea').first()
+    await expect(policyArea).toBeVisible()
+    const initialPolicy = await policyArea.inputValue()
+    expect(initialPolicy).toContain('prod-datalake')
+
+    // Mock saveGov returning canonical normalized policy & CORS -> editor drafts must sync to server response (#3)
+    await page.route('**/api/governance/save', async (route) => {
+      if (route.request().method() === 'POST') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            governance: {
+              bucket: 'prod-datalake',
+              versioning: 'Enabled',
+              encryption: 'AES256',
+              publicAccessBlock: {
+                blockPublicAcls: true,
+                ignorePublicAcls: true,
+                blockPublicPolicy: true,
+                restrictPublicBuckets: true,
+              },
+              policy: {
+                Version: '2012-10-17',
+                Statement: [{ Sid: 'NormalizedByServer' }],
+              },
+              corsRules: [
+                {
+                  allowedOrigins: ['https://app.example.com'],
+                  allowedMethods: ['GET'],
+                  allowedHeaders: ['*'],
+                  maxAgeSeconds: 600,
+                },
+              ],
+            },
+          }),
+        })
+        return
+      }
+      await route.continue()
+    })
+    await page.getByRole('button', { name: /保存策略|Save Policy/i }).click()
+    await expect(policyArea).toHaveValue(/NormalizedByServer/)
+    const corsArea = page.locator('textarea').nth(1)
+    await expect(corsArea).toHaveValue(/https:\/\/app\.example\.com/)
+    await page.unroute('**/api/governance/save')
+
+    // Switch to another bucket with a gated GET /api/governance -> old policy must clear immediately (#1)
+    let releaseGov!: () => void
+    const govGate = new Promise<void>((resolve) => {
+      releaseGov = resolve
+    })
+    await page.route('**/api/governance?conn=sandbox&bucket=media-cdn-assets', async (route) => {
+      await govGate
+      await route.continue()
+    })
+    await page.getByRole('button', { name: 'media-cdn-assets' }).click()
+    // While media-cdn-assets governance is still loading, stale prod-datalake policy must NOT be shown
+    await expect(page.locator('textarea')).toHaveCount(0)
+    releaseGov()
+    await expect(page.locator('textarea').first()).toBeVisible()
+    await page.unroute('**/api/governance?conn=sandbox&bucket=media-cdn-assets')
+
+    // 3. Bug #2: Deleted objects scan failure surfaces error state + Retry button
+    await page.route('**/api/ops/deleted**', async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Simulated deleted objects scan failure' }),
+      })
+    })
+    await page.getByRole('button', { name: /诊断工具|Diagnostics/i }).click()
+    await expect(
+      page.getByRole('main').getByText('Simulated deleted objects scan failure'),
+    ).toBeVisible()
+    await expect(page.getByRole('button', { name: /重试|Retry/i })).toBeVisible()
+    await page.unroute('**/api/ops/deleted**')
+
+    // 4. Bug #4: Single delete-marker restore failure catches error and shows toast without unhandled promise rejection
+    await page.route('**/api/ops/deleted**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          deleted: [
+            {
+              key: 'accidental/report.csv',
+              deleteMarkerVersionId: 'dm-err-1',
+              deletedAt: '2026-12-27T00:00:00Z',
+              previousSize: 512,
+            },
+          ],
+        }),
+      })
+    })
+    await page.route('**/api/ops/undelete', async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Simulated single undelete failure' }),
+      })
+    })
+    await page.getByRole('button', { name: /重试|Retry/i }).click()
+    await expect(page.getByText('accidental/report.csv')).toBeVisible()
+    await page.getByRole('button', { name: /立即恢复|Restore Now/i }).click()
+    await expect(page.getByText('Simulated single undelete failure')).toBeVisible()
+    await page.unroute('**/api/ops/deleted**')
+    await page.unroute('**/api/ops/undelete')
+
+    // 5. Presigned URL X-Ray renders expired status + actionable issues/fix directly (not hidden in raw JSON)
+    await page.getByRole('button', { name: /URL 诊断|URL X-Ray/i }).click()
+    const expiredUrl =
+      'https://prod-datalake.s3.us-east-1.amazonaws.com/reports/demo.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIA1234567890EXAMPLE%2F20200101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20200101T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef'
+    await page.locator('main textarea').first().fill(expiredUrl)
+    await page.getByRole('button', { name: /解析并诊断|Decode & Diagnose/i }).click()
+    await expect(
+      page.locator('main span', { hasText: /^链接已过期$|^Presigned URL expired$/ }),
+    ).toBeVisible()
+    await expect(
+      page.locator('main div.font-medium', { hasText: /\[URL_EXPIRED\]/ }),
+    ).toBeVisible()
+    await expect(
+      page.locator('main div.font-medium', { hasText: /\[MISSING_STS_SECURITY_TOKEN\]/ }),
+    ).toBeVisible()
+
+    // Verify only the 2 intentional 500 mocks occurred, zero pageerrors
+    const expected500s = failedRequests.filter(
+      (f) => f.includes('/api/ops/deleted') || f.includes('/api/ops/undelete'),
+    )
+    const unexpectedFailures = failedRequests.filter(
+      (f) => !f.includes('/api/ops/deleted') && !f.includes('/api/ops/undelete'),
+    )
+    const unexpectedConsoleErrors = consoleErrors.filter(
+      (e) => !e.includes('Failed to load resource: the server responded with a status of 500'),
+    )
+    expect(expected500s.length).toBe(2)
     expect(unexpectedFailures).toEqual([])
     expect(unexpectedConsoleErrors).toEqual([])
   })

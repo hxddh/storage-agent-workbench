@@ -345,6 +345,7 @@ export class OssStorageDriver implements StorageDriver {
       getBucketPolicy?: (b: string) => Promise<{ policy?: Record<string, unknown> }>
     }
 
+    const unreadable = new Set<NonNullable<BucketGovernance['unreadableSections']>[number]>()
     const isOssNotConfigured = (err: unknown): boolean => {
       const e = err as { status?: number; code?: string; name?: string }
       const code = String(e?.code || e?.name || '')
@@ -354,9 +355,21 @@ export class OssStorageDriver implements StorageDriver {
         /^NoSuch(CORSConfiguration|Lifecycle|BucketPolicy|Referer|Logging)/i.test(code)
       )
     }
-    const swallowNotConfigured = <T>(p: Promise<T>): Promise<T | null> =>
+    const isOssForbidden = (err: unknown): boolean => {
+      const e = err as { status?: number; code?: string; name?: string }
+      const code = String(e?.code || e?.name || '')
+      return e?.status === 403 || code === 'AccessDenied' || code === 'Forbidden'
+    }
+    const readSection = <T>(
+      section: NonNullable<BucketGovernance['unreadableSections']>[number],
+      p: Promise<T>,
+    ): Promise<T | null> =>
       p.catch((err) => {
         if (isOssNotConfigured(err)) return null
+        if (isOssForbidden(err)) {
+          unreadable.add(section)
+          return null
+        }
         throw err
       })
     const toStrArr = (v: unknown): string[] | undefined =>
@@ -364,13 +377,13 @@ export class OssStorageDriver implements StorageDriver {
 
     const [info, acl, cors, lc, ref, log, pol, mpu] = await Promise.all([
       c.getBucketInfo(bucket),
-      c.getBucketACL(bucket).catch(() => null),
-      swallowNotConfigured(c.getBucketCORS(bucket)),
-      swallowNotConfigured(c.getBucketLifecycle(bucket)),
-      c.getBucketReferer(bucket).catch(() => null),
+      readSection('acl', c.getBucketACL(bucket)).catch(() => null),
+      readSection('cors', c.getBucketCORS(bucket)),
+      readSection('lifecycle', c.getBucketLifecycle(bucket)),
+      readSection('referer', c.getBucketReferer(bucket)).catch(() => null),
       c.getBucketLogging(bucket).catch(() => null),
       c.getBucketPolicy
-        ? swallowNotConfigured(c.getBucketPolicy(bucket)).catch(() => null)
+        ? readSection('policy', c.getBucketPolicy(bucket)).catch(() => null)
         : Promise.resolve(null),
       this.listMultipartUploads(bucket, 200),
     ])
@@ -444,6 +457,7 @@ export class OssStorageDriver implements StorageDriver {
       corsRules,
       loggingEnabled: Boolean(log?.enable),
       incompleteMultiparts: mpu,
+      ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
     }
   }
 

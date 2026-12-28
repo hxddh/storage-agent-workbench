@@ -167,8 +167,10 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
           onClick={() => {
             setTimedOut(false)
             setNativeErr('')
-            if (IS_TAURI_BOOT_ORIGIN) {
-              void invokeTauri('retry_sidecar')
+            if (IS_TAURI_RUNTIME) {
+              void invokeTauri('retry_sidecar').then((res) => {
+                if (res === null) props.onRetry()
+              })
             } else {
               props.onRetry()
             }
@@ -214,6 +216,7 @@ export function App() {
   const [govRefreshNonce, setGovRefreshNonce] = useState(0)
   const [viewRefreshNonce, setViewRefreshNonce] = useState(0)
   const userNavigatedRef = useRef(false)
+  const bucketsSeqRef = useRef<Record<string, number>>({})
 
   const [bucketsByConn, setBucketsByConn] = useState<Record<string, BucketInfo[]>>({})
   const [loadingConn, setLoadingConn] = useState<Record<string, boolean>>({})
@@ -241,15 +244,32 @@ export function App() {
   const [availableUpdate, setAvailableUpdate] = useState<{ version: string; url: string } | null>(
     null,
   )
-  const [toasts, setToasts] = useState<Array<{ id: string; msg: string; tone: 'ok' | 'err' }>>([])
+  const [toasts, setToasts] = useState<
+    Array<{
+      id: string
+      msg: string
+      tone: 'ok' | 'err'
+      actionLabel?: string
+      onAction?: () => void
+    }>
+  >([])
 
-  const notify = useCallback((msg: string, tone: 'ok' | 'err' = 'ok') => {
-    const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-    setToasts((prev) => [...prev.slice(-3), { id, msg, tone }])
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((x) => x.id !== id))
-    }, 3400)
-  }, [])
+  const notify = useCallback(
+    (msg: string, tone: 'ok' | 'err' = 'ok', action?: { label: string; onClick: () => void }) => {
+      const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        { id, msg, tone, actionLabel: action?.label, onAction: action?.onClick },
+      ])
+      setTimeout(
+        () => {
+          setToasts((prev) => prev.filter((x) => x.id !== id))
+        },
+        action ? 5200 : 3400,
+      )
+    },
+    [],
+  )
 
   const navigateLocation = useCallback((connId: string, bucketName: string, nextPrefix = '') => {
     userNavigatedRef.current = true
@@ -289,12 +309,20 @@ export function App() {
   }, [sidebarOpen])
 
   useEffect(() => {
+    if (IS_TAURI_RUNTIME) {
+      void invokeTauri<boolean>('is_window_fullscreen').then((val) => {
+        if (typeof val === 'boolean') setIsFullscreen(val)
+      })
+    }
     const onFullscreen = (ev: Event) => {
       setIsFullscreen(Boolean((ev as CustomEvent<boolean>).detail))
     }
     window.addEventListener('sagent:fullscreen', onFullscreen)
     return () => window.removeEventListener('sagent:fullscreen', onFullscreen)
   }, [])
+
+  const bootedRef = useRef(false)
+  bootedRef.current = Boolean(state)
 
   const overlayStateRef = useRef({
     paletteOpen: false,
@@ -329,13 +357,30 @@ export function App() {
             target.isContentEditable),
       )
 
+    const isBlockingModalOpen = () => {
+      const ov = overlayStateRef.current
+      return (
+        ov.paletteOpen ||
+        ov.connectOpen ||
+        ov.modelOpen ||
+        ov.copyOpen ||
+        ov.fixOpen ||
+        ov.snapshotsOpen ||
+        ov.transfersOpen ||
+        Boolean(document.querySelector('[role="dialog"]'))
+      )
+    }
+
     const onKey = (e: KeyboardEvent) => {
+      if (!bootedRef.current) return
       const mod = e.metaKey || e.ctrlKey
       const keyLower = e.key.toLowerCase()
       const plainMod = mod && !e.shiftKey && !e.altKey
+      const ov = overlayStateRef.current
 
       // Browser-friendly Copilot alias (Cmd/Ctrl+Shift+L doesn't collide with browser address bar)
       if (mod && e.shiftKey && !e.altKey && keyLower === 'l') {
+        if (isBlockingModalOpen()) return
         e.preventDefault()
         setCopilotOpen((v) => !v)
         return
@@ -344,40 +389,41 @@ export function App() {
       // In desktop Tauri runtime, native NSMenu/Menu accelerators own these shortcuts via `sagent:menu`
       if (plainMod && !IS_TAURI_RUNTIME) {
         if (keyLower === 'k') {
-          e.preventDefault()
-          setPaletteOpen((v) => !v)
+          if (ov.paletteOpen) {
+            e.preventDefault()
+            setPaletteOpen(false)
+          } else if (!isBlockingModalOpen()) {
+            e.preventDefault()
+            setPaletteOpen(true)
+          }
           return
         }
         if (keyLower === 'l') {
+          if (isBlockingModalOpen()) return
           e.preventDefault()
           setCopilotOpen((v) => !v)
           return
         }
         if (keyLower === 'b') {
+          if (isBlockingModalOpen()) return
           e.preventDefault()
           setSidebarOpen((v) => !v)
           return
         }
         if (keyLower === 'n') {
+          if (isBlockingModalOpen()) return
           e.preventDefault()
           setConnectModal({ open: true, tab: 'new' })
           return
         }
         if (e.key === ',') {
+          if (isBlockingModalOpen() && !ov.modelOpen) return
           e.preventDefault()
           setModelModalOpen(true)
           return
         }
         if (['1', '2', '3'].includes(e.key)) {
-          const ov = overlayStateRef.current
-          const modalUp =
-            ov.paletteOpen ||
-            ov.connectOpen ||
-            ov.modelOpen ||
-            ov.copyOpen ||
-            ov.fixOpen ||
-            ov.snapshotsOpen
-          if (!modalUp && !isTypingTarget(e.target as HTMLElement | null)) {
+          if (!isBlockingModalOpen() && !isTypingTarget(e.target as HTMLElement | null)) {
             e.preventDefault()
             setActiveTab(e.key === '1' ? 'objects' : e.key === '2' ? 'insights' : 'governance')
           }
@@ -387,69 +433,81 @@ export function App() {
 
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return
-        const ov = overlayStateRef.current
         if (ov.paletteOpen) {
+          e.preventDefault()
           setPaletteOpen(false)
           return
         }
         if (ov.fixOpen) {
+          e.preventDefault()
           setFixModal({ snap: null, onApplied: () => {} })
           return
         }
         if (ov.copyOpen) {
+          e.preventDefault()
           setCopyModal({ open: false, keys: [] })
           return
         }
         if (ov.modelOpen) {
+          e.preventDefault()
           setModelModalOpen(false)
           return
         }
         if (ov.connectOpen) {
+          e.preventDefault()
           setConnectModal((m) => ({ ...m, open: false }))
           return
         }
         if (ov.snapshotsOpen) {
+          e.preventDefault()
           setSnapshotsOpen(false)
           return
         }
         if (ov.transfersOpen) {
+          e.preventDefault()
           setTransfersOpen(false)
           return
         }
+        if (isTypingTarget(e.target as HTMLElement | null)) return
         if (ov.copilotOpen && window.innerWidth < 1280) {
+          e.preventDefault()
           setCopilotOpen(false)
           return
         }
         if (ov.sidebarOpen && window.innerWidth < 768) {
+          e.preventDefault()
           setSidebarOpen(false)
         }
       }
     }
 
     const onMenu = (ev: Event) => {
+      if (!bootedRef.current) return
       const action = (ev as CustomEvent<string>).detail
-      if (action === 'connect') setConnectModal({ open: true, tab: 'new' })
-      else if (action === 'palette') setPaletteOpen((v) => !v)
-      else if (action === 'settings') setModelModalOpen(true)
-      else if (action === 'refresh') {
+      const ov = overlayStateRef.current
+      if (action === 'connect') {
+        if (!isBlockingModalOpen()) setConnectModal({ open: true, tab: 'new' })
+      } else if (action === 'palette') {
+        if (ov.paletteOpen) setPaletteOpen(false)
+        else if (!isBlockingModalOpen()) setPaletteOpen(true)
+      } else if (action === 'settings') {
+        if (!isBlockingModalOpen() || ov.modelOpen) setModelModalOpen(true)
+      } else if (action === 'refresh') {
         setViewRefreshNonce((n) => n + 1)
         setGovRefreshNonce((n) => n + 1)
-      } else if (action === 'sidebar') setSidebarOpen((v) => !v)
-      else if (action === 'copilot') setCopilotOpen((v) => !v)
-      else if (
+      } else if (action === 'sidebar') {
+        if (!isBlockingModalOpen()) setSidebarOpen((v) => !v)
+      } else if (action === 'copilot') {
+        if (!isBlockingModalOpen()) setCopilotOpen((v) => !v)
+      } else if (
         action === 'tab:objects' ||
         action === 'tab:insights' ||
         action === 'tab:governance'
       ) {
-        const ov = overlayStateRef.current
-        const modalUp =
-          ov.paletteOpen ||
-          ov.connectOpen ||
-          ov.modelOpen ||
-          ov.copyOpen ||
-          ov.fixOpen ||
-          ov.snapshotsOpen
-        if (!modalUp && !isTypingTarget(document.activeElement as HTMLElement | null)) {
+        if (
+          !isBlockingModalOpen() &&
+          !isTypingTarget(document.activeElement as HTMLElement | null)
+        ) {
           setActiveTab(
             action === 'tab:objects'
               ? 'objects'
@@ -470,11 +528,14 @@ export function App() {
 
   const loadBuckets = useCallback(
     async (connId: string, autoSelectFirst = false) => {
+      const seq = (bucketsSeqRef.current[connId] || 0) + 1
+      bucketsSeqRef.current[connId] = seq
       setLoadingConn((m) => ({ ...m, [connId]: true }))
       try {
         const res = await apiJson<{ ok: boolean; bucketDetails?: BucketInfo[]; error?: string }>(
           `/api/buckets${qs({ conn: connId })}`,
         )
+        if (bucketsSeqRef.current[connId] !== seq) return []
         const list = res.bucketDetails || []
         setBucketsByConn((m) => ({ ...m, [connId]: list }))
         if (!res.ok && res.error) notify(res.error, 'err')
@@ -485,10 +546,14 @@ export function App() {
         }
         return list
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), 'err')
+        if (bucketsSeqRef.current[connId] === seq) {
+          notify(err instanceof Error ? err.message : String(err), 'err')
+        }
         return []
       } finally {
-        setLoadingConn((m) => ({ ...m, [connId]: false }))
+        if (bucketsSeqRef.current[connId] === seq) {
+          setLoadingConn((m) => ({ ...m, [connId]: false }))
+        }
       }
     },
     [notify],
@@ -501,7 +566,9 @@ export function App() {
         setBootError('')
         const s = await apiJson<WorkbenchState>('/api/state')
         setState(s)
-        setTransfers(s.transfers || [])
+        if (init) {
+          setTransfers(s.transfers || [])
+        }
         if (init && s.connections.length > 0) {
           const def = s.connections.find((c) => c.isDefault) || s.connections[0]!
           setExpandedConns({ [def.id]: true })
@@ -557,12 +624,21 @@ export function App() {
 
   useEffect(() => {
     const onDownloadDone = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ ok?: boolean; fileName?: string }>).detail
+      const detail = (ev as CustomEvent<{ ok?: boolean; fileName?: string; savedPath?: string }>)
+        .detail
       const fileName = detail?.fileName || 'file'
       if (detail?.ok) {
         notify(
           lang === 'zh' ? `已保存到下载：${fileName}` : `Saved to Downloads: ${fileName}`,
           'ok',
+          IS_TAURI_RUNTIME && detail.savedPath
+            ? {
+                label: lang === 'zh' ? '在访达中显示' : 'Show in Finder',
+                onClick: () => {
+                  void invokeTauri('reveal_in_finder', { path: detail.savedPath })
+                },
+              }
+            : undefined,
         )
       } else {
         notify(lang === 'zh' ? `下载失败：${fileName}` : `Download failed: ${fileName}`, 'err')
@@ -572,8 +648,12 @@ export function App() {
     return () => window.removeEventListener('sagent:download-done', onDownloadDone)
   }, [lang, notify])
 
+  const autoUpdateEnabled = Boolean(state?.autoUpdateCheck && !state?.updateCheckDisabledByEnv)
   useEffect(() => {
-    if (!hasBooted) return
+    if (!hasBooted || !autoUpdateEnabled) {
+      if (!autoUpdateEnabled) setAvailableUpdate(null)
+      return
+    }
     let cancelled = false
     void checkForUpdate()
       .then((res) => {
@@ -585,7 +665,7 @@ export function App() {
     return () => {
       cancelled = true
     }
-  }, [hasBooted])
+  }, [hasBooted, autoUpdateEnabled])
 
   if (!state) {
     return (
@@ -696,32 +776,61 @@ export function App() {
   )
 
   const activeConnInfo = state.connections.find((c) => c.id === activeConn)
-  const providerMeta: Record<string, { label: string; cls: string }> = {
-    aws: { label: 'AWS', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
-    oss: { label: 'OSS', cls: 'bg-orange-500/12 text-orange-700 dark:text-orange-300' },
-    cos: { label: 'COS', cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300' },
-    r2: { label: 'R2', cls: 'bg-yellow-500/12 text-yellow-700 dark:text-yellow-300' },
-    minio: { label: 'MINIO', cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300' },
-    's3-compatible': { label: 'S3', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300' },
-    sandbox: { label: 'DEMO', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
-  }
-  const pInfo = activeConnInfo
-    ? providerMeta[activeConnInfo.provider] || providerMeta['s3-compatible']
-    : null
-  const providerBadge = pInfo ? (
-    <span
-      className={`mr-0.5 shrink-0 rounded-md px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${pInfo.cls}`}
-    >
-      {pInfo.label}
-    </span>
-  ) : null
+  const fixConnInfo = fixModal.snap?.connectionId
+    ? state.connections.find((c) => c.id === fixModal.snap!.connectionId)
+    : activeConnInfo
 
   const closeSidebarOnMobile = () => {
     if (typeof window !== 'undefined' && window.innerWidth < 768) setSidebarOpen(false)
   }
 
+  const handleToggleAutoUpdate = async (enabled: boolean) => {
+    try {
+      const res = await apiJson<{
+        autoUpdateCheck: boolean
+        updateCheckDisabledByEnv: boolean
+      }>('/api/config', {
+        method: 'POST',
+        body: JSON.stringify({ autoUpdateCheck: enabled }),
+      })
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              autoUpdateCheck: res.autoUpdateCheck,
+              updateCheckDisabledByEnv: res.updateCheckDisabledByEnv,
+            }
+          : prev,
+      )
+      if (!res.autoUpdateCheck) {
+        setAvailableUpdate(null)
+      }
+      notify(
+        lang === 'zh'
+          ? res.autoUpdateCheck
+            ? '已开启自动检查更新'
+            : '已关闭自动检查更新'
+          : res.autoUpdateCheck
+            ? 'Automatic update checks enabled'
+            : 'Automatic update checks disabled',
+      )
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err')
+    }
+  }
+
+  const handleManualUpdateCheck = async () => {
+    const res = await checkForUpdate({ manual: true, force: true })
+    if (res.updateAvailable && res.latestVersion && res.releaseUrl) {
+      setAvailableUpdate({ version: res.latestVersion, url: res.releaseUrl })
+    } else if (res.checked) {
+      setAvailableUpdate(null)
+    }
+    return res
+  }
+
   return (
-    <div className="ambient-mesh relative flex h-screen w-screen overflow-hidden">
+    <div className="ambient-mesh animate-app-reveal relative flex h-screen w-screen overflow-hidden">
       {/* Mobile Drawer Backdrop */}
       {sidebarOpen && (
         <div
@@ -749,7 +858,7 @@ export function App() {
             totalTransferSpeed={totalSpeed}
             totalTransfers={transfers.length}
             snapshotsCount={state.snapshotsCount ?? 0}
-            version={state.version || '58.2.0'}
+            version={state.version || '58.3.0'}
             availableUpdate={availableUpdate}
             onSelectTab={(tab) => {
               setActiveTab(tab)
@@ -762,7 +871,10 @@ export function App() {
             }}
             onToggleLang={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
             onToggleTheme={() => setDark((d) => !d)}
-            onToggleTransfers={() => setTransfersOpen((v) => !v)}
+            onToggleTransfers={() => {
+              closeSidebarOnMobile()
+              setTransfersOpen((v) => !v)
+            }}
             onOpenSnapshots={() => {
               closeSidebarOnMobile()
               setSnapshotsOpen(true)
@@ -891,7 +1003,9 @@ export function App() {
               selectedKeys={selectedKeys}
               transfers={transfers}
               modalOpen={anyModalOpen}
-              providerBadge={providerBadge}
+              maxUploadBytes={
+                activeConn === 'sandbox' ? state.sandboxMaxUploadBytes : state.maxUploadBytes
+              }
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
               onPrefixChange={handlePrefixChange}
@@ -986,6 +1100,11 @@ export function App() {
         lang={lang}
         open={modelModalOpen}
         presets={state.modelPresets || []}
+        autoUpdateCheck={Boolean(state.autoUpdateCheck)}
+        updateCheckDisabledByEnv={Boolean(state.updateCheckDisabledByEnv)}
+        availableUpdate={availableUpdate}
+        onToggleAutoUpdate={handleToggleAutoUpdate}
+        onManualUpdateCheck={handleManualUpdateCheck}
         onClose={() => setModelModalOpen(false)}
         onSaved={() => void refreshState(false)}
         onNotify={notify}
@@ -1014,8 +1133,8 @@ export function App() {
       <SafeFixDiffModal
         lang={lang}
         snapshot={fixModal.snap}
-        conn={activeConn}
-        provider={activeConnInfo?.provider}
+        conn={fixModal.snap?.connectionId || activeConn}
+        provider={fixConnInfo?.provider}
         onClose={() => setFixModal({ snap: null, onApplied: () => {} })}
         onApplied={() => {
           fixModal.onApplied()
@@ -1070,7 +1189,7 @@ export function App() {
         {toasts.map((toast) => (
           <div
             key={toast.id}
-            className="surface-glass animate-modal flex max-w-full items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium"
+            className="surface-glass animate-modal pointer-events-auto flex max-w-full items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium"
           >
             {toast.tone === 'err' ? (
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
@@ -1078,6 +1197,15 @@ export function App() {
               <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
             )}
             <span className="break-words">{toast.msg}</span>
+            {toast.actionLabel && toast.onAction && (
+              <button
+                type="button"
+                onClick={toast.onAction}
+                className="ml-1 shrink-0 rounded-lg bg-indigo-500/12 px-2 py-0.5 text-[11px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+              >
+                {toast.actionLabel}
+              </button>
+            )}
           </div>
         ))}
       </div>

@@ -106,14 +106,13 @@ svg {
   background: linear-gradient(180deg, #1e2028 0%, #0f1117 100%);
   color: #ffffff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  transition: all 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: background 140ms ease, filter 140ms ease, transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .btn-primary:hover {
   background: linear-gradient(180deg, #2a2d38 0%, #171923 100%);
-  transform: translateY(-0.5px);
 }
 .btn-primary:active {
-  transform: translateY(0);
+  transform: scale(0.99);
 }
 html.dark .btn-primary {
   background: linear-gradient(180deg, #ffffff 0%, #e6e8ee 100%);
@@ -128,14 +127,13 @@ html.dark .btn-primary:hover {
   background: linear-gradient(180deg, #6366f1 0%, #4f46e5 100%);
   color: #ffffff;
   box-shadow: 0 1px 3px rgba(79, 70, 229, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  transition: all 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: filter 140ms ease, transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .btn-accent:hover {
-  filter: brightness(1.07);
-  transform: translateY(-0.5px);
+  filter: brightness(1.06);
 }
 .btn-accent:active {
-  transform: translateY(0);
+  transform: scale(0.99);
 }
 
 .btn-ghost {
@@ -145,6 +143,10 @@ html.dark .btn-primary:hover {
 .btn-ghost:hover {
   background-color: var(--bg-hover);
   color: var(--text-primary);
+}
+
+select {
+  color-scheme: inherit;
 }
 
 .ambient-mesh {
@@ -161,6 +163,15 @@ html.dark .ambient-mesh {
     rgba(99, 102, 241, 0.12),
     transparent 74%
   );
+}
+
+@keyframes appReveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 @keyframes modalIn {
@@ -185,6 +196,10 @@ html.dark .ambient-mesh {
   }
 }
 
+.animate-app-reveal {
+  animation: appReveal 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
 .animate-modal {
   animation: modalIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -200,6 +215,7 @@ a:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .animate-app-reveal,
   .animate-modal,
   .animate-drawer {
     animation: none;
