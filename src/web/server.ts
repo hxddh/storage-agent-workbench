@@ -434,6 +434,10 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     }
 
     let entry = !force ? insightsInFlight.get(cacheKey) : undefined
+    if (entry?.ac.signal.aborted) {
+      insightsInFlight.delete(cacheKey)
+      entry = undefined
+    }
     const isShared = Boolean(entry)
     if (!entry) {
       const ac = new AbortController()
@@ -470,7 +474,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       if (released || res.writableEnded) return
       released = true
       currentEntry.waiters = Math.max(0, currentEntry.waiters - 1)
-      if (currentEntry.waiters === 0) currentEntry.ac.abort()
+      if (currentEntry.waiters === 0) {
+        if (!force && insightsInFlight.get(cacheKey) === currentEntry) {
+          insightsInFlight.delete(cacheKey)
+        }
+        currentEntry.ac.abort()
+      }
     }
     res.once('close', onClose)
     try {

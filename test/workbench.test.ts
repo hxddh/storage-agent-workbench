@@ -48,6 +48,7 @@ import {
   encodeRoaringBitmap32,
   encodeSampleLanceManifest,
   formatLanceV2ManifestName,
+  inspectCloudLanceTable,
   parseLanceManifestVersion,
 } from '../src/engine/lance.js'
 import {
@@ -2287,6 +2288,84 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       expect(lateReport.totalBytes).toBe(4196)
       expect(lateReport.coverage).toBe('exact')
       expect(lateReport.treemap.some((n) => n.name === 'late-folder')).toBe(true)
+
+      // 7g. Codex P2: direct headerless CSV with key literally named "size" is not mistaken for a header
+      await drv.putObject(
+        'prod-datalake',
+        '_inventory/headerless-size-key.csv',
+        Buffer.from(
+          'prod-datalake,size,100,2026-01-01,STANDARD\nprod-datalake,another.bin,200,2026-01-01,STANDARD\n',
+        ),
+      )
+      const headerlessSizeInv = await analyzeBucketInventory(
+        drv,
+        'prod-datalake',
+        '_inventory/headerless-size-key.csv',
+      )
+      expect(headerlessSizeInv.scannedObjects).toBe(2)
+      expect(headerlessSizeInv.totalBytes).toBe(300)
+
+      // 7h. Codex P2: truncated V1 Lance table without latest_version_hint.json disables orphan flagging
+      const v1Manifest = encodeSampleLanceManifest({
+        version: 1,
+        fields: [{ id: 0, parentId: -1, name: 'id', logicalType: 'int64', nullable: false }],
+        fragments: [
+          {
+            id: 0,
+            physicalRows: 10,
+            files: [{ path: 'v1.lance', fields: [0], sizeBytes: 1024 }],
+          },
+        ],
+      })
+      const truncV1Driver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
+        async listObjects(_bucket: string, opts?: { prefix?: string }) {
+          if (opts?.prefix === 'v1trunc/_versions/') {
+            return {
+              bucket: 'v1-test',
+              prefix: 'v1trunc/_versions/',
+              folders: [],
+              objects: [
+                {
+                  key: 'v1trunc/_versions/1.manifest',
+                  name: '1.manifest',
+                  size: v1Manifest.byteLength,
+                  isFolder: false,
+                },
+              ],
+              truncated: true,
+              nextCursor: 'more',
+            }
+          }
+          if (opts?.prefix === 'v1trunc/data/') {
+            return {
+              bucket: 'v1-test',
+              prefix: 'v1trunc/data/',
+              folders: [],
+              objects: [
+                { key: 'v1trunc/data/v1.lance', name: 'v1.lance', size: 1024, isFolder: false },
+                { key: 'v1trunc/data/v200.lance', name: 'v200.lance', size: 2048, isFolder: false },
+              ],
+              truncated: false,
+            }
+          }
+          return {
+            bucket: 'v1-test',
+            prefix: opts?.prefix || '',
+            folders: [],
+            objects: [],
+            truncated: false,
+          }
+        },
+        async getObjectRange(_bucket: string, key: string, start: number, end: number) {
+          if (key === 'v1trunc/_versions/1.manifest') {
+            return v1Manifest.subarray(start, Math.min(v1Manifest.byteLength, end + 1))
+          }
+          throw new Error('NoSuchKey')
+        },
+      })
+      const truncV1Res = await inspectCloudLanceTable(truncV1Driver, 'v1-test', 'v1trunc/')
+      expect(truncV1Res).not.toBeNull()
+      expect(truncV1Res!.orphanCandidates).toEqual([])
     } finally {
       clearDriverCache()
       await srv.close()

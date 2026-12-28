@@ -607,11 +607,17 @@ export async function analyzeBucketInventory(
           if (isFirstLine) {
             isFirstLine = false
             if (!colMap) {
-              // Detect whether line 1 is a header row (e.g. `Bucket,Key,Size,...`)
-              const looksHeader = fields.some((f) =>
-                ['key', 'objectkey', 'size', 'storageclass'].includes(normalizeColName(f)),
+              // Require a complete header signature (both key + size column names, and no numeric size value)
+              // so headerless data rows like `b,size,100,2026-01-01,STANDARD` are never mistaken for a header.
+              const normFields = fields.map(normalizeColName)
+              const hasKeyCol = normFields.some((c) =>
+                ['key', 'objectkey', 'object', 'name', 'path'].includes(c),
               )
-              if (looksHeader) {
+              const hasSizeCol = normFields.some((c) =>
+                ['size', 'objectsize', 'bytes', 'contentlength'].includes(c),
+              )
+              const hasNumericCell = fields.some((f) => /^\d+$/.test(f.trim()))
+              if (hasKeyCol && hasSizeCol && !hasNumericCell) {
                 colMap = resolveColumnMap(fields)
                 continue
               }

@@ -1078,6 +1078,7 @@ export async function inspectCloudLanceTable(
     scheme: 'v1' | 'v2'
   }> = []
   let versionsTruncated = false
+  let latestVersionVerified = true
 
   if (opts?.prefetchedVersions && opts.prefetchedVersions.length > 0) {
     for (const o of opts.prefetchedVersions) {
@@ -1113,6 +1114,7 @@ export async function inspectCloudLanceTable(
     // (`'1'..'9'` sort before `'l'`, so page 1 of >50 V1 manifests never includes the hint key)
     const looksV1 = versionEntries.length > 0 && versionEntries.every((e) => e.scheme === 'v1')
     if (looksV1 && versionsTruncated) {
+      latestVersionVerified = false
       try {
         checkAbort()
         counter.getCalls++
@@ -1130,6 +1132,7 @@ export async function inspectCloudLanceTable(
         ) {
           let curVer = hint.version
           let latestStat: { key: string; size: number; lastModified?: string } | null = null
+          let hitEnd = false
           for (let step = 0; step < 6; step++) {
             checkAbort()
             const candKey = `${versionsPrefix}${curVer}.manifest`
@@ -1139,6 +1142,7 @@ export async function inspectCloudLanceTable(
               latestStat = { key: candKey, size: st.size, lastModified: st.lastModified }
               curVer++
             } catch {
+              hitEnd = true
               break
             }
           }
@@ -1148,10 +1152,11 @@ export async function inspectCloudLanceTable(
               version: curVer - 1,
               scheme: 'v1',
             })
+            if (hitEnd) latestVersionVerified = true
           }
         }
       } catch {
-        // fallback to listed versions
+        // fallback to listed versions with latestVersionVerified = false (disables orphan flagging)
       }
     }
   }
@@ -1281,9 +1286,14 @@ export async function inspectCloudLanceTable(
     }
   })
 
-  // Optional bounded orphan check (only if small table: <=1000 objects in data/ and no external base_paths)
+  // Optional bounded fail-closed orphan check (only when latest version is verified, <=1000 data files, no external base_paths)
   const orphanCandidates: Array<{ key: string; size: number }> = []
-  if (!hasExternalBaseFiles && !usesFragmentTree && activeDataFiles <= 500) {
+  if (
+    latestVersionVerified &&
+    !hasExternalBaseFiles &&
+    !usesFragmentTree &&
+    activeDataFiles <= 500
+  ) {
     try {
       checkAbort()
       counter.listCalls++
