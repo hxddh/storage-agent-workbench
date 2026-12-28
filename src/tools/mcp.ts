@@ -65,6 +65,7 @@ export async function connectMcpServers(
   const names: string[] = []
 
   for (const [serverName, cfg] of entries) {
+    let connectedClient: Client | null = null
     try {
       const client = new Client({ name: 'storage-agent', version: APP_VERSION })
       if (cfg.url) {
@@ -88,10 +89,12 @@ export async function connectMcpServers(
       } else {
         continue
       }
-      clients.push(client)
-      names.push(serverName)
+      connectedClient = client
 
       const listed = await client.listTools()
+      clients.push(client)
+      names.push(serverName)
+      connectedClient = null
       for (const t of listed.tools) {
         const safeName = `mcp_${serverName}_${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
         const schema = (t.inputSchema as Record<string, unknown>) ?? {
@@ -116,6 +119,9 @@ export async function connectMcpServers(
         })
       }
     } catch {
+      if (connectedClient) {
+        await connectedClient.close().catch(() => {})
+      }
       // Skip unreachable MCP server without crashing startup
     }
   }

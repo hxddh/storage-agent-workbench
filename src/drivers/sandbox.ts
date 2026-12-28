@@ -679,7 +679,8 @@ export class SandboxStorageDriver implements StorageDriver {
     }))
     objects.sort((a, b2) => a.key.localeCompare(b2.key))
 
-    const offset = opts?.cursor ? Number(opts.cursor) || 0 : 0
+    const rawOffset = opts?.cursor ? Number(opts.cursor) : 0
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0
     const slice = objects.slice(offset, offset + maxKeys)
     const truncated = offset + maxKeys < objects.length
     return {

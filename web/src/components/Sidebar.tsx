@@ -114,6 +114,7 @@ export function Sidebar(props: {
   const [creatingFor, setCreatingFor] = useState<string | null>(null)
   const [newBucketName, setNewBucketName] = useState('')
   const [creatingBusy, setCreatingBusy] = useState(false)
+  const [confirmDeleteConnId, setConfirmDeleteConnId] = useState<string | null>(null)
   const onlySandbox = props.connections.length <= 1 && props.connections[0]?.builtIn
 
   const submitCreateBucket = async (connId: string) => {
@@ -240,13 +241,17 @@ export function Sidebar(props: {
             const buckets = props.bucketsByConn[conn.id] || []
             const loading = Boolean(props.loadingConn[conn.id])
             const badge = PROVIDER_BADGE[conn.provider] || PROVIDER_BADGE['s3-compatible']!
+            const confirmingDelete = confirmDeleteConnId === conn.id
 
             return (
               <div key={conn.id}>
                 <div className="group flex items-center gap-1 rounded-xl px-2 py-1.5 text-[12.5px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]">
                   <button
                     type="button"
-                    onClick={() => props.onToggleConn(conn.id)}
+                    onClick={() => {
+                      setConfirmDeleteConnId(null)
+                      props.onToggleConn(conn.id)
+                    }}
                     className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                   >
                     {expanded ? (
@@ -262,36 +267,67 @@ export function Sidebar(props: {
                     <span className="truncate font-medium">{conn.name}</span>
                   </button>
 
-                  <div className="flex items-center gap-0.5 md:hidden md:group-hover:flex md:group-focus-within:flex">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCreatingFor((cur) => (cur === conn.id ? null : conn.id))
-                        setNewBucketName('')
-                      }}
-                      title={t(props.lang, 'newBucket')}
-                      className="btn-ghost rounded-md p-1"
-                    >
-                      <Plus className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => props.onRefreshConn(conn.id)}
-                      title={t(props.lang, 'refresh')}
-                      className="btn-ghost rounded-md p-1"
-                    >
-                      <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-                    </button>
-                    {!conn.builtIn && (
-                      <button
-                        type="button"
-                        onClick={() => props.onDeleteConn(conn.id)}
-                        title={t(props.lang, 'removeConn')}
-                        className="rounded-md p-1 text-rose-500/80 hover:bg-rose-500/10 hover:text-rose-500"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
+                  <div
+                    className={`flex items-center gap-0.5 ${
+                      confirmingDelete
+                        ? 'flex'
+                        : 'md:hidden md:group-hover:flex md:group-focus-within:flex'
+                    }`}
+                  >
+                    {!confirmingDelete && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCreatingFor((cur) => (cur === conn.id ? null : conn.id))
+                            setNewBucketName('')
+                          }}
+                          title={t(props.lang, 'newBucket')}
+                          className="btn-ghost rounded-md p-1"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => props.onRefreshConn(conn.id)}
+                          title={t(props.lang, 'refresh')}
+                          className="btn-ghost rounded-md p-1"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+                        </button>
+                      </>
                     )}
+                    {!conn.builtIn &&
+                      (confirmingDelete ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteConnId(null)
+                              props.onDeleteConn(conn.id)
+                            }}
+                            className="rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-500"
+                          >
+                            {props.lang === 'zh' ? '移除' : 'Remove'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteConnId(null)}
+                            className="btn-ghost rounded-md px-1 py-0.5 text-[10px]"
+                          >
+                            {props.lang === 'zh' ? '取消' : 'Cancel'}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteConnId(conn.id)}
+                          title={t(props.lang, 'removeConn')}
+                          className="rounded-md p-1 text-rose-500/80 hover:bg-rose-500/10 hover:text-rose-500"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      ))}
                   </div>
                 </div>
 
@@ -306,6 +342,7 @@ export function Sidebar(props: {
                         if (e.key === 'Enter') {
                           void submitCreateBucket(conn.id)
                         } else if (e.key === 'Escape') {
+                          e.preventDefault()
                           setCreatingFor(null)
                         }
                       }}

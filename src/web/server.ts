@@ -44,7 +44,7 @@ import {
 } from '../engine/ops.js'
 import { previewObject } from '../engine/preview.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
-import { type TransferJob, transferManager } from '../engine/transfers.js'
+import { getMaxUploadBytes, type TransferJob, transferManager } from '../engine/transfers.js'
 import { APP_VERSION, EMBEDDED_WEB_ASSETS } from '../generated/assets.js'
 import {
   type ApprovalDecision,
@@ -59,6 +59,7 @@ import {
   listSessions,
   loadSession,
   probeEnvironment,
+  readUserConfig,
   removeStorageProfile,
   type StorageProfile,
   updateUserConfig,
@@ -75,6 +76,24 @@ import { listSnapshots, rollbackBucketSnapshot } from '../storage/mutate.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
 import { listSafeStorageProfiles } from '../storage/s3.js'
 import { type ConnectedMcp, connectMcpServers } from '../tools/mcp.js'
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'HttpError'
+  }
+}
+
+function safeDecodeURIComponent(raw: string, label = 'parameter'): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    throw new HttpError(400, `Malformed URL-encoded ${label}.`)
+  }
+}
 
 const MIME_BY_EXT: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -143,17 +162,31 @@ async function readJsonBody(
   req: IncomingMessage,
   maxBytes = 2 * 1024 * 1024,
 ): Promise<Record<string, any>> {
+  const rawLen =
+    typeof req.headers['content-length'] === 'string' ? req.headers['content-length'].trim() : ''
+  if (/^\d+$/.test(rawLen) && Number(rawLen) > maxBytes) {
+    throw new HttpError(413, 'Request body too large')
+  }
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
     total += b.length
-    if (total > maxBytes) throw new Error('Request body too large')
+    if (total > maxBytes) throw new HttpError(413, 'Request body too large')
     chunks.push(b)
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim()
   if (!raw) return {}
-  return JSON.parse(raw) as Record<string, any>
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new HttpError(400, 'Invalid JSON request body')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(400, 'Request body must be a JSON object')
+  }
+  return parsed as Record<string, any>
 }
 
 export function isNewerSemver(candidate: string, current: string): boolean {
@@ -179,22 +212,41 @@ interface UpdateCheckResult {
   latestVersion: string
   updateAvailable: boolean
   releaseUrl: string | null
+  enabled: boolean
+  checked: boolean
 }
 
 const UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000
 let updateCheckCache: { expiresAt: number; data: UpdateCheckResult } | null = null
 
-async function checkLatestRelease(): Promise<UpdateCheckResult> {
+export function resetUpdateCheckCache(): void {
+  updateCheckCache = null
+}
+
+function isUpdateCheckDisabledByEnv(): boolean {
+  return process.env.SAGENT_NO_UPDATE_CHECK === '1'
+}
+
+async function checkLatestRelease(opts?: {
+  manual?: boolean
+  force?: boolean
+}): Promise<UpdateCheckResult> {
+  const disabledByEnv = isUpdateCheckDisabledByEnv()
+  const autoEnabled = !disabledByEnv && readUserConfig().autoUpdateCheck === true
   const fallback: UpdateCheckResult = {
     currentVersion: APP_VERSION,
     latestVersion: APP_VERSION,
     updateAvailable: false,
     releaseUrl: null,
+    enabled: autoEnabled,
+    checked: false,
   }
-  if (process.env.SAGENT_NO_UPDATE_CHECK === '1') return fallback
+  if (disabledByEnv || (!opts?.manual && !autoEnabled)) {
+    return fallback
+  }
   const now = Date.now()
-  if (updateCheckCache && updateCheckCache.expiresAt > now) {
-    return updateCheckCache.data
+  if (!opts?.force && updateCheckCache && updateCheckCache.expiresAt > now) {
+    return { ...updateCheckCache.data, enabled: autoEnabled }
   }
   try {
     const res = await fetch(
@@ -207,7 +259,10 @@ async function checkLatestRelease(): Promise<UpdateCheckResult> {
         signal: AbortSignal.timeout(4500),
       },
     )
-    if (!res.ok) return fallback
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {})
+      return fallback
+    }
     const json = (await res.json()) as { tag_name?: string; html_url?: string }
     const latest = String(json.tag_name || '')
       .trim()
@@ -221,6 +276,8 @@ async function checkLatestRelease(): Promise<UpdateCheckResult> {
         typeof json.html_url === 'string' && json.html_url.startsWith('https://')
           ? json.html_url
           : `https://github.com/hxddh/storage-agent-workbench/releases/tag/v${latest}`,
+      enabled: autoEnabled,
+      checked: true,
     }
     updateCheckCache = { expiresAt: now + UPDATE_CHECK_TTL_MS, data }
     return data
@@ -420,12 +477,17 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       if (req.method === 'GET' && path === '/api/state') {
         await mcpReady
         const parsed = parseModelSpec(currentModel)
+        const disabledByEnv = isUpdateCheckDisabledByEnv()
         sendJson(res, 200, {
           version: APP_VERSION,
           cwd: opts.cwd,
           mode: currentMode,
           model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
           configured: hasConfiguredModel(currentModel),
+          autoUpdateCheck: !disabledByEnv && readUserConfig().autoUpdateCheck === true,
+          updateCheckDisabledByEnv: disabledByEnv,
+          maxUploadBytes: getMaxUploadBytes(),
+          sandboxMaxUploadBytes: getMaxUploadBytes('sandbox'),
           connections: buildConnectionsList(),
           providerCatalog: PROVIDER_CATALOG,
           modelPresets: WORKBENCH_MODEL_PRESETS,
@@ -440,7 +502,13 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       }
 
       if (req.method === 'GET' && path === '/api/update-check') {
-        sendJson(res, 200, await checkLatestRelease())
+        const manual =
+          url.searchParams.get('manual') === '1' || url.searchParams.get('manual') === 'true'
+        const force =
+          manual ||
+          url.searchParams.get('force') === '1' ||
+          url.searchParams.get('force') === 'true'
+        sendJson(res, 200, await checkLatestRelease({ manual, force }))
         return
       }
 
@@ -552,7 +620,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       const connDel = /^\/api\/(?:connections|storage)\/([^/]+)$/.exec(path)
       if (req.method === 'DELETE' && connDel) {
-        const id = decodeURIComponent(connDel[1]!)
+        const id = safeDecodeURIComponent(connDel[1]!, 'connection ID')
         const deleted = removeStorageProfile(id)
         clearDriverCache(id)
         sendJson(res, 200, {
@@ -601,9 +669,9 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           })
           return
         }
-        const beforeNames = new Set((await driver.listBuckets()).map((b) => b.name))
+        const beforeNames = new Set((await driver.listBuckets().catch(() => [])).map((b) => b.name))
         await driver.createBucket(name)
-        const buckets = await driver.listBuckets()
+        const buckets = await driver.listBuckets().catch(() => [])
         const createdBucket =
           buckets.find((b) => b.name === name)?.name ||
           buckets.find((b) => !beforeNames.has(b.name))?.name ||
@@ -785,19 +853,46 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         return
       }
 
-      if (req.method === 'GET' && path === '/api/objects/download') {
+      if ((req.method === 'HEAD' || req.method === 'GET') && path === '/api/objects/download') {
         const conn = url.searchParams.get('conn') || undefined
         const bucket = url.searchParams.get('bucket') || ''
         const key = url.searchParams.get('key') || ''
         if (!bucket || !key) {
-          sendJson(res, 400, { error: 'bucket and key are required' })
+          if (req.method === 'HEAD') {
+            res.writeHead(400, { 'cache-control': 'no-store' })
+            res.end()
+          } else {
+            sendJson(res, 400, { error: 'bucket and key are required' })
+          }
           return
         }
         const driver = getDriver(conn)
-        const { stream, size, contentType } = await driver.getObjectStream(bucket, key)
         const rawBase = (key.split('/').pop() || 'download').replace(/[\r\n]/g, '')
         const asciiBase = rawBase.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download'
         const encodedName = encodeURIComponent(rawBase)
+        if (req.method === 'HEAD') {
+          try {
+            const stat = await driver.statObject(bucket, key)
+            res.writeHead(200, {
+              'content-type': stat.contentType || 'application/octet-stream',
+              ...(stat.size >= 0 ? { 'content-length': String(stat.size) } : {}),
+              'content-disposition': `attachment; filename="${asciiBase}"; filename*=UTF-8''${encodedName}`,
+              'cache-control': 'no-store',
+            })
+            res.end()
+          } catch (err) {
+            const msg = formatFriendlyError(err)
+            const status = /not found|NoSuchKey|NoSuchBucket|404/i.test(msg)
+              ? 404
+              : /AccessDenied|Forbidden|403/i.test(msg)
+                ? 403
+                : 500
+            res.writeHead(status, { 'cache-control': 'no-store' })
+            res.end()
+          }
+          return
+        }
+        const { stream, size, contentType } = await driver.getObjectStream(bucket, key)
         res.writeHead(200, {
           'content-type': contentType || 'application/octet-stream',
           ...(size > 0 ? { 'content-length': String(size) } : {}),
@@ -815,11 +910,17 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/objects/presign') {
         const body = await readJsonBody(req)
+        const bucket = String(body.bucket || '').trim()
+        const key = String(body.key || '')
+        if (!bucket || !key) {
+          sendJson(res, 400, { error: 'bucket and key are required' })
+          return
+        }
         const driver = getDriver(body.conn)
         const expiresInSec = safeInt(body.expiresInSec, 3600, 60, 604800)
         const shareUrl = await driver.getPresignedUrl(
-          String(body.bucket || ''),
-          String(body.key || ''),
+          bucket,
+          key,
           expiresInSec,
           body.method === 'PUT' ? 'PUT' : 'GET',
         )
@@ -885,19 +986,46 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/objects/upload') {
         const conn = String(req.headers['x-sagent-conn'] || 'sandbox')
-        const bucket = decodeURIComponent(String(req.headers['x-sagent-bucket'] || ''))
-        const key = decodeURIComponent(String(req.headers['x-sagent-key'] || ''))
+        const bucket = safeDecodeURIComponent(
+          String(req.headers['x-sagent-bucket'] || ''),
+          'x-sagent-bucket',
+        )
+        const key = safeDecodeURIComponent(
+          String(req.headers['x-sagent-key'] || ''),
+          'x-sagent-key',
+        )
         const storageClass = String(req.headers['x-sagent-storage-class'] || '') || undefined
         const contentType = String(req.headers['content-type'] || 'application/octet-stream')
         if (!bucket || !key) {
           sendJson(res, 400, { error: 'x-sagent-bucket and x-sagent-key headers are required' })
           return
         }
-        const rawLen = Number(req.headers['content-length'])
-        const contentLength =
-          req.headers['content-length'] !== undefined && Number.isFinite(rawLen) && rawLen >= 0
-            ? rawLen
-            : undefined
+        const rawLenHeader =
+          typeof req.headers['content-length'] === 'string'
+            ? req.headers['content-length'].trim()
+            : ''
+        if (rawLenHeader && !/^\d+$/.test(rawLenHeader)) {
+          sendJson(res, 400, { error: 'Invalid Content-Length header' })
+          return
+        }
+        const contentLength = rawLenHeader ? Number(rawLenHeader) : undefined
+        const maxBytes = getMaxUploadBytes(conn)
+        if (contentLength !== undefined && contentLength > maxBytes) {
+          const limitMb = (maxBytes / (1024 * 1024)).toFixed(maxBytes % (1024 * 1024) === 0 ? 0 : 1)
+          res.once('finish', () => req.destroy())
+          sendJson(
+            res,
+            413,
+            {
+              ok: false,
+              code: 'UPLOAD_TOO_LARGE',
+              maxUploadBytes: maxBytes,
+              error: `Upload exceeds maximum allowed size of ${limitMb} MiB (override with SAGENT_MAX_UPLOAD_MB).`,
+            },
+            { connection: 'close' },
+          )
+          return
+        }
         const data = contentLength === 0 ? Buffer.alloc(0) : req
         const job = await transferManager.enqueueUpload({
           connectionId: conn,
@@ -907,23 +1035,43 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           contentLength,
           contentType,
           storageClass,
+          maxBytes,
         })
-        sendJson(res, job.status === 'completed' ? 200 : 500, {
-          ok: job.status === 'completed',
-          ...(job.status !== 'completed' ? { error: job.error || 'Upload failed' } : {}),
-          job,
-        })
+        const isTooLarge = job.errorCode === 'UPLOAD_TOO_LARGE'
+        if (isTooLarge) {
+          res.once('finish', () => req.destroy())
+        }
+        sendJson(
+          res,
+          job.status === 'completed' ? 200 : isTooLarge ? 413 : 500,
+          {
+            ok: job.status === 'completed',
+            ...(isTooLarge ? { code: 'UPLOAD_TOO_LARGE', maxUploadBytes: maxBytes } : {}),
+            ...(job.status !== 'completed' ? { error: job.error || 'Upload failed' } : {}),
+            job,
+          },
+          isTooLarge ? { connection: 'close' } : undefined,
+        )
         return
       }
 
       if (req.method === 'POST' && path === '/api/objects/tags') {
         const body = await readJsonBody(req)
+        const bucket = String(body.bucket || '').trim()
+        const key = String(body.key || '')
+        if (!bucket || !key) {
+          sendJson(res, 400, { error: 'bucket and key are required' })
+          return
+        }
+        if (
+          body.tags !== undefined &&
+          (!body.tags || typeof body.tags !== 'object' || Array.isArray(body.tags))
+        ) {
+          sendJson(res, 400, { error: 'tags must be an object' })
+          return
+        }
         const driver = getDriver(body.conn)
-        await driver.setObjectTags(
-          String(body.bucket),
-          String(body.key),
-          (body.tags || {}) as Record<string, string>,
-        )
+        await driver.setObjectTags(bucket, key, (body.tags || {}) as Record<string, string>)
         sendJson(res, 200, { ok: true })
         return
       }
@@ -938,9 +1086,29 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const driver = getDriver(body.conn)
         const items: Array<{ key: string; versionId?: string }> = Array.isArray(body.items)
           ? body.items
+              .filter(
+                (it: unknown) =>
+                  it &&
+                  typeof it === 'object' &&
+                  typeof (it as any).key === 'string' &&
+                  (it as any).key,
+              )
+              .map((it: any) => ({
+                key: String(it.key),
+                ...(typeof it.versionId === 'string' && it.versionId
+                  ? { versionId: it.versionId }
+                  : {}),
+              }))
           : Array.isArray(body.keys)
-            ? body.keys.map((k: unknown) => ({ key: String(k) }))
+            ? body.keys
+                .map((k: unknown) => String(k || ''))
+                .filter(Boolean)
+                .map((key: string) => ({ key }))
             : []
+        if (items.length === 0) {
+          sendJson(res, 400, { error: 'At least one object key is required' })
+          return
+        }
         const result = await driver.deleteObjects(bucket, items)
         sendJson(res, 200, result)
         return
@@ -1007,11 +1175,17 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/ops/fix/preview') {
         const body = await readJsonBody(req)
+        const bucket = String(body.bucket || '').trim()
+        const actionId = String(body.actionId || '').trim() as SafeFixActionId
+        if (!bucket || !actionId) {
+          sendJson(res, 400, { error: 'bucket and actionId are required' })
+          return
+        }
         const driver = getDriver(body.conn)
         const snap = await previewSafeFix(
           driver,
-          String(body.bucket),
-          String(body.actionId) as SafeFixActionId,
+          bucket,
+          actionId,
           body.corsRule ? { corsRule: body.corsRule as CorsRule } : undefined,
         )
         sendJson(res, 200, snap)
@@ -1020,8 +1194,13 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/ops/fix/apply') {
         const body = await readJsonBody(req)
+        const snapshotId = String(body.snapshotId || '').trim()
+        if (!snapshotId) {
+          sendJson(res, 400, { error: 'snapshotId is required' })
+          return
+        }
         const driver = getDriver(body.conn)
-        const snap = await applySafeFix(driver, String(body.snapshotId))
+        const snap = await applySafeFix(driver, snapshotId)
         sendJson(res, 200, { ok: true, snapshot: snap })
         return
       }
@@ -1036,7 +1215,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       const opsRb = /^\/api\/ops\/snapshots\/([^/]+)\/rollback$/.exec(path)
       if (req.method === 'POST' && opsRb) {
-        const snapId = decodeURIComponent(opsRb[1]!)
+        const snapId = safeDecodeURIComponent(opsRb[1]!, 'snapshot ID')
         const body = await readJsonBody(req)
         const driver = getDriver(body.conn)
         const snap = await rollbackSafeFix(driver, snapId)
@@ -1046,7 +1225,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       const legacyRb = /^\/api\/snapshots\/([^/]+)\/rollback$/.exec(path)
       if (req.method === 'POST' && legacyRb) {
-        const snapId = decodeURIComponent(legacyRb[1]!)
+        const snapId = safeDecodeURIComponent(legacyRb[1]!, 'snapshot ID')
         sendJson(res, 200, await rollbackBucketSnapshot(snapId))
         return
       }
@@ -1067,17 +1246,27 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/ops/undelete') {
         const body = await readJsonBody(req)
-        const driver = getDriver(body.conn)
+        const bucket = String(body.bucket || '').trim()
         const items = Array.isArray(body.items) ? body.items : []
-        const result = await restoreDeletedObjects(driver, String(body.bucket), items)
+        if (!bucket || items.length === 0) {
+          sendJson(res, 400, { error: 'bucket and at least one item are required' })
+          return
+        }
+        const driver = getDriver(body.conn)
+        const result = await restoreDeletedObjects(driver, bucket, items)
         sendJson(res, 200, result)
         return
       }
 
       if (req.method === 'POST' && path === '/api/ops/cors-probe') {
         const body = await readJsonBody(req)
+        const bucket = String(body.bucket || '').trim()
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket is required' })
+          return
+        }
         const driver = getDriver(body.conn)
-        const result = await probeCors(driver, String(body.bucket), {
+        const result = await probeCors(driver, bucket, {
           url: typeof body.url === 'string' ? body.url : undefined,
           key: typeof body.key === 'string' ? body.key : undefined,
           origin: String(body.origin || 'https://app.example.com'),
@@ -1108,6 +1297,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           'cache-control': 'no-cache, no-transform',
           connection: 'keep-alive',
         })
+        res.on('error', () => {})
         const send = (ev: string, data: unknown) => {
           if (!res.writableEnded) res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`)
         }
@@ -1136,12 +1326,21 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/transfers/copy') {
         const body = await readJsonBody(req)
+        const sourceBucket = String(body.sourceBucket || '').trim()
+        const destBucket = String(body.destBucket || '').trim()
+        const sourceKeys = Array.isArray(body.sourceKeys)
+          ? body.sourceKeys.map((k: unknown) => String(k || '')).filter(Boolean)
+          : []
+        if (!sourceBucket || !destBucket || sourceKeys.length === 0) {
+          sendJson(res, 400, { error: 'sourceBucket, destBucket, and sourceKeys are required' })
+          return
+        }
         const job = transferManager.startCrossCloudCopy({
           sourceConnectionId: String(body.sourceConn || 'sandbox'),
-          sourceBucket: String(body.sourceBucket),
-          sourceKeys: Array.isArray(body.sourceKeys) ? body.sourceKeys.map(String) : [],
+          sourceBucket,
+          sourceKeys,
           destConnectionId: String(body.destConn || body.sourceConn || 'sandbox'),
-          destBucket: String(body.destBucket),
+          destBucket,
           destPrefix: typeof body.destPrefix === 'string' ? body.destPrefix : '',
           storageClass:
             typeof body.storageClass === 'string' && body.storageClass
@@ -1154,12 +1353,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/transfers/sync') {
         const body = await readJsonBody(req)
+        const sourceBucket = String(body.sourceBucket || '').trim()
+        const destBucket = String(body.destBucket || '').trim()
+        if (!sourceBucket || !destBucket) {
+          sendJson(res, 400, { error: 'sourceBucket and destBucket are required' })
+          return
+        }
         const job = transferManager.startPrefixSync({
           sourceConnectionId: String(body.sourceConn || 'sandbox'),
-          sourceBucket: String(body.sourceBucket),
+          sourceBucket,
           sourcePrefix: String(body.sourcePrefix || ''),
           destConnectionId: String(body.destConn || body.sourceConn || 'sandbox'),
-          destBucket: String(body.destBucket),
+          destBucket,
           destPrefix: String(body.destPrefix || ''),
           storageClass:
             typeof body.storageClass === 'string' && body.storageClass
@@ -1172,10 +1377,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/transfers/storage-class') {
         const body = await readJsonBody(req)
+        const bucket = String(body.bucket || '').trim()
+        const keys = Array.isArray(body.keys)
+          ? body.keys.map((k: unknown) => String(k || '')).filter(Boolean)
+          : []
+        if (!bucket || keys.length === 0) {
+          sendJson(res, 400, { error: 'bucket and keys are required' })
+          return
+        }
         const job = transferManager.startBatchStorageClass({
           connectionId: String(body.conn || 'sandbox'),
-          bucket: String(body.bucket),
-          keys: Array.isArray(body.keys) ? body.keys.map(String) : [],
+          bucket,
+          keys,
           storageClass: String(body.storageClass || 'STANDARD_IA'),
         })
         sendJson(res, 200, { ok: true, job })
@@ -1185,7 +1398,9 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       const txCancel = /^\/api\/transfers\/([^/]+)\/cancel$/.exec(path)
       if (req.method === 'POST' && txCancel) {
         sendJson(res, 200, {
-          cancelled: transferManager.cancelJob(decodeURIComponent(txCancel[1]!)),
+          cancelled: transferManager.cancelJob(
+            safeDecodeURIComponent(txCancel[1]!, 'transfer job ID'),
+          ),
         })
         return
       }
@@ -1198,7 +1413,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       // ── AI Model Config & Context-Aware AI Copilot ────────────────────────────────────────
       if (req.method === 'POST' && path === '/api/test-model') {
         const body = await readJsonBody(req)
-        const provider = String(body.provider || 'compatible') as ProviderName
+        const rawProvider = String(body.provider || 'compatible')
+        if (!['anthropic', 'openai', 'gemini', 'compatible'].includes(rawProvider)) {
+          sendJson(res, 400, { error: `Unsupported model provider "${rawProvider}"` })
+          return
+        }
+        const provider = rawProvider as ProviderName
         const check = await verifyModelConnection({
           provider,
           apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
@@ -1225,10 +1445,23 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined
         const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : undefined
         const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined
+        const autoUpdateCheck =
+          typeof body.autoUpdateCheck === 'boolean' ? body.autoUpdateCheck : undefined
 
-        if (provider || model || apiKey !== undefined || baseUrl !== undefined) {
+        if (
+          provider ||
+          model ||
+          apiKey !== undefined ||
+          baseUrl !== undefined ||
+          autoUpdateCheck !== undefined
+        ) {
           const patch: Parameters<typeof updateUserConfig>[0] = {}
-          if (provider) patch.provider = provider
+          if (provider) {
+            patch.provider = provider
+            if (!model) {
+              currentModel = undefined
+            }
+          }
           if (model) {
             const qualified =
               provider && !model.toLowerCase().startsWith(`${provider}/`)
@@ -1242,14 +1475,21 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             patch.baseUrl = baseUrl
             patch.baseUrls = { [provider]: baseUrl || undefined }
           }
+          if (autoUpdateCheck !== undefined) {
+            patch.autoUpdateCheck = autoUpdateCheck
+            if (!autoUpdateCheck) updateCheckCache = null
+          }
           updateUserConfig(patch)
         }
         const parsed = parseModelSpec(currentModel)
+        const disabledByEnv = isUpdateCheckDisabledByEnv()
         sendJson(res, 200, {
           ok: true,
           mode: currentMode,
           model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
           configured: hasConfiguredModel(currentModel),
+          autoUpdateCheck: !disabledByEnv && readUserConfig().autoUpdateCheck === true,
+          updateCheckDisabledByEnv: disabledByEnv,
         })
         return
       }
@@ -1270,7 +1510,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       const sessMatch = /^\/api\/sessions\/([^/]+)$/.exec(path)
       if (sessMatch) {
-        const id = decodeURIComponent(sessMatch[1]!)
+        const id = safeDecodeURIComponent(sessMatch[1]!, 'session ID')
         if (req.method === 'GET') {
           const data = loadSession(id)
           if (!data) {
@@ -1288,8 +1528,17 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/approve') {
         const body = await readJsonBody(req)
-        const id = String(body.id || '')
-        const decision = String(body.decision || 'deny') as ApprovalDecision
+        const id = String(body.id || '').trim()
+        const rawDecision = String(body.decision || 'deny')
+        if (!id) {
+          sendJson(res, 400, { error: 'Approval id is required' })
+          return
+        }
+        if (!['allow-once', 'allow-session', 'deny'].includes(rawDecision)) {
+          sendJson(res, 400, { error: `Invalid approval decision "${rawDecision}"` })
+          return
+        }
+        const decision = rawDecision as ApprovalDecision
         const resolver = pendingApprovals.get(id)
         if (!resolver) {
           sendJson(res, 404, { error: 'Approval request not found or already resolved' })
@@ -1360,6 +1609,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           'cache-control': 'no-cache, no-transform',
           connection: 'keep-alive',
         })
+        res.on('error', () => {})
         const sendEvent = (event: string, data: unknown) => {
           if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
         }
@@ -1410,6 +1660,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
               cwd: opts.cwd,
               mode: currentMode,
               modelSpec: currentModel,
+              gate: turnGate,
               signal: ac.signal,
               extraTools: mcp.tools,
               steerQueue,
@@ -1433,7 +1684,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       sendJson(res, 404, { error: 'Not found' })
     } catch (err) {
       if (!res.headersSent) {
-        sendJson(res, 500, { error: formatFriendlyError(err) })
+        const status = err instanceof HttpError ? err.status : 500
+        sendJson(res, status, { error: formatFriendlyError(err) })
       } else if (!res.writableEnded) {
         res.end()
       }
@@ -1442,7 +1694,10 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
   await new Promise<void>((resolveListen, reject) => {
     server.once('error', reject)
-    server.listen(opts.port ?? 7420, host, () => resolveListen())
+    server.listen(opts.port ?? 7420, host, () => {
+      server.off('error', reject)
+      resolveListen()
+    })
   })
   const addr = server.address() as { port: number }
   actualPort = addr.port

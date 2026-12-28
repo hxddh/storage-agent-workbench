@@ -7,15 +7,18 @@ import {
   Copy,
   Cpu,
   DownloadCloud,
+  ExternalLink,
   History,
   Plus,
+  RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Trash2,
   X,
   XCircle,
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, copyToClipboard } from '../api'
+import { apiJson, copyToClipboard, type UpdateCheckResponse } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
   BucketInfo,
@@ -55,18 +58,28 @@ export function ConnectCloudModal(props: {
   const [discovered, setDiscovered] = useState<
     Array<{ suggestedName: string; provider: string; region: string; detail: string }>
   >([])
+  const openRef = useRef(props.open)
+  openRef.current = props.open
 
   useEffect(() => {
     setTab(props.initialTab)
     setSecretAccessKey('')
     setTestRes(null)
-    if (props.open) {
-      setAdvancedOpen(false)
-      setImportingName(null)
-      setSaving(false)
-      void apiJson<{ discovered: typeof discovered }>('/api/connections/discover')
-        .then((r) => setDiscovered(r.discovered || []))
-        .catch(() => setDiscovered([]))
+    if (!props.open) return
+    let cancelled = false
+    setAdvancedOpen(false)
+    setImportingName(null)
+    setSaving(false)
+    setTesting(false)
+    void apiJson<{ discovered: typeof discovered }>('/api/connections/discover')
+      .then((r) => {
+        if (!cancelled) setDiscovered(r.discovered || [])
+      })
+      .catch(() => {
+        if (!cancelled) setDiscovered([])
+      })
+    return () => {
+      cancelled = true
     }
   }, [props.open, props.initialTab])
 
@@ -107,6 +120,7 @@ export function ConnectCloudModal(props: {
         error?: string
         hint?: string
       }>('/api/connections/test', { method: 'POST', body: JSON.stringify(payload()) })
+      if (!openRef.current) return
       setTestRes({
         ok: r.ok,
         msg: r.ok
@@ -116,9 +130,10 @@ export function ConnectCloudModal(props: {
           : `${r.error || 'Failed'}${r.hint ? ` — ${r.hint}` : ''}`,
       })
     } catch (err) {
+      if (!openRef.current) return
       setTestRes({ ok: false, msg: err instanceof Error ? err.message : String(err) })
     } finally {
-      setTesting(false)
+      if (openRef.current) setTesting(false)
     }
   }
 
@@ -133,11 +148,11 @@ export function ConnectCloudModal(props: {
         props.lang === 'zh' ? `已保存连接「${data.name}」` : `Saved connection "${data.name}"`,
       )
       props.onSaved()
-      props.onClose()
+      if (openRef.current) props.onClose()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
     } finally {
-      setSaving(false)
+      if (openRef.current) setSaving(false)
     }
   }
 
@@ -257,11 +272,11 @@ export function ConnectCloudModal(props: {
                             : `Imported ${d.suggestedName}`,
                         )
                         props.onSaved()
-                        props.onClose()
+                        if (openRef.current) props.onClose()
                       } catch (err) {
                         props.onNotify(err instanceof Error ? err.message : String(err), 'err')
                       } finally {
-                        setImportingName(null)
+                        if (openRef.current) setImportingName(null)
                       }
                     }}
                     className="btn-primary shrink-0 rounded-lg px-3.5 py-1.5 text-xs font-medium"
@@ -331,7 +346,9 @@ export function ConnectCloudModal(props: {
               <input
                 value={region}
                 onChange={(e) => setRegion(e.target.value)}
-                placeholder={curCat?.defaultRegion || 'Region'}
+                placeholder={
+                  curCat?.defaultRegion || (props.lang === 'zh' ? '地域 (Region)' : 'Region')
+                }
                 list="region-suggestions"
                 className={INPUT_CLS}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
@@ -347,7 +364,10 @@ export function ConnectCloudModal(props: {
               <input
                 value={endpoint}
                 onChange={(e) => setEndpoint(e.target.value)}
-                placeholder={curCat.endpointPlaceholder || 'Endpoint URL'}
+                placeholder={
+                  curCat.endpointPlaceholder ||
+                  (props.lang === 'zh' ? '服务端点 Endpoint URL' : 'Endpoint URL')
+                }
                 className={`w-full ${INPUT_CLS}`}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
@@ -357,7 +377,9 @@ export function ConnectCloudModal(props: {
               <input
                 value={accessKeyId}
                 onChange={(e) => setAccessKeyId(e.target.value)}
-                placeholder="Access Key ID / SecretId"
+                placeholder={
+                  props.lang === 'zh' ? 'Access Key ID / 密钥 ID' : 'Access Key ID / SecretId'
+                }
                 className={`font-mono-num ${INPUT_CLS}`}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
@@ -365,7 +387,9 @@ export function ConnectCloudModal(props: {
                 type="password"
                 value={secretAccessKey}
                 onChange={(e) => setSecretAccessKey(e.target.value)}
-                placeholder="Secret Access Key / SecretKey"
+                placeholder={
+                  props.lang === 'zh' ? 'Secret Access Key / 密钥' : 'Secret Access Key / SecretKey'
+                }
                 className={`font-mono-num ${INPUT_CLS}`}
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
@@ -397,7 +421,12 @@ export function ConnectCloudModal(props: {
                     <input
                       value={endpoint}
                       onChange={(e) => setEndpoint(e.target.value)}
-                      placeholder={curCat?.endpointPlaceholder || 'Optional Custom Endpoint URL'}
+                      placeholder={
+                        curCat?.endpointPlaceholder ||
+                        (props.lang === 'zh'
+                          ? '可选：自定义 Endpoint URL'
+                          : 'Optional Custom Endpoint URL')
+                      }
                       className={`w-full ${INPUT_CLS}`}
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
@@ -466,11 +495,16 @@ export function ConnectCloudModal(props: {
   )
 }
 
-// ── 2. AI Model Presets Modal (China + Global + Local Ollama) ────────────────────────────────
+// ── 2. AI Model & Preferences Modal (China + Global + Local Ollama + Privacy) ────────────────
 export function ModelSetupModal(props: {
   lang: Lang
   open: boolean
   presets: ModelPreset[]
+  autoUpdateCheck?: boolean
+  updateCheckDisabledByEnv?: boolean
+  availableUpdate?: { version: string; url: string } | null
+  onToggleAutoUpdate?: (enabled: boolean) => Promise<void> | void
+  onManualUpdateCheck?: () => Promise<UpdateCheckResponse>
   onClose: () => void
   onSaved: () => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
@@ -482,6 +516,11 @@ export function ModelSetupModal(props: {
   const [testRes, setTestRes] = useState<{ ok: boolean; msg: string } | null>(null)
   const [testing, setTesting] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [togglingUpdate, setTogglingUpdate] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [updateCheckRes, setUpdateCheckRes] = useState<UpdateCheckResponse | null>(null)
+  const openRef = useRef(props.open)
+  openRef.current = props.open
 
   useEffect(() => {
     if (!props.open) {
@@ -489,14 +528,18 @@ export function ModelSetupModal(props: {
       setTestRes(null)
       setTesting(false)
       setSaving(false)
+      setCheckingUpdate(false)
+      setUpdateCheckRes(null)
     } else {
       setApiKey('')
       setTestRes(null)
+      setUpdateCheckRes(null)
     }
   }, [props.open])
 
   if (!props.open) return null
   const preset = props.presets.find((p) => p.id === selectedId) || props.presets[0]
+  const zh = props.lang === 'zh'
 
   const pickPreset = (p: ModelPreset) => {
     setSelectedId(p.id)
@@ -525,9 +568,10 @@ export function ModelSetupModal(props: {
           baseUrl: preset.provider === 'compatible' ? baseUrl.trim() || undefined : undefined,
         }),
       })
+      if (!openRef.current) return
       const okMsg =
         r.message ||
-        (props.lang === 'zh'
+        (zh
           ? `连通性校验通过${typeof r.latencyMs === 'number' ? ` (${r.latencyMs}ms)` : ''}${
               r.models && r.models.length > 0 ? ` · 可用模型 ${r.models.length} 个` : ''
             }`
@@ -539,9 +583,10 @@ export function ModelSetupModal(props: {
         msg: r.ok ? okMsg : `${r.error || r.message || 'Failed'}${r.hint ? ` — ${r.hint}` : ''}`,
       })
     } catch (err) {
+      if (!openRef.current) return
       setTestRes({ ok: false, msg: err instanceof Error ? err.message : String(err) })
     } finally {
-      setTesting(false)
+      if (openRef.current) setTesting(false)
     }
   }
 
@@ -561,18 +606,33 @@ export function ModelSetupModal(props: {
       })
       setApiKey('')
       props.onNotify(
-        props.lang === 'zh'
+        zh
           ? `已保存模型：${preset.label} (${finalModel})`
           : `AI Model saved: ${preset.label} (${finalModel})`,
       )
       props.onSaved()
-      props.onClose()
+      if (openRef.current) props.onClose()
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), 'err')
     } finally {
-      setSaving(false)
+      if (openRef.current) setSaving(false)
     }
   }
+
+  const handleManualCheck = async () => {
+    if (!props.onManualUpdateCheck || checkingUpdate) return
+    setCheckingUpdate(true)
+    try {
+      const res = await props.onManualUpdateCheck()
+      if (openRef.current) setUpdateCheckRes(res)
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+    } finally {
+      if (openRef.current) setCheckingUpdate(false)
+    }
+  }
+
+  const autoUpdateChecked = Boolean(props.autoUpdateCheck && !props.updateCheckDisabledByEnv)
 
   return (
     <div
@@ -641,7 +701,7 @@ export function ModelSetupModal(props: {
               value={modelId}
               onChange={(e) => setModelId(e.target.value)}
               list="model-suggestions"
-              placeholder="Model ID"
+              placeholder={zh ? '模型 ID' : 'Model ID'}
               className={`font-mono-num ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
@@ -656,8 +716,12 @@ export function ModelSetupModal(props: {
               onChange={(e) => setApiKey(e.target.value)}
               placeholder={
                 preset?.needsKey
-                  ? 'API Key (stored in secrets.json)'
-                  : 'Optional (Ollama needs no key)'
+                  ? zh
+                    ? 'API Key（加密保存在本地 secrets.json）'
+                    : 'API Key (stored locally in secrets.json)'
+                  : zh
+                    ? '可选（本地 Ollama 无需 Key）'
+                    : 'Optional (Ollama needs no key)'
               }
               className={`font-mono-num ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
@@ -668,7 +732,7 @@ export function ModelSetupModal(props: {
             <input
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="Base URL (https://.../v1)"
+              placeholder={zh ? '接口地址 Base URL (https://.../v1)' : 'Base URL (https://.../v1)'}
               className={`w-full font-mono-num ${INPUT_CLS}`}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
             />
@@ -705,6 +769,124 @@ export function ModelSetupModal(props: {
               {saving ? t(props.lang, 'saving') : t(props.lang, 'saveModel')}
             </button>
           </div>
+
+          {/* Privacy & Updates Section */}
+          {(props.onToggleAutoUpdate || props.onManualUpdateCheck) && (
+            <div
+              className="space-y-3 border-t pt-4"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                    <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <span>{zh ? '更新与隐私' : 'Updates & Privacy'}</span>
+                  </div>
+                  <p
+                    className="mt-1 text-[11px] leading-relaxed"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {props.updateCheckDisabledByEnv
+                      ? zh
+                        ? '已由环境变量 SAGENT_NO_UPDATE_CHECK=1 强制禁用自动更新检查。'
+                        : 'Automatic update checks are disabled by SAGENT_NO_UPDATE_CHECK=1.'
+                      : zh
+                        ? '默认关闭以保证启动零外联。开启后，启动时将向 GitHub Releases 检查新版本。'
+                        : 'Disabled by default for zero outbound startup traffic. When enabled, checks GitHub Releases on launch.'}
+                  </p>
+                </div>
+                {props.onToggleAutoUpdate && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoUpdateChecked}
+                    aria-label={zh ? '启动时自动检查更新' : 'Automatic update checks'}
+                    disabled={Boolean(props.updateCheckDisabledByEnv) || togglingUpdate}
+                    onClick={async () => {
+                      if (!props.onToggleAutoUpdate || togglingUpdate) return
+                      setTogglingUpdate(true)
+                      try {
+                        await props.onToggleAutoUpdate(!autoUpdateChecked)
+                      } finally {
+                        if (openRef.current) setTogglingUpdate(false)
+                      }
+                    }}
+                    className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      autoUpdateChecked ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        autoUpdateChecked ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                      }`}
+                    />
+                  </button>
+                )}
+              </div>
+
+              {props.onManualUpdateCheck && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                  <button
+                    type="button"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleManualCheck()}
+                    className="btn-ghost inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium disabled:opacity-50"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                    {checkingUpdate
+                      ? zh
+                        ? '正在检查...'
+                        : 'Checking...'
+                      : zh
+                        ? '立即检查更新'
+                        : 'Check for updates'}
+                  </button>
+                  <div className="font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {updateCheckRes ? (
+                      updateCheckRes.updateAvailable && updateCheckRes.releaseUrl ? (
+                        <a
+                          href={updateCheckRes.releaseUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                        >
+                          {zh
+                            ? `发现新版本 v${updateCheckRes.latestVersion}`
+                            : `Update available: v${updateCheckRes.latestVersion}`}
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      ) : updateCheckRes.checked ? (
+                        <span>
+                          {zh
+                            ? `已是最新 (v${updateCheckRes.currentVersion})`
+                            : `Up to date (v${updateCheckRes.currentVersion})`}
+                        </span>
+                      ) : (
+                        <span>
+                          {zh
+                            ? `无法连接 GitHub Releases (v${updateCheckRes.currentVersion})`
+                            : `Unable to reach GitHub Releases (v${updateCheckRes.currentVersion})`}
+                        </span>
+                      )
+                    ) : props.availableUpdate ? (
+                      <a
+                        href={props.availableUpdate.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      >
+                        {zh
+                          ? `发现新版本 v${props.availableUpdate.version}`
+                          : `Update available: v${props.availableUpdate.version}`}
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -732,30 +914,34 @@ export function CopySyncModal(props: {
   const [storageClass, setStorageClass] = useState('')
   const [starting, setStarting] = useState(false)
   const wasOpenRef = useRef(false)
+  const destBucketEditedRef = useRef(false)
 
   useEffect(() => {
     const opening = props.open && !wasOpenRef.current
     wasOpenRef.current = props.open
     if (opening) {
+      destBucketEditedRef.current = false
       setDestConn(props.sourceConn)
       const list = props.bucketsByConn[props.sourceConn] || []
       const alt = list.find((b) => b.name !== props.sourceBucket)?.name || props.sourceBucket
       setDestBucket(alt)
+      setDestPrefix('backups/')
+      setStorageClass('')
       setStarting(false)
     }
   }, [props.open, props.sourceConn, props.sourceBucket, props.bucketsByConn])
 
   useEffect(() => {
-    if (!props.open || !destConn) return
+    if (!props.open || !destConn || destBucketEditedRef.current) return
     const list = props.bucketsByConn[destConn]
-    if (list && list.length > 0 && !destBucket.trim()) {
+    if (list && list.length > 0) {
       const alt =
         destConn === props.sourceConn
           ? list.find((b) => b.name !== props.sourceBucket)?.name || list[0]!.name
           : list[0]!.name
-      setDestBucket(alt)
+      setDestBucket((prev) => (prev.trim() ? prev : alt))
     }
-  }, [props.open, destConn, props.bucketsByConn, props.sourceConn, props.sourceBucket, destBucket])
+  }, [props.open, destConn, props.bucketsByConn, props.sourceConn, props.sourceBucket])
 
   if (!props.open) return null
   const isCopy = props.sourceKeys.length > 0
@@ -853,6 +1039,7 @@ export function CopySyncModal(props: {
               value={destConn}
               onChange={(e) => {
                 const nextConn = e.target.value
+                destBucketEditedRef.current = false
                 setDestConn(nextConn)
                 props.onEnsureBuckets?.(nextConn)
                 const list = props.bucketsByConn[nextConn] || []
@@ -873,7 +1060,10 @@ export function CopySyncModal(props: {
             </select>
             <input
               value={destBucket}
-              onChange={(e) => setDestBucket(e.target.value)}
+              onChange={(e) => {
+                destBucketEditedRef.current = true
+                setDestBucket(e.target.value)
+              }}
               list="dest-buckets"
               placeholder={props.lang === 'zh' ? '目标存储桶' : 'Destination Bucket'}
               className={INPUT_CLS}
@@ -1113,25 +1303,39 @@ export function SnapshotsModal(props: {
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [snaps, setSnaps] = useState<OpsSnapshot[]>([])
+  const [loading, setLoading] = useState(false)
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [rollingBackId, setRollingBackId] = useState<string | null>(null)
+  const openRef = useRef(props.open)
+  openRef.current = props.open
 
-  const load = useCallback(async () => {
-    try {
-      const res = await apiJson<{ opsSnapshots?: OpsSnapshot[]; snapshots?: OpsSnapshot[] }>(
-        '/api/ops/snapshots',
-      )
-      setSnaps(res.opsSnapshots || res.snapshots || [])
-    } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), 'err')
-    }
-  }, [props.onNotify])
+  const load = useCallback(
+    async (isCancelled?: () => boolean) => {
+      setLoading(true)
+      try {
+        const res = await apiJson<{ opsSnapshots?: OpsSnapshot[]; snapshots?: OpsSnapshot[] }>(
+          '/api/ops/snapshots',
+        )
+        if (isCancelled?.() || !openRef.current) return
+        setSnaps(res.opsSnapshots || res.snapshots || [])
+      } catch (err) {
+        if (isCancelled?.() || !openRef.current) return
+        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+      } finally {
+        if (!isCancelled?.() && openRef.current) setLoading(false)
+      }
+    },
+    [props.onNotify],
+  )
 
   useEffect(() => {
-    if (props.open) {
-      setConfirmId(null)
-      setRollingBackId(null)
-      void load()
+    if (!props.open) return
+    let cancelled = false
+    setConfirmId(null)
+    setRollingBackId(null)
+    void load(() => cancelled)
+    return () => {
+      cancelled = true
     }
   }, [props.open, load])
 
@@ -1169,7 +1373,20 @@ export function SnapshotsModal(props: {
         </div>
 
         <div className="flex-1 space-y-2.5 overflow-y-auto p-5">
-          {snaps.length === 0 ? (
+          {loading && snaps.length === 0 ? (
+            <div className="space-y-2.5">
+              {[0, 1, 2].map((idx) => (
+                <div
+                  key={idx}
+                  className="h-16 animate-pulse rounded-xl border"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-canvas)',
+                  }}
+                />
+              ))}
+            </div>
+          ) : snaps.length === 0 ? (
             <div className="py-12 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
               {t(props.lang, 'noSnapshots')}
             </div>
@@ -1203,8 +1420,9 @@ export function SnapshotsModal(props: {
                 {s.applied && !s.rolledBackAt && (
                   <button
                     type="button"
-                    disabled={rollingBackId === s.id}
+                    disabled={Boolean(rollingBackId)}
                     onClick={async () => {
+                      if (rollingBackId) return
                       if (confirmId !== s.id) {
                         setConfirmId(s.id)
                         return
@@ -1218,16 +1436,18 @@ export function SnapshotsModal(props: {
                         props.onNotify(
                           props.lang === 'zh' ? `已回滚快照 ${s.id}` : `Rolled back ${s.id}`,
                         )
-                        setConfirmId(null)
-                        void load()
+                        if (openRef.current) {
+                          setConfirmId(null)
+                          void load()
+                        }
                         props.onRolledBack()
                       } catch (err) {
                         props.onNotify(err instanceof Error ? err.message : String(err), 'err')
                       } finally {
-                        setRollingBackId(null)
+                        if (openRef.current) setRollingBackId(null)
                       }
                     }}
-                    className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
                       confirmId === s.id
                         ? 'bg-rose-600 text-white hover:bg-rose-500'
                         : 'border border-amber-500/35 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300'

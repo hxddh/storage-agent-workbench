@@ -72,14 +72,23 @@ function parseLiteral(raw: string): unknown {
   return s
 }
 
+const BLOCKED_IDENTIFIERS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function readRowField(row: Row, field: string): unknown {
+  if (BLOCKED_IDENTIFIERS.has(field)) return undefined
+  return Object.hasOwn(row, field) ? row[field] : undefined
+}
+
 function compareValues(a: unknown, b: unknown): number {
   if (a === b) return 0
   if (a === null || a === undefined) return -1
   if (b === null || b === undefined) return 1
-  const na = Number(a)
-  const nb = Number(b)
-  if (!Number.isNaN(na) && !Number.isNaN(nb) && a !== '' && b !== '') {
-    return na - nb
+  if (typeof a !== 'boolean' && typeof b !== 'boolean') {
+    const na = Number(a)
+    const nb = Number(b)
+    if (!Number.isNaN(na) && !Number.isNaN(nb) && a !== '' && b !== '') {
+      return na - nb
+    }
   }
   return String(a).localeCompare(String(b))
 }
@@ -249,7 +258,7 @@ function evalSimpleCondition(row: Row, cond: string): boolean {
   // Handle IS NOT NULL / IS NULL
   const nullM = /^([a-zA-Z0-9_.-]+)\s+IS\s+(NOT\s+)?NULL$/i.exec(c)
   if (nullM) {
-    const v = row[nullM[1]!]
+    const v = readRowField(row, nullM[1]!)
     const isNull = v === null || v === undefined || v === ''
     return nullM[2] ? !isNull : isNull
   }
@@ -257,7 +266,7 @@ function evalSimpleCondition(row: Row, cond: string): boolean {
   // Handle IN (...)
   const inM = /^([a-zA-Z0-9_.-]+)\s+(NOT\s+)?IN\s*\((.+)\)$/i.exec(c)
   if (inM) {
-    const val = row[inM[1]!]
+    const val = readRowField(row, inM[1]!)
     const list = splitTopLevel(inM[3]!, ',').map(parseLiteral)
     const hit = list.some((it) => compareValues(val, it) === 0)
     return inM[2] ? !hit : hit
@@ -266,7 +275,7 @@ function evalSimpleCondition(row: Row, cond: string): boolean {
   // Handle LIKE / NOT LIKE
   const likeM = /^([a-zA-Z0-9_.-]+)\s+(NOT\s+)?(?:I?LIKE)\s+(.+)$/i.exec(c)
   if (likeM) {
-    const val = row[likeM[1]!]
+    const val = readRowField(row, likeM[1]!)
     const pat = String(parseLiteral(likeM[3]!))
     const hit = likeMatch(val, pat)
     return likeM[2] ? !hit : hit
@@ -275,7 +284,7 @@ function evalSimpleCondition(row: Row, cond: string): boolean {
   // Handle binary comparison operators
   const opM = /^([a-zA-Z0-9_.-]+)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/.exec(c)
   if (opM) {
-    const left = row[opM[1]!]
+    const left = readRowField(row, opM[1]!)
     const op = opM[2]!
     const right = parseLiteral(opM[3]!)
     const cmp = compareValues(left, right)
@@ -309,6 +318,9 @@ function parseSelectList(selectPart: string): SelectExpr[] {
     const aliasM = /^(.+?)\s+AS\s+([a-zA-Z0-9_]+)$/i.exec(raw)
     const expr = (aliasM ? aliasM[1]! : raw).trim()
     const explicitAlias = aliasM ? aliasM[2]!.trim() : ''
+    if (explicitAlias && BLOCKED_IDENTIFIERS.has(explicitAlias)) {
+      throw new Error(`Disallowed SQL column alias: "${explicitAlias}"`)
+    }
 
     const aggM = /^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-zA-Z0-9_.-]+)\s*\)$/i.exec(expr)
     if (aggM) {
@@ -316,6 +328,9 @@ function parseSelectList(selectPart: string): SelectExpr[] {
       const field = aggM[2]!
       const alias = explicitAlias || `${agg.toLowerCase()}_${field === '*' ? 'all' : field}`
       return { raw, alias, agg, field }
+    }
+    if (BLOCKED_IDENTIFIERS.has(expr)) {
+      throw new Error(`Disallowed SQL column name: "${expr}"`)
     }
     return {
       raw,
@@ -328,11 +343,14 @@ function parseSelectList(selectPart: string): SelectExpr[] {
 function computeAgg(agg: NonNullable<SelectExpr['agg']>, field: string, group: Row[]): unknown {
   if (agg === 'COUNT') {
     if (field === '*') return group.length
-    return group.filter((r) => r[field] !== null && r[field] !== undefined).length
+    return group.filter((r) => {
+      const v = readRowField(r, field)
+      return v !== null && v !== undefined
+    }).length
   }
   const nums: number[] = []
   for (const r of group) {
-    const v = r[field]
+    const v = readRowField(r, field)
     if (v === null || v === undefined || v === '' || typeof v === 'boolean') continue
     const n = Number(v)
     if (Number.isFinite(n)) nums.push(n)
@@ -340,8 +358,18 @@ function computeAgg(agg: NonNullable<SelectExpr['agg']>, field: string, group: R
   if (nums.length === 0) return null
   if (agg === 'SUM') return Math.round(nums.reduce((a, b) => a + b, 0) * 10000) / 10000
   if (agg === 'AVG') return Math.round((nums.reduce((a, b) => a + b, 0) / nums.length) * 100) / 100
-  if (agg === 'MIN') return Math.min(...nums)
-  return Math.max(...nums)
+  if (agg === 'MIN') {
+    let minVal = nums[0]!
+    for (let i = 1; i < nums.length; i++) {
+      if (nums[i]! < minVal) minVal = nums[i]!
+    }
+    return minVal
+  }
+  let maxVal = nums[0]!
+  for (let i = 1; i < nums.length; i++) {
+    if (nums[i]! > maxVal) maxVal = nums[i]!
+  }
+  return maxVal
 }
 
 export function executeSqlOnRows(
@@ -381,7 +409,7 @@ export function executeSqlOnRows(
       groups.set('__all__', filtered)
     } else {
       for (const r of filtered) {
-        const gk = JSON.stringify(groupFields.map((f) => r[f] ?? null))
+        const gk = JSON.stringify(groupFields.map((f) => readRowField(r, f) ?? null))
         const arr = groups.get(gk) || []
         arr.push(r)
         groups.set(gk, arr)
@@ -390,12 +418,14 @@ export function executeSqlOnRows(
 
     resultCols = exprs.map((e) => e.alias)
     for (const grp of groups.values()) {
-      const out: Row = {}
+      const out: Row = Object.create(null) as Row
       const first = grp[0] || {}
       for (const e of exprs) {
-        out[e.alias] = e.agg ? computeAgg(e.agg, e.field, grp) : (first[e.field] ?? null)
+        out[e.alias] = e.agg
+          ? computeAgg(e.agg, e.field, grp)
+          : (readRowField(first, e.field) ?? null)
       }
-      resultRows.push(out)
+      resultRows.push({ ...out })
     }
   } else if (exprs.length === 1 && exprs[0]!.field === '*') {
     resultCols = sourceColumns
@@ -403,9 +433,9 @@ export function executeSqlOnRows(
   } else {
     resultCols = exprs.map((e) => e.alias)
     resultRows = filtered.map((r) => {
-      const out: Row = {}
-      for (const e of exprs) out[e.alias] = r[e.field] ?? null
-      return out
+      const out: Row = Object.create(null) as Row
+      for (const e of exprs) out[e.alias] = readRowField(r, e.field) ?? null
+      return { ...out }
     })
   }
 
@@ -419,7 +449,7 @@ export function executeSqlOnRows(
     })
     resultRows = [...resultRows].sort((a, b) => {
       for (const s of orderSpecs) {
-        const c = compareValues(a[s.field], b[s.field])
+        const c = compareValues(readRowField(a, s.field), readRowField(b, s.field))
         if (c !== 0) return c * s.dir
       }
       return 0

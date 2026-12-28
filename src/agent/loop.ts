@@ -20,7 +20,7 @@ import {
   rewriteSession,
   type SessionData,
 } from '../state/files.js'
-import { listSkillSummaries, saveUserSkill } from '../state/skills.js'
+import { listSkillSummaries } from '../state/skills.js'
 import { buildCoreTools } from '../tools/index.js'
 import { type ResolvedModel, resolveLanguageModel } from './model.js'
 import { buildSystemPrompt } from './prompt.js'
@@ -45,6 +45,7 @@ export interface RunTurnOptions {
   model?: ResolvedModel
   modelSpec?: string
   maxSteps?: number
+  gate?: PermissionGate
   prompter?: ApprovalPrompter
   signal?: AbortSignal
   extraTools?: ToolSet
@@ -126,7 +127,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   const { globalMemory, projectContext } = loadMemory(cwd)
   const system = buildSystemPrompt({ env, skills, globalMemory, projectContext, mode, isSubagent })
 
-  const gate = new PermissionGate(mode, cwd, prompter)
+  const gate = opts.gate ?? new PermissionGate(mode, cwd, prompter)
 
   const tools = buildCoreTools({
     cwd,
@@ -190,6 +191,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   let aborted = false
   let lastToolSig = ''
   let repeatCount = 0
+  let streamError: unknown = null
 
   try {
     const result = streamText({
@@ -256,7 +258,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
       } else if (part.type === 'tool-result') {
         const tr = part as { toolCallId: string; toolName: string; output?: unknown }
         const raw = typeof tr.output === 'string' ? tr.output : JSON.stringify(tr.output ?? '')
-        const ok = !raw.startsWith('Error:') && !raw.includes('exit_code=1\n')
+        const ok = !raw.startsWith('Error:') && !/^exit_code=(?!0\b)\S+\n/.test(raw)
         onEvent?.({
           type: 'tool_end',
           callId: tr.toolCallId,
@@ -275,10 +277,12 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
           summary: redactSecrets(msg).slice(0, 140),
         })
       } else if (part.type === 'error') {
-        const errObj = (part as { error?: unknown }).error
-        const msg = errObj instanceof Error ? errObj.message : String(errObj ?? 'Stream error')
-        onEvent?.({ type: 'error', message: msg })
+        streamError = (part as { error?: unknown }).error ?? new Error('Stream error')
       }
+    }
+
+    if (streamError && !signal?.aborted) {
+      throw streamError instanceof Error ? streamError : new Error(String(streamError))
     }
 
     const usage = await Promise.resolve(result.totalUsage).catch(() => null)
@@ -336,31 +340,4 @@ export async function compactSession(
   ]
   rewriteSession(session)
   return { before, after: session.messages.length }
-}
-
-/** Distill a reusable Living Skill (`~/.sagent/skills/<name>/SKILL.md`) from the current session. */
-export async function learnSkillFromSession(
-  session: SessionData,
-  customName?: string,
-  modelSpec?: string,
-  model?: ResolvedModel,
-): Promise<{ name: string; description: string; path: string; evolved: boolean }> {
-  const resolved = model ?? resolveLanguageModel(modelSpec ?? session.meta.model)
-  const res = await generateText({
-    model: resolved.model,
-    prompt: `Distill a concise, reusable Object Storage engineering Skill from this conversation.
-Return STRICT JSON: {"name":"kebab-case-slug","description":"one-line trigger description","body":"markdown instructions with exact CLI commands, DuckDB SQL, safety checks, and pitfalls"}
-
-Conversation:
-${JSON.stringify(session.messages).slice(0, 35_000)}`,
-  })
-
-  const jsonMatch = /\{[\s\S]*\}/.exec(res.text)
-  if (!jsonMatch) throw new Error('Failed to parse distilled skill JSON from model output.')
-  const parsed = JSON.parse(jsonMatch[0]) as { name?: string; description?: string; body?: string }
-  const name = (customName || parsed.name || 'learned-storage-skill').trim()
-  const description = (parsed.description || 'Distilled object storage skill').trim()
-  const body = (parsed.body || res.text).trim()
-  const saved = saveUserSkill(name, description, body)
-  return { name, description, ...saved }
 }

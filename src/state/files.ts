@@ -8,13 +8,17 @@
  * - Temp/Log : ~/.sagent/tmp/ (large command output spillover)
  */
 import { execFileSync } from 'node:child_process'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -151,18 +155,54 @@ export function loadSession(id: string): SessionData | null {
   return { meta, messages }
 }
 
+function readSessionMetaFast(file: string): SessionMeta | null {
+  let fd: number | null = null
+  try {
+    fd = openSync(file, 'r')
+    const buf = Buffer.alloc(4096)
+    const bytesRead = readSync(fd, buf, 0, buf.length, 0)
+    if (bytesRead <= 0) return null
+    const chunk = buf.subarray(0, bytesRead).toString('utf8')
+    const nl = chunk.indexOf('\n')
+    const firstLine = (nl >= 0 ? chunk.slice(0, nl) : chunk).trim()
+    if (!firstLine) return null
+    const parsed = JSON.parse(firstLine) as { type?: string } & Partial<SessionMeta>
+    if (parsed.type !== 'meta' || !parsed.id) return null
+    let updatedAt = parsed.updatedAt ?? new Date().toISOString()
+    try {
+      updatedAt = statSync(file).mtime.toISOString()
+    } catch {
+      // ignore
+    }
+    return {
+      id: parsed.id,
+      title: parsed.title ?? 'Session',
+      createdAt: parsed.createdAt ?? updatedAt,
+      updatedAt,
+      cwd: parsed.cwd ?? process.cwd(),
+      model: parsed.model,
+    }
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export function listSessions(limit = 25): SessionMeta[] {
   const dir = getSessionsDir()
   const metas: SessionMeta[] = []
   for (const name of readdirSync(dir)) {
     if (!name.endsWith('.jsonl')) continue
-    const id = name.slice(0, -6)
-    try {
-      const loaded = loadSession(id)
-      if (loaded) metas.push(loaded.meta)
-    } catch {
-      // ignore invalid files
-    }
+    const file = join(dir, name)
+    const meta = readSessionMetaFast(file)
+    if (meta) metas.push(meta)
   }
   metas.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   return metas.slice(0, limit)
@@ -213,6 +253,10 @@ export interface UserConfig {
   apiKeys?: Partial<Record<'anthropic' | 'openai' | 'gemini' | 'compatible', string>>
   storageProfiles?: StorageProfile[]
   defaultStorageProfile?: string
+  /** Privacy-first opt-in for automatic GitHub Releases update checks (default: false). */
+  autoUpdateCheck?: boolean
+  /** Optional custom per-upload streaming ceiling in bytes (overridden by SAGENT_MAX_UPLOAD_BYTES). */
+  maxUploadBytes?: number
 }
 
 export function getConfigPath(): string {
@@ -280,6 +324,21 @@ export function readUserConfig(): UserConfig {
   return merged
 }
 
+function writeAtomicPrivateFile(targetPath: string, content: string): void {
+  const tmpPath = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+  try {
+    writeFileSync(tmpPath, content, { mode: 0o600 })
+    renameSync(tmpPath, targetPath)
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true })
+    } catch {
+      // ignore
+    }
+    throw err
+  }
+}
+
 export function writeUserConfig(cfg: UserConfig): void {
   const dir = getHomeDir()
   mkdirSync(dir, { recursive: true })
@@ -299,7 +358,7 @@ export function writeUserConfig(cfg: UserConfig): void {
 
   const { apiKeys, ...restCfg } = cfg
   const nonSecretCfg = { ...restCfg, storageProfiles: cleanProfiles }
-  writeFileSync(getConfigPath(), `${JSON.stringify(nonSecretCfg, null, 2)}\n`, { mode: 0o600 })
+  writeAtomicPrivateFile(getConfigPath(), `${JSON.stringify(nonSecretCfg, null, 2)}\n`)
 
   const secretsPayload: StoredSecrets = {
     ...(apiKeys && Object.keys(apiKeys).length > 0 ? { apiKeys } : {}),
@@ -307,9 +366,9 @@ export function writeUserConfig(cfg: UserConfig): void {
   }
   const secretsPath = getSecretsPath()
   if (Object.keys(secretsPayload).length > 0) {
-    writeFileSync(secretsPath, `${JSON.stringify(secretsPayload, null, 2)}\n`, { mode: 0o600 })
+    writeAtomicPrivateFile(secretsPath, `${JSON.stringify(secretsPayload, null, 2)}\n`)
   } else if (existsSync(secretsPath)) {
-    writeFileSync(secretsPath, '{}\n', { mode: 0o600 })
+    writeAtomicPrivateFile(secretsPath, '{}\n')
   }
   registerConfigSecrets(cfg)
 }
@@ -374,47 +433,6 @@ export function removeStorageProfile(name: string): boolean {
         : cur.defaultStorageProfile,
   })
   return true
-}
-
-/** Persistent per-user loopback Web UI token (chmod 600) so browser refreshes survive restarts. */
-export function getOrCreateWebSecret(): string {
-  const dir = getHomeDir()
-  mkdirSync(dir, { recursive: true })
-  const file = join(dir, 'web.secret')
-  if (existsSync(file)) {
-    const existing = readFileSync(file, 'utf8').trim()
-    if (existing.length >= 24) {
-      registerRuntimeSecret(existing)
-      return existing
-    }
-  }
-  const secret = randomBytes(24).toString('hex')
-  writeFileSync(file, `${secret}\n`, { mode: 0o600 })
-  registerRuntimeSecret(secret)
-  return secret
-}
-
-export function loadPromptHistory(limit = 100): string[] {
-  const file = join(getHomeDir(), 'history.txt')
-  if (!existsSync(file)) return []
-  try {
-    return readFileSync(file, 'utf8')
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .slice(-limit)
-  } catch {
-    return []
-  }
-}
-
-export function appendPromptHistory(prompt: string): void {
-  const single = prompt.replace(/\s+/g, ' ').trim()
-  if (!single) return
-  const dir = getHomeDir()
-  mkdirSync(dir, { recursive: true })
-  const file = join(dir, 'history.txt')
-  appendFileSync(file, `${single}\n`, { encoding: 'utf8', mode: 0o600 })
 }
 
 function hasBinary(bin: string): boolean {

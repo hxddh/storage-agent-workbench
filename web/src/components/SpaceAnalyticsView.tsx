@@ -33,6 +33,7 @@ export function SpaceAnalyticsView(props: {
 }) {
   const [mode, setMode] = useState<'space' | 'lakehouse'>(props.initialMode?.mode || 'space')
   const [lakehouseCount, setLakehouseCount] = useState<number | null>(null)
+  const [lakehouseRescanNonce, setLakehouseRescanNonce] = useState(0)
   const [report, setReport] = useState<SpaceAnalyticsReport | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -91,7 +92,11 @@ export function SpaceAnalyticsView(props: {
     const nextNonce = props.refreshNonce ?? 0
     if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
       lastRefreshNonceRef.current = nextNonce
-      if (mode === 'space') void load()
+      if (mode === 'space') {
+        void load()
+      } else {
+        loadedScopeRef.current = ''
+      }
     }
   }, [props.refreshNonce, mode, load])
 
@@ -104,6 +109,11 @@ export function SpaceAnalyticsView(props: {
       (report.hiddenWaste.noncurrentVersionCount > 0 ||
         report.hiddenWaste.incompleteMultipartCount > 0),
   )
+  const formatMonthlyCost = (usd: number) => {
+    if (usd <= 0) return '$0.00/mo'
+    if (usd < 0.01) return '< $0.01/mo'
+    return `$${usd.toFixed(2)}/mo`
+  }
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -184,8 +194,8 @@ export function SpaceAnalyticsView(props: {
             })}
             {mode === 'space' && report && (
               <span
-                className="ml-1.5 shrink-0 rounded-full px-2 py-0.5 font-mono-num text-[11px]"
-                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                className="ml-1.5 shrink-0 font-mono-num text-[11px]"
+                style={{ color: 'var(--text-muted)' }}
               >
                 {report.scannedObjects.toLocaleString()} {objUnit}
                 {report.truncated ? (props.lang === 'zh' ? ' · 抽样' : ' · sampled') : ''}
@@ -195,18 +205,21 @@ export function SpaceAnalyticsView(props: {
         </div>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-          {mode === 'space' && (
-            <button
-              type="button"
-              onClick={() => void load()}
-              title={t(props.lang, 'rescan')}
-              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[12px] font-medium sm:px-3"
-              style={{ borderColor: 'var(--border-subtle)' }}
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">{t(props.lang, 'rescan')}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (mode === 'space') void load()
+              else setLakehouseRescanNonce((n) => n + 1)
+            }}
+            title={t(props.lang, 'rescan')}
+            className="btn-ghost flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[12px] font-medium sm:px-3"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${mode === 'space' && loading ? 'animate-spin' : ''}`}
+            />
+            <span className="hidden sm:inline">{t(props.lang, 'rescan')}</span>
+          </button>
           {props.headerTrailing}
         </div>
       </header>
@@ -221,19 +234,26 @@ export function SpaceAnalyticsView(props: {
             provider={props.provider}
             bucket={props.bucket}
             prefix={props.prefix}
-            refreshNonce={props.refreshNonce}
+            refreshNonce={(props.refreshNonce ?? 0) + lakehouseRescanNonce}
             onCountChange={setLakehouseCount}
             onScanWholeBucket={props.prefix ? () => props.onDrillPrefix('') : undefined}
             onNotify={props.onNotify}
           />
         ) : loading && !report ? (
           <div className="space-y-5">
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+            <div
+              className="surface-card grid grid-cols-2 divide-x rounded-2xl lg:grid-cols-4"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
               {[0, 1, 2, 3].map((k) => (
-                <div key={k} className="surface-card space-y-3 rounded-2xl p-4">
-                  <div className="h-3 w-24 animate-pulse rounded bg-current opacity-10" />
-                  <div className="h-6 w-28 animate-pulse rounded bg-current opacity-15" />
-                  <div className="h-2.5 w-32 animate-pulse rounded bg-current opacity-8" />
+                <div
+                  key={k}
+                  className="space-y-2.5 p-4"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="h-3 w-20 animate-pulse rounded bg-current opacity-10" />
+                  <div className="h-6 w-24 animate-pulse rounded bg-current opacity-15" />
+                  <div className="h-2.5 w-28 animate-pulse rounded bg-current opacity-8" />
                 </div>
               ))}
             </div>
@@ -260,25 +280,20 @@ export function SpaceAnalyticsView(props: {
           </div>
         ) : report ? (
           <div className="space-y-5">
-            {/* Serene KPI Row — monochrome chrome, signal color reserved strictly for anomalies */}
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="surface-card rounded-2xl p-4">
+            {/* Serene Linear-Style Metric Strip — hairline dividers, signal color reserved strictly for anomalies */}
+            <div
+              className="surface-card grid grid-cols-1 divide-y overflow-hidden rounded-2xl sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="p-4" style={{ borderColor: 'var(--border-subtle)' }}>
                 <div
-                  className="flex items-center justify-between text-[11.5px] font-medium"
+                  className="flex items-center gap-1.5 text-[11px] font-medium"
                   style={{ color: 'var(--text-muted)' }}
                 >
+                  <HardDrive className="h-3.5 w-3.5 opacity-65" />
                   <span>{t(props.lang, 'actualBillable')}</span>
-                  <span
-                    className="rounded-lg p-1.5"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    <HardDrive className="h-3.5 w-3.5" />
-                  </span>
                 </div>
-                <div className="mt-2 font-mono-num text-xl font-semibold tracking-tight">
+                <div className="mt-2 font-mono-num text-[20px] font-semibold tracking-tight">
                   {formatBytes(report.totalBytes)}
                 </div>
                 <div
@@ -289,26 +304,18 @@ export function SpaceAnalyticsView(props: {
                 </div>
               </div>
 
-              <div className="surface-card rounded-2xl p-4">
+              <div className="p-4" style={{ borderColor: 'var(--border-subtle)' }}>
                 <div
-                  className="flex items-center justify-between text-[11.5px] font-medium"
+                  className="flex items-center gap-1.5 text-[11px] font-medium"
                   style={{ color: 'var(--text-muted)' }}
                 >
+                  <DollarSign className="h-3.5 w-3.5 opacity-65" />
                   <span>
                     {t(props.lang, 'estMonthlyCost')} ({report.provider.toUpperCase()})
                   </span>
-                  <span
-                    className="rounded-lg p-1.5"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    <DollarSign className="h-3.5 w-3.5" />
-                  </span>
                 </div>
-                <div className="mt-2 font-mono-num text-xl font-semibold tracking-tight">
-                  ${report.estimatedMonthlyUsd.toFixed(4)}/mo
+                <div className="mt-2 font-mono-num text-[20px] font-semibold tracking-tight">
+                  {formatMonthlyCost(report.estimatedMonthlyUsd)}
                 </div>
                 <div
                   className="mt-0.5 font-mono-num text-[11px]"
@@ -318,27 +325,18 @@ export function SpaceAnalyticsView(props: {
                 </div>
               </div>
 
-              <div className="surface-card rounded-2xl p-4">
+              <div className="p-4" style={{ borderColor: 'var(--border-subtle)' }}>
                 <div
-                  className="flex items-center justify-between text-[11.5px] font-medium"
+                  className="flex items-center gap-1.5 text-[11px] font-medium"
                   style={{ color: 'var(--text-muted)' }}
                 >
+                  <AlertTriangle
+                    className={`h-3.5 w-3.5 ${hasSmallAlert ? 'text-amber-500' : 'opacity-65'}`}
+                  />
                   <span>{t(props.lang, 'smallFiles')}</span>
-                  <span
-                    className={`rounded-lg p-1.5 ${
-                      hasSmallAlert ? 'bg-amber-500/12 text-amber-600 dark:text-amber-400' : ''
-                    }`}
-                    style={
-                      hasSmallAlert
-                        ? undefined
-                        : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }
-                    }
-                  >
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                  </span>
                 </div>
                 <div
-                  className={`mt-2 font-mono-num text-xl font-semibold tracking-tight ${
+                  className={`mt-2 font-mono-num text-[20px] font-semibold tracking-tight ${
                     hasSmallAlert ? 'text-amber-600 dark:text-amber-400' : ''
                   }`}
                 >
@@ -352,27 +350,18 @@ export function SpaceAnalyticsView(props: {
                 </div>
               </div>
 
-              <div className="surface-card rounded-2xl p-4">
+              <div className="p-4" style={{ borderColor: 'var(--border-subtle)' }}>
                 <div
-                  className="flex items-center justify-between text-[11.5px] font-medium"
+                  className="flex items-center gap-1.5 text-[11px] font-medium"
                   style={{ color: 'var(--text-muted)' }}
                 >
+                  <Layers
+                    className={`h-3.5 w-3.5 ${hasWasteAlert ? 'text-rose-500' : 'opacity-65'}`}
+                  />
                   <span>{t(props.lang, 'hiddenWaste')}</span>
-                  <span
-                    className={`rounded-lg p-1.5 ${
-                      hasWasteAlert ? 'bg-rose-500/12 text-rose-600 dark:text-rose-400' : ''
-                    }`}
-                    style={
-                      hasWasteAlert
-                        ? undefined
-                        : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }
-                    }
-                  >
-                    <Layers className="h-3.5 w-3.5" />
-                  </span>
                 </div>
                 <div
-                  className={`mt-2 font-mono-num text-xl font-semibold tracking-tight ${
+                  className={`mt-2 font-mono-num text-[20px] font-semibold tracking-tight ${
                     hasWasteAlert ? 'text-rose-600 dark:text-rose-400' : ''
                   }`}
                 >

@@ -10,6 +10,46 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { Readable, Transform } from 'node:stream'
 import { getDriver } from '../drivers/registry.js'
+import { readUserConfig } from '../state/files.js'
+
+export const DEFAULT_MAX_UPLOAD_BYTES = 512 * 1024 * 1024 // 512 MiB
+export const DEFAULT_SANDBOX_MAX_UPLOAD_BYTES = 64 * 1024 * 1024 // 64 MiB (in-memory driver cap)
+const MAX_RETAINED_JOBS = 200
+
+export class UploadTooLargeError extends Error {
+  readonly code = 'UPLOAD_TOO_LARGE'
+  readonly statusCode = 413
+  constructor(
+    readonly limitBytes: number,
+    readonly receivedBytes: number,
+  ) {
+    const mb = (limitBytes / (1024 * 1024)).toFixed(limitBytes >= 1024 * 1024 ? 0 : 2)
+    super(`Upload exceeds maximum allowed size (${mb} MiB / ${limitBytes} bytes).`)
+    this.name = 'UploadTooLargeError'
+  }
+}
+
+export function getMaxUploadBytes(connectionId?: string): number {
+  const envRaw = process.env.SAGENT_MAX_UPLOAD_BYTES?.trim()
+  if (envRaw && /^\d+$/.test(envRaw)) {
+    const parsed = Number(envRaw)
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed
+  }
+  const cfgVal = readUserConfig().maxUploadBytes
+  const globalMax =
+    typeof cfgVal === 'number' && Number.isSafeInteger(cfgVal) && cfgVal > 0
+      ? cfgVal
+      : DEFAULT_MAX_UPLOAD_BYTES
+  if ((connectionId || '').trim().toLowerCase() === 'sandbox') {
+    const sbRaw = process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES?.trim()
+    const sbCap =
+      sbRaw && /^\d+$/.test(sbRaw) && Number(sbRaw) > 0
+        ? Number(sbRaw)
+        : DEFAULT_SANDBOX_MAX_UPLOAD_BYTES
+    return Math.min(globalMax, sbCap)
+  }
+  return globalMax
+}
 
 export type TransferJobKind = 'upload' | 'copy' | 'sync' | 'storage-class' | 'delete'
 export type TransferJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
@@ -29,6 +69,7 @@ export interface TransferJob {
   createdAt: string
   updatedAt: string
   error?: string
+  errorCode?: string
   skipped?: number
 }
 
@@ -69,6 +110,17 @@ export class TransferManager extends EventEmitter {
     return removed
   }
 
+  private pruneOldJobs(): void {
+    if (this.jobs.size <= MAX_RETAINED_JOBS) return
+    const finished = [...this.jobs.values()]
+      .filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled')
+      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+    const excess = this.jobs.size - MAX_RETAINED_JOBS
+    for (let i = 0; i < Math.min(excess, finished.length); i++) {
+      this.jobs.delete(finished[i]!.id)
+    }
+  }
+
   private createJob(
     init: Omit<TransferJob, 'id' | 'createdAt' | 'updatedAt' | 'speedBytesPerSec'>,
   ): {
@@ -86,13 +138,20 @@ export class TransferManager extends EventEmitter {
     const ac = new AbortController()
     this.jobs.set(job.id, job)
     this.controllers.set(job.id, ac)
+    this.pruneOldJobs()
     this.emit('update', job)
     return { job, ac }
   }
 
-  private finishJob(job: TransferJob, status: TransferJobStatus, error?: string): void {
+  private finishJob(
+    job: TransferJob,
+    status: TransferJobStatus,
+    error?: string,
+    errorCode?: string,
+  ): void {
     job.status = status
     job.error = error
+    job.errorCode = errorCode
     job.speedBytesPerSec = 0
     job.updatedAt = new Date().toISOString()
     this.controllers.delete(job.id)
@@ -107,12 +166,14 @@ export class TransferManager extends EventEmitter {
     contentLength?: number
     contentType?: string
     storageClass?: string
+    maxBytes?: number
   }): Promise<TransferJob> {
     const isStream = params.data instanceof Readable
     const knownLength =
       params.data instanceof Readable
         ? params.contentLength
         : (params.contentLength ?? params.data.byteLength)
+    const maxBytes = params.maxBytes ?? getMaxUploadBytes(params.connectionId)
 
     const { job, ac } = this.createJob({
       kind: 'upload',
@@ -142,6 +203,12 @@ export class TransferManager extends EventEmitter {
 
     let cleanupStream: (() => void) | null = null
     try {
+      if (knownLength !== undefined && knownLength > maxBytes) {
+        throw new UploadTooLargeError(maxBytes, knownLength)
+      }
+      if (!isStream && Buffer.isBuffer(params.data) && params.data.byteLength > maxBytes) {
+        throw new UploadTooLargeError(maxBytes, params.data.byteLength)
+      }
       const driver = getDriver(params.connectionId)
       let body: Buffer | Readable = params.data
       if (isStream) {
@@ -149,6 +216,12 @@ export class TransferManager extends EventEmitter {
         const counter = new Transform({
           transform(chunk: Buffer | Uint8Array, _enc, cb) {
             streamedBytes += chunk.byteLength
+            if (streamedBytes > maxBytes) {
+              src.unpipe(counter)
+              src.pause()
+              cb(new UploadTooLargeError(maxBytes, streamedBytes))
+              return
+            }
             emitProgress(streamedBytes)
             cb(null, chunk)
           },
@@ -196,10 +269,12 @@ export class TransferManager extends EventEmitter {
       this.finishJob(job, 'completed')
     } catch (err) {
       if (!ac.signal.aborted) {
-        this.finishJob(job, 'failed', err instanceof Error ? err.message : String(err))
+        const errCode = err instanceof UploadTooLargeError ? err.code : undefined
+        this.finishJob(job, 'failed', err instanceof Error ? err.message : String(err), errCode)
       }
     } finally {
       cleanupStream?.()
+      this.controllers.delete(job.id)
     }
     return job
   }
@@ -273,16 +348,25 @@ export class TransferManager extends EventEmitter {
               params.sourceBucket,
               srcKey,
             )
+            stream.on('error', () => {})
+            if (ac.signal.aborted) {
+              stream.destroy()
+              return
+            }
             const onAbort = () => stream.destroy(new Error('Transfer cancelled'))
             ac.signal.addEventListener('abort', onAbort, { once: true })
             job.bytesTotal += size
+            let lastCopyEmit = 0
             try {
               await dstDriver.putObject(params.destBucket, destKey, stream, {
                 contentType,
                 contentLength: size,
                 storageClass: params.storageClass,
                 onProgress: (loaded) => {
-                  const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000)
+                  const now = Date.now()
+                  if (now - lastCopyEmit < 120) return
+                  lastCopyEmit = now
+                  const elapsed = Math.max(0.05, (now - startedAt) / 1000)
                   job.speedBytesPerSec = Math.round((job.bytesDone + loaded) / elapsed)
                   job.updatedAt = new Date().toISOString()
                   this.emit('update', job)
@@ -406,6 +490,11 @@ export class TransferManager extends EventEmitter {
               params.sourceBucket,
               item.key,
             )
+            stream.on('error', () => {})
+            if (ac.signal.aborted) {
+              stream.destroy()
+              return
+            }
             const onAbort = () => stream.destroy(new Error('Transfer cancelled'))
             ac.signal.addEventListener('abort', onAbort, { once: true })
             try {

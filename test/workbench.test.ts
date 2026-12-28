@@ -11,6 +11,7 @@
  * - CORS Preflight Probe + Full Workbench REST API & static Vite bundle serving
  */
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -42,7 +43,8 @@ import { executeSqlOnRows } from '../src/engine/sql.js'
 import { transferManager } from '../src/engine/transfers.js'
 import { classifyBashCommand } from '../src/safety/policy.js'
 import { redactSecrets } from '../src/safety/redact.js'
-import { isNewerSemver, startWebServer } from '../src/web/server.js'
+import { readUserConfig, writeUserConfig } from '../src/state/files.js'
+import { isNewerSemver, resetUpdateCheckCache, startWebServer } from '../src/web/server.js'
 
 describe('Storage Agent Workbench v55 Engines & API', () => {
   it('Range Parquet Preview, Gzipped JSONL, CSV, and SVG previews work end-to-end', async () => {
@@ -815,6 +817,260 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       await srv.close()
       if (prevHome === undefined) delete process.env.SAGENT_HOME
       else process.env.SAGENT_HOME = prevHome
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('v58.3.0 regressions: upload quota 413 (Content-Length & streamed), HEAD download preflight, privacy-first opt-in update check, SQL prototype/MIN-MAX guard, CORS SSRF IPv4-mapped IPv6, BOM preview, and single-Statement policy audit', async () => {
+    resetSandboxDriver()
+    resetUpdateCheckCache()
+    const prevHome = process.env.SAGENT_HOME
+    const prevNoUpdate = process.env.SAGENT_NO_UPDATE_CHECK
+    const tmpHome = mkdtempSync(join(tmpdir(), 'sagent-v583-test-'))
+    process.env.SAGENT_HOME = tmpHome
+    delete process.env.SAGENT_NO_UPDATE_CHECK
+
+    // Configure tight 1024-byte upload quota for testing #6
+    writeUserConfig({ ...readUserConfig(), maxUploadBytes: 1024 })
+    const srv = await startWebServer({ cwd: process.cwd(), port: 0, token: 'tok-v583' })
+    const authHeaders = { authorization: `Bearer ${srv.token}` }
+
+    try {
+      // 1. /api/state exposes privacy-first autoUpdateCheck=false and upload quotas
+      const stateRes = await fetch(`${srv.url}/api/state`, { headers: authHeaders })
+      expect(stateRes.status).toBe(200)
+      const state = (await stateRes.json()) as {
+        autoUpdateCheck: boolean
+        updateCheckDisabledByEnv: boolean
+        maxUploadBytes: number
+        sandboxMaxUploadBytes: number
+      }
+      expect(state.autoUpdateCheck).toBe(false)
+      expect(state.updateCheckDisabledByEnv).toBe(false)
+      expect(state.maxUploadBytes).toBe(1024)
+      expect(state.sandboxMaxUploadBytes).toBe(1024)
+
+      // 2. Bug #6: Content-Length exceeding quota returns 413 UPLOAD_TOO_LARGE immediately
+      const bigBuf = Buffer.alloc(2048, 0x61)
+      const clRes = await fetch(`${srv.url}/api/objects/upload`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'x-sagent-conn': 'sandbox',
+          'x-sagent-bucket': 'prod-datalake',
+          'x-sagent-key': encodeURIComponent('quota/too-big-cl.bin'),
+          'content-type': 'application/octet-stream',
+        },
+        body: bigBuf,
+      })
+      expect(clRes.status).toBe(413)
+      const clBody = (await clRes.json()) as { code?: string; error?: string }
+      expect(clBody.code).toBe('UPLOAD_TOO_LARGE')
+
+      // 3. Bug #6: Chunked streaming upload (no Content-Length) exceeding quota aborts with 413 and does NOT persist object
+      const parsedUrl = new URL(srv.url)
+      const chunkedResult = await new Promise<{ status: number; body: string }>(
+        (resolve, reject) => {
+          const req = http.request(
+            {
+              hostname: parsedUrl.hostname,
+              port: Number(parsedUrl.port),
+              path: '/api/objects/upload',
+              method: 'POST',
+              headers: {
+                ...authHeaders,
+                'transfer-encoding': 'chunked',
+                'x-sagent-conn': 'sandbox',
+                'x-sagent-bucket': 'prod-datalake',
+                'x-sagent-key': encodeURIComponent('quota/too-big-stream.bin'),
+                'content-type': 'application/octet-stream',
+              },
+            },
+            (res) => {
+              let data = ''
+              res.on('data', (chunk) => {
+                data += chunk.toString()
+              })
+              res.on('end', () => resolve({ status: res.statusCode || 0, body: data }))
+            },
+          )
+          req.on('error', (err) => {
+            // Server may close socket immediately after 413 response
+            if (
+              (err as NodeJS.ErrnoException).code === 'EPIPE' ||
+              (err as NodeJS.ErrnoException).code === 'ECONNRESET'
+            ) {
+              return
+            }
+            reject(err)
+          })
+          req.write(Buffer.alloc(600, 0x62))
+          req.write(Buffer.alloc(600, 0x63))
+          req.end()
+        },
+      )
+      expect(chunkedResult.status).toBe(413)
+      expect(JSON.parse(chunkedResult.body).code).toBe('UPLOAD_TOO_LARGE')
+
+      // Verify oversized object was NOT stored
+      const headOversized = await fetch(
+        `${srv.url}/api/objects/download?conn=sandbox&bucket=prod-datalake&key=${encodeURIComponent('quota/too-big-stream.bin')}`,
+        { method: 'HEAD', headers: authHeaders },
+      )
+      expect(headOversized.status).toBe(404)
+
+      // Valid upload within quota succeeds (200) and HEAD download preflight returns 200
+      const okUp = await fetch(`${srv.url}/api/objects/upload`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'x-sagent-conn': 'sandbox',
+          'x-sagent-bucket': 'prod-datalake',
+          'x-sagent-key': encodeURIComponent('quota/small-ok.txt'),
+          'content-type': 'text/plain',
+        },
+        body: 'hello within quota',
+      })
+      expect(okUp.status).toBe(200)
+      const headOk = await fetch(
+        `${srv.url}/api/objects/download?conn=sandbox&bucket=prod-datalake&key=${encodeURIComponent('quota/small-ok.txt')}`,
+        { method: 'HEAD', headers: authHeaders },
+      )
+      expect(headOk.status).toBe(200)
+      expect(headOk.headers.get('content-disposition')).toContain('small-ok.txt')
+      expect(await headOk.text()).toBe('')
+
+      // 4. Bug #7: Privacy-first update check performs ZERO outbound fetch by default, but allows manual & opt-in checks
+      const origFetch = globalThis.fetch
+      let githubFetchCalls = 0
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const urlStr =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (urlStr.includes('github.com')) {
+          githubFetchCalls++
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v99.1.0',
+              html_url: 'https://github.com/hxddh/storage-agent-workbench/releases/tag/v99.1.0',
+            }),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            },
+          )
+        }
+        return origFetch(input, init)
+      }) as typeof fetch
+
+      try {
+        resetUpdateCheckCache()
+        const autoOff = await origFetch(`${srv.url}/api/update-check`, { headers: authHeaders })
+        const autoOffJson = (await autoOff.json()) as {
+          updateAvailable: boolean
+          enabled: boolean
+          checked: boolean
+        }
+        expect(autoOffJson.updateAvailable).toBe(false)
+        expect(autoOffJson.enabled).toBe(false)
+        expect(autoOffJson.checked).toBe(false)
+        expect(githubFetchCalls).toBe(0)
+
+        // Manual check works even while autoUpdateCheck is false
+        const manualRes = await origFetch(`${srv.url}/api/update-check?manual=1&force=1`, {
+          headers: authHeaders,
+        })
+        const manualJson = (await manualRes.json()) as {
+          updateAvailable: boolean
+          latestVersion: string
+          checked: boolean
+        }
+        expect(githubFetchCalls).toBe(1)
+        expect(manualJson.updateAvailable).toBe(true)
+        expect(manualJson.latestVersion).toBe('99.1.0')
+        expect(manualJson.checked).toBe(true)
+
+        // Opt-in via POST /api/config persists autoUpdateCheck=true
+        const cfgRes = await origFetch(`${srv.url}/api/config`, {
+          method: 'POST',
+          headers: { ...authHeaders, 'content-type': 'application/json' },
+          body: JSON.stringify({ autoUpdateCheck: true }),
+        })
+        expect(cfgRes.status).toBe(200)
+        const cfgJson = (await cfgRes.json()) as { autoUpdateCheck: boolean }
+        expect(cfgJson.autoUpdateCheck).toBe(true)
+        expect(readUserConfig().autoUpdateCheck).toBe(true)
+      } finally {
+        globalThis.fetch = origFetch
+      }
+
+      // 5. SQL prototype pollution guard & large-array MIN/MAX without stack overflow
+      expect(() => executeSqlOnRows([{ id: 1 }], ['id'], 'SELECT __proto__ FROM data')).toThrow(
+        /Disallowed SQL column/i,
+      )
+      expect(() =>
+        executeSqlOnRows([{ id: 1 }], ['id'], 'SELECT id AS constructor FROM data'),
+      ).toThrow(/Disallowed SQL column/i)
+      const largeRows = Array.from({ length: 130_000 }, (_, i) => ({ v: i }))
+      const minMaxRes = executeSqlOnRows(
+        largeRows,
+        ['v'],
+        'SELECT MIN(v) AS lo, MAX(v) AS hi FROM data',
+      )
+      expect(minMaxRes.rows[0]).toEqual({ lo: 0, hi: 129_999 })
+
+      // 6. CORS SSRF guard blocks IPv4-mapped IPv6 & Alibaba Cloud metadata IP
+      const drv = getSandboxDriver()
+      await expect(
+        probeCors(drv, 'prod-datalake', {
+          origin: 'https://app.example.com',
+          method: 'GET',
+          url: 'http://[::ffff:169.254.169.254]/latest/meta-data/',
+        }),
+      ).rejects.toThrow(/Blocked/i)
+      await expect(
+        probeCors(drv, 'prod-datalake', {
+          origin: 'https://app.example.com',
+          method: 'GET',
+          url: 'http://100.100.100.200/latest/meta-data/',
+        }),
+      ).rejects.toThrow(/Blocked/i)
+
+      // 7. UTF-8 BOM stripped in CSV preview
+      await drv.putObject(
+        'prod-datalake',
+        'reports/bom.csv',
+        Buffer.from('\uFEFFid,name\n1,alpha\n', 'utf8'),
+        'text/csv',
+      )
+      const bomPrev = await previewObject(drv, 'prod-datalake', 'reports/bom.csv')
+      expect(bomPrev.kind).toBe('table')
+      expect(bomPrev.columns?.[0]).toBe('id')
+
+      // 8. Single-object Statement in bucket policy is normalized during audit & safe fix
+      await drv.putBucketPolicy('prod-datalake', {
+        Version: '2012-10-17',
+        Statement: {
+          Sid: 'PublicObj',
+          Effect: 'Allow',
+          Principal: '*',
+          Action: 's3:GetObject',
+          Resource: 'arn:aws:s3:::prod-datalake/*',
+        },
+      })
+      const singleStmtAudit = await runDriverAudit(drv, 'prod-datalake')
+      expect(
+        singleStmtAudit.actionableFindings.some(
+          (f) =>
+            f.code === 'PUBLIC_BUCKET_POLICY' && f.fixActionId === 'remove_public_policy_wildcard',
+        ),
+      ).toBe(true)
+    } finally {
+      clearDriverCache()
+      await srv.close()
+      if (prevHome === undefined) delete process.env.SAGENT_HOME
+      else process.env.SAGENT_HOME = prevHome
+      if (prevNoUpdate === undefined) delete process.env.SAGENT_NO_UPDATE_CHECK
+      else process.env.SAGENT_NO_UPDATE_CHECK = prevNoUpdate
       rmSync(tmpHome, { recursive: true, force: true })
     }
   })

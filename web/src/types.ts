@@ -289,6 +289,7 @@ export interface TransferJob {
   createdAt: string
   updatedAt: string
   error?: string
+  errorCode?: string
   skipped?: number
 }
 
@@ -298,6 +299,10 @@ export interface WorkbenchState {
   mode: 'default' | 'plan' | 'auto-edit' | 'yolo'
   model: string | null
   configured: boolean
+  autoUpdateCheck?: boolean
+  updateCheckDisabledByEnv?: boolean
+  maxUploadBytes?: number
+  sandboxMaxUploadBytes?: number
   connections: ConnectionSummary[]
   providerCatalog: ProviderCatalogItem[]
   modelPresets: ModelPreset[]

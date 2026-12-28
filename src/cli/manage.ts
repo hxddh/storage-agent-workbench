@@ -15,7 +15,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -328,54 +327,6 @@ export function isStandaloneBinary(): boolean {
   return exe === 'sagent' || exe === 'sagent.exe'
 }
 
-function isNewerVersion(candidate: string, current: string): boolean {
-  const parse = (v: string) =>
-    v
-      .replace(/^v/, '')
-      .split('-')[0]!
-      .split('.')
-      .map((n) => Number(n) || 0)
-  const a = parse(candidate)
-  const b = parse(current)
-  for (let i = 0; i < 3; i++) {
-    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0)
-  }
-  return false
-}
-
-/** Non-blocking 12-hour cached release check — never delays startup. */
-export async function checkLatestVersionCached(): Promise<string | null> {
-  const cachePath = join(getHomeDir(), 'update-check.json')
-  const now = Date.now()
-  try {
-    if (existsSync(cachePath)) {
-      const cached = JSON.parse(readFileSync(cachePath, 'utf8')) as {
-        checkedAt?: number
-        latest?: string
-      }
-      if (cached.checkedAt && now - cached.checkedAt < 12 * 3600 * 1000) {
-        return cached.latest && isNewerVersion(cached.latest, APP_VERSION) ? cached.latest : null
-      }
-    }
-  } catch {
-    // ignore corrupt cache
-  }
-  try {
-    const resp = await fetch(`https://github.com/${REPO}/releases/latest`, {
-      redirect: 'manual',
-      signal: AbortSignal.timeout(2500),
-    })
-    const loc = resp.headers.get('location') || ''
-    const m = /\/tag\/v([^\s/?#]+)$/.exec(loc)
-    const latest = m?.[1] || APP_VERSION
-    mkdirSync(getHomeDir(), { recursive: true })
-    writeFileSync(cachePath, JSON.stringify({ checkedAt: now, latest }), { mode: 0o600 })
-    return isNewerVersion(latest, APP_VERSION) ? latest : null
-  } catch {
-    return null
-  }
-}
-
 export async function runDoctor(cwd: string, modelSpec?: string, live = false): Promise<void> {
   const env = probeEnvironment(cwd)
   const parsed = parseModelSpec(modelSpec)
@@ -544,6 +495,17 @@ export async function runSelfUpdate(): Promise<void> {
       `sagent v${APP_VERSION} is running via Node.js (${process.execPath}).\nTo install or update the zero-dependency native binary, run:\n  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sh`,
     )
     return
+  }
+
+  const isNewerVersion = (candidate: string, current: string): boolean => {
+    const a = candidate.replace(/^v/, '').split('-')[0]!.split('.').map(Number)
+    const b = current.replace(/^v/, '').split('-')[0]!.split('.').map(Number)
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const av = a[i] ?? 0
+      const bv = b[i] ?? 0
+      if (av !== bv) return av > bv
+    }
+    return false
   }
 
   const mirror = (process.env.SAGENT_MIRROR || process.env.GITHUB_PROXY || '')

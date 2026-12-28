@@ -376,7 +376,7 @@ export class CosStorageDriver implements StorageDriver {
           lastModified: d.LastModified,
         })
       }
-      return out
+      return out.sort((a, b) => b.lastModified.localeCompare(a.lastModified))
     } catch {
       return []
     }
@@ -422,12 +422,13 @@ export class CosStorageDriver implements StorageDriver {
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
     const p = { Bucket: bucket, Region: this.region }
     const cosAny = this.cos as any
-    const isCosNotConfigured = (err: unknown): boolean => {
+    const isCosNotConfiguredOrForbidden = (err: unknown): boolean => {
       const e = err as { statusCode?: number; code?: string; error?: { Code?: string } }
       const code = String(e?.code || e?.error?.Code || '')
       if (code === 'NoSuchBucket') return false
       return (
         e?.statusCode === 404 ||
+        e?.statusCode === 403 ||
         /^NoSuch(CORSConfiguration|LifecycleConfiguration|BucketPolicy|ServerSideEncryptionConfiguration)/i.test(
           code,
         )
@@ -435,7 +436,7 @@ export class CosStorageDriver implements StorageDriver {
     }
     const swallowNotConfigured = (pr: Promise<any>): Promise<any> =>
       pr.catch((err) => {
-        if (isCosNotConfigured(err)) return null
+        if (isCosNotConfiguredOrForbidden(err)) return null
         throw err
       })
 
@@ -444,7 +445,7 @@ export class CosStorageDriver implements StorageDriver {
       swallowNotConfigured(cosAny.getBucketPolicy(p)).catch(() => null),
       swallowNotConfigured(cosAny.getBucketCors(p)),
       swallowNotConfigured(cosAny.getBucketLifecycle(p)),
-      cosAny.getBucketVersioning(p),
+      swallowNotConfigured(cosAny.getBucketVersioning(p)),
       swallowNotConfigured(cosAny.getBucketEncryption(p)).catch(() => null),
       this.listMultipartUploads(bucket, 200),
     ])

@@ -504,42 +504,34 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
-    const swallowNotConfigured = <T>(p: Promise<T>): Promise<T | null> =>
+    const swallowNotConfiguredOrForbidden = <T>(p: Promise<T>): Promise<T | null> =>
       p.catch((err) => {
         if (isS3NotConfiguredOrUnsupported(err)) return null
+        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
+          return null
         throw err
       })
 
     const [bpa, pol, enc, ver, own, lc, cors, log, mpu] = await Promise.all([
-      swallowNotConfigured(
+      swallowNotConfiguredOrForbidden(
         this.client.send(new GetPublicAccessBlockCommand({ Bucket: bucket })),
-      ).catch((err) => {
-        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
-          return null
-        throw err
-      }),
-      swallowNotConfigured(this.client.send(new GetBucketPolicyCommand({ Bucket: bucket }))).catch(
-        (err) => {
-          if (
-            (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403
-          )
-            return null
-          throw err
-        },
       ),
-      swallowNotConfigured(
+      swallowNotConfiguredOrForbidden(
+        this.client.send(new GetBucketPolicyCommand({ Bucket: bucket })),
+      ),
+      swallowNotConfiguredOrForbidden(
         this.client.send(new GetBucketEncryptionCommand({ Bucket: bucket })),
-      ).catch((err) => {
-        if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 403)
-          return null
-        throw err
-      }),
-      swallowNotConfigured(this.client.send(new GetBucketVersioningCommand({ Bucket: bucket }))),
+      ),
+      swallowNotConfiguredOrForbidden(
+        this.client.send(new GetBucketVersioningCommand({ Bucket: bucket })),
+      ),
       this.client.send(new GetBucketOwnershipControlsCommand({ Bucket: bucket })).catch(() => null),
-      swallowNotConfigured(
+      swallowNotConfiguredOrForbidden(
         this.client.send(new GetBucketLifecycleConfigurationCommand({ Bucket: bucket })),
       ),
-      swallowNotConfigured(this.client.send(new GetBucketCorsCommand({ Bucket: bucket }))),
+      swallowNotConfiguredOrForbidden(
+        this.client.send(new GetBucketCorsCommand({ Bucket: bucket })),
+      ),
       this.client.send(new GetBucketLoggingCommand({ Bucket: bucket })).catch(() => null),
       this.listMultipartUploads(bucket, 200),
     ])

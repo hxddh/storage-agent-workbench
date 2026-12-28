@@ -140,30 +140,33 @@ export async function runDriverAudit(
     }
 
     // 4. Bucket Policy public wildcard Allow
-    if (gov.policy && Array.isArray(gov.policy.Statement)) {
-      for (const st of gov.policy.Statement as Array<Record<string, unknown>>) {
-        if (
-          st.Effect === 'Allow' &&
-          isWildcardPrincipal(st.Principal) &&
-          !hasRestrictiveCondition(st.Condition)
-        ) {
-          bucketFindings.push({
-            bucket: b.name,
-            severity: 'critical',
-            category: 'security',
-            code: 'PUBLIC_BUCKET_POLICY',
-            title: `Public Allow statement (${String(st.Sid || 'unnamed')})`,
-            detail: `Policy grants Principal "*" without restrictive Condition on ${JSON.stringify(st.Action)}.`,
-            remediation:
-              'Remove wildcard Principal "*" statement or restrict with aws:PrincipalOrgID / SourceVpc.',
-            ...(driver.putBucketPolicy
-              ? {
-                  fixActionId: 'remove_public_policy_wildcard' as const,
-                  fixLabel: 'Remove Public Wildcard Policy',
-                }
-              : {}),
-          })
-        }
+    const policyStatements: Array<Record<string, unknown>> = Array.isArray(gov.policy?.Statement)
+      ? (gov.policy!.Statement as Array<Record<string, unknown>>)
+      : gov.policy?.Statement && typeof gov.policy.Statement === 'object'
+        ? [gov.policy.Statement as Record<string, unknown>]
+        : []
+    for (const st of policyStatements) {
+      if (
+        st.Effect === 'Allow' &&
+        isWildcardPrincipal(st.Principal) &&
+        !hasRestrictiveCondition(st.Condition)
+      ) {
+        bucketFindings.push({
+          bucket: b.name,
+          severity: 'critical',
+          category: 'security',
+          code: 'PUBLIC_BUCKET_POLICY',
+          title: `Public Allow statement (${String(st.Sid || 'unnamed')})`,
+          detail: `Policy grants Principal "*" without restrictive Condition on ${JSON.stringify(st.Action)}.`,
+          remediation:
+            'Remove wildcard Principal "*" statement or restrict with aws:PrincipalOrgID / SourceVpc.',
+          ...(driver.putBucketPolicy
+            ? {
+                fixActionId: 'remove_public_policy_wildcard' as const,
+                fixLabel: 'Remove Public Wildcard Policy',
+              }
+            : {}),
+        })
       }
     }
 
@@ -383,17 +386,21 @@ function resolveSafeSnapshotPath(id: string): string | null {
 export function loadOpsSnapshot(id: string): OpsSnapshot | null {
   const p = resolveSafeSnapshotPath(id)
   if (!p || !existsSync(p)) return null
-  const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<OpsSnapshot>
-  if (
-    !parsed ||
-    typeof parsed !== 'object' ||
-    parsed.id !== id ||
-    !parsed.actionId ||
-    !parsed.bucket
-  ) {
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<OpsSnapshot>
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.id !== id ||
+      !parsed.actionId ||
+      !parsed.bucket
+    ) {
+      return null
+    }
+    return parsed as OpsSnapshot
+  } catch {
     return null
   }
-  return parsed as OpsSnapshot
 }
 
 function saveOpsSnapshot(snap: OpsSnapshot): void {
@@ -435,16 +442,19 @@ export async function previewSafeFix(
   } else if (actionId === 'remove_public_policy_wildcard') {
     title = `Remove public wildcard Principal "*" policy statements on ${bucket}`
     previousState = gov.policy
-    const kept = Array.isArray(gov.policy?.Statement)
-      ? (gov.policy!.Statement as Array<Record<string, unknown>>).filter(
-          (st) =>
-            !(
-              st.Effect === 'Allow' &&
-              isWildcardPrincipal(st.Principal) &&
-              !hasRestrictiveCondition(st.Condition)
-            ),
-        )
-      : []
+    const rawStatements: Array<Record<string, unknown>> = Array.isArray(gov.policy?.Statement)
+      ? (gov.policy!.Statement as Array<Record<string, unknown>>)
+      : gov.policy?.Statement && typeof gov.policy.Statement === 'object'
+        ? [gov.policy.Statement as Record<string, unknown>]
+        : []
+    const kept = rawStatements.filter(
+      (st) =>
+        !(
+          st.Effect === 'Allow' &&
+          isWildcardPrincipal(st.Principal) &&
+          !hasRestrictiveCondition(st.Condition)
+        ),
+    )
     proposedState = kept.length > 0 ? { ...(gov.policy || {}), Statement: kept } : null
     terraformHcl = proposedState
       ? `resource "aws_s3_bucket_policy" "${tfName}" {\n  bucket = "${bucket}"\n  policy = jsonencode(${JSON.stringify(proposedState, null, 2)})\n}`
@@ -585,6 +595,9 @@ export async function rollbackSafeFix(
 ): Promise<OpsSnapshot> {
   const snap = loadOpsSnapshot(snapshotId)
   if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (!snap.applied) {
+    throw new Error(`Snapshot "${snapshotId}" was never applied; nothing to roll back.`)
+  }
   if (snap.connectionId && snap.connectionId.toLowerCase() !== driver.id.toLowerCase()) {
     throw new Error(
       `Snapshot "${snapshotId}" belongs to connection "${snap.connectionId}", not "${driver.id}".`,
@@ -686,16 +699,32 @@ export interface CorsProbeResult {
   suggestedRule: CorsRule
 }
 
+function wildcardMatchLinear(pattern: string, input: string): boolean {
+  const p = pattern.toLowerCase()
+  const s = input.toLowerCase()
+  if (!p.includes('*')) return p === s
+  const parts = p.split('*')
+  let pos = 0
+  if (parts[0] && !s.startsWith(parts[0])) return false
+  pos = parts[0]!.length
+  const last = parts[parts.length - 1]!
+  if (last && !s.endsWith(last)) return false
+  const end = s.length - last.length
+  if (end < pos) return false
+  for (let i = 1; i < parts.length - 1; i++) {
+    const seg = parts[i]!
+    if (!seg) continue
+    const idx = s.indexOf(seg, pos)
+    if (idx === -1 || idx + seg.length > end) return false
+    pos = idx + seg.length
+  }
+  return true
+}
+
 function originMatches(ruleOrigins: string[], origin: string): boolean {
   return ruleOrigins.some((o) => {
     if (o === '*' || o === origin) return true
-    if (o.includes('*')) {
-      const re = new RegExp(
-        `^${o.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`,
-        'i',
-      )
-      return re.test(origin)
-    }
+    if (o.includes('*')) return wildcardMatchLinear(o, origin)
     return false
   })
 }
@@ -738,10 +767,15 @@ export async function probeCors(
     if (
       host === '169.254.169.254' ||
       host.startsWith('169.254.') ||
+      host === '100.100.100.200' ||
       host === 'metadata.google.internal' ||
       host === 'metadata.goog' ||
       host === 'fd00:ec2::254' ||
-      host.startsWith('fe80:')
+      host.startsWith('fe80:') ||
+      host.startsWith('::ffff:169.254.') ||
+      host.startsWith('::ffff:a9fe:') ||
+      host === '::ffff:100.100.100.200' ||
+      host === '::ffff:6464:64c8'
     ) {
       throw new Error(`Blocked CORS probe to link-local/metadata host "${host}".`)
     }
@@ -789,8 +823,10 @@ export async function probeCors(
     const resp = await fetch(parsedUrl.toString(), {
       method: 'OPTIONS',
       headers,
+      redirect: 'manual',
       signal: ac.signal,
     })
+    void resp.body?.cancel().catch(() => {})
     const resHeaders: Record<string, string> = {}
     for (const [k, v] of resp.headers.entries()) {
       if (k.startsWith('access-control-') || k === 'vary' || k === 'server') {

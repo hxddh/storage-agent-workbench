@@ -53,7 +53,7 @@ function CodeBlock(props: { lang: string; code: string; uiLang?: 'zh' | 'en' }) 
 
 function renderInline(text: string, onJumpUri?: (uri: string) => void) {
   const parts = text.split(
-    /(`[^`]+`|\*\*[^*]+\*\*|(?:s3|oss|cos):\/\/[^\s)`"'，。；：！？）》】]+)/g,
+    /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|(?:s3|oss|cos):\/\/[^\s)`"'，。；：！？）》】]+)/g,
   )
   return parts.map((part, idx) => {
     if (!part) return null
@@ -73,6 +73,20 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
         <strong key={idx} className="font-semibold">
           {part.slice(2, -2)}
         </strong>
+      )
+    }
+    const lm = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(part)
+    if (lm) {
+      return (
+        <a
+          key={idx}
+          href={lm[2]}
+          target="_blank"
+          rel="noreferrer"
+          className="break-all text-indigo-600 underline decoration-indigo-500/35 hover:decoration-indigo-500 dark:text-indigo-400"
+        >
+          {lm[1]}
+        </a>
       )
     }
     if (/^(?:s3|oss|cos):\/\//i.test(part) && onJumpUri) {
@@ -150,7 +164,7 @@ export function MarkdownView(props: {
       continue
     }
 
-    const hm = /^(#{1,3})\s+(.+)$/.exec(line.trim())
+    const hm = /^(#{1,4})\s+(.+)$/.exec(line.trim())
     if (hm) {
       blocks.push({ kind: 'heading', level: hm[1]!.length, text: hm[2]! })
       i++
@@ -204,7 +218,7 @@ export function MarkdownView(props: {
         i + 1 < lines.length &&
         /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]!)
       ) &&
-      !/^#{1,3}\s+/.test(lines[i]!.trim()) &&
+      !/^#{1,4}\s+/.test(lines[i]!.trim()) &&
       !/^\s*[-*]\s+/.test(lines[i]!) &&
       !/^\s*\d+\.\s+/.test(lines[i]!)
     ) {
@@ -225,7 +239,9 @@ export function MarkdownView(props: {
               ? 'text-[14px] font-bold tracking-tight pt-1'
               : b.level === 2
                 ? 'text-[13px] font-semibold tracking-tight pt-1'
-                : 'text-[12.5px] font-semibold'
+                : b.level === 3
+                  ? 'text-[12.5px] font-semibold'
+                  : 'text-[12px] font-semibold opacity-90'
           return (
             <div key={idx} className={cls}>
               {renderInline(b.text, props.onJumpUri)}

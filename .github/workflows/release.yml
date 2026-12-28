@@ -92,6 +92,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
@@ -118,7 +119,10 @@ jobs:
         run: |
           mkdir -p apps/desktop/src-tauri/binaries
           cp dist-bin/darwin-arm64/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-          chmod +x apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
+          cp dist-bin/darwin-arm64/sagent apps/desktop/src-tauri/binaries/sagent-x86_64-apple-darwin
+          chmod +x apps/desktop/src-tauri/binaries/sagent-*
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          rm -f apps/desktop/src-tauri/binaries/sagent-x86_64-apple-darwin
           (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --target aarch64-apple-darwin --bundles app)
           APP_BUNDLE="apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Storage Agent.app"
           test -d "$APP_BUNDLE"

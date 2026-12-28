@@ -57,12 +57,17 @@ export async function inspectCloudLakehouseTables(
   const allObjects: Array<{ key: string; size: number; isFolder: boolean; lastModified?: string }> =
     []
   let cursor: string | undefined
+  let listingTruncated = false
   for (let p = 0; p < 5; p++) {
     const page = await driver.listObjects(bucket, { prefix, delimiter: '', cursor, maxKeys: 1000 })
     for (const o of page.objects) {
       if (!o.isFolder) allObjects.push(o)
     }
-    if (!page.truncated || !page.nextCursor) break
+    if (!page.truncated || !page.nextCursor) {
+      listingTruncated = false
+      break
+    }
+    listingTruncated = true
     cursor = page.nextCursor
   }
 
@@ -96,7 +101,8 @@ export async function inspectCloudLakehouseTables(
       (o) => o.key.startsWith(`${root}_delta_log/`) && o.key.includes('.checkpoint.'),
     )
     const firstCommitNum = Number(allDeltaCommits[0]?.split('/').pop()?.replace('.json', '') ?? '0')
-    const completeHistory = allDeltaCommits.length <= 30 && !hasCheckpoints && firstCommitNum === 0
+    const completeHistory =
+      !listingTruncated && allDeltaCommits.length <= 30 && !hasCheckpoints && firstCommitNum === 0
     const commitKeys = allDeltaCommits.slice(-30)
 
     const decodeDeltaPath = (p: string) => {
@@ -191,7 +197,9 @@ export async function inspectCloudLakehouseTables(
     const recs: string[] = []
     if (!completeHistory) {
       recs.push(
-        'Delta log contains checkpoints or >30 commits; orphan file detection skipped to avoid false positives (run VACUUM DRY RUN in Spark/Databricks for full state).',
+        listingTruncated
+          ? 'Bucket listing exceeded the 5,000-object scan cap; orphan file detection skipped to avoid false positives (narrow prefix or run VACUUM DRY RUN in Spark/Databricks).'
+          : 'Delta log contains checkpoints or >30 commits; orphan file detection skipped to avoid false positives (run VACUUM DRY RUN in Spark/Databricks for full state).',
       )
     }
     if (orphanCandidates.length > 0) {
@@ -250,7 +258,7 @@ export async function inspectCloudLakehouseTables(
         return a.localeCompare(b)
       })
       .pop()!
-    const text = await readCloudText(driver, bucket, latestMetaKey).catch(() => '')
+    const text = await readCloudText(driver, bucket, latestMetaKey, 4 * 1024 * 1024).catch(() => '')
     let parsed: Record<string, any> = {}
     try {
       parsed = JSON.parse(text) as Record<string, any>

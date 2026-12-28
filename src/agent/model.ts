@@ -216,9 +216,16 @@ function getProviderApiKey(provider: ProviderName, baseURL?: string): string {
   // prefer explicit SAGENT_API_KEY or saved compatible key; never leak OPENAI_API_KEY to foreign hosts.
   if (process.env.SAGENT_API_KEY) return process.env.SAGENT_API_KEY
   if (saved) return saved
-  const targetUrl = (baseURL || cfg.baseUrls?.compatible || cfg.baseUrl || '').toLowerCase()
-  const isThirdPartyHost = Boolean(targetUrl && !targetUrl.includes('api.openai.com'))
-  return isThirdPartyHost ? '' : process.env.OPENAI_API_KEY || ''
+  const targetUrl = (baseURL || cfg.baseUrls?.compatible || cfg.baseUrl || '').trim()
+  let isOfficialOpenAi = !targetUrl
+  if (targetUrl) {
+    try {
+      isOfficialOpenAi = new URL(targetUrl).hostname.toLowerCase() === 'api.openai.com'
+    } catch {
+      isOfficialOpenAi = false
+    }
+  }
+  return isOfficialOpenAi ? process.env.OPENAI_API_KEY || '' : ''
 }
 
 export function parseModelSpec(
@@ -387,6 +394,35 @@ export async function discoverOllamaModels(hostUrl?: string): Promise<string[]> 
   }
 }
 
+function validateModelEndpointUrl(rawUrl: string): string | null {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return `Invalid Base URL: "${rawUrl}".`
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return 'Base URL must use http:// or https://.'
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host === '100.100.100.200' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'fd00:ec2::254' ||
+    host.startsWith('fe80:') ||
+    host.startsWith('::ffff:169.254.') ||
+    host.startsWith('::ffff:a9fe:') ||
+    host === '::ffff:100.100.100.200' ||
+    host === '::ffff:6464:64c8'
+  ) {
+    return `Blocked model endpoint pointing to link-local/metadata host "${host}".`
+  }
+  return null
+}
+
 /** Live connectivity & credential verification before saving user config. */
 export async function verifyModelConnection(opts: {
   provider: ProviderName
@@ -396,6 +432,19 @@ export async function verifyModelConnection(opts: {
   const started = Date.now()
   const key = (opts.apiKey || '').trim()
   const rawBase = (opts.baseUrl || '').trim().replace(/\/$/, '')
+
+  if (rawBase) {
+    const urlError = validateModelEndpointUrl(rawBase)
+    if (urlError) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        models: [],
+        error: urlError,
+        hint: 'Provide a valid http:// or https:// API endpoint.',
+      }
+    }
+  }
 
   try {
     if (opts.provider === 'anthropic') {

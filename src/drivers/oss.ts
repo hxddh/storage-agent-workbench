@@ -345,18 +345,19 @@ export class OssStorageDriver implements StorageDriver {
       getBucketPolicy?: (b: string) => Promise<{ policy?: Record<string, unknown> }>
     }
 
-    const isOssNotConfigured = (err: unknown): boolean => {
+    const isOssNotConfiguredOrForbidden = (err: unknown): boolean => {
       const e = err as { status?: number; code?: string; name?: string }
       const code = String(e?.code || e?.name || '')
       if (code === 'NoSuchBucket') return false
       return (
         e?.status === 404 ||
+        e?.status === 403 ||
         /^NoSuch(CORSConfiguration|Lifecycle|BucketPolicy|Referer|Logging)/i.test(code)
       )
     }
     const swallowNotConfigured = <T>(p: Promise<T>): Promise<T | null> =>
       p.catch((err) => {
-        if (isOssNotConfigured(err)) return null
+        if (isOssNotConfiguredOrForbidden(err)) return null
         throw err
       })
     const toStrArr = (v: unknown): string[] | undefined =>

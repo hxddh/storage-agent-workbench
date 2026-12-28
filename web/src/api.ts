@@ -154,10 +154,50 @@ export interface UpdateCheckResponse {
   latestVersion: string
   updateAvailable: boolean
   releaseUrl: string | null
+  enabled?: boolean
+  checked?: boolean
 }
 
-export function checkForUpdate() {
-  return apiJson<UpdateCheckResponse>('/api/update-check')
+export function checkForUpdate(opts?: { manual?: boolean; force?: boolean }) {
+  const query = qs({
+    manual: opts?.manual ? 1 : undefined,
+    force: opts?.force ? 1 : undefined,
+  })
+  return apiJson<UpdateCheckResponse>(`/api/update-check${query}`)
+}
+
+/**
+ * Preflights `/api/objects/download` with HEAD before triggering an anchor download.
+ * Prevents non-200 JSON errors from navigating the desktop WKWebView away from the app.
+ */
+export async function triggerSafeDownload(
+  url: string,
+  opts?: { filename?: string; onError?: (msg: string) => void },
+): Promise<boolean> {
+  try {
+    const res = await fetch(url, { method: 'HEAD', credentials: 'same-origin' })
+    if (!res.ok) {
+      const msg =
+        res.status === 404
+          ? 'Object not found (404)'
+          : res.status === 403
+            ? 'Access denied (403)'
+            : `Download failed (HTTP ${res.status})`
+      opts?.onError?.(msg)
+      return false
+    }
+    const a = document.createElement('a')
+    a.href = url
+    a.download = opts?.filename || ''
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    return true
+  } catch (err) {
+    opts?.onError?.(err instanceof Error ? err.message : String(err))
+    return false
+  }
 }
 
 export function uploadObjectStream(params: {
