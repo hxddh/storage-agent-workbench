@@ -29,8 +29,16 @@ import {
   PROVIDER_CATALOG,
 } from '../drivers/registry.js'
 import type { CorsRule, PublicAccessBlockConfig, RefererConfig } from '../drivers/types.js'
-import { analyzeBucketSpace } from '../engine/analytics.js'
-import { inspectCloudLakehouseTables } from '../engine/lakehouse.js'
+import { analyzeBucketSpace, type SpaceAnalyticsReport } from '../engine/analytics.js'
+import {
+  analyzeBucketInventory,
+  discoverBucketInventories,
+  InventoryValidationError,
+} from '../engine/inventory.js'
+import {
+  inspectCloudLakehouseDetailed,
+  type LakehouseInspectionResult,
+} from '../engine/lakehouse.js'
 import {
   applySafeFix,
   listOpsSnapshots,
@@ -391,6 +399,98 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const activeTurns = new Map<string, { ac: AbortController; steerQueue: string[] }>()
   const sseClosers = new Set<() => void>()
   const turnGateStore = new AsyncLocalStorage<PermissionGate>()
+
+  // Bounded 2-minute TTL cache + ref-counted single-flight for Space Lens & Lakehouse Insights
+  const INSIGHTS_CACHE_TTL_MS = 120_000
+  const INSIGHTS_CACHE_MAX = 64
+  let insightsCacheEpoch = 0
+  const insightsCache = new Map<string, { expiresAt: number; value: unknown }>()
+  const insightsInFlight = new Map<
+    string,
+    { promise: Promise<unknown>; ac: AbortController; waiters: number }
+  >()
+  const invalidateInsightsCache = (connPrefix?: string) => {
+    insightsCacheEpoch++
+    if (!connPrefix) {
+      insightsCache.clear()
+      return
+    }
+    for (const k of insightsCache.keys()) {
+      if (k.includes(`\0${connPrefix}\0`)) insightsCache.delete(k)
+    }
+  }
+  const runCachedInsight = async <T>(
+    cacheKey: string,
+    force: boolean,
+    res: ServerResponse,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<{ value: T; cached: boolean }> => {
+    if (!force) {
+      const hit = insightsCache.get(cacheKey)
+      if (hit && hit.expiresAt > Date.now()) {
+        return { value: hit.value as T, cached: true }
+      }
+      if (hit) insightsCache.delete(cacheKey)
+    }
+
+    let entry = !force ? insightsInFlight.get(cacheKey) : undefined
+    if (entry?.ac.signal.aborted) {
+      insightsInFlight.delete(cacheKey)
+      entry = undefined
+    }
+    const isShared = Boolean(entry)
+    if (!entry) {
+      const ac = new AbortController()
+      const startEpoch = insightsCacheEpoch
+      const promise = fn(ac.signal).then((val) => {
+        if (insightsCacheEpoch === startEpoch) {
+          if (insightsCache.size >= INSIGHTS_CACHE_MAX) {
+            const oldestKey = insightsCache.keys().next().value
+            if (oldestKey !== undefined) insightsCache.delete(oldestKey)
+          }
+          insightsCache.set(cacheKey, {
+            expiresAt: Date.now() + INSIGHTS_CACHE_TTL_MS,
+            value: val,
+          })
+        }
+        return val
+      })
+      entry = { promise, ac, waiters: 0 }
+      if (!force) insightsInFlight.set(cacheKey, entry)
+      // Attach .catch(() => {}) so rejected/aborted scans never trigger Node 22 ERR_UNHANDLED_REJECTION
+      void promise
+        .finally(() => {
+          if (!force && insightsInFlight.get(cacheKey) === entry) {
+            insightsInFlight.delete(cacheKey)
+          }
+        })
+        .catch(() => {})
+    }
+
+    entry.waiters++
+    const currentEntry = entry
+    let released = false
+    const onClose = () => {
+      if (released || res.writableEnded) return
+      released = true
+      currentEntry.waiters = Math.max(0, currentEntry.waiters - 1)
+      if (currentEntry.waiters === 0) {
+        if (!force && insightsInFlight.get(cacheKey) === currentEntry) {
+          insightsInFlight.delete(cacheKey)
+        }
+        currentEntry.ac.abort()
+      }
+    }
+    res.once('close', onClose)
+    try {
+      const value = (await currentEntry.promise) as T
+      return { value, cached: isShared }
+    } finally {
+      released = true
+      res.off('close', onClose)
+    }
+  }
+
   let mcp: ConnectedMcp = { tools: {}, names: [], close: async () => {} }
   let resolveMcpReady!: () => void
   const mcpReady = new Promise<void>((resolve) => {
@@ -631,6 +731,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         }
         upsertStorageProfile(profile, true)
         clearDriverCache(profile.name)
+        invalidateInsightsCache(profile.name)
         sendJson(res, 200, {
           ok: true,
           connections: buildConnectionsList(),
@@ -644,6 +745,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const id = safeDecodeURIComponent(connDel[1]!, 'connection ID')
         const deleted = removeStorageProfile(id)
         clearDriverCache(id)
+        invalidateInsightsCache(id)
         sendJson(res, 200, {
           deleted,
           connections: buildConnectionsList(),
@@ -1026,6 +1128,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         await driver.putObject(bucket, rawPrefix, Buffer.alloc(0), {
           contentType: 'application/x-directory',
         })
+        invalidateInsightsCache(driver.id)
         sendJson(res, 201, { ok: true, prefix: rawPrefix })
         return
       }
@@ -1083,6 +1186,9 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           storageClass,
           maxBytes,
         })
+        if (job.status === 'completed') {
+          invalidateInsightsCache(conn)
+        }
         const isTooLarge = job.errorCode === 'UPLOAD_TOO_LARGE'
         if (isTooLarge) {
           res.once('finish', () => req.destroy())
@@ -1156,23 +1262,125 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           return
         }
         const result = await driver.deleteObjects(bucket, items)
+        invalidateInsightsCache(driver.id)
         sendJson(res, 200, result)
         return
       }
 
-      // ── Space & Cost Analytics + Cloud Lakehouse ──────────────────────────────────────────
+      // ── Space & Cost Analytics, Offline Inventory & Cloud Lakehouse ───────────────────────
       if (req.method === 'GET' && path === '/api/analytics/space') {
         const conn = url.searchParams.get('conn') || undefined
         const bucket = url.searchParams.get('bucket') || ''
         const prefix = url.searchParams.get('prefix') || ''
-        const maxObjects = safeInt(url.searchParams.get('maxObjects'), 5000, 100, 20000)
+        const rawMode = (url.searchParams.get('mode') || 'quick').toLowerCase()
+        const mode: 'quick' | 'standard' | 'deep' =
+          rawMode === 'deep' ? 'deep' : rawMode === 'standard' ? 'standard' : 'quick'
+        const defaultMax = mode === 'deep' ? 40_000 : mode === 'standard' ? 15_000 : 5_000
+        const maxObjects = safeInt(url.searchParams.get('maxObjects'), defaultMax, 100, 50_000)
+        const force = url.searchParams.get('force') === '1'
         if (!bucket) {
           sendJson(res, 400, { error: 'bucket is required' })
           return
         }
         const driver = getDriver(conn)
-        const report = await analyzeBucketSpace(driver, bucket, { prefix, maxObjects })
-        sendJson(res, 200, report)
+        const cacheKey = `space\0${driver.id}\0${bucket}\0${prefix}\0${mode}\0${maxObjects}`
+        try {
+          const { value: report, cached } = await runCachedInsight<SpaceAnalyticsReport>(
+            cacheKey,
+            force,
+            res,
+            async (signal) => {
+              const [rep, invs] = await Promise.all([
+                analyzeBucketSpace(driver, bucket, { prefix, maxObjects, mode, signal }),
+                discoverBucketInventories(driver, bucket, signal).catch(() => []),
+              ])
+              return invs.length > 0 ? { ...rep, discoveredInventories: invs } : rep
+            },
+          )
+          if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { ...report, cached })
+        } catch (err) {
+          if (
+            res.writableEnded ||
+            res.destroyed ||
+            (err instanceof Error && err.message === 'Scan aborted')
+          ) {
+            return
+          }
+          throw err
+        }
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/analytics/inventories') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        if (!bucket) {
+          sendJson(res, 400, { error: 'bucket is required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const ac = new AbortController()
+        res.once('close', () => {
+          if (!res.writableEnded) ac.abort()
+        })
+        try {
+          const inventories = await discoverBucketInventories(driver, bucket, ac.signal)
+          if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { bucket, inventories })
+        } catch (err) {
+          if (
+            res.writableEnded ||
+            res.destroyed ||
+            (err instanceof Error && err.message === 'Scan aborted')
+          ) {
+            return
+          }
+          throw err
+        }
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/analytics/inventory') {
+        const conn = url.searchParams.get('conn') || undefined
+        const bucket = url.searchParams.get('bucket') || ''
+        const inventoryBucket = url.searchParams.get('inventoryBucket') || undefined
+        const key = url.searchParams.get('key') || ''
+        const prefix = url.searchParams.get('prefix') || ''
+        const maxRows = safeInt(url.searchParams.get('maxRows'), 500_000, 1000, 2_000_000)
+        const force = url.searchParams.get('force') === '1'
+        if (!bucket || !key) {
+          sendJson(res, 400, { error: 'bucket and key (manifest.json or data file) are required' })
+          return
+        }
+        const driver = getDriver(conn)
+        const cacheKey = `inv\0${driver.id}\0${bucket}\0${inventoryBucket || bucket}\0${key}\0${prefix}\0${maxRows}`
+        try {
+          const { value: report, cached } = await runCachedInsight<SpaceAnalyticsReport>(
+            cacheKey,
+            force,
+            res,
+            (signal) =>
+              analyzeBucketInventory(driver, bucket, key, {
+                inventoryBucket,
+                prefix,
+                maxRows,
+                signal,
+              }),
+          )
+          if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { ...report, cached })
+        } catch (err) {
+          if (
+            res.writableEnded ||
+            res.destroyed ||
+            (err instanceof Error && err.message === 'Scan aborted')
+          ) {
+            return
+          }
+          if (err instanceof InventoryValidationError) {
+            sendJson(res, 400, { error: err.message })
+            return
+          }
+          throw err
+        }
         return
       }
 
@@ -1180,13 +1388,48 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const conn = url.searchParams.get('conn') || undefined
         const bucket = url.searchParams.get('bucket') || ''
         const prefix = url.searchParams.get('prefix') || ''
+        const maxDepth = safeInt(url.searchParams.get('maxDepth'), 3, 1, 5)
+        const maxListCalls = safeInt(url.searchParams.get('maxListCalls'), 40, 5, 120)
+        const force = url.searchParams.get('force') === '1'
         if (!bucket) {
           sendJson(res, 400, { error: 'bucket is required' })
           return
         }
         const driver = getDriver(conn)
-        const tables = await inspectCloudLakehouseTables(driver, bucket, prefix)
-        sendJson(res, 200, { bucket, prefix, tables })
+        const cacheKey = `lakehouse\0${driver.id}\0${bucket}\0${prefix}\0${maxDepth}\0${maxListCalls}`
+        try {
+          const { value: result, cached } = await runCachedInsight<LakehouseInspectionResult>(
+            cacheKey,
+            force,
+            res,
+            (signal) =>
+              inspectCloudLakehouseDetailed(driver, bucket, prefix, {
+                maxDepth,
+                maxListCalls,
+                signal,
+              }),
+          )
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(res, 200, {
+              bucket,
+              prefix,
+              tables: result.tables,
+              apiCost: result.apiCost,
+              scannedDirs: result.scannedDirs,
+              scanTruncated: result.scanTruncated,
+              cached,
+            })
+          }
+        } catch (err) {
+          if (
+            res.writableEnded ||
+            res.destroyed ||
+            (err instanceof Error && err.message === 'Scan aborted')
+          ) {
+            return
+          }
+          throw err
+        }
         return
       }
 
@@ -1318,6 +1561,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         }
         const driver = getDriver(body.conn)
         const result = await restoreDeletedObjects(driver, bucket, items)
+        invalidateInsightsCache(driver.id)
         sendJson(res, 200, result)
         return
       }
@@ -1419,11 +1663,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           sendJson(res, 400, { error: 'sourceBucket, destBucket, and sourceKeys are required' })
           return
         }
+        const destConn = String(body.destConn || body.sourceConn || 'sandbox')
         const job = transferManager.startCrossCloudCopy({
           sourceConnectionId: String(body.sourceConn || 'sandbox'),
           sourceBucket,
           sourceKeys,
-          destConnectionId: String(body.destConn || body.sourceConn || 'sandbox'),
+          destConnectionId: destConn,
           destBucket,
           destPrefix: typeof body.destPrefix === 'string' ? body.destPrefix : '',
           storageClass:
@@ -1431,6 +1676,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
               ? body.storageClass
               : undefined,
         })
+        invalidateInsightsCache(destConn)
         sendJson(res, 200, { ok: true, job })
         return
       }
@@ -1443,11 +1689,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           sendJson(res, 400, { error: 'sourceBucket and destBucket are required' })
           return
         }
+        const destConn = String(body.destConn || body.sourceConn || 'sandbox')
         const job = transferManager.startPrefixSync({
           sourceConnectionId: String(body.sourceConn || 'sandbox'),
           sourceBucket,
           sourcePrefix: String(body.sourcePrefix || ''),
-          destConnectionId: String(body.destConn || body.sourceConn || 'sandbox'),
+          destConnectionId: destConn,
           destBucket,
           destPrefix: String(body.destPrefix || ''),
           storageClass:
@@ -1455,6 +1702,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
               ? body.storageClass
               : undefined,
         })
+        invalidateInsightsCache(destConn)
         sendJson(res, 200, { ok: true, job })
         return
       }
@@ -1469,12 +1717,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           sendJson(res, 400, { error: 'bucket and keys are required' })
           return
         }
+        const connId = String(body.conn || 'sandbox')
         const job = transferManager.startBatchStorageClass({
-          connectionId: String(body.conn || 'sandbox'),
+          connectionId: connId,
           bucket,
           keys,
           storageClass: String(body.storageClass || 'STANDARD_IA'),
         })
+        invalidateInsightsCache(connId)
         sendJson(res, 200, { ok: true, job })
         return
       }
@@ -1820,6 +2070,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     close: async () => {
       for (const closeStream of [...sseClosers]) closeStream()
       for (const { ac } of activeTurns.values()) ac.abort('shutdown')
+      for (const { ac } of insightsInFlight.values()) ac.abort('shutdown')
+      insightsInFlight.clear()
       for (const [id, fn] of pendingApprovals) {
         pendingApprovals.delete(id)
         fn('deny')

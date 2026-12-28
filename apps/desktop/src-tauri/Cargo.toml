@@ -1,6 +1,6 @@
 [package]
 name = "storage-agent-desktop"
-version = "58.4.0"
+version = "58.5.0"
 description = "Storage Agent — Cursor / TablePlus for Object Storage"
 edition = "2021"
 

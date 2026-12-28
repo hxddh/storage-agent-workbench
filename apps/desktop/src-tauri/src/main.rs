@@ -363,7 +363,7 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
   let sidebar = MenuItemBuilder::with_id("sagent-sidebar", "Toggle Sidebar")
     .accelerator("CmdOrCtrl+B")
     .build(app)?;
-  let copilot = MenuItemBuilder::with_id("sagent-copilot", "Toggle Copilot")
+  let agent_panel = MenuItemBuilder::with_id("sagent-agent", "Toggle Agent")
     .accelerator("CmdOrCtrl+L")
     .build(app)?;
   let docs = MenuItemBuilder::with_id("sagent-help-docs", "Storage Agent Documentation")
@@ -405,7 +405,7 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     .item(&tab_governance)
     .separator()
     .item(&sidebar)
-    .item(&copilot)
+    .item(&agent_panel)
     .separator()
     .item(&refresh);
 
@@ -816,7 +816,7 @@ fn main() {
             "sagent-tab-insights" => Some("tab:insights"),
             "sagent-tab-governance" => Some("tab:governance"),
             "sagent-sidebar" => Some("sidebar"),
-            "sagent-copilot" => Some("copilot"),
+            "sagent-agent" => Some("agent"),
             _ => None,
           };
           if let (Some(act), Some(win)) = (action, app_handle.get_webview_window("main")) {

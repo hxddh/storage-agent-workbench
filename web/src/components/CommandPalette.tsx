@@ -120,15 +120,15 @@ export function CommandPaletteModal(props: {
     {
       id: 'act-model',
       label: zh
-        ? '配置 AI Copilot 模型 (DeepSeek / Qwen / Claude / Ollama)'
-        : 'Configure AI Copilot Model (DeepSeek / Qwen / Claude / Ollama)',
+        ? '配置 Agent 模型 (DeepSeek / Qwen / Claude / Ollama)'
+        : 'Configure Agent Model (DeepSeek / Qwen / Claude / Ollama)',
       kbd: '⌘,',
       group: zh ? '操作' : 'Actions',
       run: props.onOpenModel,
     },
     {
-      id: 'act-copilot',
-      label: zh ? '展开 / 收起 AI Copilot' : 'Toggle AI Copilot Sidebar',
+      id: 'act-agent',
+      label: zh ? '展开 / 收起 Agent 面板' : 'Toggle Agent Panel',
       kbd: '⌘L',
       group: zh ? '操作' : 'Actions',
       run: props.onToggleCopilot,

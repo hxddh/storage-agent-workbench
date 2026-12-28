@@ -575,7 +575,7 @@ export function ObjectExplorer(props: {
       if (typing) return
 
       const insideSecondaryPanel = Boolean(
-        target?.closest('[data-inspector-panel="true"], [data-copilot-panel="true"]'),
+        target?.closest('[data-inspector-panel="true"], [data-agent-panel="true"]'),
       )
 
       if (e.key === 'Escape' && inspectedKey) {

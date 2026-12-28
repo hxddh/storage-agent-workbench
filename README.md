@@ -1,6 +1,6 @@
 # Storage Agent (`sagent`)
 
-**Cursor / TablePlus for Object Storage** — A serene, modern Object Storage Desktop App & Workbench + Context-Aware AI Copilot backed by **official multi-cloud SDKs** (AWS S3, 阿里云 OSS, 腾讯云 COS, Cloudflare R2, MinIO / Ceph, and generic S3-compatible stores).
+**Cursor / TablePlus for Object Storage** — A serene, modern Object Storage Desktop App & Workbench + Context-Aware Storage Agent backed by **official multi-cloud SDKs** (AWS S3, 阿里云 OSS, 腾讯云 COS, Cloudflare R2, MinIO / Ceph, and generic S3-compatible stores).
 
 > **Zero setup wall**: Works 100% out of the box with **zero AI API key** — includes a live interactive Sandbox with real Parquet, Delta Lake & Iceberg tables, plus 1-click Auto-Import of local `~/.aws`, `~/.ossutilconfig`, `~/.cos.yaml`, `rclone.conf`, and `~/.mc/config.json`.
 
@@ -23,7 +23,7 @@ irm https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts
 sagent
 ```
 
-Running `sagent` immediately opens the **Spatial Dual-Theme Workbench** in your browser (with HttpOnly cookie auth, `⌘K` Command Palette, `⌘B` collapsible sidebar, `⌘L` floating Copilot, Dark/Light themes, and full 中文/English UI).
+Running `sagent` immediately opens the **Spatial Dual-Theme Workbench** in your browser (with HttpOnly cookie auth, `⌘K` Command Palette, `⌘B` collapsible sidebar, `⌘L` floating Agent panel, Dark/Light themes, and full 中文/English UI).
 
 <details>
 <summary>China / Proxy Mirror, Docker, and Local Tauri Desktop Build</summary>
@@ -82,7 +82,7 @@ pnpm dlx @tauri-apps/cli@2 build --config apps/desktop/src-tauri/tauri.conf.json
 - **1-Click Safe Fixes (Zero AI Key Needed)**: Circular SVG Health Score audit, printable HTML/PDF report, Live Bucket Config Editor (BPA / Policy / CORS), LCS Unified Diff + Terraform HCL preview, pre-flight snapshots, and 1-click Rollback.
 - **Time-Travel Undelete**, **Live CORS Preflight Probe**, and **Offline Presigned URL 403 X-Ray**.
 
-### 5. Floating Context-Aware AI Copilot (`⌘L`) & Domain MCP
+### 5. Floating Context-Aware Storage Agent (`⌘L`) & Domain MCP
 - Glides open on demand and automatically knows your active Connection, Bucket, Prefix, and Selected Objects (`@prod-oss/events/`).
 - **1-Click Model Presets**: DeepSeek, 通义千问 Qwen, 智谱 GLM, 硅基流动 SiliconFlow, Anthropic Claude, OpenAI, Google Gemini, OpenRouter, **Local Ollama (zero key)**, or any OpenAI-compatible gateway.
 - **Plug Into Claude Code / Cursor / Codex**: Run `sagent mcp config` for instant 1-line MCP setup.
