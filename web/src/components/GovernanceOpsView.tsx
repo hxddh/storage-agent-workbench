@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
   Globe,
@@ -1231,23 +1232,29 @@ export function GovernanceOpsView(props: {
               <div className="surface-card space-y-4 rounded-2xl p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-[13.5px] font-semibold">
-                    {xrayResult.expired || xrayResult.valid === false ? (
+                    {xrayResult.status === 'expired' || xrayResult.valid === false ? (
                       <XCircle className="h-4.5 w-4.5 text-rose-500" />
+                    ) : xrayResult.status === 'not-yet-valid' ? (
+                      <AlertTriangle className="h-4.5 w-4.5 text-amber-500" />
                     ) : (
                       <CheckCircle2 className="h-4.5 w-4.5 text-emerald-500" />
                     )}
                     <span>
-                      {xrayResult.expired
+                      {xrayResult.status === 'expired'
                         ? props.lang === 'zh'
                           ? '链接已过期'
                           : 'Presigned URL expired'
-                        : xrayResult.valid === false
+                        : xrayResult.status === 'not-yet-valid'
                           ? props.lang === 'zh'
-                            ? '签名格式异常'
-                            : 'Invalid presigned URL'
-                          : props.lang === 'zh'
-                            ? '预签名结构正常'
-                            : 'Valid presigned URL'}
+                            ? '签名尚未生效'
+                            : 'Presigned URL not yet valid'
+                          : xrayResult.valid === false
+                            ? props.lang === 'zh'
+                              ? '签名格式异常'
+                              : 'Invalid presigned URL'
+                            : props.lang === 'zh'
+                              ? '预签名结构正常'
+                              : 'Valid presigned URL'}
                     </span>
                   </div>
                   {xrayResult.scheme && (
@@ -1273,7 +1280,10 @@ export function GovernanceOpsView(props: {
                     [props.lang === 'zh' ? '过期时间' : 'Expires At', xrayResult.expiresAt],
                     [
                       props.lang === 'zh' ? '剩余时长' : 'Remaining',
-                      xrayResult.remainingHuman || xrayResult.expiresInSeconds,
+                      xrayResult.humanTimeDelta ||
+                        (xrayResult.expiresInSeconds != null
+                          ? `${xrayResult.expiresInSeconds}s`
+                          : ''),
                     ],
                     [
                       props.lang === 'zh' ? '签名头' : 'Signed Headers',
@@ -1304,11 +1314,43 @@ export function GovernanceOpsView(props: {
                       </div>
                     ))}
                 </div>
-                {Array.isArray(xrayResult.warnings) && xrayResult.warnings.length > 0 && (
-                  <div className="space-y-1 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3.5 py-2.5 text-[12px] text-amber-700 dark:text-amber-300">
-                    {xrayResult.warnings.map((w: string, i: number) => (
-                      <div key={i}>• {w}</div>
-                    ))}
+                {Array.isArray(xrayResult.issues) && xrayResult.issues.length > 0 && (
+                  <div className="space-y-2">
+                    {xrayResult.issues.map(
+                      (
+                        issue: {
+                          severity?: string
+                          code?: string
+                          message?: string
+                          fix?: string
+                        },
+                        i: number,
+                      ) => {
+                        const tone =
+                          issue.severity === 'critical'
+                            ? 'border-rose-500/25 bg-rose-500/8 text-rose-700 dark:text-rose-300'
+                            : issue.severity === 'warning'
+                              ? 'border-amber-500/25 bg-amber-500/8 text-amber-700 dark:text-amber-300'
+                              : 'border-indigo-500/20 bg-indigo-500/6 text-indigo-700 dark:text-indigo-300'
+                        return (
+                          <div
+                            key={issue.code || i}
+                            className={`space-y-1 rounded-xl border px-3.5 py-2.5 text-[12px] ${tone}`}
+                          >
+                            <div className="font-medium">
+                              {issue.code ? `[${issue.code}] ` : ''}
+                              {issue.message}
+                            </div>
+                            {issue.fix && (
+                              <div className="text-[11.5px] opacity-90">
+                                {props.lang === 'zh' ? '修复建议：' : 'Fix: '}
+                                {issue.fix}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      },
+                    )}
                   </div>
                 )}
                 <details className="text-[11.5px]">

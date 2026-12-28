@@ -721,6 +721,22 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await page.unroute('**/api/ops/deleted**')
     await page.unroute('**/api/ops/undelete')
 
+    // 5. Presigned URL X-Ray renders expired status + actionable issues/fix directly (not hidden in raw JSON)
+    await page.getByRole('button', { name: /URL 诊断|URL X-Ray/i }).click()
+    const expiredUrl =
+      'https://prod-datalake.s3.us-east-1.amazonaws.com/reports/demo.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIA1234567890EXAMPLE%2F20200101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20200101T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef'
+    await page.locator('main textarea').first().fill(expiredUrl)
+    await page.getByRole('button', { name: /解析并诊断|Decode & Diagnose/i }).click()
+    await expect(
+      page.locator('main span', { hasText: /^链接已过期$|^Presigned URL expired$/ }),
+    ).toBeVisible()
+    await expect(
+      page.locator('main div.font-medium', { hasText: /\[URL_EXPIRED\]/ }),
+    ).toBeVisible()
+    await expect(
+      page.locator('main div.font-medium', { hasText: /\[MISSING_STS_SECURITY_TOKEN\]/ }),
+    ).toBeVisible()
+
     // Verify only the 2 intentional 500 mocks occurred, zero pageerrors
     const expected500s = failedRequests.filter(
       (f) => f.includes('/api/ops/deleted') || f.includes('/api/ops/undelete'),
