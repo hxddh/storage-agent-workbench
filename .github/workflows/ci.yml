@@ -53,7 +53,7 @@ jobs:
           ./dist-bin/sagent skills | grep -q "s3-403-triage"
 
   desktop-check:
-    name: Desktop Rust Check & Tests (macOS arm64)
+    name: Desktop Rust Check (macOS arm64)
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
