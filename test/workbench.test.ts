@@ -1578,6 +1578,110 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
         drv.statObject('lake-test-bucket', 'backups/team/a/two.txt'),
       ).resolves.toBeTruthy()
 
+      // Codex P2: ali-oss returns singular `deleteMarker` field
+      const ossSingularDm = parseOssObjectVersions({
+        objects: [
+          {
+            name: 'doc.csv',
+            versionId: 'v1',
+            isLatest: false,
+            size: '120',
+            lastModified: '2026-12-27T10:00:00Z',
+          },
+        ],
+        deleteMarker: [
+          {
+            name: 'doc.csv',
+            versionId: 'dm-singular',
+            lastModified: '2026-12-27T10:00:00Z',
+          },
+        ],
+      })
+      expect(ossSingularDm[0]?.versionId).toBe('dm-singular')
+      expect(ossSingularDm[0]?.isDeleteMarker).toBe(true)
+      expect(ossSingularDm[0]?.isLatest).toBe(true)
+
+      // Codex P2: multi-page Lakehouse listing that finishes within 5 pages clears listingTruncated
+      const paginatedDriver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
+        async listObjects(bucket: string, opts?: { prefix?: string; cursor?: string }) {
+          const full = await drv.listObjects(bucket, {
+            prefix: opts?.prefix,
+            delimiter: '',
+            maxKeys: 1000,
+          })
+          const mid = Math.ceil(full.objects.length / 2)
+          if (!opts?.cursor) {
+            return {
+              ...full,
+              objects: full.objects.slice(0, mid),
+              truncated: true,
+              nextCursor: 'page2',
+            }
+          }
+          return {
+            ...full,
+            objects: full.objects.slice(mid),
+            truncated: false,
+            nextCursor: undefined,
+          }
+        },
+      })
+      const pagedReports = await inspectCloudLakehouseTables(
+        paginatedDriver,
+        'lake-test-bucket',
+        'delta35/',
+      )
+      expect(pagedReports[0]?.orphanCandidates.map((o) => o.key)).toEqual([
+        'delta35/orphan-extra.parquet',
+      ])
+
+      // Codex P2: >50,000-row Delta checkpoint is rejected fail-closed so active files are never flagged as orphans
+      const hugeCpRows = new Array(50_001)
+        .fill(null)
+        .map((_, idx) =>
+          idx === 50_000
+            ? { path: 'active-after-50k.parquet', size: 1024, modificationTime: 1_700_000_000_000 }
+            : null,
+        )
+      const hugeCpBuf = Buffer.from(
+        parquetWriteBuffer({
+          columnData: [{ name: 'add', data: hugeCpRows, type: 'JSON' }],
+        }),
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'deltahuge/_delta_log/00000000000000000010.checkpoint.parquet',
+        hugeCpBuf,
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'deltahuge/active-after-50k.parquet',
+        Buffer.from('PAR1'),
+      )
+      const hugeReports = await inspectCloudLakehouseTables(drv, 'lake-test-bucket', 'deltahuge/')
+      expect(hugeReports[0]?.orphanCandidates).toEqual([])
+
+      // Codex P2: leading slashes in source keys are preserved on empty destPrefix (zero collision)
+      await drv.putObject('prod-datalake', '/slash-report.csv', Buffer.from('leading-slash'))
+      await drv.putObject('prod-datalake', 'slash-report.csv', Buffer.from('no-slash'))
+      const slashJob = transferManager.startCrossCloudCopy({
+        sourceConnectionId: 'sandbox',
+        sourceBucket: 'prod-datalake',
+        sourceKeys: ['/slash-report.csv', 'slash-report.csv'],
+        destConnectionId: 'sandbox',
+        destBucket: 'lake-test-bucket',
+        destPrefix: '',
+      })
+      for (let t = 0; t < 40; t++) {
+        if (slashJob.status === 'completed' || slashJob.status === 'failed') break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      expect(slashJob.status).toBe('completed')
+      const slashBytes = await drv.getObjectRange('lake-test-bucket', '/slash-report.csv', 0, 100)
+      const plainBytes = await drv.getObjectRange('lake-test-bucket', 'slash-report.csv', 0, 100)
+      expect(Buffer.from(slashBytes).toString('utf8')).toBe('leading-slash')
+      expect(Buffer.from(plainBytes).toString('utf8')).toBe('no-slash')
+
       // #19 Invalid bucket names return 400 (never 201), duplicate returns 409
       for (const badName of ['INVALID_BUCKET!', 'ab', '192.168.1.1', { bad: true }]) {
         const res = await fetch(`${srv.url}/api/buckets`, {

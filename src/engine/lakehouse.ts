@@ -6,7 +6,7 @@
  * Produces table schema, partitions, snapshot timeline, small-file ratio, orphan-file
  * risk, and safe engine-native maintenance SQL commands.
  */
-import { parquetReadObjects } from 'hyparquet'
+import { parquetMetadataAsync, parquetReadObjects } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
 import type { StorageDriver } from '../drivers/types.js'
 
@@ -51,6 +51,8 @@ async function readCloudText(
   return Buffer.from(bytes).toString('utf8')
 }
 
+const MAX_DELTA_CHECKPOINT_ROWS = 50_000
+
 async function readDeltaCheckpointRows(
   driver: StorageDriver,
   bucket: string,
@@ -64,12 +66,18 @@ async function readDeltaCheckpointRows(
       bytes.byteOffset,
       bytes.byteOffset + bytes.byteLength,
     ) as ArrayBuffer
+    const meta = await parquetMetadataAsync(ab)
+    const totalRows = Number(meta.num_rows ?? 0)
+    if (!Number.isFinite(totalRows) || totalRows > MAX_DELTA_CHECKPOINT_ROWS) {
+      return null
+    }
     const rows = await parquetReadObjects({
       file: ab,
       compressors,
       rowStart: 0,
-      rowEnd: 50_000,
+      rowEnd: totalRows,
     })
+    if (rows.length < totalRows) return null
     return rows as Array<Record<string, any>>
   } catch {
     return null
@@ -105,10 +113,12 @@ export async function inspectCloudLakehouseTables(
     for (const o of page.objects) {
       if (!o.isFolder) allObjects.push(o)
     }
-    if (page.truncated) {
-      listingTruncated = true
+    if (!page.truncated) {
+      listingTruncated = false
+      break
     }
-    if (!page.truncated || !page.nextCursor) {
+    listingTruncated = true
+    if (!page.nextCursor) {
       break
     }
     cursor = page.nextCursor

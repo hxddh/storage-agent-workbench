@@ -492,16 +492,19 @@ export class OssStorageDriver implements StorageDriver {
 }
 
 export function parseOssObjectVersions(rawRes: Record<string, unknown>): ObjectVersion[] {
-  const versions = (
-    Array.isArray(rawRes.objects)
-      ? rawRes.objects
-      : Array.isArray(rawRes.versions)
-        ? rawRes.versions
+  const toRecordList = (val: unknown): Array<Record<string, unknown>> =>
+    Array.isArray(val)
+      ? (val.filter((x) => Boolean(x) && typeof x === 'object') as Array<Record<string, unknown>>)
+      : val && typeof val === 'object'
+        ? [val as Record<string, unknown>]
         : []
-  ) as Array<Record<string, unknown>>
-  const deleteMarkers = (Array.isArray(rawRes.deleteMarkers) ? rawRes.deleteMarkers : []) as Array<
-    Record<string, unknown>
-  >
+
+  const versions = toRecordList(
+    rawRes.objects ?? rawRes.versions ?? rawRes.Version ?? rawRes.Versions,
+  )
+  const deleteMarkers = toRecordList(
+    rawRes.deleteMarker ?? rawRes.deleteMarkers ?? rawRes.DeleteMarker ?? rawRes.DeleteMarkers,
+  )
 
   const out: ObjectVersion[] = []
   const keysWithLatestVersion = new Set<string>()

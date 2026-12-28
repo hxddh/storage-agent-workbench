@@ -315,10 +315,7 @@ export class TransferManager extends EventEmitter {
 
         for (const srcKey of params.sourceKeys) {
           if (ac.signal.aborted) return
-          const cleanSrcKey = srcKey.replace(/^\/+/, '')
-          const destKey = normalizedDestPrefix
-            ? `${normalizedDestPrefix}${cleanSrcKey}`
-            : cleanSrcKey
+          const destKey = normalizedDestPrefix ? `${normalizedDestPrefix}${srcKey}` : srcKey
 
           if (sameConn) {
             const st = await srcDriver.statObject(params.sourceBucket, srcKey).catch(() => null)

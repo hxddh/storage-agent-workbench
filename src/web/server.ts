@@ -749,8 +749,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             }
           }
           if (matches.length >= 500) break
-          if (page.truncated) truncated = true
-          if (!page.truncated || !page.nextCursor) break
+          if (!page.truncated) {
+            truncated = false
+            break
+          }
+          if (!page.nextCursor) {
+            truncated = true
+            break
+          }
           cursor = page.nextCursor
           if (scanned >= maxScan) truncated = true
         }
