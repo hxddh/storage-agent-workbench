@@ -5,6 +5,7 @@
  */
 import { Readable } from 'node:stream'
 import OSS from 'ali-oss'
+import { assertSafeExternalUrl } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
 import type {
   BucketGovernance,
@@ -32,6 +33,13 @@ function cleanEtag(etag?: string): string | undefined {
   return etag ? etag.replace(/^"+|"+$/g, '') : undefined
 }
 
+function toFiniteNumber(v: unknown): number | undefined {
+  if (v === undefined || v === null) return undefined
+  if (typeof v === 'string' && v.trim() === '') return undefined
+  const n = Number(v)
+  return Number.isFinite(n) ? n : undefined
+}
+
 export class OssStorageDriver implements StorageDriver {
   readonly id: string
   readonly provider: CloudProvider = 'oss'
@@ -44,6 +52,12 @@ export class OssStorageDriver implements StorageDriver {
     this.id = profile.name
     this.region = normalizeOssRegion(profile.region)
     this.endpoint = profile.endpoint?.trim() || undefined
+    if (this.endpoint) {
+      assertSafeExternalUrl(
+        this.endpoint.includes('://') ? this.endpoint : `https://${this.endpoint}`,
+        'OSS endpoint',
+      )
+    }
     this.defaultBucket = profile.defaultBucket?.trim() || undefined
     this.profile = profile
   }
@@ -301,11 +315,24 @@ export class OssStorageDriver implements StorageDriver {
   }
 
   async listObjectVersions(
-    _bucket: string,
-    _opts?: { prefix?: string; maxKeys?: number },
+    bucket: string,
+    opts?: { prefix?: string; maxKeys?: number },
   ): Promise<ObjectVersion[]> {
-    // ali-oss v6 does not expose typed listObjectVersions across all builds; return empty cleanly when unsupported
-    return []
+    try {
+      const c = this.clientFor(bucket) as unknown as {
+        listObjectVersions?: (q: Record<string, unknown>) => Promise<Record<string, unknown>>
+        getBucketVersions?: (q: Record<string, unknown>) => Promise<Record<string, unknown>>
+      }
+      const fn = c.listObjectVersions || c.getBucketVersions
+      if (!fn) return []
+      const res = await fn.call(c, {
+        ...(opts?.prefix ? { prefix: opts.prefix } : {}),
+        'max-keys': Math.min(1000, opts?.maxKeys ?? 200),
+      })
+      return parseOssObjectVersions(res)
+    } catch {
+      return []
+    }
   }
 
   async listMultipartUploads(bucket: string, maxUploads = 200): Promise<MultipartUploadInfo[]> {
@@ -397,41 +424,10 @@ export class OssStorageDriver implements StorageDriver {
       allowedMethods: toStrArr(r.allowedMethod) || [],
       allowedHeaders: toStrArr(r.allowedHeader),
       exposeHeaders: toStrArr(r.exposeHeader),
-      maxAgeSeconds: r.maxAgeSeconds ? Number(r.maxAgeSeconds) : undefined,
+      maxAgeSeconds: toFiniteNumber(r.maxAgeSeconds),
     }))
 
-    const lifecycleRules: LifecycleRuleView[] = (lc?.rules || []).map((r, idx) => {
-      const rawTrans = r.transition
-      const transList = Array.isArray(rawTrans) ? rawTrans : rawTrans ? [rawTrans] : []
-      const transitions = transList
-        .map((t: Record<string, unknown>) => ({
-          days: t.days !== undefined ? Number(t.days) : undefined,
-          storageClass: String(t.storageClass || ''),
-        }))
-        .filter((t) => Boolean(t.storageClass))
-      const ncExp = r.noncurrentVersionExpiration as
-        | { noncurrentDays?: number | string }
-        | undefined
-      const rawFilter = r.filter as { objectSizeGreaterThan?: number | string } | undefined
-      return {
-        id: String(r.id || `rule-${idx + 1}`),
-        status: r.status === 'Enabled' ? 'Enabled' : 'Disabled',
-        prefix: String(r.prefix || ''),
-        ...(rawFilter?.objectSizeGreaterThan !== undefined
-          ? { minObjectSizeBytes: Number(rawFilter.objectSizeGreaterThan) }
-          : {}),
-        ...(transitions.length > 0 ? { transitions } : {}),
-        expirationDays:
-          r.days !== undefined
-            ? Number(r.days)
-            : (r.expiration as { days?: number } | undefined)?.days,
-        noncurrentExpirationDays:
-          ncExp?.noncurrentDays !== undefined ? Number(ncExp.noncurrentDays) : undefined,
-        abortIncompleteMultipartDays: (r.abortMultipartUpload as { days?: number } | undefined)
-          ?.days,
-        raw: r,
-      }
-    })
+    const lifecycleRules = parseOssLifecycleRules(lc?.rules || [])
 
     const rawAclObj = bInfo.AccessControlList as { Grant?: string } | string | undefined
     const resolvedAcl =
@@ -495,6 +491,126 @@ export class OssStorageDriver implements StorageDriver {
   }
 }
 
+export function parseOssObjectVersions(rawRes: Record<string, unknown>): ObjectVersion[] {
+  const versions = (
+    Array.isArray(rawRes.objects)
+      ? rawRes.objects
+      : Array.isArray(rawRes.versions)
+        ? rawRes.versions
+        : []
+  ) as Array<Record<string, unknown>>
+  const deleteMarkers = (Array.isArray(rawRes.deleteMarkers) ? rawRes.deleteMarkers : []) as Array<
+    Record<string, unknown>
+  >
+
+  const out: ObjectVersion[] = []
+  const keysWithLatestVersion = new Set<string>()
+
+  for (const v of versions) {
+    const key = String(v.name || v.key || v.Key || '')
+    const versionId = String(v.versionId || v.VersionId || '')
+    if (!key || !versionId) continue
+    const isLatest = v.isLatest === true || String(v.isLatest ?? v.IsLatest ?? '') === 'true'
+    if (isLatest) keysWithLatestVersion.add(key)
+    out.push({
+      key,
+      versionId,
+      isLatest,
+      isDeleteMarker: false,
+      size: toFiniteNumber(v.size ?? v.Size) ?? 0,
+      lastModified: String(v.lastModified || v.LastModified || ''),
+      etag: cleanEtag(
+        typeof v.etag === 'string' ? v.etag : typeof v.ETag === 'string' ? v.ETag : undefined,
+      ),
+      storageClass:
+        typeof v.storageClass === 'string'
+          ? v.storageClass
+          : typeof v.type === 'string'
+            ? v.type
+            : undefined,
+    })
+  }
+
+  // ali-oss getBucketVersions strips IsLatest from DeleteMarker entries; infer latest cleanly when omitted
+  const dmEntries: Array<{ entry: ObjectVersion; explicitLatest: boolean | null; order: number }> =
+    []
+  deleteMarkers.forEach((d, idx) => {
+    const key = String(d.name || d.key || d.Key || '')
+    const versionId = String(d.versionId || d.VersionId || '')
+    if (!key || !versionId) return
+    const rawLatest = d.isLatest ?? d.IsLatest
+    const explicitLatest =
+      rawLatest === undefined ? null : rawLatest === true || String(rawLatest) === 'true'
+    dmEntries.push({
+      entry: {
+        key,
+        versionId,
+        isLatest: explicitLatest === true,
+        isDeleteMarker: true,
+        size: 0,
+        lastModified: String(d.lastModified || d.LastModified || ''),
+      },
+      explicitLatest,
+      order: idx,
+    })
+  })
+
+  const dmsByKey = new Map<string, typeof dmEntries>()
+  for (const item of dmEntries) {
+    const list = dmsByKey.get(item.entry.key) || []
+    list.push(item)
+    dmsByKey.set(item.entry.key, list)
+  }
+  for (const [key, list] of dmsByKey.entries()) {
+    if (!keysWithLatestVersion.has(key) && list.every((i) => i.explicitLatest === null)) {
+      list.sort(
+        (a, b) => b.entry.lastModified.localeCompare(a.entry.lastModified) || a.order - b.order,
+      )
+      if (list[0]) list[0].entry.isLatest = true
+    }
+    for (const item of list) out.push(item.entry)
+  }
+
+  return out.sort(
+    (a, b) =>
+      b.lastModified.localeCompare(a.lastModified) || Number(b.isLatest) - Number(a.isLatest),
+  )
+}
+
+export function parseOssLifecycleRules(
+  rawRules: Array<Record<string, unknown>>,
+): LifecycleRuleView[] {
+  return rawRules.map((r, idx) => {
+    const rawTrans = r.transition
+    const transList = Array.isArray(rawTrans) ? rawTrans : rawTrans ? [rawTrans] : []
+    const transitions = transList
+      .map((t: Record<string, unknown>) => ({
+        days: toFiniteNumber(t.days),
+        storageClass: String(t.storageClass || ''),
+      }))
+      .filter((t) => Boolean(t.storageClass))
+    const ncExp = r.noncurrentVersionExpiration as { noncurrentDays?: number | string } | undefined
+    const rawFilter = r.filter as { objectSizeGreaterThan?: number | string } | undefined
+    const minObjectSizeBytes = toFiniteNumber(rawFilter?.objectSizeGreaterThan)
+    const exp = r.expiration as { days?: number | string } | undefined
+    const abortMpu = r.abortMultipartUpload as
+      | { days?: number | string; daysAfterInitiation?: number | string }
+      | undefined
+    return {
+      id: String(r.id || `rule-${idx + 1}`),
+      status: r.status === 'Enabled' ? 'Enabled' : 'Disabled',
+      prefix: String(r.prefix || ''),
+      ...(minObjectSizeBytes !== undefined ? { minObjectSizeBytes } : {}),
+      ...(transitions.length > 0 ? { transitions } : {}),
+      expirationDays: toFiniteNumber(r.days) ?? toFiniteNumber(exp?.days),
+      noncurrentExpirationDays: toFiniteNumber(ncExp?.noncurrentDays),
+      abortIncompleteMultipartDays:
+        toFiniteNumber(abortMpu?.days) ?? toFiniteNumber(abortMpu?.daysAfterInitiation),
+      raw: r,
+    }
+  })
+}
+
 export function serializeOssLifecycleRules(
   rules: LifecycleRuleView[],
 ): Array<Record<string, unknown>> {
@@ -510,14 +626,19 @@ export function serializeOssLifecycleRules(
   for (const r of rules) {
     if (r.raw && typeof r.raw === 'object') {
       const base = structuredClone(r.raw) as Record<string, unknown>
-      if (r.minObjectSizeBytes !== undefined) {
+      if (typeof r.minObjectSizeBytes === 'number' && Number.isFinite(r.minObjectSizeBytes)) {
         const prevFilter =
           base.filter && typeof base.filter === 'object'
             ? (base.filter as Record<string, unknown>)
             : {}
-        base.filter = {
-          ...prevFilter,
-          objectSizeGreaterThan: r.minObjectSizeBytes,
+        const prevRawSize = prevFilter.objectSizeGreaterThan
+        const prevNumericSize = toFiniteNumber(prevRawSize)
+        if (prevNumericSize !== r.minObjectSizeBytes) {
+          base.filter = {
+            ...prevFilter,
+            objectSizeGreaterThan:
+              typeof prevRawSize === 'string' ? String(r.minObjectSizeBytes) : r.minObjectSizeBytes,
+          }
         }
       }
       if (Array.isArray(base.transition)) {

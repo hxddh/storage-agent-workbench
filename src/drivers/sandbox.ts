@@ -13,6 +13,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import { parquetWriteBuffer } from 'hyparquet-writer'
+import { parseStrictBpaConfig, validateBucketName } from '../safety/url.js'
 import type {
   BucketGovernance,
   BucketInfo,
@@ -592,11 +593,9 @@ export class SandboxStorageDriver implements StorageDriver {
   }
 
   async createBucket(name: string): Promise<void> {
-    const clean = name
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9.-]/g, '-')
-    if (!clean) throw new Error('Bucket name is required.')
+    const checked = validateBucketName(name)
+    if (!checked.ok) throw new Error(checked.error)
+    const clean = checked.name
     if (this.buckets.has(clean)) throw new Error(`Bucket "${clean}" already exists.`)
     this.buckets.set(clean, {
       info: {
@@ -896,7 +895,7 @@ export class SandboxStorageDriver implements StorageDriver {
     bucketName: string,
     cfg: PublicAccessBlockConfig,
   ): Promise<void> {
-    this.getBucket(bucketName).governance.publicAccessBlock = { ...cfg }
+    this.getBucket(bucketName).governance.publicAccessBlock = parseStrictBpaConfig(cfg)
   }
 
   async putBucketPolicy(bucketName: string, policy: Record<string, unknown> | null): Promise<void> {
@@ -911,7 +910,19 @@ export class SandboxStorageDriver implements StorageDriver {
     this.getBucket(bucketName).governance.lifecycleRules = structuredClone(rules)
   }
 
-  async putBucketEncryption(bucketName: string, algorithm: 'AES256' | 'aws:kms'): Promise<void> {
-    this.getBucket(bucketName).governance.encryption = algorithm
+  async putBucketEncryption(
+    bucketName: string,
+    algorithm: 'AES256' | 'aws:kms',
+    kmsKeyId?: string,
+  ): Promise<void> {
+    const gov = this.getBucket(bucketName).governance
+    gov.encryption = algorithm
+    gov.encryptionKmsKeyId = algorithm === 'aws:kms' ? kmsKeyId : undefined
+  }
+
+  async deleteBucketEncryption(bucketName: string): Promise<void> {
+    const gov = this.getBucket(bucketName).governance
+    gov.encryption = 'None'
+    gov.encryptionKmsKeyId = undefined
   }
 }

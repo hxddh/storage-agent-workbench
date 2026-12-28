@@ -33,21 +33,39 @@ interface SelectExpr {
   field: string
 }
 
+function scanSqlStringEnd(input: string, start: number): number {
+  const quote = input[start]!
+  for (let i = start + 1; i < input.length; i++) {
+    if (input[i] === quote) {
+      if (input[i + 1] === quote) {
+        i++
+        continue
+      }
+      return i
+    }
+  }
+  return -1
+}
+
 function splitTopLevel(input: string, sep: string): string[] {
   const out: string[] = []
   let cur = ''
   let depth = 0
-  let inSingle = false
-  let inDouble = false
   for (let i = 0; i < input.length; i++) {
     const ch = input[i]!
-    if (ch === "'" && !inDouble) inSingle = !inSingle
-    else if (ch === '"' && !inSingle) inDouble = !inDouble
-    else if (!inSingle && !inDouble) {
-      if (ch === '(') depth++
-      else if (ch === ')') depth = Math.max(0, depth - 1)
+    if (ch === "'" || ch === '"') {
+      const end = scanSqlStringEnd(input, i)
+      if (end === -1) {
+        cur += input.slice(i)
+        break
+      }
+      cur += input.slice(i, end + 1)
+      i = end
+      continue
     }
-    if (!inSingle && !inDouble && depth === 0 && input.slice(i, i + sep.length) === sep) {
+    if (ch === '(') depth++
+    else if (ch === ')') depth = Math.max(0, depth - 1)
+    if (depth === 0 && input.slice(i, i + sep.length) === sep) {
       out.push(cur.trim())
       cur = ''
       i += sep.length - 1
@@ -61,8 +79,13 @@ function splitTopLevel(input: string, sep: string): string[] {
 
 function parseLiteral(raw: string): unknown {
   const s = raw.trim()
-  if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
-    return s.slice(1, -1)
+  if (s.startsWith("'") || s.startsWith('"')) {
+    const quote = s[0]!
+    if (s.length < 2 || scanSqlStringEnd(s, 0) !== s.length - 1) {
+      throw new Error(`Invalid SQL string literal: ${raw}`)
+    }
+    const inner = s.slice(1, -1)
+    return inner.split(`${quote}${quote}`).join(quote)
   }
   if (/^null$/i.test(s)) return null
   if (/^true$/i.test(s)) return true
@@ -183,16 +206,19 @@ function stripOuterParens(expr: string): string {
   let s = expr.trim()
   while (s.startsWith('(') && s.endsWith(')')) {
     let depth = 0
-    let quote: string | null = null
     let wrapsAll = true
     for (let i = 0; i < s.length; i++) {
       const ch = s[i]!
-      if (quote) {
-        if (ch === quote) quote = null
+      if (ch === "'" || ch === '"') {
+        const end = scanSqlStringEnd(s, i)
+        if (end === -1) {
+          wrapsAll = false
+          break
+        }
+        i = end
         continue
       }
-      if (ch === "'" || ch === '"') quote = ch
-      else if (ch === '(') depth++
+      if (ch === '(') depth++
       else if (ch === ')') {
         depth--
         if (depth === 0 && i < s.length - 1) {
@@ -201,7 +227,7 @@ function stripOuterParens(expr: string): string {
         }
       }
     }
-    if (!wrapsAll) break
+    if (!wrapsAll || depth !== 0) break
     s = s.slice(1, -1).trim()
   }
   return s
@@ -210,20 +236,18 @@ function stripOuterParens(expr: string): string {
 function splitTopLevelLogical(expr: string, keyword: 'AND' | 'OR'): string[] {
   const out: string[] = []
   let depth = 0
-  let quote: string | null = null
   let start = 0
+  let matched = false
   const upper = expr.toUpperCase()
   const kwLen = keyword.length
-  const isBoundary = (ch: string | undefined) => !ch || /[\s()]/.test(ch)
+  const isBoundary = (ch: string | undefined) => !ch || /[\s()'"`]/.test(ch)
 
   for (let i = 0; i < expr.length; i++) {
     const ch = expr[i]!
-    if (quote) {
-      if (ch === quote) quote = null
-      continue
-    }
     if (ch === "'" || ch === '"') {
-      quote = ch
+      const end = scanSqlStringEnd(expr, i)
+      if (end === -1) throw new Error(`Unterminated string literal in WHERE clause: "${expr}"`)
+      i = end
       continue
     }
     if (ch === '(') {
@@ -240,13 +264,18 @@ function splitTopLevelLogical(expr: string, keyword: 'AND' | 'OR'): string[] {
       isBoundary(expr[i - 1]) &&
       isBoundary(expr[i + kwLen])
     ) {
+      matched = true
       const part = expr.slice(start, i).trim()
-      if (part) out.push(part)
+      if (!part) throw new Error(`Invalid SQL WHERE clause: missing operand before ${keyword}`)
+      out.push(part)
       i += kwLen - 1
       start = i + 1
     }
   }
   const tail = expr.slice(start).trim()
+  if (matched && !tail) {
+    throw new Error(`Invalid SQL WHERE clause: missing operand after ${keyword}`)
+  }
   if (tail) out.push(tail)
   return out
 }
@@ -372,28 +401,109 @@ function computeAgg(agg: NonNullable<SelectExpr['agg']>, field: string, group: R
   return maxVal
 }
 
+interface ParsedSqlClauses {
+  sql: string
+  selectRaw: string
+  whereRaw: string
+  groupRaw: string
+  orderRaw: string
+  limit: number
+  offset: number
+}
+
+function parseSqlClauses(rawSql: string): ParsedSqlClauses {
+  const sql = rawSql.trim().replace(/;+\s*$/, '')
+  const syntaxErr = () =>
+    new Error(
+      'Supported SQL syntax: SELECT <cols|agg> FROM data [WHERE ...] [GROUP BY ...] [ORDER BY ... ASC|DESC] [LIMIT N]',
+    )
+  if (!/^SELECT\s+/i.test(sql)) throw syntaxErr()
+
+  type ClauseName = 'FROM' | 'WHERE' | 'GROUP BY' | 'ORDER BY' | 'LIMIT' | 'OFFSET'
+  const hits: Array<{ name: ClauseName; start: number; end: number }> = []
+  const isBound = (ch: string | undefined) => !ch || /[\s()'"`]/.test(ch)
+
+  let depth = 0
+  for (let i = 6; i < sql.length; i++) {
+    const ch = sql[i]!
+    if (ch === "'" || ch === '"') {
+      const end = scanSqlStringEnd(sql, i)
+      if (end === -1) throw new Error('Unterminated string literal in SQL query.')
+      i = end
+      continue
+    }
+    if (ch === '(') {
+      depth++
+      continue
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1)
+      continue
+    }
+    if (depth !== 0 || !isBound(sql[i - 1])) continue
+    const slice = sql.slice(i)
+    const m = /^(FROM|WHERE|GROUP\s+BY|ORDER\s+BY|LIMIT|OFFSET)(?=[\s(]|$)/i.exec(slice)
+    if (m) {
+      const normalized = m[1]!.toUpperCase().replace(/\s+/g, ' ') as ClauseName
+      hits.push({ name: normalized, start: i, end: i + m[0].length })
+      i += m[0].length - 1
+    }
+  }
+
+  if (hits.length === 0 || hits[0]!.name !== 'FROM') throw syntaxErr()
+  const selectRaw = sql.slice(6, hits[0]!.start).trim()
+  if (!selectRaw) throw syntaxErr()
+
+  const orderRank: Record<ClauseName, number> = {
+    FROM: 0,
+    WHERE: 1,
+    'GROUP BY': 2,
+    'ORDER BY': 3,
+    LIMIT: 4,
+    OFFSET: 5,
+  }
+  const sections: Partial<Record<ClauseName, string>> = {}
+  let prevRank = -1
+  for (let k = 0; k < hits.length; k++) {
+    const cur = hits[k]!
+    const rank = orderRank[cur.name]
+    if (rank <= prevRank) throw syntaxErr()
+    prevRank = rank
+    const nextStart = hits[k + 1]?.start ?? sql.length
+    sections[cur.name] = sql.slice(cur.end, nextStart).trim()
+  }
+
+  const fromTarget = sections.FROM || ''
+  if (!/^[a-zA-Z0-9_."`'-]+$/.test(fromTarget)) throw syntaxErr()
+
+  let limit = 200
+  if (sections.LIMIT !== undefined) {
+    if (!/^\d+$/.test(sections.LIMIT)) throw syntaxErr()
+    limit = Math.min(2000, Math.max(1, Number(sections.LIMIT)))
+  }
+  let offset = 0
+  if (sections.OFFSET !== undefined) {
+    if (!/^\d+$/.test(sections.OFFSET)) throw syntaxErr()
+    offset = Math.max(0, Number(sections.OFFSET))
+  }
+
+  return {
+    sql,
+    selectRaw,
+    whereRaw: sections.WHERE || '',
+    groupRaw: sections['GROUP BY'] || '',
+    orderRaw: sections['ORDER BY'] || '',
+    limit,
+    offset,
+  }
+}
+
 export function executeSqlOnRows(
   rows: Row[],
   sourceColumns: string[],
   rawSql: string,
 ): Omit<SqlQueryResult, 'scannedRows' | 'truncatedSource' | 'elapsedMs' | 'engine'> {
-  const sql = rawSql.trim().replace(/;+\s*$/, '')
-  const m =
-    /^SELECT\s+([\s\S]+?)\s+FROM\s+[a-zA-Z0-9_."`'-]+(?:\s+WHERE\s+([\s\S]+?))?(?:\s+GROUP\s+BY\s+([\s\S]+?))?(?:\s+ORDER\s+BY\s+([\s\S]+?))?(?:\s+LIMIT\s+(\d+))?(?:\s+OFFSET\s+(\d+))?$/i.exec(
-      sql,
-    )
-  if (!m) {
-    throw new Error(
-      'Supported SQL syntax: SELECT <cols|agg> FROM data [WHERE ...] [GROUP BY ...] [ORDER BY ... ASC|DESC] [LIMIT N]',
-    )
-  }
-
-  const selectRaw = m[1]!.trim()
-  const whereRaw = (m[2] || '').trim()
-  const groupRaw = (m[3] || '').trim()
-  const orderRaw = (m[4] || '').trim()
-  const limit = m[5] ? Math.min(2000, Math.max(1, Number(m[5]))) : 200
-  const offset = m[6] ? Math.max(0, Number(m[6])) : 0
+  const { sql, selectRaw, whereRaw, groupRaw, orderRaw, limit, offset } = parseSqlClauses(rawSql)
 
   const filtered = whereRaw ? rows.filter((r) => evalWhere(r, whereRaw)) : rows
   const exprs = parseSelectList(selectRaw)
@@ -473,8 +583,12 @@ export async function queryCloudObjectSql(
   maxScanRows = 5000,
 ): Promise<SqlQueryResult> {
   const start = Date.now()
+  const safeMaxScanRows =
+    typeof maxScanRows === 'number' && Number.isFinite(maxScanRows)
+      ? Math.min(50_000, Math.max(10, Math.trunc(maxScanRows)))
+      : 5000
   const prev = await previewObject(driver, bucket, key, {
-    maxRows: maxScanRows,
+    maxRows: safeMaxScanRows,
     maxBytes: 2 * 1024 * 1024,
   })
   if (prev.kind !== 'parquet' && prev.kind !== 'table') {

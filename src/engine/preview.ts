@@ -166,14 +166,24 @@ function detectLanguage(key: string): string {
   return 'text'
 }
 
+function clampFiniteInt(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(value)))
+}
+
 export async function previewObject(
   driver: StorageDriver,
   bucket: string,
   key: string,
   opts?: { maxRows?: number; maxBytes?: number },
 ): Promise<ObjectPreviewResult> {
-  const maxRows = Math.min(10_000, Math.max(10, opts?.maxRows ?? 100))
-  const maxBytes = Math.min(4 * 1024 * 1024, Math.max(16 * 1024, opts?.maxBytes ?? 256 * 1024))
+  const maxRows = clampFiniteInt(opts?.maxRows, 100, 10, 10_000)
+  const maxBytes = clampFiniteInt(opts?.maxBytes, 256 * 1024, 16 * 1024, 4 * 1024 * 1024)
   const stat = await driver.statObject(bucket, key)
   const lower = key.toLowerCase()
 

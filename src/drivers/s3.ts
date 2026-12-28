@@ -8,6 +8,7 @@ import {
   CopyObjectCommand,
   CreateBucketCommand,
   DeleteBucketCorsCommand,
+  DeleteBucketEncryptionCommand,
   DeleteBucketLifecycleCommand,
   DeleteBucketPolicyCommand,
   DeleteObjectsCommand,
@@ -40,6 +41,7 @@ import {
 } from '@aws-sdk/client-s3'
 import { Upload } from '@aws-sdk/lib-storage'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import { assertSafeExternalUrl } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
 import type {
   BucketGovernance,
@@ -123,6 +125,12 @@ export class S3StorageDriver implements StorageDriver {
     this.provider = profile.provider
     this.region = profile.region || (profile.provider === 'r2' ? 'auto' : 'us-east-1')
     this.endpoint = profile.endpoint?.trim() || undefined
+    if (this.endpoint) {
+      assertSafeExternalUrl(
+        this.endpoint.includes('://') ? this.endpoint : `https://${this.endpoint}`,
+        'S3 endpoint',
+      )
+    }
     this.defaultBucket = profile.defaultBucket?.trim() || undefined
 
     const forcePathStyle =
@@ -464,7 +472,10 @@ export class S3StorageDriver implements StorageDriver {
         lastModified: d.LastModified?.toISOString() || '',
       })
     }
-    out.sort((a, b) => b.lastModified.localeCompare(a.lastModified))
+    out.sort(
+      (a, b) =>
+        b.lastModified.localeCompare(a.lastModified) || Number(b.isLatest) - Number(a.isLatest),
+    )
     return out
   }
 
@@ -561,10 +572,10 @@ export class S3StorageDriver implements StorageDriver {
       }
     }
 
-    const encAlgo = unreadable.has('encryption')
-      ? 'Unknown'
-      : enc?.ServerSideEncryptionConfiguration?.Rules?.[0]?.ApplyServerSideEncryptionByDefault
-          ?.SSEAlgorithm || 'None'
+    const encDefault =
+      enc?.ServerSideEncryptionConfiguration?.Rules?.[0]?.ApplyServerSideEncryptionByDefault
+    const encAlgo = unreadable.has('encryption') ? 'Unknown' : encDefault?.SSEAlgorithm || 'None'
+    const encKmsKeyId = unreadable.has('encryption') ? undefined : encDefault?.KMSMasterKeyID
 
     const lifecycleRules: LifecycleRuleView[] = (lc?.Rules || []).map((r, idx) => ({
       id: r.ID || `rule-${idx + 1}`,
@@ -601,6 +612,7 @@ export class S3StorageDriver implements StorageDriver {
             ? 'Suspended'
             : 'Disabled',
       encryption: encAlgo,
+      ...(encKmsKeyId ? { encryptionKmsKeyId: encKmsKeyId } : {}),
       ownership: own?.OwnershipControls?.Rules?.[0]?.ObjectOwnership,
       publicAccessBlock: bpa?.PublicAccessBlockConfiguration
         ? {
@@ -704,16 +716,43 @@ export class S3StorageDriver implements StorageDriver {
       }),
     )
   }
+
+  async deleteBucketEncryption(bucket: string): Promise<void> {
+    await this.client.send(new DeleteBucketEncryptionCommand({ Bucket: bucket }))
+  }
+}
+
+function reviveS3DateFields(rule: Record<string, unknown>): void {
+  const reviveDate = (obj: Record<string, unknown> | undefined) => {
+    if (!obj || typeof obj !== 'object') return
+    if (typeof obj.Date === 'string' && obj.Date) {
+      const parsed = new Date(obj.Date)
+      if (!Number.isNaN(parsed.getTime())) obj.Date = parsed
+    }
+  }
+  reviveDate(rule.Expiration as Record<string, unknown> | undefined)
+  if (Array.isArray(rule.Transitions)) {
+    for (const t of rule.Transitions) reviveDate(t as Record<string, unknown>)
+  }
 }
 
 export function serializeS3LifecycleRule(r: LifecycleRuleView): Record<string, unknown> {
   if (r.raw && typeof r.raw === 'object') {
     const base = structuredClone(r.raw) as Record<string, unknown>
-    if (r.minObjectSizeBytes !== undefined) {
+    reviveS3DateFields(base)
+    if (typeof r.minObjectSizeBytes === 'number' && Number.isFinite(r.minObjectSizeBytes)) {
       const existingFilter =
         base.Filter && typeof base.Filter === 'object'
           ? (base.Filter as Record<string, unknown>)
           : {}
+      const existingAnd =
+        existingFilter.And && typeof existingFilter.And === 'object'
+          ? (existingFilter.And as Record<string, unknown>)
+          : undefined
+      const currentMin = existingAnd?.ObjectSizeGreaterThan ?? existingFilter.ObjectSizeGreaterThan
+      if (currentMin === r.minObjectSizeBytes) {
+        return base
+      }
       const existingPrefix =
         typeof existingFilter.Prefix === 'string'
           ? existingFilter.Prefix
@@ -721,30 +760,37 @@ export function serializeS3LifecycleRule(r: LifecycleRuleView): Record<string, u
             ? base.Prefix
             : undefined
       delete base.Prefix
-      if (existingFilter.And && typeof existingFilter.And === 'object') {
+      const {
+        And: _and,
+        Prefix: _pref,
+        Tag: existingTag,
+        ObjectSizeLessThan: existingLessThan,
+        ObjectSizeGreaterThan: _oldGt,
+        ...extraFilterFields
+      } = existingFilter
+      if (existingAnd) {
         base.Filter = {
+          ...extraFilterFields,
           And: {
-            ...(existingFilter.And as Record<string, unknown>),
+            ...existingAnd,
             ObjectSizeGreaterThan: r.minObjectSizeBytes,
           },
         }
-      } else if (
-        existingFilter.Tag ||
-        existingPrefix ||
-        existingFilter.ObjectSizeLessThan !== undefined
-      ) {
+      } else if (existingTag || existingPrefix || existingLessThan !== undefined) {
         base.Filter = {
+          ...extraFilterFields,
           And: {
             ...(existingPrefix ? { Prefix: existingPrefix } : {}),
-            ...(existingFilter.Tag ? { Tags: [existingFilter.Tag] } : {}),
-            ...(existingFilter.ObjectSizeLessThan !== undefined
-              ? { ObjectSizeLessThan: existingFilter.ObjectSizeLessThan }
-              : {}),
+            ...(existingTag ? { Tags: [existingTag] } : {}),
+            ...(existingLessThan !== undefined ? { ObjectSizeLessThan: existingLessThan } : {}),
             ObjectSizeGreaterThan: r.minObjectSizeBytes,
           },
         }
       } else {
-        base.Filter = { ObjectSizeGreaterThan: r.minObjectSizeBytes }
+        base.Filter = {
+          ...extraFilterFields,
+          ObjectSizeGreaterThan: r.minObjectSizeBytes,
+        }
       }
     }
     return base

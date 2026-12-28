@@ -479,6 +479,156 @@ function tokenizeSegment(segment: string): string[] {
   return raw.slice(i).map((t) => t.replace(/^["']|["']$/g, ''))
 }
 
+const CURL_MUTATING_LONG_FLAGS = new Set([
+  '--output',
+  '--remote-name',
+  '--remote-name-all',
+  '--remote-header-name',
+  '--cookie-jar',
+  '--dump-header',
+  '--trace',
+  '--trace-ascii',
+  '--config',
+  '--upload-file',
+  '--data',
+  '--data-ascii',
+  '--data-binary',
+  '--data-raw',
+  '--data-urlencode',
+  '--json',
+  '--form',
+  '--form-string',
+  '--form-escape',
+  '--mail-from',
+  '--mail-rcpt',
+  '--ftp-create-dirs',
+  '--append',
+  '--create-dirs',
+  '--next',
+])
+
+const CURL_READONLY_VALUE_SHORT_FLAGS = new Set([
+  'H',
+  'A',
+  'e',
+  'u',
+  'b',
+  'm',
+  'r',
+  'w',
+  'x',
+  'E',
+  'U',
+  'C',
+  'y',
+  'Y',
+  'z',
+])
+
+function isReadOnlyCurl(args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!
+    if (tok === '--') break
+    if (tok.startsWith('--')) {
+      const eq = tok.indexOf('=')
+      const flag = eq >= 0 ? tok.slice(0, eq) : tok
+      const inlineVal = eq >= 0 ? tok.slice(eq + 1) : undefined
+      if (CURL_MUTATING_LONG_FLAGS.has(flag)) return false
+      if (flag === '--request') {
+        const method = inlineVal !== undefined ? inlineVal : args[++i]
+        if (!method || !/^(GET|HEAD)$/i.test(method)) return false
+      }
+      continue
+    }
+    if (tok.startsWith('-') && tok.length > 1) {
+      const cluster = tok.slice(1)
+      for (let j = 0; j < cluster.length; j++) {
+        const ch = cluster[j]!
+        if ('oOJcDdTFKa'.includes(ch)) return false
+        if (ch === 'X') {
+          const rest = cluster.slice(j + 1).replace(/^=/, '')
+          const method = rest || args[++i]
+          if (!method || !/^(GET|HEAD)$/i.test(method)) return false
+          break
+        }
+        if (CURL_READONLY_VALUE_SHORT_FLAGS.has(ch)) {
+          if (j === cluster.length - 1) i++
+          break
+        }
+      }
+    }
+  }
+  return true
+}
+
+const WGET_MUTATING_LONG_FLAGS = new Set([
+  '--post-data',
+  '--post-file',
+  '--body-data',
+  '--body-file',
+  '--save-cookies',
+  '--save-headers',
+  '--directory-prefix',
+  '--output-file',
+  '--append-output',
+  '--config',
+  '--mirror',
+  '--recursive',
+  '--page-requisites',
+  '--convert-links',
+  '--input-file',
+  '--warc-file',
+])
+
+function isReadOnlyWget(args: string[]): boolean {
+  let noFileWrite = false
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!
+    if (tok === '--') break
+    if (tok.startsWith('--')) {
+      const eq = tok.indexOf('=')
+      const flag = eq >= 0 ? tok.slice(0, eq) : tok
+      const inlineVal = eq >= 0 ? tok.slice(eq + 1) : undefined
+      if (WGET_MUTATING_LONG_FLAGS.has(flag)) return false
+      if (flag === '--method') {
+        const method = inlineVal !== undefined ? inlineVal : args[++i]
+        if (!method || !/^(GET|HEAD)$/i.test(method)) return false
+        continue
+      }
+      if (flag === '--spider') {
+        noFileWrite = true
+        continue
+      }
+      if (flag === '--output-document') {
+        const dest = inlineVal !== undefined ? inlineVal : args[++i]
+        if (dest === '-') {
+          noFileWrite = true
+          continue
+        }
+        return false
+      }
+      continue
+    }
+    if (tok.startsWith('-') && tok.length > 1) {
+      const cluster = tok.slice(1)
+      for (let j = 0; j < cluster.length; j++) {
+        const ch = cluster[j]!
+        if ('Pmrpkoai'.includes(ch)) return false
+        if (ch === 'O') {
+          const rest = cluster.slice(j + 1).replace(/^=/, '')
+          const dest = rest || args[++i]
+          if (dest === '-') {
+            noFileWrite = true
+            break
+          }
+          return false
+        }
+      }
+    }
+  }
+  return noFileWrite
+}
+
 function classifySingleSegment(segment: string) {
   const tokens = tokenizeSegment(segment)
   if (tokens.length === 0) return mk('read', 'noop', 'Empty segment')
@@ -654,14 +804,15 @@ function classifySingleSegment(segment: string) {
       ? mk('read', 'git', `Read-only git ${sub1}`)
       : mk('write', 'git', `Mutating git ${sub1}`)
   }
-  if (bin === 'curl' || bin === 'wget') {
-    const mut = tokens.some(
-      (t) =>
-        /^(POST|PUT|DELETE|PATCH)$/i.test(t) || ['-d', '--data', '-T', '--upload-file'].includes(t),
-    )
-    return mut
-      ? mk('write', 'http', `Mutating HTTP via ${bin}`)
-      : mk('read', 'http', `Read-only HTTP via ${bin}`)
+  if (bin === 'curl') {
+    return isReadOnlyCurl(tokens.slice(1))
+      ? mk('read', 'http', 'Read-only HTTP via curl')
+      : mk('write', 'http', 'Mutating or file-writing HTTP via curl')
+  }
+  if (bin === 'wget') {
+    return isReadOnlyWget(tokens.slice(1))
+      ? mk('read', 'http', 'Read-only HTTP via wget')
+      : mk('write', 'http', 'Mutating or file-writing HTTP via wget')
   }
   if (READ_POSIX.has(bin)) return mk('read', 'shell', `Read-only shell utility: ${bin}`)
   return mk('write', bin, `Command "${bin}" may modify local or cloud state`)

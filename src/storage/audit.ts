@@ -9,6 +9,11 @@
 import { APP_VERSION } from '../generated/assets.js'
 import type { StorageProfile } from '../state/files.js'
 import { estimateMonthlyWasteUsd, simulateStorageTransition } from './cost.js'
+import {
+  hasRestrictiveCondition,
+  isWildcardPrincipal,
+  normalizePolicyStatements,
+} from './policy-eval.js'
 import { resolveStorageProfile, s3List, signedS3Request, xmlBlocks, xmlTag } from './s3.js'
 
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'info'
@@ -53,24 +58,6 @@ export interface AuditReport {
     estimatedMonthlyWasteUsd: number
   }
   buckets: AuditedBucketSummary[]
-}
-
-function isWildcardPrincipal(principal: unknown): boolean {
-  if (principal === '*') return true
-  if (typeof principal === 'object' && principal !== null) {
-    const aws = (principal as { AWS?: unknown }).AWS
-    if (aws === '*') return true
-    if (Array.isArray(aws) && aws.includes('*')) return true
-  }
-  return false
-}
-
-function hasRestrictiveCondition(cond: unknown): boolean {
-  if (!cond || typeof cond !== 'object') return false
-  const text = JSON.stringify(cond)
-  return /aws:SourceArn|aws:SourceVpc|aws:SourceVpce|aws:PrincipalOrgID|aws:SourceAccount|aws:SourceIp/i.test(
-    text,
-  )
 }
 
 export async function auditSingleBucket(
@@ -149,8 +136,8 @@ export async function auditSingleBucket(
   // 2. Bucket Policy wildcard principal without restrictive Condition
   if (polRes.ok) {
     try {
-      const pol = JSON.parse(polRes.body) as { Statement?: Array<Record<string, unknown>> }
-      const stmts = Array.isArray(pol.Statement) ? pol.Statement : []
+      const pol = JSON.parse(polRes.body) as unknown
+      const stmts = normalizePolicyStatements(pol)
       for (const st of stmts) {
         if (
           String(st.Effect || '').toLowerCase() === 'allow' &&
