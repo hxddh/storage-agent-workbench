@@ -16,7 +16,13 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { RiskLevel } from '../safety/policy.js'
+import { parseStrictPascalBpaSpec } from '../safety/url.js'
 import { getHomeDir, type StorageProfile } from '../state/files.js'
+import {
+  hasRestrictiveCondition,
+  isWildcardPrincipal,
+  normalizePolicyStatements,
+} from './policy-eval.js'
 import { resolveStorageProfile, signedS3Request, xmlBlocks, xmlTag } from './s3.js'
 
 export type BucketConfigKind = 'policy' | 'lifecycle' | 'public-access-block' | 'encryption'
@@ -237,7 +243,8 @@ function serializeMergedLifecycleXml(
 }
 
 function serializeBpaXml(spec: PublicAccessBlockSpec): string {
-  return `<?xml version="1.0" encoding="UTF-8"?><PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>${spec.BlockPublicAcls}</BlockPublicAcls><IgnorePublicAcls>${spec.IgnorePublicAcls}</IgnorePublicAcls><BlockPublicPolicy>${spec.BlockPublicPolicy}</BlockPublicPolicy><RestrictPublicBuckets>${spec.RestrictPublicBuckets}</RestrictPublicBuckets></PublicAccessBlockConfiguration>`
+  const safe = parseStrictPascalBpaSpec(spec)
+  return `<?xml version="1.0" encoding="UTF-8"?><PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><BlockPublicAcls>${safe.BlockPublicAcls ? 'true' : 'false'}</BlockPublicAcls><IgnorePublicAcls>${safe.IgnorePublicAcls ? 'true' : 'false'}</IgnorePublicAcls><BlockPublicPolicy>${safe.BlockPublicPolicy ? 'true' : 'false'}</BlockPublicPolicy><RestrictPublicBuckets>${safe.RestrictPublicBuckets ? 'true' : 'false'}</RestrictPublicBuckets></PublicAccessBlockConfiguration>`
 }
 
 function serializeEncryptionXml(spec: EncryptionSpec): string {
@@ -545,22 +552,26 @@ export async function proposeBucketMutation(opts: {
     }
     proposedParsed = merged
   } else if (opts.kind === 'policy') {
-    const pol = opts.proposed as { Statement?: Array<Record<string, unknown>> }
-    const stmts = Array.isArray(pol?.Statement) ? pol.Statement : []
+    const stmts = normalizePolicyStatements(opts.proposed)
     for (const st of stmts) {
       const eff = String(st.Effect || '').toLowerCase()
-      const pText = JSON.stringify(st.Principal ?? '')
-      const isWild = st.Principal === '*' || pText.includes('"*"')
-      const hasCond = Boolean(st.Condition && Object.keys(st.Condition as object).length > 0)
-      if (eff === 'allow' && isWild && !hasCond) {
+      const isWild = isWildcardPrincipal(st.Principal)
+      const hasAnyCond = Boolean(
+        st.Condition &&
+          typeof st.Condition === 'object' &&
+          !Array.isArray(st.Condition) &&
+          Object.keys(st.Condition as object).length > 0,
+      )
+      const hasRestrictive = hasRestrictiveCondition(st.Condition)
+      if (eff === 'allow' && isWild && !hasRestrictive) {
         risk = 'destructive'
         warnings.push({
           severity: 'critical',
           code: 'PUBLIC_EXPOSURE',
-          message: `Statement "${String(st.Sid || 'unnamed')}" grants unrestricted public Principal "*" with no Condition!`,
+          message: `Statement "${String(st.Sid || 'unnamed')}" grants unrestricted public Principal "*" with no restrictive Condition!`,
         })
       }
-      if (eff === 'deny' && isWild && !hasCond && !st.NotPrincipal) {
+      if (eff === 'deny' && isWild && !hasAnyCond && !st.NotPrincipal) {
         const acts = JSON.stringify(st.Action ?? '')
         if (acts.includes('"s3:*"') || acts.includes('"*"') || acts.includes('PutBucketPolicy')) {
           risk = 'destructive'
@@ -574,7 +585,8 @@ export async function proposeBucketMutation(opts: {
     }
     proposedRaw = JSON.stringify(opts.proposed, null, 2)
   } else if (opts.kind === 'public-access-block') {
-    const next = opts.proposed as PublicAccessBlockSpec
+    const next = parseStrictPascalBpaSpec(opts.proposed)
+    proposedParsed = next
     const prev = live.parsed as PublicAccessBlockSpec | null
     const relaxed: string[] = []
     if (prev) {

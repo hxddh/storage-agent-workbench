@@ -54,6 +54,12 @@ import {
 } from '../safety/policy.js'
 import { registerRuntimeSecret } from '../safety/redact.js'
 import {
+  assertSafeCosEndpoint,
+  assertSafeExternalUrl,
+  parseStrictBpaConfig,
+  validateBucketName,
+} from '../safety/url.js'
+import {
   createSession,
   deleteSession,
   listSessions,
@@ -595,6 +601,21 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           sendJson(res, 400, { error: 'Access Key ID and Secret Access Key are required.' })
           return
         }
+        if (profile.endpoint) {
+          try {
+            if (profile.provider === 'cos') {
+              assertSafeCosEndpoint(profile.endpoint, profile.region, profile.defaultBucket)
+            } else {
+              assertSafeExternalUrl(
+                profile.endpoint.includes('://') ? profile.endpoint : `https://${profile.endpoint}`,
+                'storage endpoint',
+              )
+            }
+          } catch (err) {
+            sendJson(res, 400, { error: formatFriendlyError(err) })
+            return
+          }
+        }
         if (path.endsWith('/test')) {
           const drv = createDriverFromProfile(profile)
           try {
@@ -657,11 +678,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
       if (req.method === 'POST' && path === '/api/buckets') {
         const body = await readJsonBody(req)
-        const name = String(body.name || '').trim()
-        if (!name) {
-          sendJson(res, 400, { error: 'Bucket name is required.' })
+        const checked = validateBucketName(body.name)
+        if (!checked.ok) {
+          sendJson(res, 400, { error: checked.error })
           return
         }
+        const name = checked.name
         const driver = getDriver(body.conn)
         if (!driver.createBucket) {
           sendJson(res, 400, {
@@ -670,7 +692,20 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           return
         }
         const beforeNames = new Set((await driver.listBuckets().catch(() => [])).map((b) => b.name))
-        await driver.createBucket(name)
+        try {
+          await driver.createBucket(name)
+        } catch (err) {
+          const msg = formatFriendlyError(err)
+          if (/already exists/i.test(msg)) {
+            sendJson(res, 409, { error: msg })
+            return
+          }
+          if (/invalid bucket name|required|between 3 and 63/i.test(msg)) {
+            sendJson(res, 400, { error: msg })
+            return
+          }
+          throw err
+        }
         const buckets = await driver.listBuckets().catch(() => [])
         const createdBucket =
           buckets.find((b) => b.name === name)?.name ||
@@ -723,7 +758,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             }
           }
           if (matches.length >= 500) break
-          if (!page.truncated || !page.nextCursor) break
+          if (!page.truncated) {
+            truncated = false
+            break
+          }
+          if (!page.nextCursor) {
+            truncated = true
+            break
+          }
           cursor = page.nextCursor
           if (scanned >= maxScan) truncated = true
         }
@@ -783,10 +825,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         } else if (kind === 'bpa') {
           if (!driver.putBucketPublicAccessBlock)
             throw new Error('Driver does not support PublicAccessBlock.')
-          await driver.putBucketPublicAccessBlock(
-            bucket,
-            body.publicAccessBlock as PublicAccessBlockConfig,
-          )
+          let strictBpa: PublicAccessBlockConfig
+          try {
+            strictBpa = parseStrictBpaConfig(body.publicAccessBlock)
+          } catch (err) {
+            sendJson(res, 400, { error: formatFriendlyError(err) })
+            return
+          }
+          await driver.putBucketPublicAccessBlock(bucket, strictBpa)
         } else if (kind === 'referer') {
           if (!driver.putBucketReferer) throw new Error('Driver does not support Referer editing.')
           await driver.putBucketReferer(bucket, body.referer as RefererConfig)
@@ -1200,8 +1246,17 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           return
         }
         const driver = getDriver(body.conn)
-        const snap = await applySafeFix(driver, snapshotId)
-        sendJson(res, 200, { ok: true, snapshot: snap })
+        try {
+          const snap = await applySafeFix(driver, snapshotId)
+          sendJson(res, 200, { ok: true, snapshot: snap })
+        } catch (err) {
+          const msg = formatFriendlyError(err)
+          if (/not found/i.test(msg)) sendJson(res, 404, { error: msg })
+          else if (/belongs to connection/i.test(msg)) sendJson(res, 403, { error: msg })
+          else if (/already(?: been)? applied|already rolled back/i.test(msg))
+            sendJson(res, 409, { error: msg })
+          else throw err
+        }
         return
       }
 
@@ -1218,8 +1273,17 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const snapId = safeDecodeURIComponent(opsRb[1]!, 'snapshot ID')
         const body = await readJsonBody(req)
         const driver = getDriver(body.conn)
-        const snap = await rollbackSafeFix(driver, snapId)
-        sendJson(res, 200, { ok: true, snapshot: snap })
+        try {
+          const snap = await rollbackSafeFix(driver, snapId)
+          sendJson(res, 200, { ok: true, snapshot: snap })
+        } catch (err) {
+          const msg = formatFriendlyError(err)
+          if (/not found/i.test(msg)) sendJson(res, 404, { error: msg })
+          else if (/belongs to connection/i.test(msg)) sendJson(res, 403, { error: msg })
+          else if (/(?:not|never) applied|already rolled back/i.test(msg))
+            sendJson(res, 409, { error: msg })
+          else throw err
+        }
         return
       }
 
@@ -1266,16 +1330,36 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           return
         }
         const driver = getDriver(body.conn)
-        const result = await probeCors(driver, bucket, {
-          url: typeof body.url === 'string' ? body.url : undefined,
-          key: typeof body.key === 'string' ? body.key : undefined,
-          origin: String(body.origin || 'https://app.example.com'),
-          method: String(body.method || 'GET'),
-          requestHeaders: Array.isArray(body.requestHeaders)
-            ? body.requestHeaders.map(String)
-            : undefined,
-        })
-        sendJson(res, 200, result)
+        const origin = String(body.origin || 'https://app.example.com')
+        const method = String(body.method || 'GET').toUpperCase()
+        try {
+          const result = await probeCors(driver, bucket, {
+            url: typeof body.url === 'string' ? body.url : undefined,
+            key: typeof body.key === 'string' ? body.key : undefined,
+            origin,
+            method,
+            requestHeaders: Array.isArray(body.requestHeaders)
+              ? body.requestHeaders.map(String)
+              : undefined,
+          })
+          sendJson(res, 200, result)
+        } catch (err) {
+          const msg = formatFriendlyError(err)
+          if (/Blocked|Invalid CORS probe URL|only http:\/\/ or https:\/\//i.test(msg)) {
+            sendJson(res, 400, {
+              error: msg,
+              allowed: false,
+              mode: 'live-http',
+              targetUrl: typeof body.url === 'string' ? body.url : '',
+              origin,
+              method,
+              responseHeaders: {},
+              diagnosis: msg,
+            })
+            return
+          }
+          throw err
+        }
         return
       }
 
@@ -1567,25 +1651,42 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         }
 
         // Inject active Workbench context so Copilot knows exact connection/bucket/prefix/inspected/selected objects
-        const wb = body.workbenchContext as
-          | {
-              conn?: string
-              bucket?: string
-              prefix?: string
-              inspectedKey?: string | null
-              selectedKeys?: string[]
-              activeTab?: string
-            }
-          | undefined
-        const ctxParts = wb?.bucket
+        const rawWb =
+          body.workbenchContext &&
+          typeof body.workbenchContext === 'object' &&
+          !Array.isArray(body.workbenchContext)
+            ? (body.workbenchContext as Record<string, unknown>)
+            : undefined
+        const cleanCtxStr = (v: unknown, maxLen = 512): string | undefined => {
+          if (typeof v !== 'string') return undefined
+          const cleaned = v
+            .replace(/[\r\n\0]+/g, ' ')
+            .replace(/[\]"]/g, '')
+            .trim()
+            .slice(0, maxLen)
+          return cleaned || undefined
+        }
+        const wbBucket = cleanCtxStr(rawWb?.bucket, 128)
+        const wbConn = cleanCtxStr(rawWb?.conn, 128) || 'sandbox'
+        const wbPrefix = cleanCtxStr(rawWb?.prefix, 512) || ''
+        const wbTab = cleanCtxStr(rawWb?.activeTab, 64) || 'objects'
+        const wbInspectedKey = cleanCtxStr(rawWb?.inspectedKey, 1024)
+        const wbSelectedKeys = Array.isArray(rawWb?.selectedKeys)
+          ? rawWb.selectedKeys
+              .filter((k): k is string => typeof k === 'string')
+              .map((k) => cleanCtxStr(k, 1024))
+              .filter((k): k is string => Boolean(k))
+              .slice(0, 10)
+          : []
+        const ctxParts = wbBucket
           ? [
-              `connection="${wb.conn || 'sandbox'}"`,
-              `bucket="${wb.bucket}"`,
-              `prefix="${wb.prefix || ''}"`,
-              `tab="${wb.activeTab || 'objects'}"`,
-              ...(wb.inspectedKey ? [`currentlyInspecting="${wb.inspectedKey}"`] : []),
-              ...(wb.selectedKeys?.length
-                ? [`selectedKeys=${JSON.stringify(wb.selectedKeys.slice(0, 10))}`]
+              `connection="${wbConn}"`,
+              `bucket="${wbBucket}"`,
+              `prefix="${wbPrefix}"`,
+              `tab="${wbTab}"`,
+              ...(wbInspectedKey ? [`currentlyInspecting="${wbInspectedKey}"`] : []),
+              ...(wbSelectedKeys.length > 0
+                ? [`selectedKeys=${JSON.stringify(wbSelectedKeys)}`]
                 : []),
             ]
           : []

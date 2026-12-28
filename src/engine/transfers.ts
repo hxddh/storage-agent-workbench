@@ -307,31 +307,15 @@ export class TransferManager extends EventEmitter {
         const srcDriver = getDriver(params.sourceConnectionId)
         const dstDriver = getDriver(params.destConnectionId)
         const destPrefix = (params.destPrefix || '').replace(/^\/+/, '')
-
-        // Compute common directory prefix so keys from distinct folders never overwrite each other
-        const dirs = params.sourceKeys.map((k) => {
-          const idx = k.lastIndexOf('/')
-          return idx >= 0 ? k.slice(0, idx + 1) : ''
-        })
-        let commonDir = dirs[0] || ''
-        for (const d of dirs.slice(1)) {
-          while (commonDir && !d.startsWith(commonDir)) {
-            const cut = commonDir.slice(0, -1).lastIndexOf('/')
-            commonDir = cut >= 0 ? commonDir.slice(0, cut + 1) : ''
-          }
-        }
+        const normalizedDestPrefix = destPrefix
+          ? destPrefix.endsWith('/')
+            ? destPrefix
+            : `${destPrefix}/`
+          : ''
 
         for (const srcKey of params.sourceKeys) {
           if (ac.signal.aborted) return
-          const relPath =
-            commonDir && srcKey.startsWith(commonDir)
-              ? srcKey.slice(commonDir.length)
-              : params.sourceKeys.length === 1
-                ? srcKey.split('/').pop() || srcKey
-                : srcKey.replace(/^\/+/, '')
-          const destKey = destPrefix
-            ? `${destPrefix.endsWith('/') ? destPrefix : `${destPrefix}/`}${relPath}`
-            : srcKey
+          const destKey = normalizedDestPrefix ? `${normalizedDestPrefix}${srcKey}` : srcKey
 
           if (sameConn) {
             const st = await srcDriver.statObject(params.sourceBucket, srcKey).catch(() => null)

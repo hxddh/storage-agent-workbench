@@ -16,6 +16,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { registerRuntimeSecret } from '../safety/redact.js'
+import { assertSafeExternalUrl } from '../safety/url.js'
 import { readUserConfig, type StorageProfile } from '../state/files.js'
 
 const bucketRegionCache = new Map<string, string>()
@@ -322,7 +323,10 @@ function buildS3Url(
     base = new URL('https://service.cos.myqcloud.com')
     pathStyle = true
   } else if (rawEndpoint) {
-    base = new URL(rawEndpoint.includes('://') ? rawEndpoint : `https://${rawEndpoint}`)
+    base = assertSafeExternalUrl(
+      rawEndpoint.includes('://') ? rawEndpoint : `https://${rawEndpoint}`,
+      'storage endpoint',
+    )
     if (pathStyle === undefined) {
       const host = base.hostname.toLowerCase()
       const isIpOrLocal =

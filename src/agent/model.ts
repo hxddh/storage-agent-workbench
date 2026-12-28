@@ -8,6 +8,7 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import type { LanguageModel } from 'ai'
+import { isMetadataOrLinkLocalHost } from '../safety/url.js'
 import { readUserConfig } from '../state/files.js'
 
 export type ProviderName = 'anthropic' | 'openai' | 'gemini' | 'compatible'
@@ -404,20 +405,11 @@ function validateModelEndpointUrl(rawUrl: string): string | null {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return 'Base URL must use http:// or https://.'
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  if (
-    host === '169.254.169.254' ||
-    host.startsWith('169.254.') ||
-    host === '100.100.100.200' ||
-    host === 'metadata.google.internal' ||
-    host === 'metadata.goog' ||
-    host === 'fd00:ec2::254' ||
-    host.startsWith('fe80:') ||
-    host.startsWith('::ffff:169.254.') ||
-    host.startsWith('::ffff:a9fe:') ||
-    host === '::ffff:100.100.100.200' ||
-    host === '::ffff:6464:64c8'
-  ) {
+  const host = parsed.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
+  if (isMetadataOrLinkLocalHost(host)) {
     return `Blocked model endpoint pointing to link-local/metadata host "${host}".`
   }
   return null

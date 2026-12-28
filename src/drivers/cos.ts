@@ -5,6 +5,7 @@
  */
 import { PassThrough, Readable } from 'node:stream'
 import COS from 'cos-nodejs-sdk-v5'
+import { assertSafeCosEndpoint } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
 import type {
   BucketGovernance,
@@ -24,6 +25,13 @@ import type {
 
 function cleanEtag(etag?: string): string | undefined {
   return etag ? etag.replace(/^"+|"+$/g, '') : undefined
+}
+
+function toFiniteNumber(v: unknown): number | undefined {
+  if (v === undefined || v === null) return undefined
+  if (typeof v === 'string' && v.trim() === '') return undefined
+  const n = Number(v)
+  return Number.isFinite(n) ? n : undefined
 }
 
 const COS_REGIONAL_SERVICE_HOST_RE =
@@ -75,6 +83,9 @@ export class CosStorageDriver implements StorageDriver {
     this.region = profile.region || 'ap-guangzhou'
     this.endpoint = profile.endpoint?.trim() || undefined
     this.defaultBucket = profile.defaultBucket?.trim() || undefined
+    if (this.endpoint) {
+      assertSafeCosEndpoint(this.endpoint, this.region, this.defaultBucket)
+    }
     const domainOpts = this.endpoint ? resolveCosDomainOptions(this.endpoint) : {}
     this.cos = new COS({
       SecretId: profile.accessKeyId,
@@ -376,7 +387,10 @@ export class CosStorageDriver implements StorageDriver {
           lastModified: d.LastModified,
         })
       }
-      return out.sort((a, b) => b.lastModified.localeCompare(a.lastModified))
+      return out.sort(
+        (a, b) =>
+          b.lastModified.localeCompare(a.lastModified) || Number(b.isLatest) - Number(a.isLatest),
+      )
     } catch {
       return []
     }
@@ -429,7 +443,7 @@ export class CosStorageDriver implements StorageDriver {
       if (code === 'NoSuchBucket') return false
       return (
         e?.statusCode === 404 ||
-        /^NoSuch(CORSConfiguration|LifecycleConfiguration|BucketPolicy|ServerSideEncryptionConfiguration)/i.test(
+        /^NoSuch(CORSConfiguration|LifecycleConfiguration|BucketPolicy|ServerSideEncryptionConfiguration|EncryptionConfiguration)/i.test(
           code,
         )
       )
@@ -487,31 +501,13 @@ export class CosStorageDriver implements StorageDriver {
           allowedMethods: toArr(c.AllowedMethods ?? c.AllowedMethod),
           allowedHeaders: headers.length > 0 ? headers : undefined,
           exposeHeaders: expose.length > 0 ? expose : undefined,
-          maxAgeSeconds: c.MaxAgeSeconds ? Number(c.MaxAgeSeconds) : undefined,
+          maxAgeSeconds: toFiniteNumber(c.MaxAgeSeconds),
         }
       },
     )
 
-    const lifecycleRules: LifecycleRuleView[] = (
-      (lc?.Rules || []) as Array<Record<string, any>>
-    ).map((r, idx) => ({
-      id: r.ID || `rule-${idx + 1}`,
-      status: r.Status === 'Enabled' ? 'Enabled' : 'Disabled',
-      prefix: r.Filter?.Prefix || '',
-      expirationDays: r.Expiration?.Days,
-      abortIncompleteMultipartDays: r.AbortIncompleteMultipartUpload?.DaysAfterInitiation,
-      raw: r,
-    }))
-
-    const encAlgo = unreadable.has('encryption')
-      ? 'Unknown'
-      : enc?.EncryptionConfiguration?.Rules?.[0]?.ApplyServerSideEncryptionByDefault
-          ?.SSEAlgorithm ||
-        enc?.ServerSideEncryptionConfiguration?.Rule?.[0]?.ApplyServerSideEncryptionByDefault
-          ?.SSEAlgorithm ||
-        enc?.Rule?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm ||
-        'None'
-
+    const lifecycleRules = parseCosLifecycleRules((lc?.Rules || []) as Array<Record<string, any>>)
+    const encAlgo = unreadable.has('encryption') ? 'Unknown' : parseCosEncryptionAlgorithm(enc)
     const verStatus = ver?.VersioningConfiguration?.Status ?? ver?.Status
 
     return {
@@ -553,4 +549,62 @@ export class CosStorageDriver implements StorageDriver {
       })),
     })
   }
+}
+
+export function parseCosLifecycleRules(rawRules: Array<Record<string, any>>): LifecycleRuleView[] {
+  return rawRules.map((r, idx) => {
+    const rawTrans = r.Transitions ?? r.Transition
+    const transList = Array.isArray(rawTrans) ? rawTrans : rawTrans ? [rawTrans] : []
+    const transitions = transList
+      .map((t: Record<string, unknown>) => ({
+        days: toFiniteNumber(t.Days ?? t.days),
+        storageClass: String(t.StorageClass ?? t.storageClass ?? ''),
+      }))
+      .filter((t) => Boolean(t.storageClass))
+    const filter = r.Filter as Record<string, any> | undefined
+    const filterAnd = filter?.And as Record<string, any> | undefined
+    const prefix = String(filter?.Prefix ?? filterAnd?.Prefix ?? r.Prefix ?? '')
+    const minObjectSizeBytes =
+      toFiniteNumber(filter?.ObjectSizeGreaterThan) ??
+      toFiniteNumber(filterAnd?.ObjectSizeGreaterThan)
+    const expirationDays = toFiniteNumber(r.Expiration?.Days)
+    const noncurrentExpirationDays = toFiniteNumber(r.NoncurrentVersionExpiration?.NoncurrentDays)
+    const abortIncompleteMultipartDays = toFiniteNumber(
+      r.AbortIncompleteMultipartUpload?.DaysAfterInitiation,
+    )
+    return {
+      id: String(r.ID || `rule-${idx + 1}`),
+      status: r.Status === 'Enabled' ? 'Enabled' : 'Disabled',
+      prefix,
+      ...(minObjectSizeBytes !== undefined ? { minObjectSizeBytes } : {}),
+      ...(transitions.length > 0 ? { transitions } : {}),
+      ...(expirationDays !== undefined ? { expirationDays } : {}),
+      ...(noncurrentExpirationDays !== undefined ? { noncurrentExpirationDays } : {}),
+      ...(abortIncompleteMultipartDays !== undefined ? { abortIncompleteMultipartDays } : {}),
+      raw: r,
+    }
+  })
+}
+
+export function parseCosEncryptionAlgorithm(enc: Record<string, any> | null | undefined): string {
+  if (!enc || typeof enc !== 'object') return 'None'
+  const firstOf = (v: unknown): Record<string, any> | undefined =>
+    Array.isArray(v)
+      ? (v[0] as Record<string, any> | undefined)
+      : v && typeof v === 'object'
+        ? (v as Record<string, any>)
+        : undefined
+  const candidates = [
+    firstOf(enc.EncryptionConfiguration?.Rules),
+    firstOf(enc.EncryptionConfiguration?.Rule),
+    firstOf(enc.ServerSideEncryptionConfiguration?.Rules),
+    firstOf(enc.ServerSideEncryptionConfiguration?.Rule),
+    firstOf(enc.Rules),
+    firstOf(enc.Rule),
+  ]
+  for (const rule of candidates) {
+    const algo = rule?.ApplyServerSideEncryptionByDefault?.SSEAlgorithm
+    if (typeof algo === 'string' && algo) return algo
+  }
+  return 'None'
 }

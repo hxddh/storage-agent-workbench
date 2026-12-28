@@ -118,6 +118,7 @@ export interface BucketGovernance {
   region: string
   versioning: 'Enabled' | 'Suspended' | 'Disabled' | 'Unknown'
   encryption: string
+  encryptionKmsKeyId?: string
   ownership?: string
   acl?: string
   publicAccessBlock?: PublicAccessBlockConfig | null
@@ -214,6 +215,7 @@ export interface StorageDriver {
     algorithm: 'AES256' | 'aws:kms',
     kmsKeyId?: string,
   ): Promise<void>
+  deleteBucketEncryption?(bucket: string): Promise<void>
   putBucketReferer?(bucket: string, cfg: RefererConfig): Promise<void>
 }
 

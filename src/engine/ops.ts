@@ -18,6 +18,7 @@ import type {
   StorageDriver,
 } from '../drivers/types.js'
 import { APP_VERSION } from '../generated/assets.js'
+import { assertSafeExternalUrl } from '../safety/url.js'
 import { getHomeDir } from '../state/files.js'
 import {
   type AuditFinding,
@@ -26,6 +27,11 @@ import {
   type HealthScoreResult,
 } from '../storage/audit.js'
 import { computeUnifiedDiff } from '../storage/mutate.js'
+import {
+  hasRestrictiveCondition,
+  isWildcardPrincipal,
+  normalizePolicyStatements,
+} from '../storage/policy-eval.js'
 
 export type SafeFixActionId =
   | 'enable_bpa'
@@ -48,23 +54,6 @@ export interface DriverAuditReport extends AuditReport {
   actionableFindings: ActionableAuditFinding[]
   incompleteAudit?: boolean
   unreadableSectionsByBucket?: Record<string, GovernanceSection[]>
-}
-
-function isWildcardPrincipal(principal: unknown): boolean {
-  if (principal === '*') return true
-  if (typeof principal === 'object' && principal !== null) {
-    const aws = (principal as { AWS?: unknown }).AWS
-    if (aws === '*') return true
-    if (Array.isArray(aws) && aws.includes('*')) return true
-  }
-  return false
-}
-
-function hasRestrictiveCondition(cond: unknown): boolean {
-  if (!cond || typeof cond !== 'object') return false
-  return /aws:SourceArn|aws:SourceVpc|aws:SourceVpce|aws:PrincipalOrgID|aws:SourceAccount|aws:SourceIp/i.test(
-    JSON.stringify(cond),
-  )
 }
 
 export async function runDriverAudit(
@@ -167,16 +156,10 @@ export async function runDriverAudit(
     }
 
     // 4. Bucket Policy public wildcard Allow
-    const policyStatements: Array<Record<string, unknown>> = unreadable.has('policy')
-      ? []
-      : Array.isArray(gov.policy?.Statement)
-        ? (gov.policy!.Statement as Array<Record<string, unknown>>)
-        : gov.policy?.Statement && typeof gov.policy.Statement === 'object'
-          ? [gov.policy.Statement as Record<string, unknown>]
-          : []
+    const policyStatements = unreadable.has('policy') ? [] : normalizePolicyStatements(gov.policy)
     for (const st of policyStatements) {
       if (
-        st.Effect === 'Allow' &&
+        String(st.Effect || '').toLowerCase() === 'allow' &&
         isWildcardPrincipal(st.Principal) &&
         !hasRestrictiveCondition(st.Condition)
       ) {
@@ -448,6 +431,8 @@ export function loadOpsSnapshot(id: string): OpsSnapshot | null {
       !parsed ||
       typeof parsed !== 'object' ||
       parsed.id !== id ||
+      typeof parsed.connectionId !== 'string' ||
+      !parsed.connectionId.trim() ||
       !parsed.actionId ||
       !parsed.bucket
     ) {
@@ -515,15 +500,11 @@ export async function previewSafeFix(
   } else if (actionId === 'remove_public_policy_wildcard') {
     title = `Remove public wildcard Principal "*" policy statements on ${bucket}`
     previousState = gov.policy
-    const rawStatements: Array<Record<string, unknown>> = Array.isArray(gov.policy?.Statement)
-      ? (gov.policy!.Statement as Array<Record<string, unknown>>)
-      : gov.policy?.Statement && typeof gov.policy.Statement === 'object'
-        ? [gov.policy.Statement as Record<string, unknown>]
-        : []
+    const rawStatements = normalizePolicyStatements(gov.policy)
     const kept = rawStatements.filter(
       (st) =>
         !(
-          st.Effect === 'Allow' &&
+          String(st.Effect || '').toLowerCase() === 'allow' &&
           isWildcardPrincipal(st.Principal) &&
           !hasRestrictiveCondition(st.Condition)
         ),
@@ -574,7 +555,10 @@ export async function previewSafeFix(
     terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}_ver" {\n  bucket = "${bucket}"\n  rule {\n    id     = "sagent-expire-noncurrent-90d"\n    status = "Enabled"\n    noncurrent_version_expiration { noncurrent_days = 90 }\n  }\n}`
   } else if (actionId === 'enable_encryption_aes256') {
     title = `Enable AES256 default server-side encryption on ${bucket}`
-    previousState = { encryption: gov.encryption }
+    previousState = {
+      encryption: gov.encryption,
+      ...(gov.encryptionKmsKeyId ? { kmsKeyId: gov.encryptionKmsKeyId } : {}),
+    }
     proposedState = { encryption: 'AES256' }
     terraformHcl = `resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  rule { apply_server_side_encryption_by_default { sse_algorithm = "AES256" } }\n}`
   } else if (actionId === 'apply_cors_rule') {
@@ -616,10 +600,18 @@ export async function applySafeFix(
 ): Promise<OpsSnapshot> {
   const snap = loadOpsSnapshot(snapshotId)
   if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
-  if (snap.connectionId && snap.connectionId.toLowerCase() !== driver.id.toLowerCase()) {
+  if (!snap.connectionId || snap.connectionId.toLowerCase() !== driver.id.toLowerCase()) {
     throw new Error(
-      `Snapshot "${snapshotId}" belongs to connection "${snap.connectionId}", not "${driver.id}".`,
+      `Snapshot "${snapshotId}" belongs to connection "${snap.connectionId || 'unknown'}", not "${driver.id}".`,
     )
+  }
+  if (snap.rolledBackAt) {
+    throw new Error(
+      `Snapshot "${snapshotId}" was already rolled back at ${snap.rolledBackAt}; create a fresh preview before re-applying.`,
+    )
+  }
+  if (snap.applied) {
+    throw new Error(`Snapshot "${snapshotId}" has already been applied.`)
   }
 
   if (snap.actionId === 'enable_bpa') {
@@ -668,13 +660,16 @@ export async function rollbackSafeFix(
 ): Promise<OpsSnapshot> {
   const snap = loadOpsSnapshot(snapshotId)
   if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (!snap.connectionId || snap.connectionId.toLowerCase() !== driver.id.toLowerCase()) {
+    throw new Error(
+      `Snapshot "${snapshotId}" belongs to connection "${snap.connectionId || 'unknown'}", not "${driver.id}".`,
+    )
+  }
   if (!snap.applied) {
     throw new Error(`Snapshot "${snapshotId}" was never applied; nothing to roll back.`)
   }
-  if (snap.connectionId && snap.connectionId.toLowerCase() !== driver.id.toLowerCase()) {
-    throw new Error(
-      `Snapshot "${snapshotId}" belongs to connection "${snap.connectionId}", not "${driver.id}".`,
-    )
+  if (snap.rolledBackAt) {
+    throw new Error(`Snapshot "${snapshotId}" was already rolled back at ${snap.rolledBackAt}.`)
   }
 
   if (snap.actionId === 'enable_bpa' && driver.putBucketPublicAccessBlock) {
@@ -700,7 +695,23 @@ export async function rollbackSafeFix(
   } else if (snap.actionId === 'apply_cors_rule' && driver.putBucketCors) {
     await driver.putBucketCors(snap.bucket, snap.previousState as CorsRule[])
   } else if (snap.actionId === 'enable_encryption_aes256') {
-    // Encryption rollback is informational when prior encryption was None
+    const prev = (snap.previousState || {}) as { encryption?: string; kmsKeyId?: string }
+    const prevAlgo = String(prev.encryption || 'None')
+    if (prevAlgo === 'None' || !prevAlgo) {
+      if (!driver.deleteBucketEncryption) {
+        throw new Error(
+          `Driver "${driver.provider}" does not support deleting bucket encryption to roll back to unencrypted state.`,
+        )
+      }
+      await driver.deleteBucketEncryption(snap.bucket)
+    } else if (prevAlgo === 'aws:kms' || prevAlgo === 'AES256') {
+      if (!driver.putBucketEncryption) {
+        throw new Error(`Driver "${driver.provider}" does not support restoring bucket encryption.`)
+      }
+      await driver.putBucketEncryption(snap.bucket, prevAlgo, prev.kmsKeyId)
+    } else {
+      throw new Error(`Cannot restore unknown prior encryption algorithm "${prevAlgo}".`)
+    }
   } else {
     throw new Error(`Unsupported snapshot action "${String(snap.actionId)}".`)
   }
@@ -828,30 +839,7 @@ export async function probeCors(
   // Validate any explicitly provided probe URL before simulation or live fetch (guard scheme & block metadata SSRF)
   let parsedUrl: URL | null = null
   if (params.url) {
-    try {
-      parsedUrl = new URL(params.url)
-    } catch {
-      throw new Error(`Invalid CORS probe URL: "${params.url}".`)
-    }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new Error(`CORS probe only supports http:// or https:// URLs.`)
-    }
-    const host = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-    if (
-      host === '169.254.169.254' ||
-      host.startsWith('169.254.') ||
-      host === '100.100.100.200' ||
-      host === 'metadata.google.internal' ||
-      host === 'metadata.goog' ||
-      host === 'fd00:ec2::254' ||
-      host.startsWith('fe80:') ||
-      host.startsWith('::ffff:169.254.') ||
-      host.startsWith('::ffff:a9fe:') ||
-      host === '::ffff:100.100.100.200' ||
-      host === '::ffff:6464:64c8'
-    ) {
-      throw new Error(`Blocked CORS probe to link-local/metadata host "${host}".`)
-    }
+    parsedUrl = assertSafeExternalUrl(params.url, 'CORS probe URL')
   }
 
   // If Sandbox or no live HTTP URL provided, evaluate deterministically against bucket CORS rules

@@ -16,18 +16,28 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
+import { parquetWriteBuffer } from 'hyparquet-writer'
 import { describe, expect, it } from 'vitest'
-import { CosStorageDriver } from '../src/drivers/cos.js'
-import { serializeOssLifecycleRules } from '../src/drivers/oss.js'
+import {
+  CosStorageDriver,
+  parseCosEncryptionAlgorithm,
+  parseCosLifecycleRules,
+} from '../src/drivers/cos.js'
+import {
+  OssStorageDriver,
+  parseOssLifecycleRules,
+  parseOssObjectVersions,
+  serializeOssLifecycleRules,
+} from '../src/drivers/oss.js'
 import {
   clearDriverCache,
   getDriver,
   getSandboxDriver,
   resetSandboxDriver,
 } from '../src/drivers/registry.js'
-import { serializeS3LifecycleRule } from '../src/drivers/s3.js'
+import { S3StorageDriver, serializeS3LifecycleRule } from '../src/drivers/s3.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
-import { inspectCloudLakehouseTables } from '../src/engine/lakehouse.js'
+import { inspectCloudLakehouseTables, parseIcebergMetaVersion } from '../src/engine/lakehouse.js'
 import {
   applySafeFix,
   loadOpsSnapshot,
@@ -43,7 +53,9 @@ import { executeSqlOnRows } from '../src/engine/sql.js'
 import { transferManager } from '../src/engine/transfers.js'
 import { classifyBashCommand } from '../src/safety/policy.js'
 import { redactSecrets } from '../src/safety/redact.js'
+import { parseStrictPascalBpaSpec } from '../src/safety/url.js'
 import { readUserConfig, writeUserConfig } from '../src/state/files.js'
+import { hasRestrictiveCondition, normalizePolicyStatements } from '../src/storage/policy-eval.js'
 import { isNewerSemver, resetUpdateCheckCache, startWebServer } from '../src/web/server.js'
 
 describe('Storage Agent Workbench v55 Engines & API', () => {
@@ -1143,6 +1155,691 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
       else process.env.SAGENT_HOME = prevHome
       if (prevNoUpdate === undefined) delete process.env.SAGENT_NO_UPDATE_CHECK
       else process.env.SAGENT_NO_UPDATE_CHECK = prevNoUpdate
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  it('v58.4.0 regressions: curl/wget policy, SSRF drivers, CORS 400, strict BPA, IAM Conditions, encryption rollback, snapshot guards, 3-cloud contracts, Lakehouse, preview NaN, mirror copy, SQL lexer, bucket 400, and chat context', async () => {
+    // #1. Strict read-only curl / wget classification
+    expect(classifyBashCommand('curl -o /tmp/a https://example.com').risk).toBe('write')
+    expect(classifyBashCommand('curl --output=/tmp/a https://example.com').risk).toBe('write')
+    expect(classifyBashCommand('curl -O https://example.com/a.csv').risk).toBe('write')
+    expect(classifyBashCommand('curl -sLo /tmp/a https://example.com').risk).toBe('write')
+    expect(classifyBashCommand('curl --request=DELETE https://example.com/x').risk).toBe('write')
+    expect(classifyBashCommand('curl -XDELETE https://example.com/x').risk).toBe('write')
+    expect(classifyBashCommand(`curl --json '{"a":1}' https://example.com`).risk).toBe('write')
+    expect(classifyBashCommand('curl --data-raw x=1 https://example.com').risk).toBe('write')
+    expect(classifyBashCommand('wget https://example.com/file.csv').risk).toBe('write')
+    expect(classifyBashCommand('wget -O /tmp/a https://example.com').risk).toBe('write')
+    expect(classifyBashCommand('wget --spider --method=DELETE https://example.com').risk).toBe(
+      'write',
+    )
+    expect(classifyBashCommand('curl -sI https://example.com').risk).toBe('read')
+    expect(classifyBashCommand('curl -X GET https://example.com').risk).toBe('read')
+    expect(classifyBashCommand('wget -qO- https://example.com').risk).toBe('read')
+    expect(classifyBashCommand('wget --spider https://example.com').risk).toBe('read')
+
+    // #2. S3/OSS/COS constructors block cloud metadata & link-local SSRF endpoints
+    const badProfile = (provider: 'aws' | 'oss' | 'cos', endpoint: string) => ({
+      name: `bad-${provider}`,
+      provider,
+      region: 'us-east-1',
+      endpoint,
+      accessKeyId: 'AKIAEXAMPLE',
+      secretAccessKey: 'SECRETEXAMPLE',
+    })
+    expect(() => new S3StorageDriver(badProfile('aws', 'http://169.254.169.254'))).toThrow(
+      /Blocked/i,
+    )
+    expect(
+      () => new S3StorageDriver(badProfile('aws', 'http://metadata.google.internal.')),
+    ).toThrow(/Blocked/i)
+    expect(() => new OssStorageDriver(badProfile('oss', 'http://100.100.100.200'))).toThrow(
+      /Blocked/i,
+    )
+    expect(() => new CosStorageDriver(badProfile('cos', 'http://[fe90::1]'))).toThrow(/Blocked/i)
+
+    // #4. Strict boolean BPA validation rejects string "false"
+    expect(() =>
+      parseStrictPascalBpaSpec({
+        BlockPublicAcls: 'false',
+        IgnorePublicAcls: true,
+        BlockPublicPolicy: true,
+        RestrictPublicBuckets: true,
+      }),
+    ).toThrow(/expected strict boolean/i)
+
+    // #6 & #7. Single-object Statement + semantic IAM Condition evaluator
+    expect(
+      normalizePolicyStatements({
+        Version: '2012-10-17',
+        Statement: { Effect: 'Allow', Principal: '*', Action: 's3:GetObject' },
+      }),
+    ).toHaveLength(1)
+    expect(
+      hasRestrictiveCondition({ StringNotEquals: { 'aws:SourceAccount': '111122223333' } }),
+    ).toBe(false)
+    expect(hasRestrictiveCondition({ NotIpAddress: { 'aws:SourceIp': '192.0.2.0/24' } })).toBe(
+      false,
+    )
+    expect(
+      hasRestrictiveCondition({ StringEqualsIfExists: { 'aws:SourceVpc': 'vpc-12345' } }),
+    ).toBe(false)
+    expect(
+      hasRestrictiveCondition({ 'ForAllValues:StringEquals': { 'aws:PrincipalOrgID': 'o-abc' } }),
+    ).toBe(false)
+    expect(hasRestrictiveCondition({ IpAddress: { 'aws:SourceIp': '0.0.0.0/0' } })).toBe(false)
+    expect(hasRestrictiveCondition({ StringLike: { 'aws:SourceArn': '*' } })).toBe(false)
+    expect(
+      hasRestrictiveCondition({ StringEquals: { 'aws:PrincipalOrgID': 'o-1234567890' } }),
+    ).toBe(true)
+    expect(hasRestrictiveCondition({ IpAddress: { 'aws:SourceIp': '203.0.113.0/24' } })).toBe(true)
+
+    // #10, #11, #12, #13. 3-cloud pure parse/serialize contract tests
+    const cosRules = parseCosLifecycleRules([
+      {
+        ID: 'cos-ia',
+        Status: 'Enabled',
+        Filter: { And: { Prefix: 'logs/', ObjectSizeGreaterThan: '131072' } },
+        Transitions: [{ Days: '30', StorageClass: 'STANDARD_IA' }],
+        Expiration: { Days: '365' },
+        NoncurrentVersionExpiration: { NoncurrentDays: '90' },
+        AbortIncompleteMultipartUpload: { DaysAfterInitiation: '7' },
+      },
+    ])
+    expect(cosRules[0]?.prefix).toBe('logs/')
+    expect(cosRules[0]?.minObjectSizeBytes).toBe(131072)
+    expect(cosRules[0]?.transitions).toEqual([{ days: 30, storageClass: 'STANDARD_IA' }])
+    expect(cosRules[0]?.expirationDays).toBe(365)
+    expect(cosRules[0]?.noncurrentExpirationDays).toBe(90)
+    expect(cosRules[0]?.abortIncompleteMultipartDays).toBe(7)
+    expect(
+      parseCosEncryptionAlgorithm({
+        ServerSideEncryptionConfiguration: {
+          Rule: { ApplyServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } },
+        },
+      }),
+    ).toBe('AES256')
+
+    const ossRules = parseOssLifecycleRules([
+      {
+        id: 'oss-rule-1',
+        status: 'Enabled',
+        prefix: 'raw/',
+        filter: { objectSizeGreaterThan: '65536' },
+        expiration: { days: '60' },
+        abortMultipartUpload: { days: '7' },
+      },
+    ])
+    expect(ossRules[0]?.expirationDays).toBe(60)
+    expect(ossRules[0]?.abortIncompleteMultipartDays).toBe(7)
+    expect(ossRules[0]?.minObjectSizeBytes).toBe(65536)
+    // Unchanged OSS rule must preserve original string objectSizeGreaterThan verbatim
+    const ossSer = serializeOssLifecycleRules(ossRules)
+    expect((ossSer[0]?.filter as Record<string, unknown>)?.objectSizeGreaterThan).toBe('65536')
+
+    // OSS listObjectVersions delete-marker isLatest inference + same-second sort tie-break
+    const ossVersions = parseOssObjectVersions({
+      objects: [
+        {
+          name: 'doc.csv',
+          versionId: 'v1',
+          isLatest: false,
+          size: '120',
+          lastModified: '2026-12-27T10:00:00Z',
+        },
+      ],
+      deleteMarkers: [
+        {
+          name: 'doc.csv',
+          versionId: 'dm1',
+          lastModified: '2026-12-27T10:00:00Z',
+        },
+      ],
+    })
+    expect(ossVersions[0]?.versionId).toBe('dm1')
+    expect(ossVersions[0]?.isDeleteMarker).toBe(true)
+    expect(ossVersions[0]?.isLatest).toBe(true)
+
+    // S3 lifecycle serialization preserves extra Filter fields & revives ISO Date strings
+    expect(typeof S3StorageDriver.prototype.deleteBucketEncryption).toBe('function')
+    const s3Ser = serializeS3LifecycleRule({
+      id: 's3-preserve',
+      status: 'Enabled',
+      prefix: 'delta/',
+      minObjectSizeBytes: 131072,
+      raw: {
+        ID: 's3-preserve',
+        Status: 'Enabled',
+        Filter: { Prefix: 'delta/', Delta: 'keep-me' },
+        Expiration: { Date: '2027-01-01T00:00:00.000Z' },
+        Transitions: [{ Date: '2026-06-01T00:00:00.000Z', StorageClass: 'STANDARD_IA' }],
+      },
+    })
+    expect((s3Ser.Filter as Record<string, unknown>)?.Delta).toBe('keep-me')
+    expect((s3Ser.Expiration as { Date?: unknown })?.Date).toBeInstanceOf(Date)
+    expect((s3Ser.Transitions as Array<{ Date?: unknown }>)?.[0]?.Date).toBeInstanceOf(Date)
+
+    // #18. SQL '' unescaping, quote-adjacent AND, clause keywords inside strings, empty operand rejection
+    const sqlRows = [
+      { name: "O'Brien AND x", a: 'x', b: 'y', msg: 'ORDER BY id LIMIT 1' },
+      { name: 'Other', a: 'x', b: 'z', msg: 'normal' },
+    ]
+    const escRes = executeSqlOnRows(
+      sqlRows,
+      ['name', 'a', 'b', 'msg'],
+      "SELECT name FROM data WHERE name = 'O''Brien AND x'",
+    )
+    expect(escRes.rows).toEqual([{ name: "O'Brien AND x" }])
+    const adjRes = executeSqlOnRows(
+      sqlRows,
+      ['name', 'a', 'b', 'msg'],
+      "SELECT name FROM data WHERE a='x'AND b='y'",
+    )
+    expect(adjRes.rows).toHaveLength(1)
+    const kwInStr = executeSqlOnRows(
+      sqlRows,
+      ['name', 'a', 'b', 'msg'],
+      "SELECT name FROM data WHERE msg = 'ORDER BY id LIMIT 1'",
+    )
+    expect(kwInStr.rows).toHaveLength(1)
+    expect(() => executeSqlOnRows(sqlRows, ['a'], 'SELECT a FROM data WHERE a = 1 AND')).toThrow(
+      /missing operand/i,
+    )
+
+    // Integration tests against Sandbox + HTTP Server
+    const tmpHome = mkdtempSync(join(tmpdir(), 'sagent-v584-'))
+    const prevHome = process.env.SAGENT_HOME
+    process.env.SAGENT_HOME = tmpHome
+    resetSandboxDriver()
+    const srv = await startWebServer({ cwd: process.cwd(), port: 0 })
+    const headers = { Authorization: `Bearer ${srv.token}`, 'Content-Type': 'application/json' }
+    try {
+      const drv = getSandboxDriver()
+
+      // #2 HTTP /api/connections/test returns 400 (never 200) for metadata SSRF hosts
+      const metaTestRes = await fetch(`${srv.url}/api/connections/test`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          provider: 'aws',
+          name: 'evil-meta',
+          endpoint: 'http://169.254.169.254',
+          accessKeyId: 'AKIAEXAMPLE',
+          secretAccessKey: 'SECRETEXAMPLE',
+        }),
+      })
+      expect(metaTestRes.status).toBe(400)
+
+      // #3 CORS probe blocks trailing-dot & fe90::1 uniformly, HTTP route returns 400 with structured allowed:false
+      await expect(
+        probeCors(drv, 'prod-datalake', {
+          url: 'http://metadata.google.internal./computeMetadata/v1/',
+          origin: 'https://app.example.com',
+          method: 'GET',
+        }),
+      ).rejects.toThrow(/Blocked/i)
+      const corsHttpRes = await fetch(`${srv.url}/api/ops/cors-probe`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          bucket: 'prod-datalake',
+          url: 'http://169.254.169.254/latest/meta-data/',
+          origin: 'https://app.example.com',
+          method: 'GET',
+        }),
+      })
+      expect(corsHttpRes.status).toBe(400)
+      const corsHttpJson = (await corsHttpRes.json()) as {
+        allowed: boolean
+        diagnosis: string
+        error: string
+      }
+      expect(corsHttpJson.allowed).toBe(false)
+      expect(corsHttpJson.diagnosis).toMatch(/Blocked/i)
+
+      // #4 HTTP /api/governance/save rejects string boolean BPA with 400
+      const badBpaRes = await fetch(`${srv.url}/api/governance/save`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          bucket: 'prod-datalake',
+          kind: 'bpa',
+          publicAccessBlock: {
+            blockPublicAcls: 'false',
+            ignorePublicAcls: true,
+            blockPublicPolicy: true,
+            restrictPublicBuckets: true,
+          },
+        }),
+      })
+      expect(badBpaRes.status).toBe(400)
+
+      // #7 runDriverAudit catches StringNotEquals & 0.0.0.0/0 as non-restrictive
+      await drv.putBucketPolicy('prod-datalake', {
+        Version: '2012-10-17',
+        Statement: {
+          Sid: 'NegCond',
+          Effect: 'Allow',
+          Principal: '*',
+          Action: 's3:GetObject',
+          Condition: { StringNotEquals: { 'aws:SourceAccount': '123456789012' } },
+        },
+      })
+      const negAudit = await runDriverAudit(drv, 'prod-datalake')
+      expect(negAudit.actionableFindings.some((f) => f.code === 'PUBLIC_BUCKET_POLICY')).toBe(true)
+
+      // #8 & #9 Encryption rollback to None + duplicate apply/rollback + ownership guards
+      await drv.deleteBucketEncryption('prod-datalake')
+      expect((await drv.getBucketGovernance('prod-datalake')).encryption).toBe('None')
+      const encSnap = await previewSafeFix(drv, 'prod-datalake', 'enable_encryption_aes256')
+      await applySafeFix(drv, encSnap.id)
+      expect((await drv.getBucketGovernance('prod-datalake')).encryption).toBe('AES256')
+      await expect(applySafeFix(drv, encSnap.id)).rejects.toThrow(/already been applied/i)
+      const fakeOtherDriver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
+        id: 'other-conn',
+      })
+      await expect(rollbackSafeFix(fakeOtherDriver, encSnap.id)).rejects.toThrow(
+        /belongs to connection/i,
+      )
+      await rollbackSafeFix(drv, encSnap.id)
+      expect((await drv.getBucketGovernance('prod-datalake')).encryption).toBe('None')
+      await expect(rollbackSafeFix(drv, encSnap.id)).rejects.toThrow(/already rolled back/i)
+      await expect(applySafeFix(drv, encSnap.id)).rejects.toThrow(/already rolled back/i)
+
+      // #14 & #15 Lakehouse: Fail-Closed truncation without nextCursor, Delta >30 commits, Delta Checkpoint, Iceberg UUID/version-hint/last-updated-ms
+      const truncDriver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
+        async listObjects(bucket: string, opts?: Record<string, unknown>) {
+          const base = await drv.listObjects(bucket, opts)
+          return { ...base, truncated: true, nextCursor: undefined }
+        },
+      })
+      const truncTables = await inspectCloudLakehouseTables(truncDriver, 'prod-datalake')
+      const truncDelta = truncTables.find((t) => t.format === 'delta')
+      expect(truncDelta?.orphanCandidates).toEqual([])
+
+      // Delta >30 commits (35 commits from v0) locates orphan parquet accurately
+      await drv.createBucket('lake-test-bucket')
+      for (let i = 0; i < 35; i++) {
+        const verStr = String(i).padStart(20, '0')
+        const line = JSON.stringify({
+          add: { path: `part-${i}.parquet`, size: 1024, modificationTime: 1_700_000_000_000 + i },
+        })
+        await drv.putObject(
+          'lake-test-bucket',
+          `delta35/_delta_log/${verStr}.json`,
+          Buffer.from(line, 'utf8'),
+        )
+        await drv.putObject('lake-test-bucket', `delta35/part-${i}.parquet`, Buffer.from('PAR1'))
+      }
+      await drv.putObject('lake-test-bucket', 'delta35/orphan-extra.parquet', Buffer.from('PAR1'))
+
+      // Delta Checkpoint table (v10 checkpoint parquet + v11 commit + orphan)
+      const cpBuf = Buffer.from(
+        parquetWriteBuffer({
+          columnData: [
+            {
+              name: 'add',
+              data: [
+                { path: 'kept-from-cp.parquet', size: 2048, modificationTime: 1_700_000_000_000 },
+              ],
+            },
+          ],
+        }),
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'deltacp/_delta_log/00000000000000000010.checkpoint.parquet',
+        cpBuf,
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'deltacp/_delta_log/00000000000000000011.json',
+        Buffer.from(
+          JSON.stringify({
+            add: { path: 'added-v11.parquet', size: 512, modificationTime: 1_700_000_100_000 },
+          }),
+        ),
+      )
+      await drv.putObject('lake-test-bucket', 'deltacp/kept-from-cp.parquet', Buffer.from('PAR1'))
+      await drv.putObject('lake-test-bucket', 'deltacp/added-v11.parquet', Buffer.from('PAR1'))
+      await drv.putObject('lake-test-bucket', 'deltacp/orphan-cp.parquet', Buffer.from('PAR1'))
+
+      // Iceberg UUID metadata with numeric prefix NOT misparsed as version + picks highest last-updated-ms
+      expect(
+        parseIcebergMetaVersion('tbl/metadata/12345678-aaaa-bbbb-cccc-1234567890ab.metadata.json'),
+      ).toBe(-1)
+      expect(parseIcebergMetaVersion('tbl/metadata/00012-uuid.metadata.json')).toBe(12)
+      await drv.putObject(
+        'lake-test-bucket',
+        'ice/metadata/12345678-aaaa-bbbb-cccc-1234567890ab.metadata.json',
+        Buffer.from(
+          JSON.stringify({
+            'format-version': 2,
+            'last-updated-ms': 1_700_000_000_000,
+            'current-schema-id': 0,
+            schemas: [{ 'schema-id': 0, fields: [{ name: 'old_col', type: 'string' }] }],
+            snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1_700_000_000_000 }],
+          }),
+        ),
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'ice/metadata/00000000-ffff-eeee-dddd-1234567890ab.metadata.json',
+        Buffer.from(
+          JSON.stringify({
+            'format-version': 2,
+            'last-updated-ms': 1_800_000_000_000,
+            'current-schema-id': 0,
+            schemas: [{ 'schema-id': 0, fields: [{ name: 'latest_col', type: 'long' }] }],
+            snapshots: [{ 'snapshot-id': 2, 'timestamp-ms': 1_800_000_000_000 }],
+          }),
+        ),
+      )
+
+      const lakeReports = await inspectCloudLakehouseTables(drv, 'lake-test-bucket')
+      const d35 = lakeReports.find((r) => r.tablePath === 'delta35/')
+      expect(d35?.orphanCandidates.map((o) => o.key)).toEqual(['delta35/orphan-extra.parquet'])
+      const dcp = lakeReports.find((r) => r.tablePath === 'deltacp/')
+      expect(dcp?.orphanCandidates.map((o) => o.key)).toEqual(['deltacp/orphan-cp.parquet'])
+      const iceRep = lakeReports.find((r) => r.tablePath === 'ice/')
+      expect(iceRep?.schema[0]?.name).toBe('latest_col')
+
+      // #16 Parquet preview with maxRows=NaN falls back to default (not 0 rows)
+      const nanPrev = await previewObject(
+        drv,
+        'prod-datalake',
+        'events/dt=2026-12-25/part-00000.parquet',
+        { maxRows: Number.NaN, maxBytes: Number.NaN },
+      )
+      expect(nanPrev.kind).toBe('parquet')
+      if (nanPrev.kind === 'parquet') expect(nanPrev.rows.length).toBeGreaterThan(0)
+
+      // #17 Cross-cloud copy preserves full source key mirror path under destPrefix
+      await drv.putObject('prod-datalake', 'team/a/one.txt', Buffer.from('one'))
+      await drv.putObject('prod-datalake', 'team/a/two.txt', Buffer.from('two'))
+      const copyJob = transferManager.startCrossCloudCopy({
+        sourceConnectionId: 'sandbox',
+        sourceBucket: 'prod-datalake',
+        sourceKeys: ['team/a/one.txt', 'team/a/two.txt'],
+        destConnectionId: 'sandbox',
+        destBucket: 'lake-test-bucket',
+        destPrefix: 'backups/',
+      })
+      for (let t = 0; t < 40; t++) {
+        if (copyJob.status === 'completed' || copyJob.status === 'failed') break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      expect(copyJob.status).toBe('completed')
+      await expect(
+        drv.statObject('lake-test-bucket', 'backups/team/a/one.txt'),
+      ).resolves.toBeTruthy()
+      await expect(
+        drv.statObject('lake-test-bucket', 'backups/team/a/two.txt'),
+      ).resolves.toBeTruthy()
+
+      // Codex P2: ali-oss returns singular `deleteMarker` field
+      const ossSingularDm = parseOssObjectVersions({
+        objects: [
+          {
+            name: 'doc.csv',
+            versionId: 'v1',
+            isLatest: false,
+            size: '120',
+            lastModified: '2026-12-27T10:00:00Z',
+          },
+        ],
+        deleteMarker: [
+          {
+            name: 'doc.csv',
+            versionId: 'dm-singular',
+            lastModified: '2026-12-27T10:00:00Z',
+          },
+        ],
+      })
+      expect(ossSingularDm[0]?.versionId).toBe('dm-singular')
+      expect(ossSingularDm[0]?.isDeleteMarker).toBe(true)
+      expect(ossSingularDm[0]?.isLatest).toBe(true)
+
+      // Codex P2: multi-page Lakehouse listing that finishes within 5 pages clears listingTruncated
+      const paginatedDriver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
+        async listObjects(bucket: string, opts?: { prefix?: string; cursor?: string }) {
+          const full = await drv.listObjects(bucket, {
+            prefix: opts?.prefix,
+            delimiter: '',
+            maxKeys: 1000,
+          })
+          const mid = Math.ceil(full.objects.length / 2)
+          if (!opts?.cursor) {
+            return {
+              ...full,
+              objects: full.objects.slice(0, mid),
+              truncated: true,
+              nextCursor: 'page2',
+            }
+          }
+          return {
+            ...full,
+            objects: full.objects.slice(mid),
+            truncated: false,
+            nextCursor: undefined,
+          }
+        },
+      })
+      const pagedReports = await inspectCloudLakehouseTables(
+        paginatedDriver,
+        'lake-test-bucket',
+        'delta35/',
+      )
+      expect(pagedReports[0]?.orphanCandidates.map((o) => o.key)).toEqual([
+        'delta35/orphan-extra.parquet',
+      ])
+
+      // Codex P2: >50,000-row Delta checkpoint is rejected fail-closed so active files are never flagged as orphans
+      const hugeCpRows = new Array(50_001)
+        .fill(null)
+        .map((_, idx) =>
+          idx === 50_000
+            ? { path: 'active-after-50k.parquet', size: 1024, modificationTime: 1_700_000_000_000 }
+            : null,
+        )
+      const hugeCpBuf = Buffer.from(
+        parquetWriteBuffer({
+          columnData: [{ name: 'add', data: hugeCpRows, type: 'JSON' }],
+        }),
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'deltahuge/_delta_log/00000000000000000010.checkpoint.parquet',
+        hugeCpBuf,
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'deltahuge/active-after-50k.parquet',
+        Buffer.from('PAR1'),
+      )
+      const hugeReports = await inspectCloudLakehouseTables(drv, 'lake-test-bucket', 'deltahuge/')
+      expect(hugeReports[0]?.orphanCandidates).toEqual([])
+
+      // Codex P2: leading slashes in source keys are preserved on empty destPrefix (zero collision)
+      await drv.putObject('prod-datalake', '/slash-report.csv', Buffer.from('leading-slash'))
+      await drv.putObject('prod-datalake', 'slash-report.csv', Buffer.from('no-slash'))
+      const slashJob = transferManager.startCrossCloudCopy({
+        sourceConnectionId: 'sandbox',
+        sourceBucket: 'prod-datalake',
+        sourceKeys: ['/slash-report.csv', 'slash-report.csv'],
+        destConnectionId: 'sandbox',
+        destBucket: 'lake-test-bucket',
+        destPrefix: '',
+      })
+      for (let t = 0; t < 40; t++) {
+        if (slashJob.status === 'completed' || slashJob.status === 'failed') break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      expect(slashJob.status).toBe('completed')
+      const slashBytes = await drv.getObjectRange('lake-test-bucket', '/slash-report.csv', 0, 100)
+      const plainBytes = await drv.getObjectRange('lake-test-bucket', 'slash-report.csv', 0, 100)
+      expect(Buffer.from(slashBytes).toString('utf8')).toBe('leading-slash')
+      expect(Buffer.from(plainBytes).toString('utf8')).toBe('no-slash')
+
+      // Adversarial Audit regressions:
+      // 1. COS template SSRF bypasses blocked; legitimate fixed-domain COS template allowed
+      expect(
+        () =>
+          new CosStorageDriver({
+            ...badProfile('cos', 'http://{Region}'),
+            region: '169.254.169.254',
+          }),
+      ).toThrow(/Blocked/i)
+      expect(
+        () => new CosStorageDriver(badProfile('cos', 'http://{x}metadata.google.internal')),
+      ).toThrow(/Blocked/i)
+      expect(
+        () =>
+          new CosStorageDriver({
+            ...badProfile('cos', 'http://{Bucket}'),
+            defaultBucket: '169.254.169.254',
+          }),
+      ).toThrow(/Blocked/i)
+      expect(
+        () => new CosStorageDriver(badProfile('cos', 'https://{Bucket}.cos.custom.internal')),
+      ).not.toThrow()
+      const badCosTestRes = await fetch(`${srv.url}/api/connections/test`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: 'cos-ssrf',
+          provider: 'cos',
+          endpoint: 'http://{Region}',
+          region: '169.254.169.254',
+          accessKeyId: 'ak',
+          secretAccessKey: 'sk',
+        }),
+      })
+      expect(badCosTestRes.status).toBe(400)
+
+      // 2. curl/wget smuggling & disk-writing flags blocked
+      expect(classifyBashCommand('wget -U -O- https://example.com/payload.sh').risk).toBe('write')
+      expect(
+        classifyBashCommand('wget --header --spider https://example.com/payload.sh').risk,
+      ).toBe('write')
+      expect(classifyBashCommand('wget -O - -e method=DELETE https://api.example.com').risk).toBe(
+        'write',
+      )
+      expect(classifyBashCommand('curl -Q "DELE secret.txt" ftp://host/').risk).toBe('write')
+      expect(classifyBashCommand('curl --stderr /tmp/pwn https://example.com').risk).toBe('write')
+      expect(classifyBashCommand('curl --etag-save /tmp/pwn https://example.com').risk).toBe(
+        'write',
+      )
+
+      // 3. Non-zero-IP /0 CIDRs rejected as non-restrictive
+      expect(hasRestrictiveCondition({ IpAddress: { 'aws:SourceIp': '1.2.3.4/0' } })).toBe(false)
+      expect(hasRestrictiveCondition({ IpAddress: { 'aws:SourceIp': '::1/0' } })).toBe(false)
+
+      // 4. Empty Iceberg version-hint.text does not parse as version 0
+      await drv.putObject(
+        'lake-test-bucket',
+        'ice-empty/metadata/version-hint.text',
+        Buffer.from('   '),
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'ice-empty/metadata/v0.metadata.json',
+        Buffer.from(
+          JSON.stringify({
+            'format-version': 2,
+            'last-updated-ms': 1_600_000_000_000,
+            'current-schema-id': 0,
+            schemas: [{ 'schema-id': 0, fields: [{ name: 'stale_v0', type: 'string' }] }],
+          }),
+        ),
+      )
+      await drv.putObject(
+        'lake-test-bucket',
+        'ice-empty/metadata/v5.metadata.json',
+        Buffer.from(
+          JSON.stringify({
+            'format-version': 2,
+            'last-updated-ms': 1_900_000_000_000,
+            'current-schema-id': 0,
+            schemas: [{ 'schema-id': 0, fields: [{ name: 'fresh_v5', type: 'long' }] }],
+          }),
+        ),
+      )
+      const iceEmptyRep = (
+        await inspectCloudLakehouseTables(drv, 'lake-test-bucket', 'ice-empty/')
+      )[0]
+      expect(iceEmptyRep?.schema[0]?.name).toBe('fresh_v5')
+
+      // 5. HTTP 409 on snapshot double-apply and rollback-before-apply
+      const httpSnap = await previewSafeFix(drv, 'prod-datalake', 'enable_bpa')
+      const rbBeforeApply = await fetch(`${srv.url}/api/ops/snapshots/${httpSnap.id}/rollback`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ conn: 'sandbox' }),
+      })
+      expect(rbBeforeApply.status).toBe(409)
+      const firstApply = await fetch(`${srv.url}/api/ops/fix/apply`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ conn: 'sandbox', snapshotId: httpSnap.id }),
+      })
+      expect(firstApply.status).toBe(200)
+      const secondApply = await fetch(`${srv.url}/api/ops/fix/apply`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ conn: 'sandbox', snapshotId: httpSnap.id }),
+      })
+      expect(secondApply.status).toBe(409)
+
+      // #19 Invalid bucket names return 400 (never 201), duplicate returns 409
+      for (const badName of ['INVALID_BUCKET!', 'ab', '192.168.1.1', { bad: true }]) {
+        const res = await fetch(`${srv.url}/api/buckets`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ name: badName }),
+        })
+        expect(res.status).toBe(400)
+      }
+      const dupBucketRes = await fetch(`${srv.url}/api/buckets`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ name: 'lake-test-bucket' }),
+      })
+      expect(dupBucketRes.status).toBe(409)
+
+      // #20 Non-string inspectedKey & malformed selectedKeys do not inject [object Object] or crash /api/chat
+      const chatRes = await fetch(`${srv.url}/api/chat`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          prompt: 'hello',
+          workbenchContext: {
+            conn: { bad: 1 },
+            bucket: 'prod-datalake',
+            inspectedKey: { key: 'a.csv' },
+            selectedKeys: { length: 1 },
+          },
+        }),
+      })
+      expect(chatRes.status).toBe(200)
+      const sseBody = await chatRes.text()
+      expect(sseBody).not.toContain('[object Object]')
+      const sessionsRes = (await (await fetch(`${srv.url}/api/sessions`, { headers })).json()) as {
+        sessions: Array<{ id: string }>
+      }
+      const latestSessionId = sessionsRes.sessions[0]?.id
+      if (latestSessionId) {
+        const sData = (await (
+          await fetch(`${srv.url}/api/sessions/${latestSessionId}`, { headers })
+        ).json()) as { messages: Array<{ content: string }> }
+        expect(JSON.stringify(sData.messages)).not.toContain('[object Object]')
+      }
+    } finally {
+      clearDriverCache()
+      await srv.close()
+      if (prevHome === undefined) delete process.env.SAGENT_HOME
+      else process.env.SAGENT_HOME = prevHome
       rmSync(tmpHome, { recursive: true, force: true })
     }
   })
