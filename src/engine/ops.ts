@@ -46,6 +46,8 @@ export interface DriverAuditReport extends AuditReport {
   healthScore: HealthScoreResult
   governanceByBucket: Record<string, BucketGovernance>
   actionableFindings: ActionableAuditFinding[]
+  incompleteAudit?: boolean
+  unreadableSectionsByBucket?: Record<string, GovernanceSection[]>
 }
 
 function isWildcardPrincipal(principal: unknown): boolean {
@@ -72,6 +74,7 @@ export async function runDriverAudit(
   const buckets = bucketName ? [{ name: bucketName }] : (await driver.listBuckets()).slice(0, 20)
 
   const governanceByBucket: Record<string, BucketGovernance> = {}
+  const unreadableSectionsByBucket: Record<string, GovernanceSection[]> = {}
   const actionableFindings: ActionableAuditFinding[] = []
   const auditedBuckets: AuditReport['buckets'] = []
 
@@ -91,6 +94,20 @@ export async function runDriverAudit(
 
     const bucketFindings: ActionableAuditFinding[] = []
     const unreadable = new Set<GovernanceSection>(gov.unreadableSections || [])
+    if (unreadable.size > 0) {
+      const unreadableList = [...unreadable]
+      unreadableSectionsByBucket[b.name] = unreadableList
+      bucketFindings.push({
+        bucket: b.name,
+        severity: 'medium',
+        category: 'reliability',
+        code: 'AUDIT_COVERAGE_INCOMPLETE',
+        title: `Incomplete audit coverage (${unreadableList.length} governance section${unreadableList.length === 1 ? '' : 's'} unreadable: ${unreadableList.join(', ')})`,
+        detail: `Credentials lacked read permission (403 AccessDenied) for ${unreadableList.join(', ')} on "${b.name}". Checks and destructive Safe Fixes for those sections were skipped.`,
+        remediation:
+          'Grant read-only bucket governance permissions and re-run the audit for a complete health score.',
+      })
+    }
 
     // 1. AWS / Sandbox Public Access Block
     if (
@@ -357,11 +374,23 @@ export async function runDriverAudit(
     buckets: auditedBuckets,
   }
 
+  const incompleteAudit = Object.keys(unreadableSectionsByBucket).length > 0
+  const rawHealth = computeHealthScore(baseReport)
+  const healthScore: HealthScoreResult = incompleteAudit
+    ? {
+        score: Math.min(rawHealth.score, 79),
+        grade: '?',
+        projectedScore: Math.min(rawHealth.projectedScore, 79),
+        incomplete: true,
+      }
+    : rawHealth
+
   return {
     ...baseReport,
-    healthScore: computeHealthScore(baseReport),
+    healthScore,
     governanceByBucket,
     actionableFindings,
+    ...(incompleteAudit ? { incompleteAudit: true, unreadableSectionsByBucket } : {}),
   }
 }
 

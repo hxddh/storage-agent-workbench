@@ -137,6 +137,18 @@ function localizeFinding(
     governance: '治理',
     lakehouse: '数据湖',
   }
+  if (f.code === 'AUDIT_COVERAGE_INCOMPLETE') {
+    const sectionsMatch = /\(([^)]+)\)/.exec(f.title)
+    const sectionHint = sectionsMatch ? `（${sectionsMatch[1]}）` : ''
+    return {
+      sev: sevMap[f.severity] || f.severity,
+      cat: catMap[f.category] || f.category,
+      title: `治理审计覆盖不完整${sectionHint}`,
+      detail: `${f.detail}（已跳过无读权限分区的检测与写操作安全修复，避免盲目覆盖现有配置。）`,
+      remediation: '请为当前凭证补充只读治理权限后重新运行安全审计，以获取完整健康分。',
+      fixLabel: undefined,
+    }
+  }
   return {
     sev: sevMap[f.severity] || f.severity,
     cat: catMap[f.category] || f.category,
@@ -147,13 +159,19 @@ function localizeFinding(
   }
 }
 
-function HealthScoreRing(props: { score: number; grade: string }) {
+function HealthScoreRing(props: {
+  score: number
+  grade: string
+  incomplete?: boolean
+  lang?: Lang
+}) {
   const clamped = Math.max(0, Math.min(100, props.score))
   const r = 32
   const circumference = 2 * Math.PI * r
   const offset = circumference * (1 - clamped / 100)
-  const tone =
-    clamped >= 85
+  const tone = props.incomplete
+    ? { stroke: '#f59e0b', text: 'text-amber-600 dark:text-amber-400' }
+    : clamped >= 85
       ? { stroke: '#10b981', text: 'text-emerald-600 dark:text-emerald-400' }
       : clamped >= 65
         ? { stroke: '#f59e0b', text: 'text-amber-600 dark:text-amber-400' }
@@ -186,10 +204,10 @@ function HealthScoreRing(props: { score: number; grade: string }) {
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center font-mono-num">
         <span className={`text-[21px] font-bold leading-none tracking-tight ${tone.text}`}>
-          {props.grade}
+          {props.incomplete ? '?' : props.grade}
         </span>
         <span className="mt-0.5 text-[10px] font-semibold" style={{ color: 'var(--text-muted)' }}>
-          {clamped}/100
+          {props.incomplete ? (props.lang === 'zh' ? '不完整' : 'Partial') : `${clamped}/100`}
         </span>
       </div>
     </div>
@@ -724,17 +742,36 @@ export function GovernanceOpsView(props: {
             {/* Health Score Banner with Circular SVG Ring */}
             <div className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5">
               <div className="flex items-center gap-4">
-                <HealthScoreRing score={audit.healthScore.score} grade={audit.healthScore.grade} />
+                <HealthScoreRing
+                  score={audit.healthScore.score}
+                  grade={audit.healthScore.grade}
+                  incomplete={Boolean(audit.incompleteAudit || audit.healthScore.incomplete)}
+                  lang={props.lang}
+                />
                 <div>
                   <div className="flex flex-wrap items-center gap-2 text-[14.5px] font-semibold tracking-tight">
                     <span>
-                      {t(props.lang, 'healthScore')}: {audit.healthScore.score}/100
+                      {t(props.lang, 'healthScore')}:{' '}
+                      {audit.incompleteAudit || audit.healthScore.incomplete
+                        ? props.lang === 'zh'
+                          ? `不完整 (≤${audit.healthScore.score}/100)`
+                          : `Incomplete (≤${audit.healthScore.score}/100)`
+                        : `${audit.healthScore.score}/100`}
                     </span>
-                    {audit.healthScore.projectedScore > audit.healthScore.score && (
-                      <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono-num text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                        → {audit.healthScore.projectedScore}/100 {t(props.lang, 'afterFixes')}
+                    {(audit.incompleteAudit || audit.healthScore.incomplete) && (
+                      <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                        {props.lang === 'zh'
+                          ? '部分配置无读取权限'
+                          : 'Some sections unreadable (403)'}
                       </span>
                     )}
+                    {!audit.incompleteAudit &&
+                      !audit.healthScore.incomplete &&
+                      audit.healthScore.projectedScore > audit.healthScore.score && (
+                        <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono-num text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          → {audit.healthScore.projectedScore}/100 {t(props.lang, 'afterFixes')}
+                        </span>
+                      )}
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-3 font-mono-num text-[12px]">
                     <span className="font-medium text-rose-600 dark:text-rose-400">
@@ -780,7 +817,7 @@ export function GovernanceOpsView(props: {
 
             {/* Findings List with 100% Localized Titles, Explanations & 1-Click Safe Fix */}
             {findings.length === 0 ? (
-              totalIssues === 0 ? (
+              totalIssues === 0 && !audit.incompleteAudit && !audit.healthScore.incomplete ? (
                 <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
                   <CheckCircle2 className="h-9 w-9 text-emerald-500" />
                   <div className="text-[13.5px] font-semibold">
@@ -788,6 +825,20 @@ export function GovernanceOpsView(props: {
                   </div>
                   <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                     {t(props.lang, 'allPassed')}
+                  </div>
+                </div>
+              ) : totalIssues === 0 ? (
+                <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl border-amber-500/25 py-14 text-center">
+                  <AlertTriangle className="h-8 w-8 text-amber-500" />
+                  <div className="text-[13.5px] font-semibold text-amber-700 dark:text-amber-300">
+                    {props.lang === 'zh'
+                      ? `审计覆盖不完整 (${props.bucket})`
+                      : `Incomplete audit coverage (${props.bucket})`}
+                  </div>
+                  <div className="max-w-md text-xs" style={{ color: 'var(--text-muted)' }}>
+                    {props.lang === 'zh'
+                      ? '部分存储桶治理配置因 403 权限不足未能读取，当前结果不代表全部安全检查均已通过。'
+                      : 'One or more governance sections were unreadable (403 AccessDenied), so this bucket cannot be marked fully passing.'}
                   </div>
                 </div>
               ) : (

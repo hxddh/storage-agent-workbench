@@ -217,7 +217,14 @@ export interface DriverAuditReport {
     info: number
     estimatedMonthlyWasteUsd: number
   }
-  healthScore: { score: number; grade: 'A' | 'B' | 'C' | 'D' | 'F'; projectedScore: number }
+  healthScore: {
+    score: number
+    grade: 'A' | 'B' | 'C' | 'D' | 'F' | '?'
+    projectedScore: number
+    incomplete?: boolean
+  }
+  incompleteAudit?: boolean
+  unreadableSectionsByBucket?: Record<string, string[]>
   actionableFindings?: ActionableAuditFinding[]
   buckets: Array<{
     bucket: string

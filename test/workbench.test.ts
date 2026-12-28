@@ -1065,28 +1065,51 @@ describe('Storage Agent Workbench v55 Engines & API', () => {
         ),
       ).toBe(true)
 
-      // 9. Codex P1: 403-denied governance sections must never offer or apply destructive Safe Fixes
+      // 9. Codex P1/P2: 403-denied governance sections must never offer or apply destructive Safe Fixes,
+      //    AND must surface AUDIT_COVERAGE_INCOMPLETE without presenting an unqualified 100/A score
       const restrictedDriver = Object.assign(Object.create(Object.getPrototypeOf(drv)), drv, {
         async getBucketGovernance(bucket: string) {
           const base = await drv.getBucketGovernance(bucket)
           return {
             ...base,
+            publicAccessBlock: undefined,
+            policy: null,
             lifecycleRules: [],
             corsRules: [],
             encryption: 'Unknown',
             versioning: 'Unknown' as const,
-            unreadableSections: ['lifecycle', 'cors', 'encryption', 'versioning'] as const,
+            incompleteMultiparts: [],
+            unreadableSections: [
+              'publicAccessBlock',
+              'policy',
+              'lifecycle',
+              'cors',
+              'encryption',
+              'versioning',
+            ] as const,
           }
         },
       })
       const restrictedAudit = await runDriverAudit(restrictedDriver, 'prod-datalake')
+      expect(restrictedAudit.incompleteAudit).toBe(true)
+      expect(restrictedAudit.unreadableSectionsByBucket?.['prod-datalake']).toHaveLength(6)
+      expect(restrictedAudit.healthScore.grade).toBe('?')
+      expect(restrictedAudit.healthScore.incomplete).toBe(true)
+      expect(restrictedAudit.healthScore.score).toBeLessThan(80)
+      const coverageWarning = restrictedAudit.actionableFindings.find(
+        (f) => f.code === 'AUDIT_COVERAGE_INCOMPLETE',
+      )
+      expect(coverageWarning).toBeDefined()
+      expect(coverageWarning?.fixActionId).toBeUndefined()
       expect(
         restrictedAudit.actionableFindings.some(
           (f) =>
             f.fixActionId === 'add_abort_mpu_7d' ||
             f.fixActionId === 'fix_128kib_lifecycle' ||
             f.fixActionId === 'add_noncurrent_expire_90d' ||
-            f.fixActionId === 'enable_encryption_aes256',
+            f.fixActionId === 'enable_encryption_aes256' ||
+            f.fixActionId === 'enable_bpa' ||
+            f.fixActionId === 'remove_public_policy_wildcard',
         ),
       ).toBe(false)
       await expect(

@@ -568,8 +568,9 @@ export function runDemoStorageAudit(): AuditReport {
 
 export interface HealthScoreResult {
   score: number
-  grade: 'A' | 'B' | 'C' | 'D' | 'F'
+  grade: 'A' | 'B' | 'C' | 'D' | 'F' | '?'
   projectedScore: number
+  incomplete?: boolean
 }
 
 /** Deterministic 0–100 Storage Health Score & A–F grade (plus projected score after Critical/High remediation). */

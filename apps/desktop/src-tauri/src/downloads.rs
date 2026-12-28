@@ -41,6 +41,7 @@ pub struct FinishedDownload {
 #[derive(Default)]
 pub struct DownloadTracker {
   pending_by_url: HashMap<String, VecDeque<TrackedDownload>>,
+  unattributed_by_url: HashMap<String, usize>,
   reserved_lower: HashSet<String>,
   completed_paths: VecDeque<PathBuf>,
 }
@@ -258,29 +259,64 @@ impl DownloadTracker {
     reported_path: Option<&Path>,
     success: bool,
   ) -> FinishedDownload {
-    let tracked = self
-      .pending_by_url
-      .get_mut(url)
-      .and_then(|q| q.pop_front());
+    let mut tracked: Option<TrackedDownload> = None;
+    let mut ambiguous_no_path = false;
 
-    if let Some(ref entry) = tracked {
-      self.reserved_lower.remove(&path_key_lower(&entry.target));
-    }
-    if self
-      .pending_by_url
-      .get(url)
-      .is_some_and(|q| q.is_empty())
-    {
-      self.pending_by_url.remove(url);
+    if let Some(q) = self.pending_by_url.get_mut(url) {
+      if let Some(rp) = reported_path {
+        let rp_key = path_key_lower(rp);
+        if let Some(idx) = q.iter().position(|e| path_key_lower(&e.target) == rp_key) {
+          tracked = q.remove(idx);
+        } else if q.len() == 1 {
+          tracked = q.pop_front();
+        }
+      } else if q.len() == 1 {
+        tracked = q.pop_front();
+      } else if q.len() > 1 {
+        // Multiple concurrent downloads share this exact URL and the callback
+        // omitted the destination path — do NOT guess/pop a sibling's FIFO entry
+        // or delete its in-flight file. Track the unattributed completion so
+        // reservations still drain cleanly once all siblings settle.
+        ambiguous_no_path = true;
+        *self.unattributed_by_url.entry(url.to_string()).or_insert(0) += 1;
+      }
+
+      if let Some(ref entry) = tracked {
+        self.reserved_lower.remove(&path_key_lower(&entry.target));
+      }
+
+      let unattributed = self.unattributed_by_url.get(url).copied().unwrap_or(0);
+      if unattributed >= q.len() {
+        while let Some(rem) = q.pop_front() {
+          self.reserved_lower.remove(&path_key_lower(&rem.target));
+        }
+        self.unattributed_by_url.remove(url);
+      }
+
+      if q.is_empty() {
+        self.pending_by_url.remove(url);
+        self.unattributed_by_url.remove(url);
+      }
     }
 
-    let resolved_path = reported_path
-      .map(|p| p.to_path_buf())
-      .or_else(|| tracked.as_ref().map(|e| e.target.clone()));
+    let resolved_path = if ambiguous_no_path {
+      None
+    } else {
+      reported_path
+        .map(|p| p.to_path_buf())
+        .or_else(|| tracked.as_ref().map(|e| e.target.clone()))
+    };
 
     if !success {
-      // Remove any partial/empty artifact left on disk by an aborted download.
-      let should_remove = tracked.as_ref().is_some_and(|e| !e.existed_before);
+      // Remove any partial/empty artifact ONLY when this failure was unambiguously
+      // correlated to a tracked download target that did not exist before.
+      let should_remove = !ambiguous_no_path
+        && tracked.as_ref().is_some_and(|e| {
+          !e.existed_before
+            && resolved_path
+              .as_ref()
+              .is_some_and(|p| path_key_lower(p) == path_key_lower(&e.target))
+        });
       if let Some(p) = resolved_path.as_ref().filter(|p| should_remove && p.is_file()) {
         let _ = fs::remove_file(p);
       }
@@ -417,6 +453,54 @@ mod tests {
     assert!(!done2.ok);
     assert!(done2.saved_path.is_none());
     assert!(!p2.exists(), "partial failed download should be cleaned up");
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn correlates_concurrent_same_url_downloads_and_protects_inflight_siblings() {
+    let dir = make_temp_dir("concurrent-same-url");
+    let mut tracker = DownloadTracker::default();
+    let url = "http://127.0.0.1:17420/api/objects/download?key=report.csv";
+
+    // Case 1: Second concurrent request for the same URL fails FIRST without reported path.
+    // Must NOT delete the first download's in-flight file.
+    let p1 = tracker.begin_download(url, "report.csv", Some(&dir));
+    let p2 = tracker.begin_download(url, "report.csv", Some(&dir));
+    assert_ne!(p1, p2);
+    fs::write(&p1, b"first-in-progress-bytes").unwrap();
+
+    let failed_no_path = tracker.finish_download(url, None, false);
+    assert!(!failed_no_path.ok);
+    assert!(failed_no_path.saved_path.is_none());
+    assert!(
+      p1.exists(),
+      "in-flight sibling p1 must NOT be deleted when ambiguous same-URL download fails without path"
+    );
+
+    // First download then succeeds with its exact reported path -> correlated cleanly & drains queue.
+    let ok1 = tracker.finish_download(url, Some(&p1), true);
+    assert!(ok1.ok);
+    assert_eq!(ok1.saved_path.as_deref(), Some(p1.as_path()));
+    assert!(tracker.pending_by_url.is_empty());
+    assert!(tracker.reserved_lower.is_empty());
+
+    // Case 2: Out-of-order failure WITH exact reported path deletes ONLY the failed sibling.
+    let p3 = tracker.begin_download(url, "batch.csv", Some(&dir));
+    let p4 = tracker.begin_download(url, "batch.csv", Some(&dir));
+    fs::write(&p3, b"p3-active").unwrap();
+    fs::write(&p4, b"p4-partial").unwrap();
+
+    let failed_p4 = tracker.finish_download(url, Some(&p4), false);
+    assert!(!failed_p4.ok);
+    assert!(!p4.exists(), "correlated failed sibling p4 should be cleaned up");
+    assert!(p3.exists(), "sibling p3 must remain untouched");
+
+    let ok3 = tracker.finish_download(url, Some(&p3), true);
+    assert!(ok3.ok);
+    assert_eq!(ok3.saved_path.as_deref(), Some(p3.as_path()));
+    assert!(tracker.pending_by_url.is_empty());
+    assert!(tracker.reserved_lower.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
   }
