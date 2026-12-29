@@ -1209,6 +1209,42 @@ describe('v60 Zero-Escape Suite', () => {
       expect(rbWs.terraformHcl).not.toContain('filter { prefix = "" }')
       expect(rbWs.terraformHcl).toContain('key   = " env "')
       expect(rbWs.terraformHcl).toContain('value = " dev "')
+
+      // 5. Zero-valued ObjectSizeGreaterThan: 0 MUST be preserved (never dropped to bucket-wide filter { prefix = "" })
+      const zeroSizeDirect = renderBucketLifecycleHcl('zero-size-bkt', [
+        {
+          id: 'nonempty-only',
+          status: 'Enabled',
+          prefix: '',
+          minObjectSizeBytes: 0,
+          expirationDays: 1,
+          raw: { Filter: { ObjectSizeGreaterThan: 0 }, Expiration: { Days: 1 } },
+        },
+      ])
+      expect(zeroSizeDirect).toContain('object_size_greater_than = 0')
+      expect(zeroSizeDirect).not.toContain('filter { prefix = "" }')
+
+      liveLifecycleXml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<LifecycleConfiguration>',
+        '  <Rule>',
+        '    <ID>nonempty-xml</ID>',
+        '    <Filter><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></Filter>',
+        '    <Status>Enabled</Status>',
+        '    <Expiration><Days>1</Days></Expiration>',
+        '  </Rule>',
+        '</LifecycleConfiguration>',
+      ].join('')
+      const propZero = await proposeBucketMutation({
+        profileName: 'xml-test',
+        bucket: 'xml-bkt',
+        kind: 'lifecycle',
+        proposed: [{ id: 'other', status: 'Enabled', prefix: 'y/', expirationDays: 60 }],
+      })
+      expect(propZero.terraformHcl).toContain('object_size_greater_than = 0')
+      const rbZero = previewRollbackSafeFix(loadUnifiedSnapshot(propZero.snapshot.id)!.snapshot)
+      expect(rbZero.terraformHcl).toContain('object_size_greater_than = 0')
+      expect(rbZero.terraformHcl).not.toContain('filter { prefix = "" }')
     } finally {
       mockS3.close()
       if (prevHome === undefined) delete process.env.SAGENT_HOME

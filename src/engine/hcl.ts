@@ -189,11 +189,11 @@ const KNOWN_FILTER_KEYS = new Set([
   'and',
 ])
 
-function readFinitePositiveInt(v: unknown): number | undefined {
-  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.trunc(v)
+function readFiniteNonNegInt(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return Math.trunc(v)
   if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
     const n = Number(v.trim())
-    if (Number.isFinite(n) && n > 0) return Math.trunc(n)
+    if (Number.isFinite(n) && n >= 0) return Math.trunc(n)
   }
   return undefined
 }
@@ -203,7 +203,10 @@ function pushTagIfValid(
   raw: unknown,
   unsupportedKeys: string[],
 ): void {
-  if (!raw || typeof raw !== 'object') return
+  if (!raw || typeof raw !== 'object') {
+    unsupportedKeys.push('Tag')
+    return
+  }
   const rec = raw as Record<string, unknown>
   for (const [k, v] of Object.entries(rec)) {
     if (v === undefined || v === null) continue
@@ -213,12 +216,16 @@ function pushTagIfValid(
   const key = typeof rec.Key === 'string' ? rec.Key : typeof rec.key === 'string' ? rec.key : ''
   const value =
     typeof rec.Value === 'string' ? rec.Value : typeof rec.value === 'string' ? rec.value : ''
-  if (key) tags.push({ key, value })
+  if (!key) {
+    unsupportedKeys.push('Tag.Key')
+    return
+  }
+  tags.push({ key, value })
 }
 
 function extractLifecycleFilter(r: LifecycleRuleView): ParsedLifecycleFilter {
   let prefix = typeof r.prefix === 'string' ? r.prefix : ''
-  let minSize = readFinitePositiveInt(r.minObjectSizeBytes)
+  let minSize = readFiniteNonNegInt(r.minObjectSizeBytes)
   let maxSize: number | undefined
   const tags: Array<{ key: string; value: string }> = []
   const unsupportedKeys: string[] = []
@@ -236,14 +243,26 @@ function extractLifecycleFilter(r: LifecycleRuleView): ParsedLifecycleFilter {
         unsupportedKeys.push(k)
         continue
       }
-      if (lk === 'prefix' && typeof v === 'string' && !prefix) {
-        prefix = v
+      if (lk === 'prefix') {
+        if (typeof v !== 'string') {
+          unsupportedKeys.push(k)
+        } else if (!prefix) {
+          prefix = v
+        }
       } else if (lk === 'objectsizegreaterthan') {
-        const parsed = readFinitePositiveInt(v)
-        if (parsed !== undefined && minSize === undefined) minSize = parsed
+        const parsed = readFiniteNonNegInt(v)
+        if (parsed === undefined) {
+          unsupportedKeys.push(k)
+        } else if (minSize === undefined) {
+          minSize = parsed
+        }
       } else if (lk === 'objectsizelessthan') {
-        const parsed = readFinitePositiveInt(v)
-        if (parsed !== undefined) maxSize = parsed
+        const parsed = readFiniteNonNegInt(v)
+        if (parsed === undefined) {
+          unsupportedKeys.push(k)
+        } else {
+          maxSize = parsed
+        }
       } else if (lk === 'tag') {
         if (Array.isArray(v)) {
           for (const item of v) pushTagIfValid(tags, item, unsupportedKeys)
@@ -257,9 +276,15 @@ function extractLifecycleFilter(r: LifecycleRuleView): ParsedLifecycleFilter {
           for (const [tk, tv] of Object.entries(v as Record<string, unknown>)) {
             tags.push({ key: tk, value: String(tv ?? '') })
           }
+        } else {
+          unsupportedKeys.push(k)
         }
-      } else if (lk === 'and' && v && typeof v === 'object') {
-        inspectFilterObj(v as Record<string, unknown>)
+      } else if (lk === 'and') {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          inspectFilterObj(v as Record<string, unknown>)
+        } else {
+          unsupportedKeys.push(k)
+        }
       }
     }
   }
@@ -301,15 +326,6 @@ function readRawField(obj: Record<string, unknown>, ...names: string[]): unknown
   const lower = new Set(names.map((n) => n.toLowerCase()))
   for (const [k, v] of Object.entries(obj)) {
     if (lower.has(k.toLowerCase()) && v !== undefined && v !== null) return v
-  }
-  return undefined
-}
-
-function readFiniteNonNegInt(v: unknown): number | undefined {
-  if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return Math.trunc(v)
-  if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
-    const n = Number(v.trim())
-    if (Number.isFinite(n) && n >= 0) return Math.trunc(n)
   }
   return undefined
 }
@@ -443,9 +459,9 @@ function extractLifecycleExtras(r: LifecycleRuleView): ParsedLifecycleExtras {
       unsupportedFields,
     )
     if (noncurrentDays === undefined) {
-      noncurrentDays = readFinitePositiveInt(readRawField(ncObj, 'NoncurrentDays'))
+      noncurrentDays = readFiniteNonNegInt(readRawField(ncObj, 'NoncurrentDays'))
     }
-    newerNoncurrentVersions = readFinitePositiveInt(readRawField(ncObj, 'NewerNoncurrentVersions'))
+    newerNoncurrentVersions = readFiniteNonNegInt(readRawField(ncObj, 'NewerNoncurrentVersions'))
   }
 
   // NoncurrentVersionTransitions
@@ -467,8 +483,8 @@ function extractLifecycleExtras(r: LifecycleRuleView): ParsedLifecycleExtras {
       unsupportedFields,
     )
     const sc = String(readRawField(nt, 'StorageClass') ?? '').trim()
-    const ncDays = readFinitePositiveInt(readRawField(nt, 'NoncurrentDays'))
-    const newer = readFinitePositiveInt(readRawField(nt, 'NewerNoncurrentVersions'))
+    const ncDays = readFiniteNonNegInt(readRawField(nt, 'NoncurrentDays'))
+    const newer = readFiniteNonNegInt(readRawField(nt, 'NewerNoncurrentVersions'))
     if (sc) {
       noncurrentTransitions.push({
         ...(ncDays !== undefined ? { noncurrentDays: ncDays } : {}),
@@ -496,7 +512,7 @@ function extractLifecycleExtras(r: LifecycleRuleView): ParsedLifecycleExtras {
       unsupportedFields,
     )
     if (abortIncompleteMultipartDays === undefined) {
-      abortIncompleteMultipartDays = readFinitePositiveInt(
+      abortIncompleteMultipartDays = readFiniteNonNegInt(
         readRawField(abObj, 'DaysAfterInitiation', 'Days'),
       )
     }
