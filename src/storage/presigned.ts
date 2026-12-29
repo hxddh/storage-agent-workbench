@@ -234,12 +234,72 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
         fix: 'Upgrade signer to AWS Signature Version 4 (AWS4-HMAC-SHA256).',
       })
     }
+  } else if (scheme === 'cos') {
+    const ak = getCI('q-ak') || ''
+    accessKeyPrefix = ak.length > 8 ? `${ak.slice(0, 4)}...${ak.slice(-4)}` : ak || undefined
+    isTemporaryStsKey = hasSecurityToken
+    region = /\.cos\.([a-z0-9-]+)\.myqcloud\.com$/i.exec(u.hostname)?.[1]
+    signedHeaders = (getCI('q-header-list') || '')
+      .split(';')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean)
+    // Both hold "start;end" in Unix seconds. The signature works only while both are in range.
+    const windows = ['q-sign-time', 'q-key-time'].map((p) =>
+      /^(\d{1,11});(\d{1,11})$/.exec(getCI(p)?.trim() ?? ''),
+    )
+    if (windows.every((w) => w !== null)) {
+      const start = Math.max(...windows.map((w) => Number(w![1])))
+      const end = Math.min(...windows.map((w) => Number(w![2])))
+      const nowSec = now.getTime() / 1000
+      signedAt = new Date(start * 1000).toISOString()
+      expiresAt = new Date(end * 1000).toISOString()
+      expiresInSeconds = end - start
+      if (end <= nowSec) {
+        status = 'expired'
+        humanTimeDelta = `expired ${formatDuration(nowSec - end)} ago`
+        issues.push({
+          severity: 'critical',
+          code: 'URL_EXPIRED',
+          message: `Presigned URL ${humanTimeDelta} (expired at ${expiresAt}).`,
+          fix: 'Generate a fresh presigned URL.',
+        })
+      } else if (start > nowSec) {
+        status = 'not-yet-valid'
+        humanTimeDelta = `starts in ${formatDuration(start - nowSec)}`
+        issues.push({
+          severity: 'critical',
+          code: 'NOT_YET_VALID',
+          message: `The signature ${humanTimeDelta} (at ${signedAt}).`,
+          fix: 'Sync the clock (NTP) on the signing host, or wait until the start time.',
+        })
+      } else {
+        status = 'active'
+        humanTimeDelta = `valid for ${formatDuration(end - nowSec)}`
+      }
+    }
+    if (!getCI('q-signature')) {
+      issues.push({
+        severity: 'critical',
+        code: 'MISSING_SIGNATURE',
+        message: 'Signature query parameter is missing.',
+        fix: 'Ensure the full URL was not truncated by a terminal/chat wrap.',
+      })
+    }
   } else if (scheme === 'unknown') {
     issues.push({
       severity: 'warning',
       code: 'NOT_PRESIGNED',
       message: 'No presigned authentication query parameters detected (public/unsigned URL).',
       fix: 'If bucket is private, generate a SigV4 presigned URL.',
+    })
+  }
+
+  if (scheme !== 'unknown' && !expiresAt) {
+    issues.push({
+      severity: 'critical',
+      code: 'MISSING_EXPIRY',
+      message: 'The signing or expiry time is missing or malformed, so the URL cannot be valid.',
+      fix: 'Copy the complete URL again, or generate a fresh one.',
     })
   }
 
