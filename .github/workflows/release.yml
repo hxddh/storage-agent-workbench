@@ -276,6 +276,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -286,12 +287,13 @@ jobs:
         run: |
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Say so in the notes when the desktop app is not notarized
+      - name: Write the notes from CHANGELOG.md and say when the desktop app is not notarized
         run: |
-          touch notes.md
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="## $version" '$0 == v {on=1; next} /^## /{on=0} on' CHANGELOG.md > notes.md
           for dmg in dist-release/*-unsigned.dmg dist-release/*-not-notarized.dmg; do
             [ -e "$dmg" ] || continue
-            echo "**macOS desktop app:** \`$(basename "$dmg")\` is not notarized by Apple. macOS blocks its first launch until you allow it in System Settings → Privacy & Security." > notes.md
+            echo "**macOS desktop app:** \`$(basename "$dmg")\` is not notarized by Apple. macOS blocks its first launch until you allow it in System Settings → Privacy & Security." >> notes.md
           done
       - uses: softprops/action-gh-release@v2
         with:

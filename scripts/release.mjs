@@ -4,7 +4,7 @@
  *
  * Stage 1 (`pnpm release:pr <X.Y.Z> [--dry-run] [--no-push]`):
  *   - Never commits directly to `main`; creates `release/vX.Y.Z` when on `main`.
- *   - Syncs version across package.json, tauri.conf.json, Cargo.toml, and web/src/App.tsx.
+ *   - Syncs version across package.json, tauri.conf.json, Cargo.toml and Cargo.lock.
  *   - Runs all local gates: check:version, lint, build, typecheck, unit/API tests, Playwright E2E.
  *   - Commits on the release branch, pushes to origin, and opens a Pull Request to `main`
  *     so GitHub Actions CI and Codex automated review run before merge.
@@ -54,7 +54,7 @@ const versionFiles = [
   'package.json',
   'apps/desktop/src-tauri/tauri.conf.json',
   'apps/desktop/src-tauri/Cargo.toml',
-  'web/src/App.tsx',
+  'apps/desktop/src-tauri/Cargo.lock',
 ]
 
 function run(cmd, cmdArgs) {
@@ -103,10 +103,10 @@ function updateCargoVersion(relPath, nextVer) {
   if (updated !== raw) writeFileSync(full, updated)
 }
 
-function updateAppFallbackVersion(relPath, nextVer) {
+function updateLockVersion(relPath, nextVer) {
   const full = resolve(root, relPath)
   const raw = readFileSync(full, 'utf8')
-  const updated = raw.replace(/(version=\{state\.version \|\| ')[^']+(')/, `$1${nextVer}$2`)
+  const updated = raw.replace(/(name = "storage-agent-desktop"\r?\nversion = )"[^"]+"/, `$1"${nextVer}"`)
   if (updated !== raw) writeFileSync(full, updated)
 }
 
@@ -139,7 +139,7 @@ function runPrStage() {
     updateJsonVersion('package.json', version)
     updateJsonVersion('apps/desktop/src-tauri/tauri.conf.json', version)
     updateCargoVersion('apps/desktop/src-tauri/Cargo.toml', version)
-    updateAppFallbackVersion('web/src/App.tsx', version)
+    updateLockVersion('apps/desktop/src-tauri/Cargo.lock', version)
 
     // Full local quality gate before any commit or PR is created
     run('node', ['scripts/check-version-sync.mjs'])
@@ -196,7 +196,7 @@ function runPrStage() {
       `## Release ${tagName}`,
       '',
       '### Local Automated Gates Passed',
-      '- [x] `pnpm check:version` (package.json, tauri.conf.json, Cargo.toml, App.tsx)',
+      '- [x] `pnpm check:version` (package.json, tauri.conf.json, Cargo.toml, Cargo.lock)',
       '- [x] `pnpm lint` + `pnpm build` + `pnpm typecheck`',
       '- [x] `pnpm test` (Vitest unit/API + static `/api/*` route contract guard)',
       '- [x] `pnpm test:e2e` (Playwright headless Chromium E2E)',

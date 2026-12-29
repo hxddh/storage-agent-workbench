@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Verifies version consistency across package.json, Tauri config, Cargo.toml,
+ * Verifies version consistency across package.json, Tauri config, Cargo.toml, Cargo.lock,
  * and optional release tag (`GITHUB_REF_NAME` or `--tag vX.Y.Z`).
  */
 import { readFileSync } from 'node:fs'
@@ -14,13 +14,13 @@ const tauri = JSON.parse(
 )
 const cargoRaw = readFileSync(resolve(root, 'apps/desktop/src-tauri/Cargo.toml'), 'utf8')
 const cargoMatch = /^version\s*=\s*"([^"]+)"/m.exec(cargoRaw)
-const appTsxRaw = readFileSync(resolve(root, 'web/src/App.tsx'), 'utf8')
-const appFallbackMatch = /version=\{state\.version \|\| '([^']+)'\}/.exec(appTsxRaw)
+const lockRaw = readFileSync(resolve(root, 'apps/desktop/src-tauri/Cargo.lock'), 'utf8')
+const lockMatch = /name = "storage-agent-desktop"\r?\nversion = "([^"]+)"/.exec(lockRaw)
 
 const pkgVer = String(pkg.version || '').trim()
 const tauriVer = String(tauri.version || '').trim()
 const cargoVer = cargoMatch ? cargoMatch[1].trim() : ''
-const appFallbackVer = appFallbackMatch ? appFallbackMatch[1].trim() : ''
+const lockVer = lockMatch ? lockMatch[1].trim() : ''
 
 const errors = []
 if (!/^\d+\.\d+\.\d+$/.test(pkgVer)) {
@@ -32,8 +32,8 @@ if (tauriVer !== pkgVer) {
 if (cargoVer !== pkgVer) {
   errors.push(`Cargo.toml version (${cargoVer}) !== package.json (${pkgVer})`)
 }
-if (appFallbackVer && appFallbackVer !== pkgVer) {
-  errors.push(`web/src/App.tsx fallback version (${appFallbackVer}) !== package.json (${pkgVer})`)
+if (lockVer !== pkgVer) {
+  errors.push(`Cargo.lock version (${lockVer}) !== package.json (${pkgVer})`)
 }
 
 const tagArgIdx = process.argv.indexOf('--tag')
@@ -57,5 +57,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `Version sync OK: v${pkgVer} (package.json, tauri.conf.json, Cargo.toml, App.tsx${rawTag ? `, tag ${rawTag}` : ''})`,
+  `Version sync OK: v${pkgVer} (package.json, tauri.conf.json, Cargo.toml, Cargo.lock${rawTag ? `, tag ${rawTag}` : ''})`,
 )
