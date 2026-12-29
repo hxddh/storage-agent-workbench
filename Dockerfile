@@ -1,4 +1,4 @@
-# Production image for Storage Agent v55 (`sagent`) — Modern Object Storage Workbench
+# Production image for Storage Agent (`sagent`). Needs Node.js >= 22.13 for node:sqlite.
 FROM node:22-slim AS builder
 WORKDIR /app
 

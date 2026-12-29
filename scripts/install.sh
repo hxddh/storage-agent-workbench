@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
 #
 # Behind a firewall / China mirror:
-#   SAGENT_MIRROR="https://gh-proxy.com" curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
+#   curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | SAGENT_MIRROR="https://gh-proxy.com" sh
 set -eu
 
 REPO="hxddh/storage-agent-workbench"
@@ -36,7 +36,7 @@ case "$ARCH_RAW" in
 esac
 
 if [ "$OS" = "darwin" ] && [ "$ARCH" = "x64" ]; then
-  echo "Error: Prebuilt macOS binaries target Apple Silicon (arm64). On Intel Mac, run via Docker (ghcr.io/$REPO:latest) or Node.js >= 22." >&2
+  echo "Error: Prebuilt macOS binaries target Apple Silicon (arm64). On Intel Mac, run via Docker (ghcr.io/$REPO:latest) or Node.js >= 22.13." >&2
   exit 1
 fi
 
@@ -58,8 +58,21 @@ wrap_url() {
 BIN_URL=$(wrap_url "${RAW_BASE}/${ASSET}")
 SUM_URL=$(wrap_url "${RAW_BASE}/SHA256SUMS.txt")
 
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA_TOOL="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+  SHA_TOOL="shasum -a 256"
+elif [ "${SAGENT_ALLOW_UNVERIFIED:-}" = "1" ]; then
+  SHA_TOOL=""
+else
+  echo "Error: cannot verify the download: neither sha256sum nor shasum is installed." >&2
+  echo "Install one of them, or set SAGENT_ALLOW_UNVERIFIED=1 to install without a checksum." >&2
+  exit 1
+fi
+
 TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t sagent-install)
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGED="${INSTALL_DIR}/.sagent.new.$$"
+trap 'rm -rf "$TMP_DIR"; rm -f "$STAGED"' EXIT
 
 download_file() {
   URL="$1"
@@ -81,35 +94,31 @@ if ! download_file "$BIN_URL" "${TMP_DIR}/${ASSET}" 1; then
   echo "" >&2
   echo "Error: Failed to download ${ASSET}." >&2
   echo "Tip: If GitHub is slow or blocked in your network, set HTTPS_PROXY or SAGENT_MIRROR:" >&2
-  echo "  SAGENT_MIRROR=\"https://gh-proxy.com\" curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sh" >&2
+  echo "  curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | SAGENT_MIRROR=\"https://gh-proxy.com\" sh" >&2
   exit 1
 fi
 
-if ! download_file "$SUM_URL" "${TMP_DIR}/SHA256SUMS.txt" 0; then
-  echo "Error: Failed to download SHA256SUMS.txt for integrity verification." >&2
-  exit 1
-fi
-
-EXPECTED_SHA=$(awk -v f="$ASSET" '$2 == f || $2 == "*"f { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "Error: Checksum for ${ASSET} not found in SHA256SUMS.txt." >&2
-  exit 1
-fi
-
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA=$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA=$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')
+if [ -n "$SHA_TOOL" ]; then
+  if ! download_file "$SUM_URL" "${TMP_DIR}/SHA256SUMS.txt" 0; then
+    echo "Error: Failed to download SHA256SUMS.txt for integrity verification." >&2
+    exit 1
+  fi
+  EXPECTED_SHA=$(awk -v f="$ASSET" '$2 == f || $2 == "*"f { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")
+  if [ -z "$EXPECTED_SHA" ]; then
+    echo "Error: Checksum for ${ASSET} not found in SHA256SUMS.txt." >&2
+    exit 1
+  fi
+  ACTUAL_SHA=$($SHA_TOOL "${TMP_DIR}/${ASSET}" | awk '{print $1}')
+  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    echo "Error: SHA256 checksum mismatch for ${ASSET}!" >&2
+    echo "  expected: $EXPECTED_SHA" >&2
+    echo "  actual  : $ACTUAL_SHA" >&2
+    exit 1
+  fi
+  CHECKED="SHA256 verified"
 else
-  echo "Warning: neither sha256sum nor shasum found; skipping checksum verification." >&2
-  ACTUAL_SHA="$EXPECTED_SHA"
-fi
-
-if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-  echo "Error: SHA256 checksum mismatch for ${ASSET}!" >&2
-  echo "  expected: $EXPECTED_SHA" >&2
-  echo "  actual  : $ACTUAL_SHA" >&2
-  exit 1
+  echo "Warning: SAGENT_ALLOW_UNVERIFIED=1 and no checksum tool: the download was not verified." >&2
+  CHECKED="checksum NOT verified"
 fi
 
 PREV_VER=""
@@ -119,9 +128,13 @@ fi
 
 tar -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}"
 mkdir -p "$INSTALL_DIR"
-STAGED="${INSTALL_DIR}/.sagent.new.$$"
 cp "${TMP_DIR}/sagent" "$STAGED"
 chmod 755 "$STAGED"
+# Run the new binary before it replaces a working one.
+if ! INSTALLED_VER=$("$STAGED" --version) || [ -z "$INSTALLED_VER" ]; then
+  echo "Error: the downloaded sagent does not run on this system. Nothing was replaced." >&2
+  exit 1
+fi
 mv -f "$STAGED" "${INSTALL_DIR}/sagent"
 
 ADDED_RC=""
@@ -150,12 +163,11 @@ case ":${PATH}:" in
     ;;
 esac
 
-INSTALLED_VER=$("${INSTALL_DIR}/sagent" --version 2>/dev/null || echo "sagent")
 echo ""
 if [ -n "$PREV_VER" ] && [ "$PREV_VER" != "$INSTALLED_VER" ]; then
-  echo "✓ Upgraded ${PREV_VER} -> ${INSTALLED_VER} (${INSTALL_DIR}/sagent, SHA256 verified)"
+  echo "✓ Upgraded ${PREV_VER} -> ${INSTALLED_VER} (${INSTALL_DIR}/sagent, ${CHECKED})"
 else
-  echo "✓ Installed ${INSTALLED_VER} -> ${INSTALL_DIR}/sagent (SHA256 verified)"
+  echo "✓ Installed ${INSTALLED_VER} -> ${INSTALL_DIR}/sagent (${CHECKED})"
 fi
 if [ -n "$ADDED_RC" ]; then
   echo "  Added ${INSTALL_DIR} to ${ADDED_RC}"

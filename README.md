@@ -15,11 +15,14 @@
 ### macOS Native Desktop App (Apple Silicon `.dmg`)
 Download **`Storage-Agent-darwin-arm64.dmg`** directly from the [Latest GitHub Release](https://github.com/hxddh/storage-agent-workbench/releases/latest), drag **Storage Agent** into Applications, and launch.
 
+If the release only has `Storage-Agent-darwin-arm64-unsigned.dmg` (or `-not-notarized.dmg`), that build was not notarized by Apple: macOS blocks the first launch until you allow it in **System Settings → Privacy & Security**.
+
 ### CLI + Instant Local Workbench (macOS / Linux)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
 sagent
 ```
+The installer checks the SHA256 checksum and runs the new binary once before it replaces an existing one. No Node.js is needed; running from npm or source needs Node.js 22.13 or newer.
 
 ### Windows (PowerShell)
 ```powershell
@@ -34,7 +37,7 @@ Running `sagent` immediately opens the **Spatial Dual-Theme Workbench** in your 
 
 **With GitHub Mirror (macOS / Linux)**
 ```bash
-SAGENT_MIRROR="https://gh-proxy.com" curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | SAGENT_MIRROR="https://gh-proxy.com" sh
 ```
 
 **With GitHub Mirror (Windows PowerShell)**
@@ -49,12 +52,12 @@ docker run -it --rm -p 7420:7420 \
   ghcr.io/hxddh/storage-agent-workbench:latest
 ```
 
-**Build Native Desktop App Locally (Tauri v2)**
+**Build Native Desktop App Locally (Tauri v2, needs Bun 1.4.5+ and Rust)**
 ```bash
 pnpm install && pnpm build:binary
 mkdir -p apps/desktop/src-tauri/binaries
 cp dist-bin/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-pnpm dlx @tauri-apps/cli@2 build --config apps/desktop/src-tauri/tauri.conf.json
+(cd apps/desktop && pnpm dlx @tauri-apps/cli@2.13.1 build)
 ```
 
 </details>

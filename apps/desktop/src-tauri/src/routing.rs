@@ -168,7 +168,10 @@ pub fn is_allowed_external_url(url_str: &str) -> bool {
   false
 }
 
-pub fn probe_health_on_addr(addr: SocketAddr) -> bool {
+/// True only when the engine this shell started answers: `instance` is the SHA-256 of the nonce
+/// passed to that engine, so another process that took the port cannot produce it.
+pub fn probe_health(port: u16, instance: &str) -> bool {
+  let addr = SocketAddr::from(([127, 0, 0, 1], port));
   let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
     return false;
   };
@@ -199,14 +202,15 @@ pub fn probe_health_on_addr(addr: SocketAddr) -> bool {
     .map(|(_, b)| b)
     .or_else(|| resp.split_once("\n\n").map(|(_, b)| b))
     .unwrap_or("");
-  body.contains("\"ok\":true") || body.contains("\"ok\": true")
-}
-
-pub fn probe_health(port: u16) -> bool {
-  if port == 0 {
+  // The body may be chunked, so parse from the first to the last brace.
+  let (Some(start), Some(end)) = (body.find('{'), body.rfind('}')) else {
+    return false;
+  };
+  if end < start {
     return false;
   }
-  probe_health_on_addr(SocketAddr::from(([127, 0, 0, 1], port)))
+  serde_json::from_str::<serde_json::Value>(&body[start..=end])
+    .is_ok_and(|v| v["ok"] == true && v["instance"] == instance)
 }
 
 #[cfg(test)]
@@ -267,35 +271,38 @@ mod tests {
     assert!(!is_allowed_external_url("https://evil.example/\r\ncalc"));
   }
 
-  #[test]
-  fn probes_local_health_endpoint_verifying_status_and_ok_body() {
+  fn serve_once(response: &'static str) -> (u16, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
       if let Ok((mut stream, _)) = listener.accept() {
         let mut req = [0u8; 256];
         let _ = stream.read(&mut req);
-        let _ = stream.write_all(
-          b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"version\":\"58.3.0\"}",
-        );
+        let _ = stream.write_all(response.as_bytes());
       }
     });
-    assert!(probe_health(port));
-    handle.join().unwrap();
+    (port, handle)
+  }
 
-    // Non-ok JSON body must fail
-    let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let bad_port = bad_listener.local_addr().unwrap().port();
-    let bad_handle = std::thread::spawn(move || {
-      if let Ok((mut stream, _)) = bad_listener.accept() {
-        let mut req = [0u8; 256];
-        let _ = stream.read(&mut req);
-        let _ = stream.write_all(
-          b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":false}",
-        );
-      }
-    });
-    assert!(!probe_health(bad_port));
-    bad_handle.join().unwrap();
+  #[test]
+  fn health_probe_requires_ok_status_and_our_instance() {
+    let cases = [
+      ("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"instance\":\"abc\"}", true),
+      (
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1e\r\n{\"ok\":true,\"instance\":\"abc\"}\r\n0\r\n\r\n",
+        true,
+      ),
+      // A healthy answer from some other process
+      ("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}", false),
+      ("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"instance\":\"other\"}", false),
+      ("HTTP/1.1 200 OK\r\n\r\n{\"ok\":false,\"instance\":\"abc\"}", false),
+      ("HTTP/1.1 503 Unavailable\r\n\r\n{\"ok\":true,\"instance\":\"abc\"}", false),
+      ("HTTP/1.1 200 OK\r\n\r\nabc", false),
+    ];
+    for (response, expected) in cases {
+      let (port, handle) = serve_once(response);
+      assert_eq!(probe_health(port, "abc"), expected, "{response}");
+      handle.join().unwrap();
+    }
   }
 }

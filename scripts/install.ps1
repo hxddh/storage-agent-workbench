@@ -19,6 +19,7 @@ $RawBase = if ($Version -eq "latest") {
 $BinUrl = if ($Mirror) { "$Mirror/$RawBase/$Asset" } else { "$RawBase/$Asset" }
 $SumUrl = if ($Mirror) { "$Mirror/$RawBase/SHA256SUMS.txt" } else { "$RawBase/SHA256SUMS.txt" }
 
+$Staged = $null
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("sagent-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
@@ -33,8 +34,7 @@ try {
     Invoke-WebRequest -Uri $BinUrl -OutFile $ZipPath -UseBasicParsing
     Invoke-WebRequest -Uri $SumUrl -OutFile $SumsPath -UseBasicParsing
   } catch {
-    Write-Error "Download failed. If GitHub is slow/blocked, set `$env:SAGENT_MIRROR='https://gh-proxy.com' or HTTPS_PROXY and retry."
-    exit 1
+    throw "Download failed: $($_.Exception.Message) If GitHub is slow or blocked, set `$env:SAGENT_MIRROR='https://gh-proxy.com' or HTTPS_PROXY and retry."
   }
 
   $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "(\s|\*)$([regex]::Escape($Asset))$" } | Select-Object -First 1
@@ -50,21 +50,34 @@ try {
   Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $TargetExe = Join-Path $InstallDir "sagent.exe"
-  $OldExe = "$TargetExe.old"
-  if (Test-Path $OldExe) {
-    Remove-Item -Path $OldExe -Force -ErrorAction SilentlyContinue
+  $Staged = Join-Path $InstallDir ".sagent.new.$PID.exe"
+  Copy-Item -Path (Join-Path $TmpDir "sagent.exe") -Destination $Staged -Force
+
+  # Run the new binary before it replaces a working one.
+  $Ver = $null
+  $RunError = ""
+  try {
+    $Ver = & $Staged --version
+    if ($LASTEXITCODE -ne 0) { $RunError = "exit code $LASTEXITCODE" } elseif (-not $Ver) { $RunError = "no version printed" }
+  } catch {
+    $RunError = $_.Exception.Message
   }
-  if (Test-Path $TargetExe) {
-    try {
-      Move-Item -Path $TargetExe -Destination $OldExe -Force
-    } catch {
-      Write-Warning "Existing sagent.exe is busy; close running sagent windows if upgrade fails."
-    }
+  if ($RunError) {
+    throw "The downloaded sagent.exe does not run on this system ($RunError). Nothing was replaced."
   }
-  Copy-Item -Path (Join-Path $TmpDir "sagent.exe") -Destination $TargetExe -Force
-  if (Test-Path $OldExe) {
-    Remove-Item -Path $OldExe -Force -ErrorAction SilentlyContinue
+
+  # Windows cannot overwrite a running .exe but can rename it, so move the old one aside first.
+  Get-ChildItem -Path $InstallDir -Filter "sagent.exe.old*" | Remove-Item -Force -ErrorAction SilentlyContinue
+  $OldExe = "$TargetExe.old-$([System.Guid]::NewGuid().ToString('N'))"
+  $HadOld = Test-Path $TargetExe
+  if ($HadOld) { Move-Item -Path $TargetExe -Destination $OldExe }
+  try {
+    Move-Item -Path $Staged -Destination $TargetExe
+  } catch {
+    if ($HadOld) { Move-Item -Path $OldExe -Destination $TargetExe }
+    throw
   }
+  if ($HadOld) { Remove-Item -Path $OldExe -Force -ErrorAction SilentlyContinue }
 
   $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
   $PathParts = if ($UserPath) { $UserPath -split ";" } else { @() }
@@ -75,7 +88,6 @@ try {
     Write-Host "Added $InstallDir to your User PATH."
   }
 
-  $Ver = & $TargetExe --version 2>$null
   Write-Host ""
   Write-Host "Installed $Ver -> $TargetExe (SHA256 verified)" -ForegroundColor Green
   Write-Host ""
@@ -85,5 +97,6 @@ try {
   Write-Host "  sagent explain-url URL  # Offline Presigned URL 403 X-Ray"
   Write-Host "  sagent mcp config       # 1-line MCP setup for Claude Code / Cursor / Codex"
 } finally {
+  if ($Staged) { Remove-Item -Path $Staged -Force -ErrorAction SilentlyContinue }
   Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
