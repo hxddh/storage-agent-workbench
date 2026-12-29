@@ -45,8 +45,7 @@ export function classifyStorageError(err: unknown): StorageErrorKind {
   }
   if (/^(NoSuchKey|NotFound|NoSuchVersion|NoSuchUpload)$/.test(code)) return 'not_found'
   if (status === 404) return 'not_found'
-  if (/^(AccessDenied|Forbidden|AllAccessDisabled)$/.test(code) || status === 403)
-    return 'forbidden'
+  if (/^(AccessDenied|Forbidden|AllAccessDisabled)$/.test(code) || status === 403) return 'forbidden'
   if (/^(SlowDown|Throttling|TooManyRequests)/.test(code) || status === 429 || status === 503) {
     return 'throttled'
   }
