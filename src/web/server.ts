@@ -19,6 +19,7 @@ import {
   hasConfiguredModel,
   type ProviderName,
   parseModelSpec,
+  type ResolvedModel,
   resolveLanguageModel,
   verifyModelConnection,
   WORKBENCH_MODEL_PRESETS,
@@ -342,6 +343,8 @@ export interface WebServerOptions {
   host?: string
   port?: number
   token?: string
+  /** Optional programmatic language model override used exclusively by automated tests. */
+  testModel?: ResolvedModel
 }
 
 export async function startWebServer(opts: WebServerOptions): Promise<{
@@ -2206,6 +2209,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
               workbenchContext,
               cwd: opts.cwd,
               mode: currentMode,
+              model: opts.testModel,
               modelSpec: currentModel,
               gate: turnGate,
               signal: ac.signal,
@@ -2221,7 +2225,15 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
               prompter,
             }),
           )
-          sendEvent('done', { sessionId: session.meta.id, ...result })
+          const unconsumedSteers = steerQueue
+            .splice(0, steerQueue.length)
+            .map((s) => s.trim())
+            .filter(Boolean)
+          sendEvent('done', {
+            sessionId: session.meta.id,
+            ...result,
+            ...(unconsumedSteers.length > 0 ? { unconsumedSteers } : {}),
+          })
         } catch (err) {
           sendEvent('error', { message: formatFriendlyError(err) })
         } finally {

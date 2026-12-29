@@ -185,7 +185,7 @@ export function CopilotSidebar(props: {
   )
 
   const sendPrompt = useCallback(
-    async (text: string) => {
+    async (text: string, opts?: { skipUserBubble?: boolean }) => {
       const clean = text.trim()
       if (!clean || resumingRef.current) return
       if (streamingRef.current) {
@@ -202,7 +202,9 @@ export function CopilotSidebar(props: {
       pendingFollowUpRef.current = null
       setSessionsOpen(false)
       setInput('')
-      setMessages((m) => [...m, { id: uniqueId('u'), role: 'user', text: clean }])
+      if (!opts?.skipUserBubble) {
+        setMessages((m) => [...m, { id: uniqueId('u'), role: 'user', text: clean }])
+      }
       setStreaming(true)
       setTimeout(scrollToBottom, 30)
 
@@ -323,6 +325,15 @@ export function CopilotSidebar(props: {
         } else if (curEvent === 'approval_request') {
           setApproval(payload as PendingApproval)
           scrollToBottom()
+        } else if (curEvent === 'done' && Array.isArray(payload.unconsumedSteers)) {
+          const remaining = (payload.unconsumedSteers as unknown[])
+            .map((s) => String(s || '').trim())
+            .filter(Boolean)
+          if (remaining.length > 0) {
+            pendingFollowUpRef.current = pendingFollowUpRef.current
+              ? `${pendingFollowUpRef.current}\n${remaining.join('\n')}`
+              : remaining.join('\n')
+          }
         } else if (curEvent === 'error') {
           setMessages((prev) => [
             ...prev,
@@ -415,7 +426,7 @@ export function CopilotSidebar(props: {
         pendingFollowUpRef.current = null
         if (!wasAborted && queuedFollowUp) {
           setTimeout(() => {
-            void sendPrompt(queuedFollowUp)
+            void sendPrompt(queuedFollowUp, { skipUserBubble: true })
           }, 0)
         }
       }

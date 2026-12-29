@@ -111,7 +111,13 @@ export function extractActionCardsFromToolResult(
   if (!out) return []
 
   const conn =
-    typeof inp.profile === 'string' && inp.profile.trim() ? inp.profile.trim() : 'sandbox'
+    typeof out.connectionId === 'string' && out.connectionId.trim()
+      ? out.connectionId.trim()
+      : typeof out.profile === 'string' && out.profile.trim()
+        ? out.profile.trim()
+        : typeof inp.profile === 'string' && inp.profile.trim()
+          ? inp.profile.trim()
+          : 'sandbox'
 
   if (toolName === 'inspect_storage') {
     const op = String(inp.operation || '')
@@ -173,7 +179,7 @@ export function extractActionCardsFromToolResult(
     ) {
       const bkt = String(out.bucket || bucket)
       const pfx = String(out.prefix || keyOrPrefix)
-      const totalObj = Number(out.totalObjects ?? 0)
+      const scannedObj = Number(out.scannedObjects ?? out.totalObjects ?? 0)
       const smallCnt = Number(out.smallObjectCount ?? 0)
       const monthlyUsd = Number(out.estimatedMonthlyUsd ?? 0)
       const invs = Array.isArray(out.discoveredInventories)
@@ -191,7 +197,7 @@ export function extractActionCardsFromToolResult(
           title: `${bkt}${pfx ? `/${pfx}` : ''}`,
           metrics: [
             { label: 'Size', value: fmtBytesCompact(out.totalBytes) },
-            { label: 'Objects', value: totalObj.toLocaleString() },
+            { label: out.truncated ? 'Sampled' : 'Objects', value: scannedObj.toLocaleString() },
             {
               label: 'Est. Cost',
               value:

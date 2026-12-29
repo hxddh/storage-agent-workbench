@@ -205,7 +205,8 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
           const sql = String(p.sql || 'SELECT * FROM data LIMIT 50')
-          out = await queryCloudObjectSql(driver, bucket, keyOrPrefix, sql, limit ?? 5000)
+          const res = await queryCloudObjectSql(driver, bucket, keyOrPrefix, sql, limit ?? 5000)
+          out = { ...res, connectionId: driver.id }
         } else if (operation === 'inspect_bucket') {
           const driver = getDriver(profile)
           const { bucket } = parseTarget()
@@ -216,18 +217,20 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           const modeRaw = typeof p.mode === 'string' ? p.mode.toLowerCase() : 'quick'
           const mode: 'quick' | 'standard' | 'deep' =
             modeRaw === 'standard' || modeRaw === 'deep' ? modeRaw : 'quick'
-          out = await analyzeBucketSpace(driver, bucket, {
+          const res = await analyzeBucketSpace(driver, bucket, {
             prefix: keyOrPrefix,
             mode,
             ...(limit !== undefined ? { maxObjects: limit } : {}),
             signal: ctx.signal,
           })
+          out = { ...res, connectionId: driver.id }
         } else if (operation === 'inventory_discover') {
           const driver = getDriver(profile)
           const { bucket } = parseTarget()
           if (!bucket) throw new Error('bucket is required for inventory_discover')
           out = {
             bucket,
+            connectionId: driver.id,
             inventories: await discoverBucketInventories(driver, bucket, ctx.signal),
           }
         } else if (operation === 'inventory_analyze') {
@@ -237,7 +240,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           if (!bucket || !manifestKey) {
             throw new Error('bucket and params.manifestKey are required for inventory_analyze')
           }
-          out = await analyzeBucketInventory(driver, bucket, manifestKey, {
+          const res = await analyzeBucketInventory(driver, bucket, manifestKey, {
             inventoryBucket:
               typeof p.inventoryBucket === 'string' && p.inventoryBucket.trim()
                 ? p.inventoryBucket.trim()
@@ -251,12 +254,14 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
             maxRows: limit,
             signal: ctx.signal,
           })
+          out = { ...res, connectionId: driver.id }
         } else if (operation === 'lakehouse') {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
-          out = await inspectCloudLakehouseDetailed(driver, bucket, keyOrPrefix, {
+          const res = await inspectCloudLakehouseDetailed(driver, bucket, keyOrPrefix, {
             signal: ctx.signal,
           })
+          out = { ...res, connectionId: driver.id }
         } else if (operation === 'deleted') {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()

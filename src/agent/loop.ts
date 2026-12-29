@@ -223,17 +223,28 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   let lastToolSig = ''
   let repeatCount = 0
   let streamError: unknown = null
+  let persistedStepMessages = 0
   const toolInputs = new Map<string, unknown>()
 
   try {
     const result = streamText({
       model: resolved.model,
       system,
-      messages: session.messages,
+      messages: [...session.messages],
       tools,
       stopWhen: stepCountIs(maxSteps),
       abortSignal: signal,
       providerOptions: resolved.providerOptions,
+      onStepFinish: (step) => {
+        const stepMsgs = step.response?.messages
+        if (stepMsgs && stepMsgs.length > 0) {
+          for (const m of stepMsgs) {
+            session.messages.push(m as ModelMessage)
+            if (!isSubagent) appendSessionMessage(session.meta.id, m as ModelMessage)
+            persistedStepMessages++
+          }
+        }
+      },
       prepareStep: ({ messages }) => {
         // Inject any queued mid-turn steering notes from the human and persist to session history
         if (steerQueue && steerQueue.length > 0) {
@@ -336,16 +347,27 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
       onEvent?.({ type: 'usage', inputTokens, outputTokens })
     }
 
-    const resp = await Promise.resolve(result.response).catch(() => null)
-    if (resp?.messages && resp.messages.length > 0) {
-      for (const m of resp.messages) {
-        session.messages.push(m as ModelMessage)
-        if (!isSubagent) appendSessionMessage(session.meta.id, m as ModelMessage)
+    if (persistedStepMessages === 0) {
+      const steps = await Promise.resolve(result.steps).catch(() => null)
+      const allStepMsgs = steps?.flatMap((st) => st.response?.messages ?? []) ?? []
+      if (allStepMsgs.length > 0) {
+        for (const m of allStepMsgs) {
+          session.messages.push(m as ModelMessage)
+          if (!isSubagent) appendSessionMessage(session.meta.id, m as ModelMessage)
+        }
+      } else {
+        const resp = await Promise.resolve(result.response).catch(() => null)
+        if (resp?.messages && resp.messages.length > 0) {
+          for (const m of resp.messages) {
+            session.messages.push(m as ModelMessage)
+            if (!isSubagent) appendSessionMessage(session.meta.id, m as ModelMessage)
+          }
+        } else if (answer.trim()) {
+          const assistantMsg: ModelMessage = { role: 'assistant', content: answer }
+          session.messages.push(assistantMsg)
+          if (!isSubagent) appendSessionMessage(session.meta.id, assistantMsg)
+        }
       }
-    } else if (answer.trim()) {
-      const assistantMsg: ModelMessage = { role: 'assistant', content: answer }
-      session.messages.push(assistantMsg)
-      if (!isSubagent) appendSessionMessage(session.meta.id, assistantMsg)
     }
 
     onEvent?.({ type: 'done', answer })
