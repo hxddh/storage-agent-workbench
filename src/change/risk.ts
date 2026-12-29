@@ -140,7 +140,9 @@ export function assessRisks(
   }
   if (op.kind === 'copy' || op.kind === 'put') {
     const n =
-      op.kind === 'put' ? Number(op.destEtag !== null) : op.items.filter((i) => i.destEtag).length
+      op.kind === 'put'
+        ? Number(op.destEtag !== null)
+        : op.items.filter((i) => i.destEtag !== null).length
     if (n > 0 && !ctx.keepsVersions) {
       return [
         {

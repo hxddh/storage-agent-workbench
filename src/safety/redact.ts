@@ -117,6 +117,7 @@ export function redactSecrets(input: string): string {
 
 const PROTECTED_PATH_REGEXES: RegExp[] = [
   /(^|[\\/])\.sagent[\\/](secrets\.json|web\.secret|config\.json|mcp\.json)$/i,
+  /(^|[\\/])\.storage-agent[\\/](state\.db.*|mcp\.json|policy\.json)$/i,
   /(^|[\\/])\.aws[\\/](credentials$|config$|(sso|cli|login)[\\/])/i,
   /(^|[\\/])\.ossutilconfig$/i,
   /(^|[\\/])\.cos\.(yaml|conf)$/i,

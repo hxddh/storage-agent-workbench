@@ -158,7 +158,7 @@ export async function inspectStorage(
       case 'list':
         return driver.listObjects(bucket, {
           prefix,
-          delimiter: input.recursive ? undefined : '/',
+          delimiter: input.recursive ? '' : '/',
           cursor: input.cursor,
           maxKeys: Math.min(1000, input.limit ?? 200),
         })
@@ -177,7 +177,11 @@ export async function inspectStorage(
           .listObjectVersions(bucket, { prefix: key, maxKeys: 50 })
           .catch((err) => ({ error: err instanceof Error ? err.message : String(err) }))
         if ('error' in page) return { stat, versionsUnreadable: page.error }
-        return { stat, versions: page.versions.filter((v) => v.key === key) }
+        return {
+          stat,
+          versions: page.versions.filter((v) => v.key === key),
+          versionsTruncated: page.truncated && page.versions.at(-1)?.key === key,
+        }
       }
       case 'preview':
         return previewObject(driver, bucket, need('key'), { maxRows: input.limit ?? 50 })

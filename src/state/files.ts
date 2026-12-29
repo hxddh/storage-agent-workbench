@@ -115,9 +115,10 @@ export function rewriteSession(data: SessionData): void {
 export function loadSession(id: string): SessionData | null {
   const file = sessionPath(id)
   if (!existsSync(file)) return null
-  const lines = readFileSync(file, 'utf8')
-    .split('\n')
-    .filter((l) => l.trim())
+  const raw = readFileSync(file, 'utf8')
+  // A crash can cut the last line short. End it, so the next message starts on a line of its own.
+  if (raw && !raw.endsWith('\n')) appendFileSync(file, '\n')
+  const lines = raw.split('\n').filter((l) => l.trim())
   let meta: SessionMeta | null = null
   const messages: ModelMessage[] = []
   let summary: SessionData['summary']
