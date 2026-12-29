@@ -7,32 +7,46 @@ import { PassThrough, Readable } from 'node:stream'
 import COS from 'cos-nodejs-sdk-v5'
 import { assertSafeCosEndpoint } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
+import { classifyStorageError } from './errors.js'
+import {
+  assertRuleMatchesRaw,
+  bodyStream,
+  clamp,
+  cleanEtag,
+  copyRanges,
+  decodeMarkers,
+  deleteInBatches,
+  encodeMarkers,
+  encodeTags,
+  objectHeaders,
+  parseObjectHeaders,
+  runMultipart,
+  sectionReader,
+  sortVersions,
+  toFiniteNumber,
+} from './shared.js'
 import type {
   BucketGovernance,
   BucketInfo,
   CloudProvider,
   ConnectionTestResult,
+  CopyObjectOptions,
   CorsRule,
+  DeleteObjectItem,
+  DeleteObjectsResult,
   LifecycleRuleView,
   ListPage,
-  MultipartUploadInfo,
+  MultipartUploadPage,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
+  ObjectVersionPage,
   PutObjectOptions,
   StorageDriver,
 } from './types.js'
 
-function cleanEtag(etag?: string): string | undefined {
-  return etag ? etag.replace(/^"+|"+$/g, '') : undefined
-}
-
-function toFiniteNumber(v: unknown): number | undefined {
-  if (v === undefined || v === null) return undefined
-  if (typeof v === 'string' && v.trim() === '') return undefined
-  const n = Number(v)
-  return Number.isFinite(n) ? n : undefined
-}
+/** The largest body one PUT Object or PUT Object - Copy request takes. */
+const MAX_SINGLE_BYTES = 5 * 1024 ** 3
 
 const COS_REGIONAL_SERVICE_HOST_RE =
   /^(?:(?:cos|cos-internal|cos-dualstack)\.[a-z0-9.-]+\.(?:myqcloud\.com|tencentcos\.cn)|(?:cn-south|cn-south-2|cn-north|cn-east|cn-southwest|sg)\.myqcloud\.com)(?::\d+)?$/i
@@ -76,7 +90,9 @@ export class CosStorageDriver implements StorageDriver {
   readonly region: string
   readonly endpoint?: string
   readonly defaultBucket?: string
-  private readonly cos: COS
+  private readonly cos: any
+  private readonly regions = new Map<string, string>()
+  private regionsLoaded?: Promise<void>
 
   constructor(profile: StorageProfile) {
     this.id = profile.name
@@ -92,19 +108,41 @@ export class CosStorageDriver implements StorageDriver {
       SecretKey: profile.secretAccessKey,
       ...(profile.sessionToken ? { SecurityToken: profile.sessionToken } : {}),
       ...domainOpts,
+      // Otherwise the SDK strips a leading slash and acts on a different object.
+      UseRawKey: true,
     })
+  }
+
+  /** COS serves a bucket only from its own region's endpoint, and buckets can be in any region. */
+  private async regionOf(bucket: string): Promise<string> {
+    if (this.endpoint) return this.region
+    if (!this.regions.has(bucket)) {
+      this.regionsLoaded ??= this.listAllBuckets().then(
+        () => {},
+        (err) => {
+          // Without cos:GetService the profile's region is all we have. Retry other failures later.
+          if (classifyStorageError(err) !== 'forbidden') this.regionsLoaded = undefined
+        },
+      )
+      await this.regionsLoaded
+    }
+    return this.regions.get(bucket) || this.region
+  }
+
+  private async at(bucket: string): Promise<{ Bucket: string; Region: string }> {
+    return { Bucket: bucket, Region: await this.regionOf(bucket) }
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
     const start = Date.now()
     try {
       if (this.defaultBucket) {
-        await this.cos.headBucket({ Bucket: this.defaultBucket, Region: this.region })
+        await this.cos.headBucket(await this.at(this.defaultBucket))
         return {
           ok: true,
           latencyMs: Date.now() - start,
           checkedBucket: this.defaultBucket,
-          buckets: [{ name: this.defaultBucket, region: this.region }],
+          buckets: await this.listBuckets(),
         }
       }
       const buckets = await this.listBuckets()
@@ -122,18 +160,31 @@ export class CosStorageDriver implements StorageDriver {
 
   async listBuckets(): Promise<BucketInfo[]> {
     if (this.defaultBucket) {
-      return [{ name: this.defaultBucket, region: this.region }]
+      return [{ name: this.defaultBucket, region: await this.regionOf(this.defaultBucket) }]
     }
-    const res = await this.cos.getService({})
-    return (res.Buckets || []).map((b) => ({
-      name: b.Name,
-      region: b.Location || this.region,
-      creationDate: b.CreationDate,
-    }))
+    return this.listAllBuckets()
+  }
+
+  private async listAllBuckets(): Promise<BucketInfo[]> {
+    const MaxKeys = 1000
+    const out: BucketInfo[] = []
+    let Marker: string | undefined
+    do {
+      // The SDK drops IsTruncated and NextMarker, so a full page means there may be another one.
+      const res = await this.cos.getService({ MaxKeys, Marker })
+      for (const b of res.Buckets) {
+        const region = b.Location || this.region
+        this.regions.set(b.Name, region)
+        out.push({ name: b.Name, region, creationDate: b.CreationDate })
+      }
+      Marker = res.Buckets.length >= MaxKeys ? res.Buckets.at(-1).Name : undefined
+    } while (Marker)
+    return out
   }
 
   async createBucket(name: string): Promise<void> {
     await this.cos.putBucket({ Bucket: name, Region: this.region })
+    this.regions.set(name, this.region)
   }
 
   async listObjects(
@@ -143,22 +194,21 @@ export class CosStorageDriver implements StorageDriver {
     const prefix = opts?.prefix ?? ''
     const delimiter = opts?.delimiter === undefined ? '/' : opts.delimiter || undefined
     const res = await this.cos.getBucket({
-      Bucket: bucket,
-      Region: this.region,
+      ...(await this.at(bucket)),
       Prefix: prefix || undefined,
       Delimiter: delimiter,
       Marker: opts?.cursor || undefined,
       MaxKeys: Math.min(1000, Math.max(1, opts?.maxKeys ?? 500)),
     })
 
-    const folders: ObjectEntry[] = (res.CommonPrefixes || []).map((p) => {
+    const folders: ObjectEntry[] = (res.CommonPrefixes || []).map((p: { Prefix: string }) => {
       const trimmed = p.Prefix.slice(prefix.length).replace(/\/$/, '')
       return { key: p.Prefix, name: trimmed || p.Prefix, isFolder: true, size: 0 }
     })
 
     const objects: ObjectEntry[] = (res.Contents || [])
-      .filter((o) => o.Key !== prefix)
-      .map((o) => ({
+      .filter((o: { Key: string }) => o.Key !== prefix)
+      .map((o: any) => ({
         key: o.Key,
         name: o.Key.slice(prefix.length) || o.Key.split('/').pop() || o.Key,
         isFolder: o.Key.endsWith('/') && Number(o.Size) === 0,
@@ -181,35 +231,17 @@ export class CosStorageDriver implements StorageDriver {
   }
 
   async statObject(bucket: string, key: string): Promise<ObjectStat> {
-    const [head, tagRes] = await Promise.all([
-      this.cos.headObject({ Bucket: bucket, Region: this.region, Key: key }),
-      this.cos
-        .getObjectTagging({ Bucket: bucket, Region: this.region, Key: key })
-        .catch(() => ({ Tags: [] })),
+    const object = { ...(await this.at(bucket)), Key: key }
+    const [head, tagging] = await Promise.all([
+      this.cos.headObject(object),
+      this.cos.getObjectTagging(object).catch(() => null),
     ])
-    const h = (head.headers || {}) as Record<string, string>
-    const metadata: Record<string, string> = {}
-    for (const [k, v] of Object.entries(h)) {
-      if (k.toLowerCase().startsWith('x-cos-meta-')) {
-        metadata[k.slice(11)] = String(v)
-      }
-    }
-    const tags: Record<string, string> = {}
-    for (const t of tagRes.Tags || []) {
-      if (t.Key) tags[t.Key] = t.Value ?? ''
-    }
     return {
       key,
-      size: Number(h['content-length'] || 0),
-      etag: cleanEtag(h.etag),
-      contentType: h['content-type'],
-      lastModified: h['last-modified'] ? new Date(h['last-modified']).toISOString() : undefined,
-      storageClass: h['x-cos-storage-class'] || 'STANDARD',
-      cacheControl: h['cache-control'],
-      contentEncoding: h['content-encoding'],
-      versionId: h['x-cos-version-id'],
-      metadata,
-      tags,
+      ...parseObjectHeaders('x-cos-', head.headers),
+      storageClass: head.headers['x-cos-storage-class'] || 'STANDARD',
+      tags: tagging ? toTagMap(tagging.Tags) : {},
+      ...(tagging ? {} : { tagsUnreadable: true }),
     }
   }
 
@@ -220,8 +252,7 @@ export class CosStorageDriver implements StorageDriver {
     endInclusive: number,
   ): Promise<Uint8Array> {
     const res = await this.cos.getObject({
-      Bucket: bucket,
-      Region: this.region,
+      ...(await this.at(bucket)),
       Key: key,
       Range: `bytes=${Math.max(0, start)}-${Math.max(start, endInclusive)}`,
     })
@@ -233,12 +264,17 @@ export class CosStorageDriver implements StorageDriver {
     bucket: string,
     key: string,
   ): Promise<{ stream: Readable; size: number; contentType?: string }> {
-    const head = await this.statObject(bucket, key)
+    const object = { ...(await this.at(bucket)), Key: key }
+    const { headers } = await this.cos.headObject(object)
     const pt = new PassThrough()
-    this.cos.getObject({ Bucket: bucket, Region: this.region, Key: key, Output: pt }, (err) => {
+    this.cos.getObject({ ...object, Output: pt }, (err: unknown) => {
       if (err) pt.destroy(err instanceof Error ? err : new Error(String(err)))
     })
-    return { stream: pt, size: head.size, contentType: head.contentType }
+    return {
+      stream: pt,
+      size: Number(headers['content-length'] || 0),
+      contentType: headers['content-type'],
+    }
   }
 
   async putObject(
@@ -247,16 +283,21 @@ export class CosStorageDriver implements StorageDriver {
     body: Buffer | Uint8Array | Readable,
     opts?: PutObjectOptions,
   ): Promise<{ etag?: string }> {
+    opts?.signal?.throwIfAborted()
+    const size = body instanceof Readable ? opts?.contentLength : body.byteLength
+    if (size !== undefined && size > MAX_SINGLE_BYTES) {
+      throw new Error('Uploading objects larger than 5 GB to COS is not supported.')
+    }
+    // Only a streamed body can be aborted; a buffer is what lets the SDK retry.
+    const streamed = body instanceof Readable || (opts?.signal && body.byteLength > 0)
     const res = await this.cos.putObject({
-      Bucket: bucket,
-      Region: this.region,
+      ...(await this.at(bucket)),
       Key: key,
-      Body: body instanceof Readable ? body : Buffer.from(body),
-      ...(opts?.contentLength !== undefined ? { ContentLength: opts.contentLength } : {}),
-      ContentType: opts?.contentType,
-      StorageClass: opts?.storageClass as never,
-      CacheControl: opts?.cacheControl,
-      onProgress: (p) => opts?.onProgress?.(p.loaded, p.total),
+      Body: streamed ? bodyStream(body, opts) : Buffer.from(body as Uint8Array),
+      ContentLength: size,
+      Headers: objectHeaders('x-cos-', opts),
+      SkipTask: true, // the SDK's upload queue runs three uploads at a time and cannot report an abort
+      onProgress: (p: { loaded: number; total?: number }) => opts?.onProgress?.(p.loaded, p.total),
     })
     return { etag: cleanEtag(res.ETag) }
   }
@@ -266,51 +307,74 @@ export class CosStorageDriver implements StorageDriver {
     sourceKey: string,
     destBucket: string,
     destKey: string,
-    opts?: { storageClass?: string; metadata?: Record<string, string>; contentType?: string },
+    opts?: CopyObjectOptions,
   ): Promise<{ etag?: string }> {
-    // cos-nodejs-sdk-v5 getSourceParams requires canonical bucket-qualified COS host format
-    // independently of any custom request Domain/Protocol configured on the client.
-    const copySource = `${sourceBucket}.cos.${this.region}.myqcloud.com/${sourceKey.split('/').map(encodeURIComponent).join('/')}`
-    const headers: Record<string, string> = {}
-    for (const [k, v] of Object.entries(opts?.metadata || {})) {
-      headers[`x-cos-meta-${k}`] = v
+    const source = { ...(await this.at(sourceBucket)), Key: sourceKey }
+    const dest = { ...(await this.at(destBucket)), Key: destKey }
+    const { headers: head } = await this.cos.headObject(source)
+    const attributes = parseObjectHeaders('x-cos-', head)
+    const headers = objectHeaders('x-cos-', {
+      ...attributes,
+      contentType: opts?.contentType ?? attributes.contentType,
+      metadata: opts?.metadata ?? attributes.metadata,
+      storageClass: opts?.storageClass,
+    })
+    if (head.expires) headers.Expires = head.expires
+    const from = {
+      // The SDK only accepts the canonical COS host here, whatever domain requests are sent to.
+      CopySource: `${sourceBucket}.cos.${source.Region}.myqcloud.com/${sourceKey.split('/').map(encodeURIComponent).join('/')}`,
+      CopySourceIfMatch: `"${opts?.sourceIfMatch ?? attributes.etag}"`,
     }
-    const replaceMeta = Boolean(opts?.metadata || opts?.contentType)
-    const res = await this.cos.putObjectCopy({
-      Bucket: destBucket,
-      Region: this.region,
-      Key: destKey,
-      CopySource: copySource,
-      StorageClass: opts?.storageClass as never,
-      ...(opts?.contentType ? { ContentType: opts.contentType } : {}),
-      ...(replaceMeta ? { MetadataDirective: 'Replaced' } : {}),
-      ...(Object.keys(headers).length > 0 ? { Headers: headers } : {}),
-    } as never)
-    return { etag: cleanEtag(res.ETag) }
+
+    if (attributes.size <= MAX_SINGLE_BYTES) {
+      const replace = opts?.metadata !== undefined || opts?.contentType !== undefined
+      const res = await this.cos.putObjectCopy({
+        ...dest,
+        ...from,
+        ...(replace
+          ? { MetadataDirective: 'Replaced', Headers: headers }
+          : { StorageClass: opts?.storageClass }),
+      })
+      return { etag: cleanEtag(res.ETag) }
+    }
+
+    // The SDK's own multipart copy drops tags, does not pin the source, and leaves its parts behind.
+    const tags = toTagMap((await this.cos.getObjectTagging(source)).Tags)
+    if (Object.keys(tags).length > 0) headers['x-cos-tagging'] = encodeTags(tags)
+    const { UploadId } = await this.cos.multipartInit({ ...dest, Headers: headers })
+    return runMultipart({
+      parts: copyRanges(attributes.size),
+      concurrency: 4,
+      upload: async (range, PartNumber) => {
+        const res = await this.cos.uploadPartCopy({
+          ...dest,
+          ...from,
+          UploadId,
+          PartNumber,
+          CopySourceRange: `bytes=${range}`,
+        })
+        return { PartNumber, ETag: res.ETag }
+      },
+      complete: async (Parts) => {
+        const res = await this.cos.multipartComplete({ ...dest, UploadId, Parts })
+        return { etag: cleanEtag(res.ETag) }
+      },
+      abort: () => this.cos.multipartAbort({ ...dest, UploadId }),
+    })
   }
 
-  async deleteObjects(
-    bucket: string,
-    items: Array<{ key: string; versionId?: string }>,
-  ): Promise<{ deleted: number; errors: Array<{ key: string; message: string }> }> {
-    let deleted = 0
-    const errors: Array<{ key: string; message: string }> = []
-    for (let i = 0; i < items.length; i += 1000) {
-      const batch = items.slice(i, i + 1000)
+  async deleteObjects(bucket: string, items: DeleteObjectItem[]): Promise<DeleteObjectsResult> {
+    const at = await this.at(bucket)
+    return deleteInBatches(items, async (batch) => {
       const res = await this.cos.deleteMultipleObject({
-        Bucket: bucket,
-        Region: this.region,
+        ...at,
         Objects: batch.map((b) => ({
           Key: b.key,
           ...(b.versionId ? { VersionId: b.versionId } : {}),
         })),
       })
-      deleted += res.Deleted?.length ?? 0
-      for (const e of res.Error || []) {
-        errors.push({ key: e.Key || 'unknown', message: e.Message || e.Code || 'Delete failed' })
-      }
-    }
-    return { deleted, errors }
+      return { deleted: res.Deleted, errors: res.Error }
+    })
   }
 
   async getPresignedUrl(
@@ -319,17 +383,17 @@ export class CosStorageDriver implements StorageDriver {
     expiresInSec = 3600,
     method: 'GET' | 'PUT' = 'GET',
   ): Promise<string> {
+    const at = await this.at(bucket)
     return new Promise((resolve, reject) => {
       this.cos.getObjectUrl(
         {
-          Bucket: bucket,
-          Region: this.region,
+          ...at,
           Key: key,
           Method: method,
           Expires: Math.max(60, Math.min(7 * 86400, expiresInSec)),
           Sign: true,
         },
-        (err, data) => {
+        (err: unknown, data: { Url: string }) => {
           if (err) reject(err)
           else resolve(data.Url)
         },
@@ -339,154 +403,106 @@ export class CosStorageDriver implements StorageDriver {
 
   async listObjectVersions(
     bucket: string,
-    opts?: { prefix?: string; maxKeys?: number },
-  ): Promise<ObjectVersion[]> {
-    try {
-      const res = (await (this.cos as any).listObjectVersions({
-        Bucket: bucket,
-        Region: this.region,
-        Prefix: opts?.prefix || undefined,
-        MaxKeys: String(Math.min(1000, opts?.maxKeys ?? 500)),
-      })) as {
-        Versions?: Array<{
-          Key: string
-          VersionId: string
-          IsLatest: string | boolean
-          Size?: string | number
-          LastModified: string
-          ETag?: string
-          StorageClass?: string
-        }>
-        DeleteMarkers?: Array<{
-          Key: string
-          VersionId: string
-          IsLatest: string | boolean
-          LastModified: string
-        }>
-      }
-      const out: ObjectVersion[] = []
-      for (const v of res.Versions || []) {
-        out.push({
-          key: v.Key,
-          versionId: v.VersionId,
-          isLatest: String(v.IsLatest) === 'true',
-          isDeleteMarker: false,
-          size: Number(v.Size || 0),
-          lastModified: v.LastModified,
-          etag: cleanEtag(v.ETag),
-          storageClass: v.StorageClass,
-        })
-      }
-      for (const d of res.DeleteMarkers || []) {
-        out.push({
-          key: d.Key,
-          versionId: d.VersionId,
-          isLatest: String(d.IsLatest) === 'true',
-          isDeleteMarker: true,
-          size: 0,
-          lastModified: d.LastModified,
-        })
-      }
-      return out.sort(
-        (a, b) =>
-          b.lastModified.localeCompare(a.lastModified) || Number(b.isLatest) - Number(a.isLatest),
-      )
-    } catch {
-      return []
+    opts?: { prefix?: string; cursor?: string; maxKeys?: number },
+  ): Promise<ObjectVersionPage> {
+    const from = decodeMarkers(opts?.cursor)
+    const res = await this.cos.listObjectVersions({
+      ...(await this.at(bucket)),
+      Prefix: opts?.prefix,
+      KeyMarker: from.key,
+      VersionIdMarker: from.id,
+      MaxKeys: clamp(opts?.maxKeys, 1000, 1000),
+    })
+    const parse = (v: any, isDeleteMarker: boolean): ObjectVersion => ({
+      key: v.Key,
+      versionId: v.VersionId || 'null',
+      isLatest: v.IsLatest === 'true',
+      isDeleteMarker,
+      size: Number(v.Size || 0),
+      lastModified: v.LastModified,
+      etag: cleanEtag(v.ETag),
+      storageClass: v.StorageClass,
+    })
+    const truncated = res.IsTruncated === 'true'
+    return {
+      versions: sortVersions([
+        ...res.Versions.map((v: unknown) => parse(v, false)),
+        ...res.DeleteMarkers.map((v: unknown) => parse(v, true)),
+      ]),
+      truncated,
+      nextCursor: truncated ? encodeMarkers(res.NextKeyMarker, res.NextVersionIdMarker) : undefined,
     }
   }
 
-  async listMultipartUploads(bucket: string, maxUploads = 200): Promise<MultipartUploadInfo[]> {
-    try {
-      const res = (await (this.cos as any).multipartList({
-        Bucket: bucket,
-        Region: this.region,
-        Prefix: '',
-        Delimiter: '',
-        MaxUploads: maxUploads,
-      })) as { Upload?: Array<{ Key: string; UploadId: string; Initiated?: string }> }
-      return (res.Upload || []).map((u) => ({
-        key: u.Key,
-        uploadId: u.UploadId,
-        initiated: u.Initiated,
-      }))
-    } catch {
-      return []
+  async listMultipartUploads(
+    bucket: string,
+    opts?: { cursor?: string; maxUploads?: number },
+  ): Promise<MultipartUploadPage> {
+    const from = decodeMarkers(opts?.cursor)
+    const res = await this.cos.multipartList({
+      ...(await this.at(bucket)),
+      MaxUploads: clamp(opts?.maxUploads, 1000, 1000),
+      KeyMarker: from.key,
+      UploadIdMarker: from.id,
+    })
+    const truncated = res.IsTruncated === 'true'
+    return {
+      uploads: (res.Upload || []).map(
+        (u: { Key: string; UploadId: string; Initiated?: string }) => ({
+          key: u.Key,
+          uploadId: u.UploadId,
+          initiated: u.Initiated,
+        }),
+      ),
+      truncated,
+      nextCursor: truncated ? encodeMarkers(res.NextKeyMarker, res.NextUploadIdMarker) : undefined,
     }
   }
 
   async abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void> {
-    await this.cos.multipartAbort({
-      Bucket: bucket,
-      Region: this.region,
-      Key: key,
-      UploadId: uploadId,
-    })
+    await this.cos.multipartAbort({ ...(await this.at(bucket)), Key: key, UploadId: uploadId })
   }
 
   async setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void> {
-    await this.cos.putObjectTagging({
-      Bucket: bucket,
-      Region: this.region,
-      Key: key,
-      Tags: Object.entries(tags).map(([Key, Value]) => ({ Key, Value })),
-    })
+    const object = { ...(await this.at(bucket)), Key: key }
+    if (Object.keys(tags).length === 0) await this.cos.deleteObjectTagging(object)
+    else {
+      await this.cos.putObjectTagging({
+        ...object,
+        Tags: Object.entries(tags).map(([Key, Value]) => ({ Key, Value })),
+      })
+    }
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
-    const p = { Bucket: bucket, Region: this.region }
-    const cosAny = this.cos as any
-    const unreadable = new Set<NonNullable<BucketGovernance['unreadableSections']>[number]>()
-    const isCosNotConfigured = (err: unknown): boolean => {
-      const e = err as { statusCode?: number; code?: string; error?: { Code?: string } }
-      const code = String(e?.code || e?.error?.Code || '')
-      if (code === 'NoSuchBucket') return false
-      return (
-        e?.statusCode === 404 ||
-        /^NoSuch(CORSConfiguration|LifecycleConfiguration|BucketPolicy|ServerSideEncryptionConfiguration|EncryptionConfiguration)/i.test(
-          code,
-        )
-      )
-    }
-    const isCosForbidden = (err: unknown): boolean => {
-      const e = err as { statusCode?: number; code?: string; error?: { Code?: string } }
-      const code = String(e?.code || e?.error?.Code || '')
-      return e?.statusCode === 403 || code === 'AccessDenied' || code === 'Forbidden'
-    }
-    const readSection = (
-      section: NonNullable<BucketGovernance['unreadableSections']>[number],
-      pr: Promise<any>,
-    ): Promise<any> =>
-      pr.catch((err) => {
-        if (isCosNotConfigured(err)) return null
-        if (isCosForbidden(err)) {
-          unreadable.add(section)
-          return null
-        }
-        throw err
-      })
-
-    const [acl, pol, cors, lc, ver, enc, mpu] = await Promise.all([
-      readSection('acl', cosAny.getBucketAcl(p)).catch(() => null),
-      readSection('policy', cosAny.getBucketPolicy(p)).catch(() => null),
-      readSection('cors', cosAny.getBucketCors(p)),
-      readSection('lifecycle', cosAny.getBucketLifecycle(p)),
-      readSection('versioning', cosAny.getBucketVersioning(p)),
-      readSection('encryption', cosAny.getBucketEncryption(p)).catch(() => null),
-      this.listMultipartUploads(bucket, 200),
+    const p = await this.at(bucket)
+    const { unreadable, read } = sectionReader()
+    const [acl, policy, cors, lc, ver, enc, mpu] = await Promise.all([
+      read<any>('acl', () => this.cos.getBucketAcl(p)),
+      read(
+        'policy',
+        async () => {
+          const { Policy } = await this.cos.getBucketPolicy(p)
+          // The SDK turns a policy it cannot parse into an empty object.
+          if (Object.keys(Policy).length === 0) throw new Error('Unreadable COS bucket policy.')
+          return Policy as Record<string, unknown>
+        },
+        /^NoSuch(Bucket)?Policy$/,
+      ),
+      read<any>('cors', () => this.cos.getBucketCors(p), /^NoSuchCORSConfiguration$/),
+      read<any>(
+        'lifecycle',
+        () => this.cos.getBucketLifecycle(p),
+        /^NoSuchLifecycleConfiguration$/,
+      ),
+      read<any>('versioning', () => this.cos.getBucketVersioning(p)),
+      read<any>(
+        'encryption',
+        () => this.cos.getBucketEncryption(p),
+        /^(NoSuchEncryptionConfiguration|ServerSideEncryptionConfigurationNotFoundError)$/,
+      ),
+      read('multiparts', () => this.listMultipartUploads(bucket, { maxUploads: 200 })),
     ])
-
-    let parsedPolicy: Record<string, unknown> | null = null
-    if (pol?.Policy) {
-      try {
-        parsedPolicy =
-          typeof pol.Policy === 'string'
-            ? (JSON.parse(pol.Policy) as Record<string, unknown>)
-            : (pol.Policy as Record<string, unknown>)
-      } catch {
-        parsedPolicy = null
-      }
-    }
 
     const toArr = (v: unknown): string[] =>
       Array.isArray(v) ? v.map(String) : typeof v === 'string' && v ? [v] : []
@@ -506,48 +522,87 @@ export class CosStorageDriver implements StorageDriver {
       },
     )
 
-    const lifecycleRules = parseCosLifecycleRules((lc?.Rules || []) as Array<Record<string, any>>)
-    const encAlgo = unreadable.has('encryption') ? 'Unknown' : parseCosEncryptionAlgorithm(enc)
-    const verStatus = ver?.VersioningConfiguration?.Status ?? ver?.Status
+    const status = ver?.VersioningConfiguration?.Status
 
     return {
       bucket,
       provider: 'cos',
-      region: this.region,
-      versioning: unreadable.has('versioning')
+      region: p.Region,
+      versioning: !ver
         ? 'Unknown'
-        : verStatus === 'Enabled'
-          ? 'Enabled'
-          : verStatus === 'Suspended'
-            ? 'Suspended'
-            : 'Disabled',
-      encryption: encAlgo,
-      acl: acl?.ACL || 'private',
-      policy: parsedPolicy,
-      lifecycleRules,
+        : status === 'Enabled' || status === 'Suspended'
+          ? status
+          : 'Disabled',
+      encryption: unreadable.has('encryption') ? 'Unknown' : parseCosEncryptionAlgorithm(enc),
+      acl: acl?.ACL,
+      policy,
+      lifecycleRules: parseCosLifecycleRules(lc?.Rules || []),
       corsRules,
-      incompleteMultiparts: mpu,
+      incompleteMultiparts: mpu?.uploads || [],
+      incompleteMultipartsTruncated: mpu?.truncated,
       ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
     }
   }
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
+    const at = await this.at(bucket)
     if (rules.length === 0) {
-      await this.cos.deleteBucketCors({ Bucket: bucket, Region: this.region })
+      await this.cos.deleteBucketCors(at)
       return
     }
+    // ResponseVary is bucket-wide and has no place in a CorsRule, so carry it over.
+    const { ResponseVary } = await this.cos.getBucketCors(at)
     await this.cos.putBucketCors({
-      Bucket: bucket,
-      Region: this.region,
+      ...at,
+      ResponseVary,
       CORSRules: rules.map((r) => ({
-        ID: r.id,
+        ...(r.id ? { ID: r.id } : {}),
         AllowedOrigin: r.allowedOrigins,
         AllowedMethod: r.allowedMethods,
         AllowedHeader: r.allowedHeaders,
         ExposeHeader: r.exposeHeaders,
-        MaxAgeSeconds: r.maxAgeSeconds,
+        ...(r.maxAgeSeconds === undefined ? {} : { MaxAgeSeconds: r.maxAgeSeconds }),
       })),
     })
+  }
+
+  async putBucketLifecycle(bucket: string, rules: LifecycleRuleView[]): Promise<void> {
+    const at = await this.at(bucket)
+    if (rules.length === 0) await this.cos.deleteBucketLifecycle(at)
+    else await this.cos.putBucketLifecycle({ ...at, Rules: rules.map(serializeCosLifecycleRule) })
+  }
+}
+
+function toTagMap(tags: Array<{ Key: string; Value?: string }>): Record<string, string> {
+  return Object.fromEntries(tags.map((t) => [t.Key, t.Value ?? '']))
+}
+
+function serializeCosLifecycleRule(r: LifecycleRuleView): Record<string, unknown> {
+  if (r.raw && typeof r.raw === 'object') {
+    const raw = r.raw as Record<string, any>
+    assertRuleMatchesRaw(r, parseCosLifecycleRules([raw])[0]!, Boolean(raw.ID))
+    return structuredClone(raw)
+  }
+  const Prefix = r.prefix ?? ''
+  return {
+    ID: r.id,
+    Status: r.status,
+    Filter:
+      r.minObjectSizeBytes === undefined
+        ? { Prefix }
+        : { And: { Prefix, ObjectSizeGreaterThan: r.minObjectSizeBytes } },
+    ...(r.transitions?.length
+      ? { Transition: r.transitions.map((t) => ({ Days: t.days, StorageClass: t.storageClass })) }
+      : {}),
+    ...(r.expirationDays === undefined ? {} : { Expiration: { Days: r.expirationDays } }),
+    ...(r.noncurrentExpirationDays === undefined
+      ? {}
+      : { NoncurrentVersionExpiration: { NoncurrentDays: r.noncurrentExpirationDays } }),
+    ...(r.abortIncompleteMultipartDays === undefined
+      ? {}
+      : {
+          AbortIncompleteMultipartUpload: { DaysAfterInitiation: r.abortIncompleteMultipartDays },
+        }),
   }
 }
 

@@ -3,42 +3,87 @@
  * Supports native OSS regions, endpoints, RAM/STS tokens, Referer (防盗链), ACL,
  * Bucket Policy, CORS, Lifecycle, Encryption, Versioning, Range reads, and Multipart uploads.
  */
-import { Readable } from 'node:stream'
+import { createHash } from 'node:crypto'
+import type { Readable } from 'node:stream'
 import OSS from 'ali-oss'
 import { assertSafeExternalUrl } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
+import { classifyStorageError, storageErrorCode } from './errors.js'
+import {
+  assertRuleMatchesRaw,
+  bodyStream,
+  chunksOf,
+  clamp,
+  cleanEtag,
+  copyRanges,
+  decodeMarkers,
+  deleteInBatches,
+  encodeMarkers,
+  encodeTags,
+  objectHeaders,
+  parseObjectHeaders,
+  runMultipart,
+  sectionReader,
+  sortVersions,
+  toFiniteNumber,
+} from './shared.js'
 import type {
   BucketGovernance,
   BucketInfo,
   CloudProvider,
   ConnectionTestResult,
+  CopyObjectOptions,
   CorsRule,
+  DeleteObjectItem,
+  DeleteObjectsResult,
   LifecycleRuleView,
   ListPage,
-  MultipartUploadInfo,
+  MultipartUploadPage,
   NativeBucketStat,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
+  ObjectVersionPage,
   PutObjectOptions,
   RefererConfig,
   StorageDriver,
 } from './types.js'
+
+const UPLOAD_PART_BYTES = 8 * 1024 * 1024
+/** CopyObject refuses more than 1 GB when the storage class changes, and 5 GB between buckets. */
+const MAX_COPY_BYTES = 1024 ** 3
+/** [connect, response]. The SDK counts the time spent sending the body as waiting for a response. */
+const TRANSFER_TIMEOUT = [60_000, 15 * 60_000]
 
 function normalizeOssRegion(region?: string): string {
   const r = (region || 'oss-cn-hangzhou').trim()
   return r.startsWith('oss-') ? r : `oss-${r}`
 }
 
-function cleanEtag(etag?: string): string | undefined {
-  return etag ? etag.replace(/^"+|"+$/g, '') : undefined
+type Xml = Record<string, unknown>
+
+const list = (v: unknown): Xml[] =>
+  [v ?? []].flat().filter((x) => x && typeof x === 'object') as Xml[]
+const strings = (v: unknown): string[] | undefined =>
+  v === undefined || v === '' ? undefined : [v].flat().map(String)
+
+/** Rebuilds the XML of a config that ali-oss parsed; the SDK's own writers drop or reject fields. */
+function toXml(name: string, value: unknown): string {
+  if (value === undefined || value === null) return ''
+  if (Array.isArray(value)) return value.map((v) => toXml(name, v)).join('')
+  const inner =
+    typeof value === 'object'
+      ? Object.entries(value)
+          .map(([k, v]) => toXml(k === 'id' ? 'ID' : k.charAt(0).toUpperCase() + k.slice(1), v))
+          .join('')
+      : String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return `<${name}>${inner}</${name}>`
 }
 
-function toFiniteNumber(v: unknown): number | undefined {
-  if (v === undefined || v === null) return undefined
-  if (typeof v === 'string' && v.trim() === '') return undefined
-  const n = Number(v)
-  return Number.isFinite(n) ? n : undefined
+/** ali-oss silently drops a leading slash, which would act on a different object. */
+function checkKey(key: string): string {
+  if (key.startsWith('/')) throw new Error(`OSS object names cannot start with "/": ${key}`)
+  return key
 }
 
 export class OssStorageDriver implements StorageDriver {
@@ -48,6 +93,7 @@ export class OssStorageDriver implements StorageDriver {
   readonly endpoint?: string
   readonly defaultBucket?: string
   private readonly profile: StorageProfile
+  private readonly regions = new Map<string, Promise<string>>()
 
   constructor(profile: StorageProfile) {
     this.id = profile.name
@@ -63,9 +109,9 @@ export class OssStorageDriver implements StorageDriver {
     this.profile = profile
   }
 
-  private clientFor(bucket?: string): OSS {
+  private newClient(region: string, bucket?: string): any {
     return new OSS({
-      region: this.region,
+      region,
       ...(this.endpoint ? { endpoint: this.endpoint } : {}),
       accessKeyId: this.profile.accessKeyId,
       accessKeySecret: this.profile.secretAccessKey,
@@ -76,17 +122,41 @@ export class OssStorageDriver implements StorageDriver {
     })
   }
 
+  /** OSS serves a bucket only from its own region's endpoint, and buckets can be in any region. */
+  private regionOf(bucket: string): Promise<string> {
+    if (this.endpoint) return Promise.resolve(this.region)
+    const known = this.regions.get(bucket)
+    if (known) return known
+    const lookup = this.newClient(this.region)
+      .listBuckets({ prefix: bucket, 'max-keys': 1000 })
+      .then((res: { buckets?: Array<{ name: string; region: string }> | null }) => {
+        const found = res.buckets?.find((b) => b.name === bucket)
+        return found ? normalizeOssRegion(found.region) : this.region
+      })
+      .catch((err: unknown) => {
+        // Without oss:ListBuckets the profile's region is all we have. Retry other failures later.
+        if (classifyStorageError(err) !== 'forbidden') this.regions.delete(bucket)
+        return this.region
+      })
+    this.regions.set(bucket, lookup)
+    return lookup
+  }
+
+  private async clientFor(bucket: string): Promise<any> {
+    return this.newClient(await this.regionOf(bucket), bucket)
+  }
+
   async testConnection(): Promise<ConnectionTestResult> {
     const start = Date.now()
     try {
       if (this.defaultBucket) {
-        const c = this.clientFor(this.defaultBucket)
+        const c = await this.clientFor(this.defaultBucket)
         await c.getBucketInfo(this.defaultBucket)
         return {
           ok: true,
           latencyMs: Date.now() - start,
           checkedBucket: this.defaultBucket,
-          buckets: [{ name: this.defaultBucket, region: this.region }],
+          buckets: await this.listBuckets(),
         }
       }
       const buckets = await this.listBuckets()
@@ -106,28 +176,36 @@ export class OssStorageDriver implements StorageDriver {
 
   async listBuckets(): Promise<BucketInfo[]> {
     if (this.defaultBucket) {
-      return [{ name: this.defaultBucket, region: this.region }]
+      return [{ name: this.defaultBucket, region: await this.regionOf(this.defaultBucket) }]
     }
-    const c = this.clientFor()
-    const res = (await c.listBuckets({})) as unknown as {
-      buckets?: Array<{
-        name: string
-        region?: string
-        creationDate?: string
-        StorageClass?: string
-      }>
-    }
-    return (res.buckets || []).map((b) => ({
-      name: b.name,
-      region: b.region || this.region,
-      creationDate: b.creationDate,
-      storageClass: b.StorageClass,
-    }))
+    const c = this.newClient(this.region)
+    const buckets: BucketInfo[] = []
+    let marker: string | undefined
+    do {
+      const res = await c.listBuckets({ 'max-keys': 1000, ...(marker ? { marker } : {}) })
+      for (const b of res.buckets || []) {
+        // An account without buckets comes back as one entry without a name.
+        if (!b.name) continue
+        const region = normalizeOssRegion(b.region || this.region)
+        this.regions.set(b.name, Promise.resolve(region))
+        buckets.push({
+          name: b.name,
+          region,
+          creationDate: b.creationDate,
+          storageClass: b.storageClass,
+        })
+      }
+      if (res.isTruncated && !res.nextMarker) {
+        throw new Error('OSS truncated the bucket list but returned no next marker.')
+      }
+      marker = res.isTruncated ? res.nextMarker : undefined
+    } while (marker)
+    return buckets
   }
 
   async createBucket(name: string): Promise<void> {
-    const c = this.clientFor()
-    await (c as any).putBucket(name)
+    await this.newClient(this.region).putBucket(name)
+    this.regions.set(name, Promise.resolve(this.region))
   }
 
   async listObjects(
@@ -136,7 +214,7 @@ export class OssStorageDriver implements StorageDriver {
   ): Promise<ListPage> {
     const prefix = opts?.prefix ?? ''
     const delimiter = opts?.delimiter === undefined ? '/' : opts.delimiter || undefined
-    const c = this.clientFor(bucket)
+    const c = await this.clientFor(bucket)
     const res = await c.listV2(
       {
         prefix: prefix || undefined,
@@ -146,13 +224,13 @@ export class OssStorageDriver implements StorageDriver {
       },
       {},
     )
-    const folders: ObjectEntry[] = (res.prefixes || []).map((p) => {
+    const folders: ObjectEntry[] = (res.prefixes || []).map((p: string) => {
       const trimmed = p.slice(prefix.length).replace(/\/$/, '')
       return { key: p, name: trimmed || p, isFolder: true, size: 0 }
     })
     const objects: ObjectEntry[] = (res.objects || [])
-      .filter((o) => o.name !== prefix)
-      .map((o) => ({
+      .filter((o: Xml) => o.name !== prefix)
+      .map((o: any) => ({
         key: o.name,
         name: o.name.slice(prefix.length) || o.name.split('/').pop() || o.name,
         isFolder: o.name.endsWith('/') && o.size === 0,
@@ -172,36 +250,18 @@ export class OssStorageDriver implements StorageDriver {
   }
 
   async statObject(bucket: string, key: string): Promise<ObjectStat> {
-    const c = this.clientFor(bucket)
-    const [head, tagRes] = await Promise.all([
-      c.head(key),
-      (
-        c as unknown as {
-          getObjectTagging?: (k: string) => Promise<{ tag?: Record<string, string> }>
-        }
-      )
-        .getObjectTagging?.(key)
-        .catch(() => ({ tag: {} })) ?? Promise.resolve({ tag: {} }),
+    const c = await this.clientFor(bucket)
+    const [head, tagging] = await Promise.all([
+      c.head(checkKey(key)),
+      c.getObjectTagging(key).catch(() => null),
     ])
-    const h = (head.res.headers || {}) as Record<string, string>
-    const metadata: Record<string, string> = {}
-    for (const [k, v] of Object.entries(h)) {
-      if (k.toLowerCase().startsWith('x-oss-meta-')) {
-        metadata[k.slice(11)] = String(v)
-      }
-    }
+    const h = head.res.headers
     return {
       key,
-      size: Number(h['content-length'] || 0),
-      etag: cleanEtag(h.etag),
-      contentType: h['content-type'],
-      lastModified: h['last-modified'] ? new Date(h['last-modified']).toISOString() : undefined,
+      ...parseObjectHeaders('x-oss-', h),
       storageClass: h['x-oss-storage-class'] || 'Standard',
-      cacheControl: h['cache-control'],
-      contentEncoding: h['content-encoding'],
-      versionId: h['x-oss-version-id'],
-      metadata,
-      tags: tagRes?.tag || {},
+      tags: tagging?.tag || {},
+      ...(tagging ? {} : { tagsUnreadable: true }),
     }
   }
 
@@ -211,8 +271,8 @@ export class OssStorageDriver implements StorageDriver {
     start: number,
     endInclusive: number,
   ): Promise<Uint8Array> {
-    const c = this.clientFor(bucket)
-    const res = await c.get(key, {
+    const c = await this.clientFor(bucket)
+    const res = await c.get(checkKey(key), {
       headers: { Range: `bytes=${Math.max(0, start)}-${Math.max(start, endInclusive)}` },
     })
     const buf = Buffer.isBuffer(res.content) ? res.content : Buffer.from(res.content || [])
@@ -223,8 +283,8 @@ export class OssStorageDriver implements StorageDriver {
     bucket: string,
     key: string,
   ): Promise<{ stream: Readable; size: number; contentType?: string }> {
-    const c = this.clientFor(bucket)
-    const res = await c.getStream(key)
+    const c = await this.clientFor(bucket)
+    const res = await c.getStream(checkKey(key))
     const h = (res.res.headers || {}) as Record<string, string>
     return {
       stream: res.stream as Readable,
@@ -239,25 +299,66 @@ export class OssStorageDriver implements StorageDriver {
     body: Buffer | Uint8Array | Readable,
     opts?: PutObjectOptions,
   ): Promise<{ etag?: string }> {
-    const c = this.clientFor(bucket)
-    const headers: Record<string, string> = {}
-    if (opts?.contentType) headers['Content-Type'] = opts.contentType
-    if (opts?.storageClass) headers['x-oss-storage-class'] = opts.storageClass
-    if (opts?.cacheControl) headers['Cache-Control'] = opts.cacheControl
-    for (const [k, v] of Object.entries(opts?.metadata || {})) {
-      headers[`x-oss-meta-${k}`] = v
+    const signal = opts?.signal
+    signal?.throwIfAborted()
+    const c = await this.clientFor(bucket)
+    const name = checkKey(key)
+    const headers = objectHeaders('x-oss-', opts)
+    const size = body instanceof Uint8Array ? body.byteLength : opts?.contentLength
+    const partSize = Math.max(UPLOAD_PART_BYTES, Math.ceil((size || 0) / 10_000))
+    const chunks = chunksOf(body instanceof Uint8Array ? body : bodyStream(body, opts), partSize)
+    const md5 = (buf: Buffer) => createHash('md5').update(buf).digest('base64')
+
+    // One request when everything fits in a part, otherwise a multipart upload: a single request
+    // would have to finish within one timeout however large the object is.
+    const first = (await chunks.next()).value || Buffer.alloc(0)
+    const second = (await chunks.next()).value
+    if (!second) {
+      const request = { headers, timeout: TRANSFER_TIMEOUT }
+      const res =
+        first.length === 0
+          ? await c.put(name, first, request)
+          : await c.putStream(name, bodyStream(first, { signal }), {
+              ...request,
+              headers: { ...headers, 'Content-MD5': md5(first) },
+              contentLength: first.length,
+            })
+      opts?.onProgress?.(first.length, first.length)
+      return { etag: cleanEtag(res.res.headers.etag) }
     }
-    if (body instanceof Readable) {
-      const res = await c.putStream(key, body, {
-        headers,
-        ...(opts?.contentLength !== undefined ? { contentLength: opts.contentLength } : {}),
-      } as never)
-      return { etag: cleanEtag((res.res.headers as Record<string, string>)?.etag) }
-    }
-    const buf = Buffer.from(body)
-    const res = await c.put(key, buf, { headers })
-    opts?.onProgress?.(buf.byteLength, buf.byteLength)
-    return { etag: cleanEtag((res.res.headers as Record<string, string>)?.etag) }
+
+    const { uploadId } = await c.initMultipartUpload(name, { headers })
+    let sent = 0
+    return runMultipart({
+      parts: (async function* () {
+        yield first
+        yield second
+        yield* chunks
+      })(),
+      concurrency: 4,
+      signal,
+      upload: async (part, number) => {
+        const res = await c.uploadPart(
+          name,
+          uploadId,
+          number,
+          bodyStream(part, { signal }),
+          0,
+          part.length,
+          { timeout: TRANSFER_TIMEOUT, headers: { 'Content-MD5': md5(part) } },
+        )
+        sent += part.length
+        opts?.onProgress?.(sent, size)
+        return { number, etag: res.etag }
+      },
+      complete: async (parts) => {
+        const res = await c.completeMultipartUpload(name, uploadId, parts, {
+          timeout: TRANSFER_TIMEOUT,
+        })
+        return { etag: cleanEtag(res.etag) }
+      },
+      abort: () => c.abortMultipartUpload(name, uploadId),
+    })
   }
 
   async copyObject(
@@ -265,41 +366,78 @@ export class OssStorageDriver implements StorageDriver {
     sourceKey: string,
     destBucket: string,
     destKey: string,
-    opts?: { storageClass?: string; metadata?: Record<string, string>; contentType?: string },
+    opts?: CopyObjectOptions,
   ): Promise<{ etag?: string }> {
-    const c = this.clientFor(destBucket)
-    const headers: Record<string, string> = {}
-    if (opts?.storageClass) headers['x-oss-storage-class'] = opts.storageClass
-    if (opts?.contentType) headers['Content-Type'] = opts.contentType
-    if (opts?.metadata || opts?.contentType) headers['x-oss-metadata-directive'] = 'REPLACE'
-    const res = await c.copy(destKey, sourceKey, sourceBucket, {
-      headers,
-      ...(opts?.metadata ? { meta: opts.metadata } : {}),
-    } as never)
-    return { etag: cleanEtag(res.data?.etag) }
+    const [from, to] = await Promise.all([this.regionOf(sourceBucket), this.regionOf(destBucket)])
+    if (from !== to) {
+      throw new Error(`OSS cannot copy between regions on the server (${from} to ${to}).`)
+    }
+    const source = this.newClient(from, sourceBucket)
+    const c = this.newClient(to, destBucket)
+    const name = checkKey(destKey)
+    const head = (await source.head(checkKey(sourceKey))).res.headers
+    const attributes = parseObjectHeaders('x-oss-', head)
+    const size = attributes.size
+    const ifMatch = opts?.sourceIfMatch ?? attributes.etag
+    const metadata = opts?.metadata ?? attributes.metadata
+    const headers = objectHeaders('x-oss-', {
+      ...attributes,
+      contentType: opts?.contentType ?? attributes.contentType,
+      metadata: undefined,
+      storageClass: opts?.storageClass,
+    })
+    if (head.expires) headers.Expires = head.expires
+
+    if (size <= MAX_COPY_BYTES) {
+      // Always send the attributes: copying an object onto itself drops the ones not sent.
+      const res = await c.copy(name, sourceKey, sourceBucket, {
+        headers: {
+          ...headers,
+          'If-Match': ifMatch, // ali-oss turns this into the condition on the source
+          'x-oss-metadata-directive': 'REPLACE',
+        },
+        meta: metadata,
+        timeout: TRANSFER_TIMEOUT,
+      })
+      return { etag: cleanEtag(res.data?.etag) }
+    }
+
+    const { tag } = await source.getObjectTagging(sourceKey)
+    if (Object.keys(tag).length > 0) headers['x-oss-tagging'] = encodeTags(tag)
+    const { uploadId } = await c.initMultipartUpload(name, { headers, meta: metadata })
+    return runMultipart({
+      parts: copyRanges(size),
+      concurrency: 4,
+      upload: async (range, number) => {
+        const res = await c.uploadPartCopy(
+          name,
+          uploadId,
+          number,
+          range,
+          { sourceKey, sourceBucketName: sourceBucket },
+          { timeout: TRANSFER_TIMEOUT, headers: { 'x-oss-copy-source-if-match': ifMatch } },
+        )
+        return { number, etag: res.etag }
+      },
+      complete: async (parts) => {
+        const res = await c.completeMultipartUpload(name, uploadId, parts, {
+          timeout: TRANSFER_TIMEOUT,
+        })
+        return { etag: cleanEtag(res.etag) }
+      },
+      abort: () => c.abortMultipartUpload(name, uploadId),
+    })
   }
 
-  async deleteObjects(
-    bucket: string,
-    items: Array<{ key: string; versionId?: string }>,
-  ): Promise<{ deleted: number; errors: Array<{ key: string; message: string }> }> {
-    const c = this.clientFor(bucket)
-    let deleted = 0
-    const errors: Array<{ key: string; message: string }> = []
-    for (let i = 0; i < items.length; i += 1000) {
-      const batch = items.slice(i, i + 1000)
-      try {
-        const res = await c.deleteMulti(
-          batch.map((b) => (b.versionId ? { key: b.key, versionId: b.versionId } : b.key)) as never,
-          { quiet: false },
-        )
-        deleted += res.deleted?.length ?? batch.length
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        for (const it of batch) errors.push({ key: it.key, message: msg })
-      }
-    }
-    return { deleted, errors }
+  async deleteObjects(bucket: string, items: DeleteObjectItem[]): Promise<DeleteObjectsResult> {
+    const c = await this.clientFor(bucket)
+    return deleteInBatches(items, async (batch) => {
+      const res = await c.deleteMulti(
+        batch.map((b) => ({ key: checkKey(b.key), versionId: b.versionId })),
+        { quiet: false },
+      )
+      return { deleted: res.deleted, errors: [] }
+    })
   }
 
   async getPresignedUrl(
@@ -308,8 +446,8 @@ export class OssStorageDriver implements StorageDriver {
     expiresInSec = 3600,
     method: 'GET' | 'PUT' = 'GET',
   ): Promise<string> {
-    const c = this.clientFor(bucket)
-    return c.signatureUrl(key, {
+    const c = await this.clientFor(bucket)
+    return c.signatureUrl(checkKey(key), {
       expires: Math.max(60, Math.min(7 * 86400, expiresInSec)),
       method,
     })
@@ -317,338 +455,258 @@ export class OssStorageDriver implements StorageDriver {
 
   async listObjectVersions(
     bucket: string,
-    opts?: { prefix?: string; maxKeys?: number },
-  ): Promise<ObjectVersion[]> {
-    try {
-      const c = this.clientFor(bucket) as unknown as {
-        listObjectVersions?: (q: Record<string, unknown>) => Promise<Record<string, unknown>>
-        getBucketVersions?: (q: Record<string, unknown>) => Promise<Record<string, unknown>>
-      }
-      const fn = c.listObjectVersions || c.getBucketVersions
-      if (!fn) return []
-      const res = await fn.call(c, {
-        ...(opts?.prefix ? { prefix: opts.prefix } : {}),
-        'max-keys': Math.min(1000, opts?.maxKeys ?? 200),
-      })
-      return parseOssObjectVersions(res)
-    } catch {
-      return []
+    opts?: { prefix?: string; cursor?: string; maxKeys?: number },
+  ): Promise<ObjectVersionPage> {
+    const c = await this.clientFor(bucket)
+    const from = decodeMarkers(opts?.cursor)
+    const res = await c.listObjectVersions({
+      ...(opts?.prefix ? { prefix: opts.prefix } : {}),
+      ...(from.key ? { keyMarker: from.key } : {}),
+      ...(from.id ? { versionIdMarker: from.id } : {}),
+      'max-keys': clamp(opts?.maxKeys, 1000, 1000),
+    })
+    return {
+      // The SDK's own result leaves out IsLatest on delete markers.
+      versions: parseOssObjectVersions(await c.parseXML(res.res.data)),
+      truncated: res.isTruncated,
+      nextCursor: res.isTruncated
+        ? encodeMarkers(res.nextKeyMarker, res.nextVersionIdMarker)
+        : undefined,
     }
   }
 
-  async listMultipartUploads(bucket: string, maxUploads = 200): Promise<MultipartUploadInfo[]> {
-    try {
-      const c = this.clientFor(bucket)
-      const res = await c.listUploads({ 'max-uploads': maxUploads })
-      return (res.uploads || []).map((u) => ({
+  async listMultipartUploads(
+    bucket: string,
+    opts?: { cursor?: string; maxUploads?: number },
+  ): Promise<MultipartUploadPage> {
+    const c = await this.clientFor(bucket)
+    const from = decodeMarkers(opts?.cursor)
+    const res = await c.listUploads({
+      'max-uploads': clamp(opts?.maxUploads, 1000, 1000),
+      ...(from.key ? { 'key-marker': from.key } : {}),
+      ...(from.id ? { 'upload-id-marker': from.id } : {}),
+    })
+    return {
+      uploads: res.uploads.map((u: { name: string; uploadId: string; initiated?: string }) => ({
         key: u.name,
         uploadId: u.uploadId,
         initiated: u.initiated,
-      }))
-    } catch {
-      return []
+      })),
+      truncated: res.isTruncated,
+      nextCursor: res.isTruncated
+        ? encodeMarkers(res.nextKeyMarker, res.nextUploadIdMarker)
+        : undefined,
     }
   }
 
   async abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void> {
-    const c = this.clientFor(bucket)
+    const c = await this.clientFor(bucket)
     await c.abortMultipartUpload(key, uploadId)
   }
 
   async setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void> {
-    const c = this.clientFor(bucket) as unknown as {
-      putObjectTagging?: (k: string, t: Record<string, string>) => Promise<void>
-    }
-    if (c.putObjectTagging) await c.putObjectTagging(key, tags)
+    const c = await this.clientFor(bucket)
+    if (Object.keys(tags).length === 0) await c.deleteObjectTagging(checkKey(key))
+    else await c.putObjectTagging(checkKey(key), tags)
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
-    const c = this.clientFor(bucket) as unknown as {
-      getBucketInfo: (b: string) => Promise<{ bucket?: Record<string, unknown> }>
-      getBucketACL: (b: string) => Promise<{ acl?: string }>
-      getBucketCORS: (b: string) => Promise<{ rules?: Array<Record<string, unknown>> }>
-      getBucketLifecycle: (b: string) => Promise<{ rules?: Array<Record<string, unknown>> }>
-      getBucketReferer: (b: string) => Promise<{ allowEmpty?: boolean; referers?: string[] }>
-      getBucketLogging: (b: string) => Promise<{ enable?: boolean }>
-      getBucketPolicy?: (b: string) => Promise<{ policy?: Record<string, unknown> }>
-    }
-
-    const unreadable = new Set<NonNullable<BucketGovernance['unreadableSections']>[number]>()
-    const isOssNotConfigured = (err: unknown): boolean => {
-      const e = err as { status?: number; code?: string; name?: string }
-      const code = String(e?.code || e?.name || '')
-      if (code === 'NoSuchBucket') return false
-      return (
-        e?.status === 404 ||
-        /^NoSuch(CORSConfiguration|Lifecycle|BucketPolicy|Referer|Logging)/i.test(code)
-      )
-    }
-    const isOssForbidden = (err: unknown): boolean => {
-      const e = err as { status?: number; code?: string; name?: string }
-      const code = String(e?.code || e?.name || '')
-      return e?.status === 403 || code === 'AccessDenied' || code === 'Forbidden'
-    }
-    const readSection = <T>(
-      section: NonNullable<BucketGovernance['unreadableSections']>[number],
-      p: Promise<T>,
-    ): Promise<T | null> =>
-      p.catch((err) => {
-        if (isOssNotConfigured(err)) return null
-        if (isOssForbidden(err)) {
-          unreadable.add(section)
-          return null
-        }
-        throw err
-      })
-    const toStrArr = (v: unknown): string[] | undefined =>
-      Array.isArray(v) ? v.map(String) : typeof v === 'string' && v ? [v] : undefined
-
-    const [info, acl, cors, lc, ref, log, pol, mpu] = await Promise.all([
-      c.getBucketInfo(bucket),
-      readSection('acl', c.getBucketACL(bucket)).catch(() => null),
-      readSection('cors', c.getBucketCORS(bucket)),
-      readSection('lifecycle', c.getBucketLifecycle(bucket)),
-      readSection('referer', c.getBucketReferer(bucket)).catch(() => null),
-      c.getBucketLogging(bucket).catch(() => null),
-      c.getBucketPolicy
-        ? readSection('policy', c.getBucketPolicy(bucket)).catch(() => null)
-        : Promise.resolve(null),
-      this.listMultipartUploads(bucket, 200),
+    const c = await this.clientFor(bucket)
+    const { unreadable, read } = sectionReader()
+    const [info, acl, cors, lc, ref, log, policy, mpu] = await Promise.all([
+      read(['versioning', 'encryption'], async () => {
+        const res = await c.getBucketInfo(bucket)
+        if (!res.bucket) throw new Error('OSS returned no bucket info.')
+        return res.bucket
+      }),
+      read<any>('acl', () => c.getBucketACL(bucket)),
+      read<any>('cors', () => c.getBucketCORS(bucket), /^NoSuchCORSConfiguration$/),
+      read<any>('lifecycle', () => c.getBucketLifecycle(bucket), /^NoSuchLifecycle$/),
+      read<any>('referer', () => c.getBucketReferer(bucket)),
+      read<any>('logging', () => c.getBucketLogging(bucket)),
+      read(
+        'policy',
+        async () => {
+          const res = await c.getBucketPolicy(bucket)
+          // The SDK returns an empty policy, not an error, for every failed read.
+          if (res.status !== 200) throw await c.requestError(res.res)
+          return res.policy
+        },
+        /^NoSuchBucketPolicy$/,
+      ),
+      read('multiparts', () => this.listMultipartUploads(bucket, { maxUploads: 200 })),
     ])
 
-    const bInfo = (info?.bucket || {}) as Record<string, unknown>
-    const sseRule = bInfo.ServerSideEncryptionRule as { SSEAlgorithm?: string } | undefined
-    const verStr = String(bInfo.Versioning || '')
-
-    const corsRules: CorsRule[] = (cors?.rules || []).map((r) => ({
-      allowedOrigins: toStrArr(r.allowedOrigin) || [],
-      allowedMethods: toStrArr(r.allowedMethod) || [],
-      allowedHeaders: toStrArr(r.allowedHeader),
-      exposeHeaders: toStrArr(r.exposeHeader),
-      maxAgeSeconds: toFiniteNumber(r.maxAgeSeconds),
-    }))
-
-    const lifecycleRules = parseOssLifecycleRules(lc?.rules || [])
-
-    const rawAclObj = bInfo.AccessControlList as { Grant?: string } | string | undefined
-    const resolvedAcl =
-      acl?.acl ||
-      (typeof rawAclObj === 'string'
-        ? rawAclObj
-        : rawAclObj && typeof rawAclObj === 'object' && typeof rawAclObj.Grant === 'string'
-          ? rawAclObj.Grant
-          : 'private')
-
+    const sse = info?.ServerSideEncryptionRule
+    const algorithm = sse?.SSEAlgorithm
     return {
       bucket,
       provider: 'oss',
-      region: this.region,
-      versioning:
-        verStr === 'Enabled' ? 'Enabled' : verStr === 'Suspended' ? 'Suspended' : 'Disabled',
-      encryption:
-        sseRule?.SSEAlgorithm && sseRule.SSEAlgorithm !== 'None' ? sseRule.SSEAlgorithm : 'None',
-      acl: resolvedAcl,
-      referer: ref ? { allowEmpty: Boolean(ref.allowEmpty), referers: ref.referers || [] } : null,
-      policy: pol?.policy || null,
-      lifecycleRules,
-      corsRules,
-      loggingEnabled: Boolean(log?.enable),
-      incompleteMultiparts: mpu,
+      region: info?.Location || (await this.regionOf(bucket)),
+      versioning: !info
+        ? 'Unknown'
+        : info.Versioning === 'Enabled' || info.Versioning === 'Suspended'
+          ? info.Versioning
+          : 'Disabled',
+      encryption: !info ? 'Unknown' : algorithm && algorithm !== 'None' ? algorithm : 'None',
+      encryptionKmsKeyId: sse?.KMSMasterKeyID || undefined,
+      acl: acl?.acl,
+      referer: ref ? { allowEmpty: ref.allowEmpty, referers: ref.referers || [] } : null,
+      policy,
+      lifecycleRules: parseOssLifecycleRules(lc?.rules || []),
+      corsRules: list(cors?.rules).map((r) => ({
+        allowedOrigins: strings(r.allowedOrigin) || [],
+        allowedMethods: strings(r.allowedMethod) || [],
+        allowedHeaders: strings(r.allowedHeader),
+        exposeHeaders: strings(r.exposeHeader),
+        maxAgeSeconds: toFiniteNumber(r.maxAgeSeconds),
+      })),
+      loggingEnabled: log?.enable,
+      incompleteMultiparts: mpu?.uploads || [],
+      incompleteMultipartsTruncated: mpu?.truncated,
       ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
     }
   }
 
+  private async putConfig(c: any, bucket: string, subres: string, root: string, value: Xml) {
+    const params = c._bucketRequestParams('PUT', bucket, subres)
+    params.content = `<?xml version="1.0" encoding="UTF-8"?>\n${toXml(root, value)}`
+    params.mime = 'xml'
+    params.successStatuses = [200]
+    await c.request(params)
+  }
+
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
-    const c = this.clientFor(bucket)
+    const c = await this.clientFor(bucket)
     if (rules.length === 0) {
       await c.deleteBucketCORS(bucket)
       return
     }
-    await c.putBucketCORS(
-      bucket,
-      rules.map((r) => ({
-        allowedOrigin: r.allowedOrigins,
-        allowedMethod: r.allowedMethods,
-        allowedHeader: r.allowedHeaders,
-        exposeHeader: r.exposeHeaders,
-        maxAgeSeconds: r.maxAgeSeconds ? String(r.maxAgeSeconds) : undefined,
+    // ResponseVary is bucket-wide and has no place in a CorsRule, so carry it over.
+    const current = await c.getBucketCORS(bucket).catch((err: unknown) => {
+      if (storageErrorCode(err) === 'NoSuchCORSConfiguration') return null
+      throw err
+    })
+    const xml: Xml = current ? await c.parseXML(current.res.data) : {}
+    await this.putConfig(c, bucket, 'cors', 'CORSConfiguration', {
+      CORSRule: rules.map((r) => ({
+        AllowedOrigin: r.allowedOrigins,
+        AllowedMethod: r.allowedMethods,
+        AllowedHeader: r.allowedHeaders,
+        ExposeHeader: r.exposeHeaders,
+        MaxAgeSeconds: r.maxAgeSeconds,
       })),
-    )
+      ResponseVary: xml.ResponseVary,
+    })
   }
 
-  async putBucketReferer(bucket: string, cfg: RefererConfig): Promise<void> {
-    const c = this.clientFor(bucket)
-    await c.putBucketReferer(bucket, cfg.allowEmpty, cfg.referers)
+  async putBucketReferer(bucket: string, cfg: RefererConfig | null): Promise<void> {
+    const c = await this.clientFor(bucket)
+    if (!cfg) {
+      await c.deleteBucketReferer(bucket)
+      return
+    }
+    // Keeps settings RefererConfig cannot express, such as the blacklist.
+    const current = await c.getBucketReferer(bucket)
+    const { $: _attributes, ...rest } = (await c.parseXML(current.res.data)) as Xml
+    await this.putConfig(c, bucket, 'referer', 'RefererConfiguration', {
+      ...rest,
+      AllowEmptyReferer: cfg.allowEmpty,
+      RefererList: { Referer: cfg.referers },
+    })
   }
 
   async putBucketLifecycle(bucket: string, rules: LifecycleRuleView[]): Promise<void> {
-    const c = this.clientFor(bucket)
+    const c = await this.clientFor(bucket)
     if (rules.length === 0) {
       await c.deleteBucketLifecycle(bucket)
       return
     }
-    const serialized = serializeOssLifecycleRules(rules)
-    await c.putBucketLifecycle(bucket, serialized as never)
+    await this.putConfig(c, bucket, 'lifecycle', 'LifecycleConfiguration', {
+      Rule: serializeOssLifecycleRules(rules),
+    })
   }
 
   async getBucketStat(bucket: string): Promise<NativeBucketStat | null> {
-    try {
-      const c = this.clientFor(bucket) as unknown as {
-        getBucketStat?: (name: string) => Promise<{ stat?: Record<string, string | number> }>
+    const c = await this.clientFor(bucket)
+    const res = await c.getBucketStat(bucket)
+    const st = res?.stat
+    if (!st) return null
+    const num = (k: string) => {
+      const v = Number(st[k] ?? 0)
+      return Number.isFinite(v) && v >= 0 ? v : 0
+    }
+    const classes: NativeBucketStat['storageClasses'] = []
+    const pushClass = (
+      storageClass: string,
+      countKey: string,
+      billableKey: string,
+      realKey?: string,
+    ) => {
+      const count = num(countKey)
+      const billableBytes = num(billableKey)
+      const bytes = realKey && st[realKey] !== undefined ? num(realKey) : billableBytes
+      if (count > 0 || billableBytes > 0 || bytes > 0) {
+        classes.push({ storageClass, count, bytes, billableBytes })
       }
-      if (typeof c.getBucketStat !== 'function') return null
-      const res = await c.getBucketStat(bucket)
-      const st = res?.stat
-      if (!st) return null
-      const num = (k: string) => {
-        const v = Number(st[k] ?? 0)
-        return Number.isFinite(v) && v >= 0 ? v : 0
-      }
-      const classes: NativeBucketStat['storageClasses'] = []
-      const pushClass = (
-        storageClass: string,
-        countKey: string,
-        billableKey: string,
-        realKey?: string,
-      ) => {
-        const count = num(countKey)
-        const billableBytes = num(billableKey)
-        const bytes = realKey && st[realKey] !== undefined ? num(realKey) : billableBytes
-        if (count > 0 || billableBytes > 0 || bytes > 0) {
-          classes.push({ storageClass, count, bytes, billableBytes })
-        }
-      }
-      pushClass('STANDARD', 'StandardObjectCount', 'StandardStorage')
-      pushClass(
-        'IA',
-        'InfrequentAccessObjectCount',
-        'InfrequentAccessStorage',
-        'InfrequentAccessRealStorage',
-      )
-      pushClass('ARCHIVE', 'ArchiveObjectCount', 'ArchiveStorage', 'ArchiveRealStorage')
-      pushClass(
-        'COLD_ARCHIVE',
-        'ColdArchiveObjectCount',
-        'ColdArchiveStorage',
-        'ColdArchiveRealStorage',
-      )
-      pushClass(
-        'DEEP_COLD_ARCHIVE',
-        'DeepColdArchiveObjectCount',
-        'DeepColdArchiveStorage',
-        'DeepColdArchiveRealStorage',
-      )
+    }
+    pushClass('STANDARD', 'StandardObjectCount', 'StandardStorage')
+    pushClass(
+      'IA',
+      'InfrequentAccessObjectCount',
+      'InfrequentAccessStorage',
+      'InfrequentAccessRealStorage',
+    )
+    pushClass('ARCHIVE', 'ArchiveObjectCount', 'ArchiveStorage', 'ArchiveRealStorage')
+    pushClass(
+      'COLD_ARCHIVE',
+      'ColdArchiveObjectCount',
+      'ColdArchiveStorage',
+      'ColdArchiveRealStorage',
+    )
+    pushClass(
+      'DEEP_COLD_ARCHIVE',
+      'DeepColdArchiveObjectCount',
+      'DeepColdArchiveStorage',
+      'DeepColdArchiveRealStorage',
+    )
 
-      const storageTotal = num('Storage')
-      const totalBillableBytes = Math.max(
-        classes.reduce((s, x) => s + x.billableBytes, 0),
-        storageTotal,
-      )
-      const totalBytes = classes.reduce((s, x) => s + x.bytes, 0) || storageTotal
-      const lmSec = num('LastModifiedTime')
+    const storageTotal = num('Storage')
+    const totalBillableBytes = Math.max(
+      classes.reduce((s, x) => s + x.billableBytes, 0),
+      storageTotal,
+    )
+    const totalBytes = classes.reduce((s, x) => s + x.bytes, 0) || storageTotal
+    const lmSec = num('LastModifiedTime')
 
-      return {
-        source: 'oss-bucket-stat',
-        totalBytes,
-        totalBillableBytes,
-        objectCount: num('ObjectCount'),
-        multipartUploadCount: num('MultipartUploadCount'),
-        lastModifiedAt: lmSec > 0 ? new Date(lmSec * 1000).toISOString() : undefined,
-        storageClasses: classes,
-      }
-    } catch {
-      return null
+    return {
+      source: 'oss-bucket-stat',
+      totalBytes,
+      totalBillableBytes,
+      objectCount: num('ObjectCount'),
+      multipartUploadCount: num('MultipartUploadCount'),
+      lastModifiedAt: lmSec > 0 ? new Date(lmSec * 1000).toISOString() : undefined,
+      storageClasses: classes,
     }
   }
 }
 
-export function parseOssObjectVersions(rawRes: Record<string, unknown>): ObjectVersion[] {
-  const toRecordList = (val: unknown): Array<Record<string, unknown>> =>
-    Array.isArray(val)
-      ? (val.filter((x) => Boolean(x) && typeof x === 'object') as Array<Record<string, unknown>>)
-      : val && typeof val === 'object'
-        ? [val as Record<string, unknown>]
-        : []
-
-  const versions = toRecordList(
-    rawRes.objects ?? rawRes.versions ?? rawRes.Version ?? rawRes.Versions,
-  )
-  const deleteMarkers = toRecordList(
-    rawRes.deleteMarker ?? rawRes.deleteMarkers ?? rawRes.DeleteMarker ?? rawRes.DeleteMarkers,
-  )
-
-  const out: ObjectVersion[] = []
-  const keysWithLatestVersion = new Set<string>()
-
-  for (const v of versions) {
-    const key = String(v.name || v.key || v.Key || '')
-    const versionId = String(v.versionId || v.VersionId || '')
-    if (!key || !versionId) continue
-    const isLatest = v.isLatest === true || String(v.isLatest ?? v.IsLatest ?? '') === 'true'
-    if (isLatest) keysWithLatestVersion.add(key)
-    out.push({
-      key,
-      versionId,
-      isLatest,
-      isDeleteMarker: false,
-      size: toFiniteNumber(v.size ?? v.Size) ?? 0,
-      lastModified: String(v.lastModified || v.LastModified || ''),
-      etag: cleanEtag(
-        typeof v.etag === 'string' ? v.etag : typeof v.ETag === 'string' ? v.ETag : undefined,
-      ),
-      storageClass:
-        typeof v.storageClass === 'string'
-          ? v.storageClass
-          : typeof v.type === 'string'
-            ? v.type
-            : undefined,
-    })
-  }
-
-  // ali-oss getBucketVersions strips IsLatest from DeleteMarker entries; infer latest cleanly when omitted
-  const dmEntries: Array<{ entry: ObjectVersion; explicitLatest: boolean | null; order: number }> =
-    []
-  deleteMarkers.forEach((d, idx) => {
-    const key = String(d.name || d.key || d.Key || '')
-    const versionId = String(d.versionId || d.VersionId || '')
-    if (!key || !versionId) return
-    const rawLatest = d.isLatest ?? d.IsLatest
-    const explicitLatest =
-      rawLatest === undefined ? null : rawLatest === true || String(rawLatest) === 'true'
-    dmEntries.push({
-      entry: {
-        key,
-        versionId,
-        isLatest: explicitLatest === true,
-        isDeleteMarker: true,
-        size: 0,
-        lastModified: String(d.lastModified || d.LastModified || ''),
-      },
-      explicitLatest,
-      order: idx,
-    })
+/** Takes the parsed `ListVersionsResult` XML. */
+export function parseOssObjectVersions(xml: Xml): ObjectVersion[] {
+  const parse = (v: Xml, isDeleteMarker: boolean): ObjectVersion => ({
+    key: String(v.Key),
+    versionId: String(v.VersionId || 'null'),
+    isLatest: v.IsLatest === 'true',
+    isDeleteMarker,
+    size: toFiniteNumber(v.Size) ?? 0,
+    lastModified: String(v.LastModified || ''),
+    etag: cleanEtag(v.ETag as string | undefined),
+    storageClass: v.StorageClass as string | undefined,
   })
-
-  const dmsByKey = new Map<string, typeof dmEntries>()
-  for (const item of dmEntries) {
-    const list = dmsByKey.get(item.entry.key) || []
-    list.push(item)
-    dmsByKey.set(item.entry.key, list)
-  }
-  for (const [key, list] of dmsByKey.entries()) {
-    if (!keysWithLatestVersion.has(key) && list.every((i) => i.explicitLatest === null)) {
-      list.sort(
-        (a, b) => b.entry.lastModified.localeCompare(a.entry.lastModified) || a.order - b.order,
-      )
-      if (list[0]) list[0].entry.isLatest = true
-    }
-    for (const item of list) out.push(item.entry)
-  }
-
-  return out.sort(
-    (a, b) =>
-      b.lastModified.localeCompare(a.lastModified) || Number(b.isLatest) - Number(a.isLatest),
-  )
+  return sortVersions([
+    ...list(xml.Version).map((v) => parse(v, false)),
+    ...list(xml.DeleteMarker).map((v) => parse(v, true)),
+  ])
 }
 
 export function parseOssLifecycleRules(
@@ -667,117 +725,44 @@ export function parseOssLifecycleRules(
     const rawFilter = r.filter as { objectSizeGreaterThan?: number | string } | undefined
     const minObjectSizeBytes = toFiniteNumber(rawFilter?.objectSizeGreaterThan)
     const exp = r.expiration as { days?: number | string } | undefined
-    const abortMpu = r.abortMultipartUpload as
-      | { days?: number | string; daysAfterInitiation?: number | string }
-      | undefined
+    const abortMpu = r.abortMultipartUpload as { days?: number | string } | undefined
     return {
       id: String(r.id || `rule-${idx + 1}`),
       status: r.status === 'Enabled' ? 'Enabled' : 'Disabled',
       prefix: String(r.prefix || ''),
       ...(minObjectSizeBytes !== undefined ? { minObjectSizeBytes } : {}),
       ...(transitions.length > 0 ? { transitions } : {}),
-      expirationDays: toFiniteNumber(r.days) ?? toFiniteNumber(exp?.days),
+      expirationDays: toFiniteNumber(exp?.days),
       noncurrentExpirationDays: toFiniteNumber(ncExp?.noncurrentDays),
-      abortIncompleteMultipartDays:
-        toFiniteNumber(abortMpu?.days) ?? toFiniteNumber(abortMpu?.daysAfterInitiation),
+      abortIncompleteMultipartDays: toFiniteNumber(abortMpu?.days),
       raw: r,
     }
   })
 }
 
-export function serializeOssLifecycleRules(
-  rules: LifecycleRuleView[],
-): Array<Record<string, unknown>> {
-  const normalizeOssStorageClass = (sc: string): string => {
-    const upper = sc.toUpperCase()
-    if (upper === 'IA' || upper === 'STANDARD_IA') return 'IA'
-    if (upper === 'ARCHIVE' || upper === 'GLACIER' || upper === 'GLACIER_IR') return 'Archive'
-    if (upper === 'COLDARCHIVE' || upper === 'COLD_ARCHIVE') return 'ColdArchive'
-    if (upper === 'DEEPCOLDARCHIVE' || upper === 'DEEP_ARCHIVE') return 'DeepColdArchive'
-    return sc
-  }
-  const serialized: Array<Record<string, unknown>> = []
-  for (const r of rules) {
+export function serializeOssLifecycleRules(rules: LifecycleRuleView[]): Xml[] {
+  return rules.map((r) => {
     if (r.raw && typeof r.raw === 'object') {
-      const base = structuredClone(r.raw) as Record<string, unknown>
-      if (typeof r.minObjectSizeBytes === 'number' && Number.isFinite(r.minObjectSizeBytes)) {
-        const prevFilter =
-          base.filter && typeof base.filter === 'object'
-            ? (base.filter as Record<string, unknown>)
-            : {}
-        const prevRawSize = prevFilter.objectSizeGreaterThan
-        const prevNumericSize = toFiniteNumber(prevRawSize)
-        if (prevNumericSize !== r.minObjectSizeBytes) {
-          base.filter = {
-            ...prevFilter,
-            objectSizeGreaterThan:
-              typeof prevRawSize === 'string' ? String(r.minObjectSizeBytes) : r.minObjectSizeBytes,
-          }
-        }
-      }
-      if (Array.isArray(base.transition)) {
-        const list = base.transition as Array<Record<string, unknown>>
-        if (list.length > 0) {
-          const first = { ...base, transition: list[0] }
-          serialized.push(first)
-          for (let i = 1; i < list.length; i++) {
-            serialized.push({
-              id: `${String(base.id || r.id)}-t${i + 1}`,
-              status: base.status ?? r.status,
-              prefix: base.prefix ?? r.prefix ?? '',
-              ...(base.tag ? { tag: structuredClone(base.tag) } : {}),
-              ...(base.filter ? { filter: structuredClone(base.filter) } : {}),
-              transition: list[i],
-            })
-          }
-        } else {
-          const { transition: _empty, ...rest } = base
-          serialized.push(rest)
-        }
-      } else {
-        serialized.push(base)
-      }
-      continue
+      const raw = r.raw as Xml
+      assertRuleMatchesRaw(r, parseOssLifecycleRules([raw])[0]!, Boolean(raw.id))
+      return structuredClone(raw)
     }
-    const transitions = (r.transitions || []).filter((t) => t.storageClass)
-    const firstTransition = transitions[0]
-    const sizeFilter = r.minObjectSizeBytes
-      ? { filter: { objectSizeGreaterThan: r.minObjectSizeBytes } }
-      : {}
-    serialized.push({
+    const days = (n: number | undefined) => (n === undefined ? undefined : { days: n })
+    return {
       id: r.id,
-      status: r.status,
       prefix: r.prefix ?? '',
-      ...sizeFilter,
-      ...(r.expirationDays ? { expiration: { days: r.expirationDays } } : {}),
-      ...(firstTransition
-        ? {
-            transition: {
-              ...(firstTransition.days !== undefined ? { days: firstTransition.days } : {}),
-              storageClass: normalizeOssStorageClass(firstTransition.storageClass),
-            },
-          }
-        : {}),
-      ...(r.noncurrentExpirationDays
-        ? { noncurrentVersionExpiration: { noncurrentDays: r.noncurrentExpirationDays } }
-        : {}),
-      ...(r.abortIncompleteMultipartDays
-        ? { abortMultipartUpload: { days: r.abortIncompleteMultipartDays } }
-        : {}),
-    })
-    for (let i = 1; i < transitions.length; i++) {
-      const extra = transitions[i]!
-      serialized.push({
-        id: `${r.id}-t${i + 1}`,
-        status: r.status,
-        prefix: r.prefix ?? '',
-        ...sizeFilter,
-        transition: {
-          ...(extra.days !== undefined ? { days: extra.days } : {}),
-          storageClass: normalizeOssStorageClass(extra.storageClass),
-        },
-      })
+      status: r.status,
+      filter:
+        r.minObjectSizeBytes === undefined
+          ? undefined
+          : { objectSizeGreaterThan: r.minObjectSizeBytes },
+      expiration: days(r.expirationDays),
+      transition: r.transitions?.map((t) => ({ days: t.days, storageClass: t.storageClass })),
+      noncurrentVersionExpiration:
+        r.noncurrentExpirationDays === undefined
+          ? undefined
+          : { noncurrentDays: r.noncurrentExpirationDays },
+      abortMultipartUpload: days(r.abortIncompleteMultipartDays),
     }
-  }
-  return serialized
+  })
 }
