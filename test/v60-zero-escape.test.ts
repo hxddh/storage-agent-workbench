@@ -1059,4 +1059,129 @@ describe('v60 Zero-Escape Suite', () => {
       rmSync(tmpHome, { recursive: true, force: true })
     }
   })
+
+  it('Legacy Lifecycle XML Forward & Rollback HCL: preserves Tag / ObjectSizeLessThan / NewerNoncurrentVersions verbatim from raw XML and fails closed on unknown tags', async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'sagent-v60-xml-hcl-'))
+    const prevHome = process.env.SAGENT_HOME
+    process.env.SAGENT_HOME = tmpHome
+    clearDriverCache()
+
+    let liveLifecycleXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
+      '  <Rule>',
+      '    <ID>tag-restricted-exp</ID>',
+      '    <Filter><And><Prefix>tmp/</Prefix><ObjectSizeLessThan>65536</ObjectSizeLessThan><Tag><Key>cleanup</Key><Value>true</Value></Tag></And></Filter>',
+      '    <Status>Enabled</Status>',
+      '    <Expiration><Days>1</Days></Expiration>',
+      '    <NoncurrentVersionExpiration><NoncurrentDays>30</NoncurrentDays><NewerNoncurrentVersions>10</NewerNoncurrentVersions></NoncurrentVersionExpiration>',
+      '  </Rule>',
+      '</LifecycleConfiguration>',
+    ].join('')
+
+    const mockS3 = createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1')
+      if (url.searchParams.has('lifecycle')) {
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/xml' })
+          res.end(liveLifecycleXml)
+          return
+        }
+        if (req.method === 'PUT') {
+          const chunks: Buffer[] = []
+          req.on('data', (c) => chunks.push(Buffer.from(c)))
+          req.on('end', () => {
+            liveLifecycleXml = Buffer.concat(chunks).toString('utf8')
+            res.writeHead(200)
+            res.end()
+          })
+          return
+        }
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((r) => mockS3.listen(0, '127.0.0.1', () => r()))
+    const s3Port = (mockS3.address() as { port: number }).port
+
+    upsertStorageProfile({
+      name: 'xml-test',
+      provider: 's3-compatible',
+      endpoint: `http://127.0.0.1:${s3Port}`,
+      region: 'us-east-1',
+      accessKeyId: 'AKIA_XML',
+      secretAccessKey: 'SECRET_XML',
+      pathStyle: true,
+    })
+
+    try {
+      // 1. Propose adding a second rule (merge: true preserves untouched raw XML rule verbatim)
+      const proposal = await proposeBucketMutation({
+        profileName: 'xml-test',
+        bucket: 'xml-bkt',
+        kind: 'lifecycle',
+        proposed: [
+          {
+            id: 'abort-mpu-7d',
+            status: 'Enabled',
+            prefix: '',
+            abortIncompleteMultipartDays: 7,
+          },
+        ],
+      })
+
+      // Forward HCL MUST preserve tag-restricted-exp's Tag, ObjectSizeLessThan, and NewerNoncurrentVersions!
+      expect(proposal.terraformHcl).toContain('id     = "tag-restricted-exp"')
+      expect(proposal.terraformHcl).toContain('object_size_less_than    = 65536')
+      expect(proposal.terraformHcl).toContain('"cleanup" = "true"')
+      expect(proposal.terraformHcl).toContain('newer_noncurrent_versions = 10')
+      expect(proposal.terraformHcl).toContain('id     = "abort-mpu-7d"')
+
+      // 2. Rollback preview from unified store MUST ALSO preserve Tag, ObjectSizeLessThan, and NewerNoncurrentVersions (NEVER bucket-wide expiration!)
+      const loaded = loadUnifiedSnapshot(proposal.snapshot.id)
+      expect(loaded).toBeTruthy()
+      const rb = previewRollbackSafeFix(loaded!.snapshot)
+      expect(rb.terraformHcl).toContain('id     = "tag-restricted-exp"')
+      expect(rb.terraformHcl).toContain('object_size_less_than    = 65536')
+      expect(rb.terraformHcl).toContain('"cleanup" = "true"')
+      expect(rb.terraformHcl).toContain('newer_noncurrent_versions = 10')
+      expect(rb.terraformHcl).not.toContain('filter { prefix = "" }')
+
+      // 3. Unknown XML element in live bucket MUST fail closed on rollback & forward HCL export!
+      liveLifecycleXml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<LifecycleConfiguration>',
+        '  <Rule>',
+        '    <ID>custom-xml</ID>',
+        '    <Filter><CustomXmlPredicate>cold-only</CustomXmlPredicate></Filter>',
+        '    <Status>Enabled</Status>',
+        '    <Expiration><Days>1</Days></Expiration>',
+        '  </Rule>',
+        '</LifecycleConfiguration>',
+      ].join('')
+      const propUnknown = await proposeBucketMutation({
+        profileName: 'xml-test',
+        bucket: 'xml-bkt',
+        kind: 'lifecycle',
+        proposed: [{ id: 'other-rule', status: 'Enabled', prefix: 'a/', expirationDays: 90 }],
+      })
+      expect(propUnknown.terraformHcl).toContain('# REFUSED EXECUTABLE EXPORT')
+      expect(
+        propUnknown.terraformHcl.split('\n').filter((ln) => /^\s*resource\s+"/.test(ln)),
+      ).toEqual([])
+      const rbUnknown = previewRollbackSafeFix(
+        loadUnifiedSnapshot(propUnknown.snapshot.id)!.snapshot,
+      )
+      expect(rbUnknown.terraformHcl).toContain('# REFUSED EXECUTABLE EXPORT')
+      expect(
+        rbUnknown.terraformHcl.split('\n').filter((ln) => /^\s*resource\s+"/.test(ln)),
+      ).toEqual([])
+    } finally {
+      mockS3.close()
+      if (prevHome === undefined) delete process.env.SAGENT_HOME
+      else process.env.SAGENT_HOME = prevHome
+      clearDriverCache()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
 })

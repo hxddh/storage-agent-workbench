@@ -403,6 +403,8 @@ export interface OpsSnapshot {
   rolledBackAt?: string
   source?: 'ops' | 'legacy'
   legacyKind?: BucketConfigKind
+  previousRaw?: string | null
+  proposedRaw?: string | null
 }
 
 function opsSnapshotsDir(): string {
@@ -460,6 +462,7 @@ export function loadOpsSnapshot(id: string): OpsSnapshot | null {
 
 export function legacySnapshotToOpsView(snap: BucketSnapshot): OpsSnapshot {
   const previousState = snap.existed ? snap.previousParsed : null
+  const previousRaw = snap.existed ? snap.previousRaw : null
   return {
     id: snap.id,
     createdAt: snap.createdAt,
@@ -470,11 +473,19 @@ export function legacySnapshotToOpsView(snap: BucketSnapshot): OpsSnapshot {
     previousState,
     proposedState: snap.proposedParsed,
     diff: computeUnifiedDiff(previousState, snap.proposedParsed),
-    terraformHcl: renderLegacyMutationHcl(snap.bucket, snap.kind, snap.proposedParsed, 'apply'),
+    terraformHcl: renderLegacyMutationHcl(
+      snap.bucket,
+      snap.kind,
+      snap.proposedParsed,
+      'apply',
+      snap.proposedRaw,
+    ),
     applied: Boolean(snap.applied),
     ...(snap.rolledBackAt ? { rolledBackAt: snap.rolledBackAt } : {}),
     source: 'legacy',
     legacyKind: snap.kind,
+    previousRaw,
+    proposedRaw: snap.proposedRaw,
   }
 }
 
@@ -803,6 +814,7 @@ export function previewRollbackSafeFix(snap: OpsSnapshot): {
           (snap.legacyKind || String(snap.actionId).replace(/^raw_/, '')) as BucketConfigKind,
           snap.previousState,
           'rollback',
+          snap.previousRaw,
         )
       : renderOpsStateHcl(
           snap.bucket,

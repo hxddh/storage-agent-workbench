@@ -362,8 +362,9 @@ export function renderTerraformResource(
   bucket: string,
   kind: BucketConfigKind,
   parsed: unknown,
+  rawXml?: string | null,
 ): string {
-  return renderLegacyMutationHcl(bucket, kind, parsed, 'apply')
+  return renderLegacyMutationHcl(bucket, kind, parsed, 'apply', rawXml)
 }
 
 async function fetchLiveBucketConfig(
@@ -585,7 +586,7 @@ export async function proposeBucketMutation(opts: {
     summary,
     diff: computeUnifiedDiff(live.parsed, proposedParsed),
     warnings,
-    terraformHcl: renderTerraformResource(bucket, opts.kind, proposedParsed),
+    terraformHcl: renderTerraformResource(bucket, opts.kind, proposedParsed, proposedRaw),
     rollbackCommand: `sagent rollback ${snapId}`,
   }
 }

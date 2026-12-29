@@ -198,9 +198,18 @@ function readFinitePositiveInt(v: unknown): number | undefined {
   return undefined
 }
 
-function pushTagIfValid(tags: Array<{ key: string; value: string }>, raw: unknown): void {
+function pushTagIfValid(
+  tags: Array<{ key: string; value: string }>,
+  raw: unknown,
+  unsupportedKeys: string[],
+): void {
   if (!raw || typeof raw !== 'object') return
   const rec = raw as Record<string, unknown>
+  for (const [k, v] of Object.entries(rec)) {
+    if (v === undefined || v === null) continue
+    const lk = k.toLowerCase()
+    if (lk !== 'key' && lk !== 'value') unsupportedKeys.push(`Tag.${k}`)
+  }
   const key = typeof rec.Key === 'string' ? rec.Key : typeof rec.key === 'string' ? rec.key : ''
   const value =
     typeof rec.Value === 'string' ? rec.Value : typeof rec.value === 'string' ? rec.value : ''
@@ -236,10 +245,14 @@ function extractLifecycleFilter(r: LifecycleRuleView): ParsedLifecycleFilter {
         const parsed = readFinitePositiveInt(v)
         if (parsed !== undefined) maxSize = parsed
       } else if (lk === 'tag') {
-        pushTagIfValid(tags, v)
+        if (Array.isArray(v)) {
+          for (const item of v) pushTagIfValid(tags, item, unsupportedKeys)
+        } else {
+          pushTagIfValid(tags, v, unsupportedKeys)
+        }
       } else if (lk === 'tags') {
         if (Array.isArray(v)) {
-          for (const item of v) pushTagIfValid(tags, item)
+          for (const item of v) pushTagIfValid(tags, item, unsupportedKeys)
         } else if (v && typeof v === 'object') {
           for (const [tk, tv] of Object.entries(v as Record<string, unknown>)) {
             tags.push({ key: tk, value: String(tv ?? '') })
@@ -765,11 +778,122 @@ export function normalizeLegacyLifecycleRules(raw: unknown): LifecycleRuleView[]
   })
 }
 
+interface XmlNode {
+  name: string
+  children: XmlNode[]
+  text: string
+}
+
+function decodeXmlEntities(str: string): string {
+  const unwrapped = str.replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, '$1')
+  return unwrapped
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+function parseXmlDocument(xml: string): XmlNode | null {
+  const cleaned = xml
+    .replace(/<\?[\s\S]*?\?>/g, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .trim()
+  if (!cleaned) return null
+
+  const root: XmlNode = { name: '__root__', children: [], text: '' }
+  const stack: XmlNode[] = [root]
+  const tokenRe = /<!\[CDATA\[[\s\S]*?\]\]>|<\/?[^>]+>|[^<]+/g
+  let lastIndex = 0
+
+  for (const m of cleaned.matchAll(tokenRe)) {
+    if (m.index !== lastIndex) return null
+    lastIndex = m.index + m[0].length
+    const tok = m[0]
+    const top = stack[stack.length - 1]
+    if (!top) return null
+
+    if (tok.startsWith('<![CDATA[')) {
+      top.text += tok.slice(9, -3)
+    } else if (tok.startsWith('</')) {
+      const closeName = tok
+        .slice(2, -1)
+        .trim()
+        .replace(/^[a-zA-Z0-9_-]+:/, '')
+      if (stack.length <= 1 || top.name !== closeName) return null
+      stack.pop()
+    } else if (tok.startsWith('<')) {
+      const selfClosing = tok.endsWith('/>')
+      const inner = tok.slice(1, selfClosing ? -2 : -1).trim()
+      const nameMatch = /^(?:[a-zA-Z0-9_-]+:)?([a-zA-Z0-9_.-]+)/.exec(inner)
+      if (!nameMatch) return null
+      const node: XmlNode = { name: nameMatch[1]!, children: [], text: '' }
+      top.children.push(node)
+      if (!selfClosing) stack.push(node)
+    } else {
+      top.text += decodeXmlEntities(tok)
+    }
+  }
+
+  if (stack.length !== 1 || lastIndex !== cleaned.length) return null
+  return root.children.length === 1 ? root.children[0]! : null
+}
+
+function xmlNodeToRawValue(node: XmlNode): unknown {
+  if (node.children.length === 0) {
+    return node.text.trim()
+  }
+  const obj: Record<string, unknown> = {}
+  for (const child of node.children) {
+    const val = xmlNodeToRawValue(child)
+    if (Object.hasOwn(obj, child.name)) {
+      const prev = obj[child.name]
+      obj[child.name] = Array.isArray(prev) ? [...prev, val] : [prev, val]
+    } else {
+      obj[child.name] = val
+    }
+  }
+  return obj
+}
+
+export function parseLifecycleXmlToViews(
+  xml: string,
+): { ok: true; rules: LifecycleRuleView[] } | { ok: false; reason: string } {
+  const doc = parseXmlDocument(xml)
+  if (!doc) return { ok: false, reason: 'malformed lifecycle XML document' }
+  if (doc.name.toLowerCase() !== 'lifecycleconfiguration') {
+    return { ok: false, reason: `unexpected root element <${doc.name}>` }
+  }
+  const rules: LifecycleRuleView[] = []
+  for (let i = 0; i < doc.children.length; i++) {
+    const child = doc.children[i]!
+    if (child.name.toLowerCase() !== 'rule') {
+      return { ok: false, reason: `unexpected LifecycleConfiguration child <${child.name}>` }
+    }
+    const rawVal = xmlNodeToRawValue(child)
+    if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) {
+      return { ok: false, reason: `malformed <Rule> entry at index ${i}` }
+    }
+    const rawObj = rawVal as Record<string, unknown>
+    const rawId = readRawField(rawObj, 'ID')
+    const rawStatus = readRawField(rawObj, 'Status')
+    const rawPrefix = readRawField(rawObj, 'Prefix')
+    rules.push({
+      id: typeof rawId === 'string' && rawId ? rawId : `rule-${i + 1}`,
+      status: String(rawStatus || 'Enabled') === 'Disabled' ? 'Disabled' : 'Enabled',
+      prefix: typeof rawPrefix === 'string' ? rawPrefix : '',
+      raw: rawObj,
+    })
+  }
+  return { ok: true, rules }
+}
+
 export function renderLegacyMutationHcl(
   bucket: string,
   kind: LegacyConfigKind,
   state: unknown,
   mode: 'apply' | 'rollback' = 'apply',
+  rawXml?: string | null,
 ): string {
   if (kind === 'policy') {
     return renderBucketPolicyHcl(bucket, (state as Record<string, unknown>) || null, mode)
@@ -779,6 +903,16 @@ export function renderLegacyMutationHcl(
   }
   if (kind === 'encryption') {
     return renderBucketEncryptionHcl(bucket, (state as Record<string, unknown>) || null, mode)
+  }
+  if (typeof rawXml === 'string' && rawXml.trim().length > 0) {
+    const parsedXml = parseLifecycleXmlToViews(rawXml)
+    if (!parsedXml.ok) {
+      return [
+        `# REFUSED EXECUTABLE EXPORT: cannot safely translate raw lifecycle XML for "${bucket}" (${parsedXml.reason}).`,
+        '# Review the original snapshot XML manually before running terraform apply.',
+      ].join('\n')
+    }
+    return renderBucketLifecycleHcl(bucket, parsedXml.rules, { mode })
   }
   return renderBucketLifecycleHcl(bucket, normalizeLegacyLifecycleRules(state), { mode })
 }
