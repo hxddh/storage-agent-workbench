@@ -123,6 +123,10 @@ export function CopilotSidebar(props: {
   const abortRef = useRef<AbortController | null>(null)
   const pendingSteersRef = useRef<string[]>([])
   const pendingFollowUpRef = useRef<string | null>(null)
+  const lastTurnAbortedRef = useRef(false)
+  const sendPromptRef = useRef<
+    ((text: string, opts?: { skipUserBubble?: boolean }) => Promise<void>) | null
+  >(null)
   const [approving, setApproving] = useState(false)
 
   useEffect(() => {
@@ -139,7 +143,16 @@ export function CopilotSidebar(props: {
       body: JSON.stringify({ prompt: clean, sessionId: sid, steerOnly: true }),
     })
     if (res.status === 409) {
-      // Turn just finished on the server; queue as normal follow-up once SSE stream closes
+      // Turn already finished on the server. If our SSE stream already closed & drained
+      // pendingFollowUpRef, dispatch immediately so the steering instruction is never dropped.
+      if (!streamingRef.current) {
+        if (!lastTurnAbortedRef.current) {
+          setTimeout(() => {
+            void sendPromptRef.current?.(clean, { skipUserBubble: true })
+          }, 0)
+        }
+        return
+      }
       pendingFollowUpRef.current = pendingFollowUpRef.current
         ? `${pendingFollowUpRef.current}\n${clean}`
         : clean
@@ -198,6 +211,7 @@ export function CopilotSidebar(props: {
         return
       }
       streamingRef.current = true
+      lastTurnAbortedRef.current = false
       pendingSteersRef.current = []
       pendingFollowUpRef.current = null
       setSessionsOpen(false)
@@ -399,6 +413,7 @@ export function CopilotSidebar(props: {
         }
       } finally {
         const wasAborted = ac.signal.aborted
+        lastTurnAbortedRef.current = wasAborted
         abortRef.current = null
         streamingRef.current = false
         setStreaming(false)
@@ -448,6 +463,7 @@ export function CopilotSidebar(props: {
       dispatchSteer,
     ],
   )
+  sendPromptRef.current = sendPrompt
 
   const queuedRef = useRef(props.onConsumeQueuedPrompt)
   queuedRef.current = props.onConsumeQueuedPrompt

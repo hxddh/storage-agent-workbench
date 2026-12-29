@@ -424,6 +424,29 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           const snap = loadOpsSnapshot(snapId)
           if (!snap) throw new Error(`Snapshot "${snapId}" not found`)
           const driver = getDriver(profile || snap.connectionId)
+          if (export_terraform_only) {
+            return redactSecrets(
+              JSON.stringify(
+                {
+                  snapshotId: snap.id,
+                  connectionId: driver.id,
+                  bucket: snap.bucket,
+                  actionId: snap.actionId,
+                  title: snap.title,
+                  status: 'rollback-preview',
+                  applied: false,
+                  previewOnly: true,
+                  previousState: snap.previousState,
+                  proposedState: snap.proposedState,
+                  diff: snap.diff,
+                  terraformHcl: snap.terraformHcl,
+                  rolledBackAt: snap.rolledBackAt,
+                },
+                null,
+                2,
+              ),
+            )
+          }
           await ctx.gate.check({
             tool: 'propose_bucket_change',
             risk: 'destructive',

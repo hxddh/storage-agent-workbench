@@ -395,9 +395,85 @@ describe('Layer 4: Full-Loop Agent Runtime, SSE Stream, Mid-Turn Steer, Approval
       .map((e) => AgentActionCardSchema.parse(e.data.card))
       .filter((c) => c.kind === 'safe_fix')
     expect(fixCards).toHaveLength(1)
+    let appliedSnapId = ''
     if (fixCards[0]?.kind === 'safe_fix') {
       expect(fixCards[0].applied).toBe(true)
       expect(fixCards[0].snapshotId).toBeTruthy()
+      appliedSnapId = fixCards[0].snapshotId!
     }
+
+    // Regression for Codex P2: rollback_snapshot_id + export_terraform_only: true MUST preview
+    // without triggering approval_request or rolling back the live bucket!
+    let previewStep = 0
+    const { apiFetch: previewFetch } = await bootWithMockModel(async () => {
+      previewStep++
+      if (previewStep === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: 'tool-call',
+                toolCallId: 'call_rb_preview',
+                toolName: 'propose_bucket_change',
+                input: JSON.stringify({
+                  profile: 'sandbox',
+                  rollback_snapshot_id: appliedSnapId,
+                  export_terraform_only: true,
+                }),
+              },
+              {
+                type: 'finish',
+                finishReason: { unified: 'tool-calls', raw: undefined },
+                usage: USAGE,
+              },
+            ],
+          }),
+        }
+      }
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: 'text-start', id: 't_rb' },
+            { type: 'text-delta', id: 't_rb', delta: 'Rollback preview ready.' },
+            { type: 'text-end', id: 't_rb' },
+            { type: 'finish', finishReason: { unified: 'stop', raw: undefined }, usage: USAGE },
+          ],
+        }),
+      }
+    })
+    // Ensure snapshot exists in the same SAGENT_HOME by using the first server's home via apiFetch:
+    // Run preview against the first server isn't possible with a new mock, so check tool_end directly on previewFetch
+    // Note: previewFetch uses a fresh SAGENT_HOME, so create a snapshot first in that same home via /api/ops/fix/preview
+    const snapRes = await previewFetch('/api/ops/fix/preview', {
+      method: 'POST',
+      body: JSON.stringify({
+        conn: 'sandbox',
+        bucket: 'prod-datalake',
+        actionId: 'enable_encryption_aes256',
+      }),
+    })
+    expect(snapRes.status).toBe(200)
+    const snapJson = (await snapRes.json()) as { id?: string; snapshot?: { id: string } }
+    appliedSnapId = snapJson.id || snapJson.snapshot?.id || ''
+    expect(appliedSnapId).toBeTruthy()
+
+    const rbRes = await previewFetch('/api/chat', {
+      method: 'POST',
+      body: JSON.stringify({ prompt: 'Preview rollback HCL only' }),
+    })
+    const rbEvents = await consumeSse(rbRes)
+    expect(rbEvents.some((e) => e.event === 'approval_request')).toBe(false)
+    expect(rbEvents.some((e) => e.event === 'ui_effect')).toBe(false)
+    const rbToolEnd = rbEvents.find(
+      (e) => e.event === 'tool_end' && e.data.callId === 'call_rb_preview',
+    )
+    expect(rbToolEnd?.data.ok).toBe(true)
+    const rbSid = String(rbEvents.find((e) => e.event === 'session')?.data.sessionId || '')
+    const rbSessRes = await previewFetch(`/api/sessions/${encodeURIComponent(rbSid)}`, {
+      method: 'GET',
+    })
+    const rbSessText = await rbSessRes.text()
+    expect(rbSessText).toContain('rollback-preview')
+    expect(rbSessText).toContain('\\"previewOnly\\": true')
   })
 })
