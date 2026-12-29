@@ -575,10 +575,11 @@ export async function runSelfUpdate(): Promise<void> {
     const archivePath = join(workDir, asset)
     writeFileSync(archivePath, archiveBuf)
     if (isZip) {
+      // .NET, because Expand-Archive does not load when we were started from PowerShell 7.
       execFileSync('powershell', [
         '-NoProfile',
         '-Command',
-        `Expand-Archive -Path ${psQuote(archivePath)} -DestinationPath ${psQuote(workDir)} -Force`,
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${psQuote(archivePath)}, ${psQuote(workDir)})`,
       ])
     } else {
       execFileSync('tar', ['-xzf', archivePath, '-C', workDir])

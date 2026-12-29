@@ -42,12 +42,16 @@ try {
     throw "Checksum for $Asset not found in SHA256SUMS.txt."
   }
   $ExpectedSha = ($ExpectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
-  $ActualSha = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  # .NET instead of Get-FileHash and Expand-Archive: Windows PowerShell cannot load those when it was
+  # started from PowerShell 7, because it inherits the module path.
+  $Hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.IO.File]::ReadAllBytes($ZipPath))
+  $ActualSha = [System.BitConverter]::ToString($Hash).Replace("-", "").ToLowerInvariant()
   if ($ActualSha -ne $ExpectedSha) {
     throw "SHA256 mismatch for $Asset (expected $ExpectedSha, got $ActualSha)."
   }
 
-  Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $TmpDir)
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $TargetExe = Join-Path $InstallDir "sagent.exe"
   $Staged = Join-Path $InstallDir ".sagent.new.$PID.exe"
