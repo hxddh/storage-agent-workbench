@@ -244,10 +244,11 @@ export interface StorageDriver {
     start: number,
     endInclusive: number,
   ): Promise<Uint8Array>
+  /** `etag` is that of the content in the stream. */
   getObjectStream(
     bucket: string,
     key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string }>
+  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }>
   putObject(
     bucket: string,
     key: string,

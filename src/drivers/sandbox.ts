@@ -939,12 +939,13 @@ export class SandboxStorageDriver implements StorageDriver {
   async getObjectStream(
     bucketName: string,
     key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string }> {
+  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
     const latest = this.getCurrent(bucketName, key)
     return {
       stream: Readable.from([Buffer.from(latest.data)]),
       size: latest.data.byteLength,
       contentType: latest.contentType,
+      etag: latest.etag,
     }
   }
 

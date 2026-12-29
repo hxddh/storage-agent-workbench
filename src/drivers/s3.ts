@@ -452,12 +452,13 @@ export class S3StorageDriver implements StorageDriver {
   async getObjectStream(
     bucket: string,
     key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string }> {
+  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
     const res = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
     return {
       stream: toReadable(res.Body),
       size: res.ContentLength ?? 0,
       contentType: res.ContentType,
+      etag: cleanEtag(res.ETag),
     }
   }
 

@@ -309,7 +309,7 @@ export class OssStorageDriver implements StorageDriver {
   async getObjectStream(
     bucket: string,
     key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string }> {
+  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
     const c = await this.clientFor(bucket)
     const res = await c.getStream(checkKey(key))
     const h = (res.res.headers || {}) as Record<string, string>
@@ -317,6 +317,7 @@ export class OssStorageDriver implements StorageDriver {
       stream: res.stream as Readable,
       size: Number(h['content-length'] || 0),
       contentType: h['content-type'],
+      etag: cleanEtag(h.etag),
     }
   }
 

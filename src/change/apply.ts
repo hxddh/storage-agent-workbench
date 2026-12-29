@@ -425,6 +425,8 @@ async function applyPut(
   return tally.outcome()
 }
 
+const SOURCE_CHANGED = 'The source object changed or was deleted after this was proposed.'
+
 async function copyOne(
   item: CopyItem,
   op: Extract<ChangeOp, { kind: 'copy' }>,
@@ -435,10 +437,7 @@ async function copyOne(
   const dest = connect(op.destConnectionId)
   const source = await statOrNull(driver, bucket, item.key)
   if (!source || (item.etag && source.etag !== item.etag)) {
-    throw new ChangeError(
-      'conflict',
-      'The source object changed or was deleted after this was proposed.',
-    )
+    throw new ChangeError('conflict', SOURCE_CHANGED)
   }
   const { condition, current } = await checkDestination(
     dest,
@@ -465,9 +464,13 @@ async function copyOne(
   }
   if (source.tagsUnreadable)
     tally.warnings.push(`${item.key}: tags could not be read and were not copied.`)
-  const { stream } = await driver.getObjectStream(bucket, item.key)
+  const { stream, etag } = await driver.getObjectStream(bucket, item.key)
   // The read can fail before the writer attaches; the writer reports it, this only stops a crash.
   stream.on('error', () => {})
+  if (etag !== source.etag) {
+    stream.destroy()
+    throw new ChangeError('conflict', SOURCE_CHANGED)
+  }
   const stop = () => stream.destroy(new Error('Cancelled by user'))
   signal.addEventListener('abort', stop, { once: true })
   try {
