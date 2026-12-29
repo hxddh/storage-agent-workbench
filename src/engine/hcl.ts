@@ -114,9 +114,13 @@ export function renderBucketEncryptionHcl(
         ? enc.KMSMasterKeyID.trim()
         : undefined
   const bucketKeyEnabled =
-    typeof enc?.BucketKeyEnabled === 'boolean' ? enc.BucketKeyEnabled : undefined
+    typeof enc?.BucketKeyEnabled === 'boolean'
+      ? enc.BucketKeyEnabled
+      : typeof enc?.bucketKeyEnabled === 'boolean'
+        ? enc.bucketKeyEnabled
+        : undefined
   const defaultLines = [`      sse_algorithm = ${hclString(algo)}`]
-  if (algo === 'aws:kms' && kms) {
+  if ((algo === 'aws:kms' || algo === 'aws:kms:dsse') && kms) {
     defaultLines.push(`      kms_master_key_id = ${hclString(kms)}`)
   }
   const ruleLines = [

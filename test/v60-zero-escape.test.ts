@@ -20,7 +20,11 @@ import { clearDriverCache } from '../src/drivers/registry.js'
 import { SandboxStorageDriver } from '../src/drivers/sandbox.js'
 import type { BucketGovernance, ListObjectsResult, StorageDriver } from '../src/drivers/types.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
-import { renderBucketLifecycleHcl, sanitizeTfResourceName } from '../src/engine/hcl.js'
+import {
+  renderBucketEncryptionHcl,
+  renderBucketLifecycleHcl,
+  sanitizeTfResourceName,
+} from '../src/engine/hcl.js'
 import { analyzeBucketInventory, discoverBucketInventories } from '../src/engine/inventory.js'
 import {
   applySafeFix,
@@ -1245,6 +1249,20 @@ describe('v60 Zero-Escape Suite', () => {
       const rbZero = previewRollbackSafeFix(loadUnifiedSnapshot(propZero.snapshot.id)!.snapshot)
       expect(rbZero.terraformHcl).toContain('object_size_greater_than = 0')
       expect(rbZero.terraformHcl).not.toContain('filter { prefix = "" }')
+
+      // 6. DSSE-KMS (aws:kms:dsse) MUST preserve kms_master_key_id in encryption HCL exports
+      const dsseHcl = renderBucketEncryptionHcl(
+        'dsse-bkt',
+        {
+          SSEAlgorithm: 'aws:kms:dsse',
+          KMSMasterKeyID: 'arn:aws:kms:us-east-1:111111111111:key/dsse-1',
+        },
+        'rollback',
+      )
+      expect(dsseHcl).toContain('sse_algorithm = "aws:kms:dsse"')
+      expect(dsseHcl).toContain(
+        'kms_master_key_id = "arn:aws:kms:us-east-1:111111111111:key/dsse-1"',
+      )
     } finally {
       mockS3.close()
       if (prevHome === undefined) delete process.env.SAGENT_HOME
