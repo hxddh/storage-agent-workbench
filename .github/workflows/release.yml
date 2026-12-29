@@ -4,7 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+  # From main: builds everything and, with "publish", tags that commit once all of it has passed.
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the version in package.json (main only). Off builds and tests without publishing.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,6 +20,7 @@ jobs:
     name: Verify Gates & Build Linux/Windows Binaries + npm Tarball
     runs-on: ubuntu-latest
     outputs:
+      tag: ${{ steps.channel.outputs.tag }}
       latest: ${{ steps.channel.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
@@ -27,13 +34,26 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - name: Decide whether this tag is the latest stable release
+      - name: Decide which tag to publish and whether it is the latest stable release
         id: channel
         # Pre-releases and fixes for an older version must not become "latest".
+        env:
+          PUBLISH: ${{ inputs.publish }}
         run: |
           tags=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||')
-          newest=$(printf '%s\n' "$tags" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" = "$newest" ]; then
+          tag=
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+          elif [ "$PUBLISH" = true ]; then
+            [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Publish from main only."; exit 1; }
+            tag="v$(node -p "require('./package.json').version")"
+            if printf '%s\n' "$tags" | grep -qxF "$tag"; then
+              echo "::error::$tag already exists."; exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          newest=$(printf '%s\n' "$tags" "$tag" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)
+          if [ -n "$tag" ] && [ "$tag" = "$newest" ]; then
             echo "latest=true" >> "$GITHUB_OUTPUT"
           else
             echo "latest=false" >> "$GITHUB_OUTPUT"
@@ -221,7 +241,9 @@ jobs:
   github-release:
     name: Publish GitHub Release
     needs: [verify-and-build-linux-win, smoke, build-macos-arm64]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.verify-and-build-linux-win.outputs.tag != ''
+    env:
+      TAG: ${{ needs.verify-and-build-linux-win.outputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -239,7 +261,7 @@ jobs:
           cat SHA256SUMS.txt
       - name: Write the notes from CHANGELOG.md and say when the desktop app is not notarized
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           awk -v v="## $version" '$0 == v {on=1; next} /^## /{on=0} on' CHANGELOG.md > notes.md
           for dmg in dist-release/*-unsigned.dmg dist-release/*-not-notarized.dmg; do
             [ -e "$dmg" ] || continue
@@ -247,8 +269,10 @@ jobs:
           done
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           body_path: notes.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(env.TAG, '-') }}
           make_latest: ${{ needs.verify-and-build-linux-win.outputs.latest }}
           files: dist-release/*

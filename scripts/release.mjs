@@ -14,6 +14,7 @@
  *   - Verifies clean working tree on `main`, synced with `origin/main`, all versions match `X.Y.Z`,
  *     tag `vX.Y.Z` does not exist, and GitHub Actions `CI` passed on `HEAD`.
  *   - Creates annotated tag `vX.Y.Z` and pushes ONLY the tag to trigger `.github/workflows/release.yml`.
+ *   - Without a checkout: run the Release workflow on `main` with "publish". It tags after all builds pass.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
