@@ -178,6 +178,8 @@ export interface SpaceAnalyticsReport {
     truncated: boolean
   }
   discoveredInventories?: DiscoveredInventoryRef[]
+  /** Places an inventory could be in that were not readable. */
+  inventoryProblems?: string[]
   totalBytes: number
   totalBillableBytes: number
   estimatedMonthlyUsd: number

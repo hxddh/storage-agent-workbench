@@ -159,7 +159,7 @@ describe('release configuration', () => {
     const pins = `${release}${read('.github/workflows/ci.yml')}`.match(/bun-version: .*/g)!
     expect(pins.length).toBeGreaterThan(0)
     expect(new Set(pins)).toEqual(new Set(['bun-version: 1.4.5']))
-    expect(JSON.parse(read('package.json')).engines.node).toBe('>=22.13.0')
+    expect(JSON.parse(read('package.json')).engines.node).toBe('>=22.16.0')
     const cli = `${release}${read('README.md')}`.match(/@tauri-apps\/cli@\S+/g)!
     expect(new Set(cli)).toEqual(new Set(['@tauri-apps/cli@2.13.1']))
   })

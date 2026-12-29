@@ -194,8 +194,11 @@ export async function inspectStorage(
         return readBucket(driver, bucket)
       case 'space':
         return analyzeBucketSpace(driver, bucket, { prefix, mode: input.mode ?? 'quick', signal })
-      case 'inventory_discover':
-        return { inventories: await discoverBucketInventories(driver, bucket, signal) }
+      case 'inventory_discover': {
+        const problems: string[] = []
+        const inventories = await discoverBucketInventories(driver, bucket, signal, problems)
+        return { inventories, problems }
+      }
       case 'inventory_analyze':
         return analyzeBucketInventory(driver, bucket, need('manifestKey'), {
           inventoryBucket: input.inventoryBucket,

@@ -10,6 +10,7 @@ import { type Readable, Transform } from 'node:stream'
 import { createGunzip } from 'node:zlib'
 import { parquetMetadataAsync, parquetReadObjects } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
+import { isNotFound } from '../drivers/errors.js'
 import type { StorageDriver } from '../drivers/types.js'
 import {
   type DiscoveredInventoryRef,
@@ -98,7 +99,13 @@ export async function discoverBucketInventories(
   driver: StorageDriver,
   bucket: string,
   signal?: AbortSignal,
+  /** Filled with the places that could not be read, so "none found" is not mistaken for "none". */
+  problems: string[] = [],
 ): Promise<DiscoveredInventoryRef[]> {
+  const unreadable = (what: string, err: unknown) => {
+    if (isNotFound(err)) return
+    problems.push(`${what} could not be read: ${err instanceof Error ? err.message : String(err)}`)
+  }
   const checkAbort = () => {
     if (signal?.aborted) throw new Error('Scan aborted')
   }
@@ -149,8 +156,8 @@ export async function discoverBucketInventories(
         })
         if (found.length > before) added++
       }
-    } catch {
-      // ignore inaccessible inventory bucket/prefix
+    } catch (err) {
+      unreadable(`${targetBucket}/${prefix}`, err)
     }
     return added
   }
@@ -199,19 +206,23 @@ export async function discoverBucketInventories(
             source: 'bucket-config',
           })
           if (found.length > before) added++
-        } catch {
-          // folder may not have completed manifest yet
+        } catch (err) {
+          // The newest folder may have no finished manifest yet.
+          unreadable(`${targetBucket}/${manifestKey}`, err)
         }
       }
-    } catch {
-      // ignore inaccessible destination bucket
+    } catch (err) {
+      unreadable(`Inventory bucket ${targetBucket}`, err)
     }
     return added
   }
 
   // 1. Native bucket inventory configuration (e.g. AWS S3)
   if (typeof driver.listBucketInventories === 'function') {
-    const configs = await driver.listBucketInventories(bucket).catch(() => [])
+    const configs = await driver.listBucketInventories(bucket).catch((err) => {
+      unreadable('The inventory settings of the bucket', err)
+      return []
+    })
     for (const cfg of configs.slice(0, 4)) {
       if (cfg.enabled === false) continue
       const normDestPrefix = cfg.destinationPrefix
@@ -254,8 +265,8 @@ export async function discoverBucketInventories(
         await probePrefixForManifests(bucket, p, 'prefix-probe')
       }
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    unreadable(bucket, err)
   }
 
   return found

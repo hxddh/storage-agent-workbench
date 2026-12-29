@@ -22,7 +22,7 @@ If the release only has `Storage-Agent-darwin-arm64-unsigned.dmg` (or `-not-nota
 curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
 sagent
 ```
-The installer checks the SHA256 checksum and runs the new binary once before it replaces an existing one. No Node.js is needed; running from npm or source needs Node.js 22.13 or newer.
+The installer checks the SHA256 checksum and runs the new binary once before it replaces an existing one. No Node.js is needed; running from npm or source needs Node.js 22.16 or newer.
 
 ### Windows (PowerShell)
 ```powershell

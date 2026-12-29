@@ -52,7 +52,10 @@ function loadSqlite(): typeof import('node:sqlite') {
   }) as typeof process.emitWarning
   try {
     const mod = process.getBuiltinModule('node:sqlite')
-    if (!mod) throw new StateError('This runtime has no SQLite support. Node 22.13+ is required.')
+    if (!mod)
+      throw new StateError(
+        'This runtime has no SQLite support. Node.js 22.16 or newer is required.',
+      )
     return mod
   } finally {
     process.emitWarning = emit

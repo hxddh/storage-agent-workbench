@@ -13,7 +13,7 @@ export interface PresignedIssue {
 
 export interface PresignedDiagnosis {
   valid: boolean
-  scheme: 'aws-sigv4' | 'aws-sigv2' | 'gcs-v4' | 'oss' | 'cos' | 'unknown'
+  scheme: 'aws-sigv4' | 'aws-sigv2' | 'gcs-v4' | 'oss-v4' | 'oss' | 'cos' | 'unknown'
   host: string
   bucket?: string
   key?: string
@@ -35,7 +35,7 @@ export interface PresignedDiagnosis {
 export function isLikelyPresignedUrl(text: string): boolean {
   const s = text.trim()
   if (!/^https?:\/\/\S+$/i.test(s) || /\s/.test(s)) return false
-  return /[?&](?:X-Amz-Signature|X-Amz-Algorithm|X-Goog-Signature|X-Goog-Algorithm|Signature|OSSAccessKeyId|q-signature)=/i.test(
+  return /[?&](?:X-Amz-Signature|X-Amz-Algorithm|X-Goog-Signature|X-Goog-Algorithm|Signature|OSSAccessKeyId|x-oss-signature|q-signature)=/i.test(
     s,
   )
 }
@@ -90,6 +90,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   if (getCI('X-Amz-Algorithm')) scheme = 'aws-sigv4'
   else if (getCI('X-Goog-Algorithm')) scheme = 'gcs-v4'
   else if (getCI('q-sign-algorithm')) scheme = 'cos'
+  else if (getCI('x-oss-signature-version')) scheme = 'oss-v4'
   else if (getCI('OSSAccessKeyId')) scheme = 'oss'
   else if (getCI('AWSAccessKeyId') && getCI('Signature')) scheme = 'aws-sigv2'
 
@@ -104,17 +105,21 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   let humanTimeDelta: string | undefined
   let signedHeaders: string[] = []
   const hasSecurityToken = Boolean(
-    getCI('X-Amz-Security-Token') || getCI('security-token') || getCI('x-cos-security-token'),
+    getCI('X-Amz-Security-Token') ||
+      getCI('x-oss-security-token') ||
+      getCI('security-token') ||
+      getCI('x-cos-security-token'),
   )
 
-  if (scheme === 'aws-sigv4' || scheme === 'gcs-v4') {
-    const isGcs = scheme === 'gcs-v4'
-    const cred = getCI(isGcs ? 'X-Goog-Credential' : 'X-Amz-Credential') || ''
+  if (scheme === 'aws-sigv4' || scheme === 'gcs-v4' || scheme === 'oss-v4') {
+    // The three V4 schemes share one layout and differ in the parameter prefix.
+    const p = { 'aws-sigv4': 'X-Amz-', 'gcs-v4': 'X-Goog-', 'oss-v4': 'x-oss-' }[scheme]
+    const cred = getCI(`${p}Credential`) || ''
     const credParts = cred.split('/')
     if (credParts.length >= 4) {
       const ak = credParts[0]!
       accessKeyPrefix = ak.length > 8 ? `${ak.slice(0, 4)}...${ak.slice(-4)}` : ak
-      isTemporaryStsKey = /^ASIA/i.test(ak)
+      isTemporaryStsKey = /^(ASIA|STS\.)/i.test(ak)
       region = credParts[2]
       service = credParts[3]
     } else {
@@ -122,12 +127,12 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
         severity: 'critical',
         code: 'MALFORMED_CREDENTIAL',
         message: 'Credential query parameter is missing or malformed.',
-        fix: 'Re-generate URL with a valid AWS/GCS SDK signer.',
+        fix: 'Generate the URL again with an official SDK.',
       })
     }
 
-    const rawDate = getCI(isGcs ? 'X-Goog-Date' : 'X-Amz-Date')
-    const rawExp = getCI(isGcs ? 'X-Goog-Expires' : 'X-Amz-Expires')
+    const rawDate = getCI(`${p}Date`)
+    const rawExp = getCI(`${p}Expires`)
     const parsedDate = rawDate ? parseAmzDate(rawDate) : null
     const expSec = rawExp ? Number(rawExp) : Number.NaN
 
@@ -149,7 +154,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
           issues.push({
             severity: 'critical',
             code: 'EXPIRES_EXCEEDS_7_DAYS',
-            message: `Expires (${expSec}s) exceeds SigV4 hard maximum of 604800s (7 days).`,
+            message: `Expires (${expSec}s) exceeds the V4 maximum of 604800s (7 days).`,
             fix: 'Reduce expires to <= 604800 seconds (or use CloudFront signed URLs for longer TTLs).',
           })
         }
@@ -172,24 +177,27 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
       }
     }
 
-    const rawHeaders = getCI(isGcs ? 'X-Goog-SignedHeaders' : 'X-Amz-SignedHeaders') || ''
+    const rawHeaders =
+      getCI(scheme === 'oss-v4' ? 'x-oss-additional-headers' : `${p}SignedHeaders`) || ''
     signedHeaders = rawHeaders
       .split(';')
       .map((h) => h.trim().toLowerCase())
       .filter(Boolean)
 
-    if (!isGcs && isTemporaryStsKey && !hasSecurityToken) {
+    if (isTemporaryStsKey && !hasSecurityToken) {
       issues.push({
         severity: 'critical',
         code: 'MISSING_STS_SECURITY_TOKEN',
-        message:
-          'URL was signed with a temporary STS key (ASIA...) but X-Amz-Security-Token is missing!',
-        fix: 'Include X-Amz-Security-Token in the canonical query string when signing with IAM Role / SSO / STS credentials.',
+        message: `The URL was signed with a temporary key, but ${p}Security-Token is missing.`,
+        fix: 'Sign with the session token of the temporary credentials.',
       })
     }
 
     // Host region vs credential scope region check
-    const hostRegionMatch = /\.s3[.-]([a-z]{2}-[a-z]+-\d)\.amazonaws\.com$/i.exec(u.hostname)
+    const hostRegionMatch =
+      scheme === 'oss-v4'
+        ? /(?:^|\.)oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$/i.exec(u.hostname)
+        : /\.s3[.-]([a-z]{2}-[a-z]+-\d)\.amazonaws\.com$/i.exec(u.hostname)
     if (hostRegionMatch && region && hostRegionMatch[1]!.toLowerCase() !== region.toLowerCase()) {
       issues.push({
         severity: 'critical',
@@ -199,7 +207,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
       })
     }
 
-    if (!getCI(isGcs ? 'X-Goog-Signature' : 'X-Amz-Signature')) {
+    if (!getCI(`${p}Signature`)) {
       issues.push({
         severity: 'critical',
         code: 'MISSING_SIGNATURE',

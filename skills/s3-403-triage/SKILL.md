@@ -33,10 +33,10 @@ aws s3api get-object-acl --bucket BUCKET --key KEY
 
 ## Step 4: evaluate
 Call `eval_access` with:
-- `request`: `action`, `bucket`, `key`, `principalArn`, and `kmsKeyArn` for KMS-encrypted objects.
+- `request`: `action`, `bucket`, `key`, `principalArn`, `kmsKeyArn` for KMS-encrypted objects, and `context` for condition keys you know (for example `aws:SourceIp`).
 - `state`: `bucketOwnerAccountId`, `bucketPolicy`, `bucketBpa`, `accountBpa`, `ownershipControls`, `bucketAcl`, `objectAcl`, `identityPolicy`, `permissionBoundary`, `sessionPolicy`, `scpPolicy`, `vpcePolicy`, `kmsKeyPolicy`.
 
-Leave out what you do not have; never fill it in with a guess. A layer that is left out was not checked, so an ALLOW result holds only for the layers you gave.
+For each layer: leave it out if you do not have it (not checked), give `null` if you read it and there is none. Never guess. The verdict is `INDETERMINATE` when a missing layer could change it; name that layer to the user and ask for it. An ALLOW result holds only for the layers you gave.
 
 ## Common causes
 1. **Cross-account**: both the bucket policy and the caller's IAM policy must allow it. For SSE-KMS, the key policy and the caller's IAM policy must allow the key as well.

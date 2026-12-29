@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import type { StorageDriver } from '../src/drivers/types.js'
 import { previewObject } from '../src/engine/preview.js'
 import { simulateStorageTransition, TIER_PRICING } from '../src/storage/cost.js'
-import { explainPresignedUrl } from '../src/storage/presigned.js'
+import { explainPresignedUrl, isLikelyPresignedUrl } from '../src/storage/presigned.js'
 
 function fakeDriver(body: string | Uint8Array, etag = '"v1"') {
   const bytes = Buffer.from(body)
@@ -201,6 +201,42 @@ describe('COS presigned URLs', () => {
   it('uses the earlier end of the sign and key windows', () => {
     const res = explainPresignedUrl(url('1699999000;1700009999', '1699999000;1699999999'), now)
     expect(res).toMatchObject({ status: 'expired', expiresAt: '2023-11-14T22:13:19.000Z' })
+  })
+})
+
+describe('OSS V4 presigned URLs', () => {
+  const url = (extra: Record<string, string> = {}, host = 'oss-cn-hangzhou') =>
+    `https://b1.${host}.aliyuncs.com/dir/a%20b.txt?${new URLSearchParams({
+      'x-oss-signature-version': 'OSS4-HMAC-SHA256',
+      'x-oss-credential': 'LTAIexampleexample/20261229/cn-hangzhou/oss/aliyun_v4_request',
+      'x-oss-date': '20261229T080000Z',
+      'x-oss-expires': '3600',
+      'x-oss-additional-headers': 'host',
+      'x-oss-signature': 'abc',
+      ...extra,
+    })}`
+  const at = (iso: string) => new Date(iso)
+
+  it('reads the scope, the object and the validity', () => {
+    expect(isLikelyPresignedUrl(url())).toBe(true)
+    expect(explainPresignedUrl(url(), at('2026-12-29T08:30:00Z'))).toMatchObject({
+      scheme: 'oss-v4',
+      valid: true,
+      status: 'active',
+      bucket: 'b1',
+      key: 'dir/a b.txt',
+      region: 'cn-hangzhou',
+      requiredClientHeaders: [],
+    })
+  })
+
+  it('finds an expired link, a wrong region and a missing token', () => {
+    const now = at('2026-12-29T09:30:00Z')
+    const codes = (u: string) => explainPresignedUrl(u, now).issues.map((i) => i.code)
+    expect(codes(url())).toEqual(['URL_EXPIRED'])
+    expect(codes(url({}, 'oss-cn-beijing-internal'))).toContain('REGION_MISMATCH')
+    const sts = 'STS.exampleexample/20261229/cn-hangzhou/oss/aliyun_v4_request'
+    expect(codes(url({ 'x-oss-credential': sts }))).toContain('MISSING_STS_SECURITY_TOKEN')
   })
 })
 

@@ -5,6 +5,7 @@
  * Bounded Version & Multipart Reads (each says how far it got), AbortSignal Cancellation, and Exact API Cost Telemetry.
  */
 import type { CloudProvider, NativeBucketStat, StorageDriver } from '../drivers/types.js'
+import { type StorageTier, TIER_PRICING } from '../storage/cost.js'
 
 export interface ProviderPricing {
   currency: 'USD' | 'CNY'
@@ -17,60 +18,52 @@ export interface ProviderPricing {
   iaMinBillableBytes: number
 }
 
+const price = (tier: StorageTier) => TIER_PRICING[tier].gbMonthUsd
+const USD = { currency: 'USD', symbol: '$' } as const
+
+const AWS_PRICING: ProviderPricing = {
+  ...USD,
+  standardPerGbMonth: price('STANDARD'),
+  iaPerGbMonth: price('STANDARD_IA'),
+  archivePerGbMonth: price('GLACIER_IR'),
+  deepArchivePerGbMonth: price('DEEP_ARCHIVE'),
+  iaMinBillableBytes: TIER_PRICING.STANDARD_IA.minBillableBytes,
+}
+
+/** Prices come from the one table in cost.ts. Self-hosted storage has no list price: rough guesses. */
 const PRICING_TABLE: Record<CloudProvider, ProviderPricing> = {
-  aws: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.023,
-    iaPerGbMonth: 0.0125,
-    archivePerGbMonth: 0.004,
-    deepArchivePerGbMonth: 0.00099,
-    iaMinBillableBytes: 128 * 1024,
-  },
-  sandbox: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.023,
-    iaPerGbMonth: 0.0125,
-    archivePerGbMonth: 0.004,
-    deepArchivePerGbMonth: 0.00099,
-    iaMinBillableBytes: 128 * 1024,
-  },
+  aws: AWS_PRICING,
+  sandbox: AWS_PRICING,
   r2: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.015,
-    iaPerGbMonth: 0.01,
-    archivePerGbMonth: 0.01,
+    ...USD,
+    standardPerGbMonth: price('R2_STANDARD'),
+    iaPerGbMonth: price('R2_IA'),
+    archivePerGbMonth: price('R2_IA'),
     iaMinBillableBytes: 0,
   },
   oss: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.017,
-    iaPerGbMonth: 0.011,
-    archivePerGbMonth: 0.0045,
-    iaMinBillableBytes: 64 * 1024,
+    ...USD,
+    standardPerGbMonth: price('OSS_STANDARD'),
+    iaPerGbMonth: price('OSS_IA'),
+    archivePerGbMonth: price('OSS_ARCHIVE'),
+    iaMinBillableBytes: TIER_PRICING.OSS_IA.minBillableBytes,
   },
   cos: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.0165,
-    iaPerGbMonth: 0.011,
-    archivePerGbMonth: 0.0045,
-    iaMinBillableBytes: 64 * 1024,
+    ...USD,
+    standardPerGbMonth: price('COS_STANDARD'),
+    iaPerGbMonth: price('COS_IA'),
+    archivePerGbMonth: price('COS_ARCHIVE'),
+    iaMinBillableBytes: TIER_PRICING.COS_IA.minBillableBytes,
   },
   minio: {
-    currency: 'USD',
-    symbol: '$',
+    ...USD,
     standardPerGbMonth: 0.01,
     iaPerGbMonth: 0.01,
     archivePerGbMonth: 0.01,
     iaMinBillableBytes: 0,
   },
   's3-compatible': {
-    currency: 'USD',
-    symbol: '$',
+    ...USD,
     standardPerGbMonth: 0.015,
     iaPerGbMonth: 0.01,
     archivePerGbMonth: 0.004,

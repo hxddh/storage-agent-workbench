@@ -695,11 +695,12 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
           'mode',
         )
         return scan(c, ['space', driver.id, bucket, prefix, scanMode], async (signal) => {
+          const inventoryProblems: string[] = []
           const [report, inventories] = await Promise.all([
             analyzeBucketSpace(driver, bucket, { prefix, mode: scanMode, signal }),
-            discoverBucketInventories(driver, bucket, signal).catch(() => []),
+            discoverBucketInventories(driver, bucket, signal, inventoryProblems),
           ])
-          return { ...report, discoveredInventories: inventories }
+          return { ...report, discoveredInventories: inventories, inventoryProblems }
         })
       },
     ],
@@ -709,10 +710,14 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       async (c) => {
         const bucket = required(c.query, 'bucket')
         const driver = getDriver(c.query.get('conn') ?? undefined)
-        return {
+        const problems: string[] = []
+        const inventories = await discoverBucketInventories(
+          driver,
           bucket,
-          inventories: await discoverBucketInventories(driver, bucket, untilClosed(c.res)),
-        }
+          untilClosed(c.res),
+          problems,
+        )
+        return { bucket, inventories, problems }
       },
     ],
     [

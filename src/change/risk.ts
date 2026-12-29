@@ -46,7 +46,8 @@ function configRisks(op: Extract<ChangeOp, { kind: 'config' }>): Risk[] {
     if (added(lockoutStatements(before), lockoutStatements(after), statementKey).length > 0) {
       risks.push({
         code: 'lockout',
-        message: 'A new Deny statement could stop you from managing this bucket.',
+        message:
+          'A new Deny statement could stop you from managing this bucket. On AWS, only the root user of the account can then repair the policy.',
       })
     }
   } else if (op.section === 'publicAccessBlock') {

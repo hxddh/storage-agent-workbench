@@ -585,6 +585,20 @@ export function SpaceAnalyticsView(props: {
               </div>
             </div>
 
+            {!effectiveInventory &&
+              discoveredInvs.length === 0 &&
+              (report?.inventoryProblems?.length ?? 0) > 0 && (
+                <div
+                  className="text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                  title={report!.inventoryProblems!.join('\n')}
+                >
+                  {zh
+                    ? '没能确认有没有离线清单：部分位置无法读取。'
+                    : 'Could not tell if there is an inventory: some places were not readable.'}
+                </div>
+              )}
+
             {customInvOpen && !effectiveInventory && (
               <form
                 onSubmit={(e) => {

@@ -352,12 +352,12 @@ export const PROVIDER_CATALOG = [
       'cn-north-1',
       'cn-northwest-1',
     ],
-    endpointPlaceholder: '(留空即使用 AWS 标准区域端点)',
+    endpointPlaceholder: 'https://s3.us-east-1.amazonaws.com',
     requiresEndpoint: false,
   },
   {
     id: 'oss',
-    label: '阿里云 OSS',
+    label: 'Alibaba Cloud OSS (阿里云)',
     badge: 'OSS',
     defaultRegion: 'oss-cn-hangzhou',
     regions: [
@@ -368,12 +368,12 @@ export const PROVIDER_CATALOG = [
       'oss-cn-hongkong',
       'oss-ap-southeast-1',
     ],
-    endpointPlaceholder: '可选，如 https://oss-cn-hangzhou.aliyuncs.com',
+    endpointPlaceholder: 'https://oss-cn-hangzhou.aliyuncs.com',
     requiresEndpoint: false,
   },
   {
     id: 'cos',
-    label: '腾讯云 COS',
+    label: 'Tencent Cloud COS (腾讯云)',
     badge: 'COS',
     defaultRegion: 'ap-guangzhou',
     regions: [
@@ -385,7 +385,7 @@ export const PROVIDER_CATALOG = [
       'ap-hongkong',
       'ap-singapore',
     ],
-    endpointPlaceholder: '可选（自动按 Region 路由，桶名含 -AppID）',
+    endpointPlaceholder: 'https://cos.ap-guangzhou.myqcloud.com',
     requiresEndpoint: false,
   },
   {
@@ -408,7 +408,7 @@ export const PROVIDER_CATALOG = [
   },
   {
     id: 's3-compatible',
-    label: '通用 S3 兼容',
+    label: 'S3-compatible',
     badge: 'S3',
     defaultRegion: 'us-east-1',
     regions: ['us-east-1'],
