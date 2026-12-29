@@ -172,6 +172,92 @@ export function renderBucketCorsHcl(
   return `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = ${hclString(bucket)}\n${blocks}\n}`
 }
 
+interface ParsedLifecycleFilter {
+  prefix: string
+  minSize?: number
+  maxSize?: number
+  tags: Array<{ key: string; value: string }>
+  unsupportedKeys: string[]
+}
+
+const KNOWN_FILTER_KEYS = new Set([
+  'prefix',
+  'tag',
+  'tags',
+  'objectsizegreaterthan',
+  'objectsizelessthan',
+  'and',
+])
+
+function readFinitePositiveInt(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.trunc(v)
+  if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+    const n = Number(v.trim())
+    if (Number.isFinite(n) && n > 0) return Math.trunc(n)
+  }
+  return undefined
+}
+
+function pushTagIfValid(tags: Array<{ key: string; value: string }>, raw: unknown): void {
+  if (!raw || typeof raw !== 'object') return
+  const rec = raw as Record<string, unknown>
+  const key = typeof rec.Key === 'string' ? rec.Key : typeof rec.key === 'string' ? rec.key : ''
+  const value =
+    typeof rec.Value === 'string' ? rec.Value : typeof rec.value === 'string' ? rec.value : ''
+  if (key) tags.push({ key, value })
+}
+
+function extractLifecycleFilter(r: LifecycleRuleView): ParsedLifecycleFilter {
+  let prefix = typeof r.prefix === 'string' ? r.prefix : ''
+  let minSize = readFinitePositiveInt(r.minObjectSizeBytes)
+  let maxSize: number | undefined
+  const tags: Array<{ key: string; value: string }> = []
+  const unsupportedKeys: string[] = []
+
+  const rawFilter =
+    r.raw && typeof r.raw === 'object'
+      ? ((r.raw as Record<string, unknown>).Filter ?? (r.raw as Record<string, unknown>).filter)
+      : undefined
+
+  const inspectFilterObj = (obj: Record<string, unknown>) => {
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === undefined || v === null) continue
+      const lk = k.toLowerCase()
+      if (!KNOWN_FILTER_KEYS.has(lk)) {
+        unsupportedKeys.push(k)
+        continue
+      }
+      if (lk === 'prefix' && typeof v === 'string' && !prefix) {
+        prefix = v
+      } else if (lk === 'objectsizegreaterthan') {
+        const parsed = readFinitePositiveInt(v)
+        if (parsed !== undefined && minSize === undefined) minSize = parsed
+      } else if (lk === 'objectsizelessthan') {
+        const parsed = readFinitePositiveInt(v)
+        if (parsed !== undefined) maxSize = parsed
+      } else if (lk === 'tag') {
+        pushTagIfValid(tags, v)
+      } else if (lk === 'tags') {
+        if (Array.isArray(v)) {
+          for (const item of v) pushTagIfValid(tags, item)
+        } else if (v && typeof v === 'object') {
+          for (const [tk, tv] of Object.entries(v as Record<string, unknown>)) {
+            tags.push({ key: tk, value: String(tv ?? '') })
+          }
+        }
+      } else if (lk === 'and' && v && typeof v === 'object') {
+        inspectFilterObj(v as Record<string, unknown>)
+      }
+    }
+  }
+
+  if (rawFilter && typeof rawFilter === 'object') {
+    inspectFilterObj(rawFilter as Record<string, unknown>)
+  }
+
+  return { prefix, minSize, maxSize, tags, unsupportedKeys }
+}
+
 export function renderBucketLifecycleHcl(
   bucket: string,
   rules: LifecycleRuleView[],
@@ -187,6 +273,8 @@ export function renderBucketLifecycleHcl(
         : `# Bucket "${bucket}" has 0 lifecycle rules.\n# Remove resource "aws_s3_bucket_lifecycle_configuration" "${tfName}".`
     return `${header}${note}`
   }
+
+  const unsupportedNotes: string[] = []
   const blocks = rules
     .map((r) => {
       const lines: string[] = [
@@ -194,24 +282,51 @@ export function renderBucketLifecycleHcl(
         `    id     = ${hclString(r.id)}`,
         `    status = ${hclString(r.status || 'Enabled')}`,
       ]
-      const hasPrefix = typeof r.prefix === 'string' && r.prefix.length > 0
-      const hasMinSize =
-        typeof r.minObjectSizeBytes === 'number' &&
-        Number.isFinite(r.minObjectSizeBytes) &&
-        r.minObjectSizeBytes > 0
-      if (hasPrefix && hasMinSize) {
+      const f = extractLifecycleFilter(r)
+      if (f.unsupportedKeys.length > 0) {
+        unsupportedNotes.push(
+          `rule "${r.id}" contains unsupported provider filter key(s): ${f.unsupportedKeys.join(', ')}`,
+        )
+      }
+      const hasPrefix = f.prefix.length > 0
+      const hasMinSize = f.minSize !== undefined
+      const hasMaxSize = f.maxSize !== undefined
+      const predicateCount =
+        (hasPrefix ? 1 : 0) + (hasMinSize ? 1 : 0) + (hasMaxSize ? 1 : 0) + f.tags.length
+
+      if (predicateCount > 1) {
         lines.push('    filter {')
         lines.push('      and {')
-        lines.push(`        prefix                   = ${hclString(r.prefix || '')}`)
-        lines.push(`        object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
+        if (hasPrefix) lines.push(`        prefix                   = ${hclString(f.prefix)}`)
+        if (hasMinSize) lines.push(`        object_size_greater_than = ${f.minSize}`)
+        if (hasMaxSize) lines.push(`        object_size_less_than    = ${f.maxSize}`)
+        if (f.tags.length > 0) {
+          lines.push('        tags = {')
+          for (const tag of f.tags) {
+            lines.push(`          ${hclString(tag.key)} = ${hclString(tag.value)}`)
+          }
+          lines.push('        }')
+        }
         lines.push('      }')
+        lines.push('    }')
+      } else if (f.tags.length === 1) {
+        const tag = f.tags[0]!
+        lines.push('    filter {')
+        lines.push('      tag {')
+        lines.push(`        key   = ${hclString(tag.key)}`)
+        lines.push(`        value = ${hclString(tag.value)}`)
+        lines.push('      }')
+        lines.push('    }')
+      } else if (hasMaxSize) {
+        lines.push('    filter {')
+        lines.push(`      object_size_less_than = ${f.maxSize}`)
         lines.push('    }')
       } else if (hasMinSize) {
         lines.push('    filter {')
-        lines.push(`      object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
+        lines.push(`      object_size_greater_than = ${f.minSize}`)
         lines.push('    }')
       } else {
-        lines.push(`    filter { prefix = ${hclString(r.prefix || '')} }`)
+        lines.push(`    filter { prefix = ${hclString(f.prefix || '')} }`)
       }
       if (Array.isArray(r.transitions)) {
         for (const tr of r.transitions) {
@@ -242,20 +357,25 @@ export function renderBucketLifecycleHcl(
           `    abort_incomplete_multipart_upload { days_after_initiation = ${Math.trunc(r.abortIncompleteMultipartDays)} }`,
         )
       }
-      if (r.raw && typeof r.raw === 'object') {
-        const rawFilter =
-          (r.raw as Record<string, unknown>).Filter ?? (r.raw as Record<string, unknown>).filter
-        if (rawFilter && typeof rawFilter === 'object') {
-          lines.push(
-            `    # Original provider filter preserved in snapshot: ${JSON.stringify(rawFilter)}`,
-          )
-        }
-      }
       lines.push('  }')
       return lines.join('\n')
     })
     .join('\n')
-  return `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = ${hclString(bucket)}\n${blocks}\n}${note}`
+
+  const rendered = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = ${hclString(bucket)}\n${blocks}\n}${note}`
+  if (unsupportedNotes.length > 0) {
+    const banner = [
+      `# REFUSED EXECUTABLE EXPORT: cannot safely preserve provider lifecycle filter(s) (${unsupportedNotes.join('; ')}).`,
+      '# Applying a simplified filter could widen expiration/transition rules to unintended objects.',
+      '# Review and translate provider-specific filter constraints manually before running terraform apply:',
+    ].join('\n')
+    const commented = rendered
+      .split('\n')
+      .map((ln) => `# ${ln}`)
+      .join('\n')
+    return `${banner}\n${commented}`
+  }
+  return rendered
 }
 
 function extractLifecycleRulesFromState(state: unknown): LifecycleRuleView[] {

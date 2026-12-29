@@ -8,7 +8,7 @@
  *   4. Strict SQL negative-grammar fuzz corpus (20+ malformed queries on non-empty & empty rowsets)
  *   5. Shared searchBucketObjects exact-boundary `limit + 1` lookahead across HTTP & Agent
  */
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,7 +20,7 @@ import { clearDriverCache } from '../src/drivers/registry.js'
 import { SandboxStorageDriver } from '../src/drivers/sandbox.js'
 import type { BucketGovernance, ListObjectsResult, StorageDriver } from '../src/drivers/types.js'
 import { analyzeBucketSpace } from '../src/engine/analytics.js'
-import { sanitizeTfResourceName } from '../src/engine/hcl.js'
+import { renderBucketLifecycleHcl, sanitizeTfResourceName } from '../src/engine/hcl.js'
 import { analyzeBucketInventory, discoverBucketInventories } from '../src/engine/inventory.js'
 import {
   applySafeFix,
@@ -823,5 +823,192 @@ describe('v60 Zero-Escape Suite', () => {
     ) as { matchesCount: number; truncated: boolean }
     expect(res1.matchesCount).toBe(1)
     expect(res1.truncated).toBe(false)
+  })
+
+  it('Canonical Lifecycle Filter HCL: preserves Tag / ObjectSizeLessThan / And filters verbatim and fails closed on unsupported provider filter keys', () => {
+    // 1. Single Tag filter MUST emit filter { tag { ... } }, never empty prefix = ""
+    const tagHcl = renderBucketLifecycleHcl('tag-bkt', [
+      {
+        id: 'expire-tagged',
+        status: 'Enabled',
+        prefix: '',
+        expirationDays: 30,
+        raw: { Filter: { Tag: { Key: 'cleanup', Value: 'true' } } },
+      },
+    ])
+    expect(tagHcl).toContain('tag {')
+    expect(tagHcl).toContain('key   = "cleanup"')
+    expect(tagHcl).toContain('value = "true"')
+    expect(tagHcl).not.toContain('filter { prefix = "" }')
+
+    // 2. Combined And filter (Prefix + ObjectSizeLessThan + Tags + minObjectSizeBytes)
+    const andHcl = renderBucketLifecycleHcl('and-bkt', [
+      {
+        id: 'archive-scoped',
+        status: 'Enabled',
+        prefix: '',
+        minObjectSizeBytes: 131072,
+        transitions: [{ days: 30, storageClass: 'STANDARD_IA' }],
+        raw: {
+          Filter: {
+            And: {
+              Prefix: 'tmp/',
+              ObjectSizeLessThan: 655360,
+              Tags: [{ Key: 'env', Value: 'dev' }],
+            },
+          },
+        },
+      },
+    ])
+    expect(andHcl).toContain('and {')
+    expect(andHcl).toContain('prefix                   = "tmp/"')
+    expect(andHcl).toContain('object_size_greater_than = 131072')
+    expect(andHcl).toContain('object_size_less_than    = 655360')
+    expect(andHcl).toContain('"env" = "dev"')
+
+    // 3. Unsupported provider filter key MUST fail closed (no executable resource block)
+    const refusedHcl = renderBucketLifecycleHcl('custom-bkt', [
+      {
+        id: 'custom-predicate-rule',
+        status: 'Enabled',
+        prefix: '',
+        expirationDays: 7,
+        raw: { Filter: { CustomPredicate: 'only-cold' } },
+      },
+    ])
+    expect(refusedHcl).toContain('# REFUSED EXECUTABLE EXPORT')
+    expect(refusedHcl).toContain('CustomPredicate')
+    const uncommentedResources = refusedHcl.split('\n').filter((ln) => /^\s*resource\s+"/.test(ln))
+    expect(uncommentedResources).toEqual([])
+  })
+
+  it('Ambient AWS Profile Alias Rollback: profile "prod" matches canonical connectionId "aws:prod" and round-trips rollback cleanly', async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'sagent-v60-alias-'))
+    const prevHome = process.env.SAGENT_HOME
+    const prevCreds = process.env.AWS_SHARED_CREDENTIALS_FILE
+    const prevCfg = process.env.AWS_CONFIG_FILE
+    process.env.SAGENT_HOME = tmpHome
+    clearDriverCache()
+
+    let livePolicy: string | null = null
+    const mockS3 = createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1')
+      if (url.searchParams.has('policy')) {
+        if (req.method === 'GET') {
+          if (!livePolicy) {
+            res.writeHead(404, { 'content-type': 'application/xml' })
+            res.end('<Error><Code>NoSuchBucketPolicy</Code></Error>')
+            return
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(livePolicy)
+          return
+        }
+        if (req.method === 'PUT') {
+          const chunks: Buffer[] = []
+          req.on('data', (c) => chunks.push(Buffer.from(c)))
+          req.on('end', () => {
+            livePolicy = Buffer.concat(chunks).toString('utf8')
+            res.writeHead(204)
+            res.end()
+          })
+          return
+        }
+        if (req.method === 'DELETE') {
+          livePolicy = null
+          res.writeHead(204)
+          res.end()
+          return
+        }
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise<void>((r) => mockS3.listen(0, '127.0.0.1', () => r()))
+    const s3Port = (mockS3.address() as { port: number }).port
+
+    const credsPath = join(tmpHome, 'aws_credentials')
+    const cfgPath = join(tmpHome, 'aws_config')
+    writeFileSync(
+      credsPath,
+      [
+        '[prod]',
+        'aws_access_key_id = AKIA_ALIAS_TEST',
+        'aws_secret_access_key = SECRET_ALIAS_TEST',
+      ].join('\n'),
+    )
+    writeFileSync(
+      cfgPath,
+      ['[profile prod]', 'region = us-east-1', `endpoint_url = http://127.0.0.1:${s3Port}`].join(
+        '\n',
+      ),
+    )
+    process.env.AWS_SHARED_CREDENTIALS_FILE = credsPath
+    process.env.AWS_CONFIG_FILE = cfgPath
+
+    try {
+      const tools = buildCoreTools({
+        cwd: tmpHome,
+        gate: new PermissionGate('yolo', tmpHome),
+      })
+
+      // Propose + apply using ambient alias "prod" -> stored connectionId is canonical "aws:prod"
+      const proposal = await proposeBucketMutation({
+        profileName: 'prod',
+        bucket: 'alias-bkt',
+        kind: 'policy',
+        proposed: {
+          Version: '2012-10-17',
+          Statement: [
+            {
+              Sid: 'AppRead',
+              Effect: 'Allow',
+              Principal: { AWS: 'arn:aws:iam::123456789012:root' },
+              Action: 's3:GetObject',
+              Resource: 'arn:aws:s3:::alias-bkt/*',
+            },
+          ],
+        },
+      })
+      const snap = proposal.snapshot
+      expect(snap.profileName).toBe('aws:prod')
+      await applyBucketMutation(snap.id)
+      expect(livePolicy).toContain('AppRead')
+
+      // Rollback preview passing alias "prod" MUST match canonical "aws:prod"
+      const rbPrevStr = (await tools.propose_bucket_change!.execute!(
+        { rollback_snapshot_id: snap.id, profile: 'prod', export_terraform_only: true },
+        { toolCallId: 'tc_alias_prev', messages: [] },
+      )) as string
+      const rbPrev = JSON.parse(rbPrevStr) as { status: string }
+      expect(rbPrev.status).toBe('rollback-preview')
+
+      // Mismatched profile MUST still be rejected
+      await expect(
+        tools.propose_bucket_change!.execute!(
+          { rollback_snapshot_id: snap.id, profile: 'sandbox' },
+          { toolCallId: 'tc_alias_wrong', messages: [] },
+        ),
+      ).rejects.toThrow(/belongs to connection/i)
+
+      // Actual rollback with alias "prod" MUST succeed and clear livePolicy
+      const rbExecStr = (await tools.propose_bucket_change!.execute!(
+        { rollback_snapshot_id: snap.id, profile: 'prod' },
+        { toolCallId: 'tc_alias_exec', messages: [] },
+      )) as string
+      const rbExec = JSON.parse(rbExecStr) as { status: string }
+      expect(rbExec.status).toBe('rolled-back')
+      expect(livePolicy).toBeNull()
+    } finally {
+      mockS3.close()
+      if (prevHome === undefined) delete process.env.SAGENT_HOME
+      else process.env.SAGENT_HOME = prevHome
+      if (prevCreds === undefined) delete process.env.AWS_SHARED_CREDENTIALS_FILE
+      else process.env.AWS_SHARED_CREDENTIALS_FILE = prevCreds
+      if (prevCfg === undefined) delete process.env.AWS_CONFIG_FILE
+      else process.env.AWS_CONFIG_FILE = prevCfg
+      clearDriverCache()
+      rmSync(tmpHome, { recursive: true, force: true })
+    }
   })
 })

@@ -404,16 +404,45 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           const loaded = loadUnifiedSnapshot(snapId)
           if (!loaded) throw new Error(`Snapshot "${snapId}" not found`)
           const snap = loaded.snapshot
-          if (
-            profile &&
-            snap.connectionId &&
-            profile.trim().toLowerCase() !== snap.connectionId.toLowerCase()
-          ) {
-            throw new Error(
-              `Snapshot "${snapId}" belongs to connection "${snap.connectionId}", not "${profile.trim()}".`,
-            )
+          const resolveCanonicalConn = (name: string): string => {
+            try {
+              return getDriver(name).id
+            } catch {
+              return name
+            }
           }
-          const driver = loaded.source === 'ops' ? getDriver(snap.connectionId) : undefined
+          const snapCanonical = snap.connectionId ? resolveCanonicalConn(snap.connectionId) : ''
+          let driver: ReturnType<typeof getDriver> | undefined
+          if (loaded.source === 'ops') {
+            driver = getDriver(profile || snap.connectionId)
+            if (
+              snap.connectionId &&
+              driver.id.toLowerCase() !== snap.connectionId.toLowerCase() &&
+              driver.id.toLowerCase() !== snapCanonical.toLowerCase()
+            ) {
+              throw new Error(
+                `Snapshot "${snapId}" belongs to connection "${snap.connectionId}", not "${driver.id}".`,
+              )
+            }
+          } else if (profile?.trim()) {
+            let resolvedId = profile.trim()
+            try {
+              driver = getDriver(profile.trim())
+              resolvedId = driver.id
+            } catch {
+              // Fall back to raw profile string for legacy-only profiles
+            }
+            if (
+              snap.connectionId &&
+              resolvedId.toLowerCase() !== snap.connectionId.toLowerCase() &&
+              resolvedId.toLowerCase() !== snapCanonical.toLowerCase() &&
+              profile.trim().toLowerCase() !== snap.connectionId.toLowerCase()
+            ) {
+              throw new Error(
+                `Snapshot "${snapId}" belongs to connection "${snap.connectionId}", not "${resolvedId}".`,
+              )
+            }
+          }
           const targetConn = driver?.id || snap.connectionId
           const rbPreview = previewRollbackSafeFix(snap)
           if (export_terraform_only) {
