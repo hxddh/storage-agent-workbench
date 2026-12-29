@@ -1,5 +1,5 @@
 /**
- * CLI setup and upkeep: `sagent setup`, `connect-storage`, `doctor`, `mcp config`, `update`, `uninstall`.
+ * CLI setup and upkeep: `sagent setup`, `storage`, `doctor`, `mcp config`, `update`, `uninstall`.
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -23,7 +23,9 @@ import {
   parseModelSpec,
   verifyModelConnection,
 } from '../agent/model.js'
+import { createDriverFromProfile, listConnections, PROVIDER_CATALOG } from '../drivers/registry.js'
 import { APP_VERSION } from '../generated/assets.js'
+import { findLegacyHome } from '../state/db.js'
 import {
   getHomeDir,
   readUserConfig,
@@ -32,7 +34,6 @@ import {
   upsertStorageProfile,
 } from '../state/files.js'
 import { listSkillSummaries } from '../state/skills.js'
-import { listSafeStorageProfiles, STORAGE_PRESETS, testStorageProfile } from '../storage/s3.js'
 
 const REPO = 'hxddh/storage-agent-workbench'
 
@@ -221,20 +222,20 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
 
 export async function runStorageSetupWizard(): Promise<boolean> {
   if (!process.stdin.isTTY) {
-    console.error('Run "sagent connect-storage" in an interactive terminal or via "sagent web".')
+    console.error('Run "sagent storage" in an interactive terminal or via "sagent web".')
     return false
   }
   console.log('')
-  console.log(c.bold('Connect Object Storage (Zero-CLI Built-In SigV4 Connector)'))
+  console.log(c.bold('Connect object storage'))
   console.log(c.dim(`Keys are stored on this computer in ${getHomeDir()}.`))
   console.log('')
-  STORAGE_PRESETS.forEach((p, idx) => {
-    console.log(`  ${c.cyan(`${idx + 1})`)} ${p.label}  ${c.dim(p.endpointHint)}`)
+  PROVIDER_CATALOG.forEach((p, idx) => {
+    console.log(`  ${c.cyan(`${idx + 1})`)} ${p.label}`)
   })
   console.log('')
 
   const rl = createInterface({ input: process.stdin, output: process.stdout })
-  let preset = STORAGE_PRESETS[0]!
+  let preset: (typeof PROVIDER_CATALOG)[number] = PROVIDER_CATALOG[0]
   let name = ''
   let endpoint = ''
   let region = ''
@@ -242,13 +243,17 @@ export async function runStorageSetupWizard(): Promise<boolean> {
   let accessKeyId = ''
   try {
     const idxRaw = (
-      (await rl.question(`Select [1-${STORAGE_PRESETS.length}] (default 1): `)) || '1'
+      (await rl.question(`Select [1-${PROVIDER_CATALOG.length}] (default 1): `)) || '1'
     ).trim()
-    const idx = Math.max(0, Math.min(STORAGE_PRESETS.length - 1, Number(idxRaw) - 1 || 0))
-    preset = STORAGE_PRESETS[idx]!
+    const idx = Math.max(0, Math.min(PROVIDER_CATALOG.length - 1, Number(idxRaw) - 1 || 0))
+    preset = PROVIDER_CATALOG[idx]!
     name = (await rl.question(`Profile name (default ${preset.id}): `)).trim() || preset.id
     if (preset.id !== 'aws') {
-      endpoint = (await rl.question(`Endpoint URL (${preset.endpointHint}): `)).trim()
+      endpoint = (
+        await rl.question(
+          `Endpoint URL${preset.requiresEndpoint ? ` (e.g. ${preset.endpointPlaceholder})` : ' (Enter for the standard one)'}: `,
+        )
+      ).trim()
     } else {
       endpoint = (await rl.question('Custom Endpoint URL (Enter for standard AWS S3): ')).trim()
     }
@@ -278,12 +283,12 @@ export async function runStorageSetupWizard(): Promise<boolean> {
     ...(endpoint ? { endpoint } : {}),
     accessKeyId,
     secretAccessKey,
-    forcePathStyle: preset.forcePathStyle,
+    forcePathStyle: ['r2', 'minio', 's3-compatible'].includes(preset.id),
     ...(defaultBucket ? { defaultBucket } : {}),
   }
 
-  process.stdout.write(c.dim('Testing live SigV4 connection... '))
-  const check = await testStorageProfile(profile)
+  process.stdout.write(c.dim('Testing the connection... '))
+  const check = await createDriverFromProfile(profile).testConnection()
   if (check.ok) {
     const detail = check.buckets
       ? `${check.buckets.length} bucket(s) visible`
@@ -303,7 +308,7 @@ export async function runStorageSetupWizard(): Promise<boolean> {
 
   upsertStorageProfile(profile, true)
   console.log(`${c.green('✓')} Saved storage profile ${c.bold(profile.name)} (${profile.provider})`)
-  console.log(c.dim(`  Try: sagent s3 ls --profile ${profile.name}`))
+  console.log(c.dim(`  Try: sagent s3 ls --connection ${JSON.stringify(profile.name)}`))
   console.log('')
   return true
 }
@@ -317,7 +322,7 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
   const parsed = parseModelSpec(modelSpec)
   const configured = hasConfiguredModel(modelSpec)
   const skills = listSkillSummaries(cwd)
-  const safeProfiles = listSafeStorageProfiles()
+  const safeProfiles = listConnections().filter((x) => !x.builtIn)
   const userCfg = readUserConfig()
 
   const ok = (msg: string) => console.log(`  ${c.green('✓')} ${msg}`)
@@ -371,12 +376,9 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
   if (safeProfiles.length > 0) {
     for (const p of safeProfiles) {
       if (live) {
-        const full =
-          p.source === 'sagent-config'
-            ? userCfg.storageProfiles?.find((x) => x.name === p.name)
-            : undefined
+        const full = userCfg.storageProfiles?.find((x) => x.name === p.name)
         if (full) {
-          const r = await testStorageProfile(full)
+          const r = await createDriverFromProfile(full).testConnection()
           if (r.ok) {
             const detail = r.buckets
               ? `${r.buckets.length} bucket(s)`
@@ -393,7 +395,11 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
       )
     }
   } else {
-    dim('None saved yet -> run "sagent connect-storage" to connect S3/R2/OSS/COS/MinIO')
+    const legacy = findLegacyHome()
+    if (legacy) {
+      warn(`Data from an older version is in ${legacy}. It is not read or changed; connect again.`)
+    }
+    dim('None saved yet -> run "sagent storage" to connect S3/R2/OSS/COS/MinIO')
   }
   console.log('')
 

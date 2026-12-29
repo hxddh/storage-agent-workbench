@@ -1,6 +1,6 @@
 /** The workbench: serves the UI and the local HTTP API behind one access token. */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { generateText } from 'ai'
 import { type AgentActionCard, cardsFromToolResult } from '../agent/cards.js'
@@ -68,7 +68,6 @@ import {
   listSessions,
   loadSession,
   probeEnvironment,
-  readUserConfig,
   removeStorageProfile,
   type SessionData,
   type StorageProfile,
