@@ -880,6 +880,54 @@ describe('v60 Zero-Escape Suite', () => {
     expect(refusedHcl).toContain('CustomPredicate')
     const uncommentedResources = refusedHcl.split('\n').filter((ln) => /^\s*resource\s+"/.test(ln))
     expect(uncommentedResources).toEqual([])
+
+    // 4. NewerNoncurrentVersions, NoncurrentVersionTransitions, Expiration.ExpiredObjectDeleteMarker, Transition.Date MUST all be preserved verbatim
+    const retainedHcl = renderBucketLifecycleHcl('ver-bkt', [
+      {
+        id: 'keep-10-versions',
+        status: 'Enabled',
+        prefix: 'data/',
+        noncurrentExpirationDays: 30,
+        raw: {
+          ID: 'keep-10-versions',
+          Status: 'Enabled',
+          Filter: { Prefix: 'data/' },
+          Transitions: [
+            { Date: new Date('2027-01-01T00:00:00.000Z'), StorageClass: 'DEEP_ARCHIVE' },
+          ],
+          Expiration: { ExpiredObjectDeleteMarker: true },
+          NoncurrentVersionExpiration: { NoncurrentDays: 30, NewerNoncurrentVersions: 10 },
+          NoncurrentVersionTransitions: [
+            { NoncurrentDays: 7, NewerNoncurrentVersions: 3, StorageClass: 'GLACIER' },
+          ],
+        },
+      },
+    ])
+    expect(retainedHcl).toContain('noncurrent_days           = 30')
+    expect(retainedHcl).toContain('newer_noncurrent_versions = 10')
+    expect(retainedHcl).toContain('noncurrent_version_transition {')
+    expect(retainedHcl).toContain('noncurrent_days           = 7')
+    expect(retainedHcl).toContain('newer_noncurrent_versions = 3')
+    expect(retainedHcl).toContain('storage_class             = "GLACIER"')
+    expect(retainedHcl).toContain('expired_object_delete_marker = true')
+    expect(retainedHcl).toContain('date          = "2027-01-01T00:00:00.000Z"')
+    expect(retainedHcl).not.toContain('# REFUSED EXECUTABLE EXPORT')
+
+    // 5. Unknown provider lifecycle action field MUST fail closed
+    const refusedActionHcl = renderBucketLifecycleHcl('unknown-action-bkt', [
+      {
+        id: 'unknown-action',
+        status: 'Enabled',
+        prefix: '',
+        noncurrentExpirationDays: 30,
+        raw: {
+          NoncurrentVersionExpiration: { NoncurrentDays: 30, CustomRetentionGuard: 5 },
+        },
+      },
+    ])
+    expect(refusedActionHcl).toContain('# REFUSED EXECUTABLE EXPORT')
+    expect(refusedActionHcl).toContain('NoncurrentVersionExpiration.CustomRetentionGuard')
+    expect(refusedActionHcl.split('\n').filter((ln) => /^\s*resource\s+"/.test(ln))).toEqual([])
   })
 
   it('Ambient AWS Profile Alias Rollback: profile "prod" matches canonical connectionId "aws:prod" and round-trips rollback cleanly', async () => {

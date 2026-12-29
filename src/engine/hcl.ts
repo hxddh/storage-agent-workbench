@@ -258,6 +258,250 @@ function extractLifecycleFilter(r: LifecycleRuleView): ParsedLifecycleFilter {
   return { prefix, minSize, maxSize, tags, unsupportedKeys }
 }
 
+const KNOWN_RULE_RAW_KEYS = new Set([
+  'id',
+  'status',
+  'prefix',
+  'filter',
+  'transition',
+  'transitions',
+  'expiration',
+  'days',
+  'noncurrentversionexpiration',
+  'noncurrentversiontransition',
+  'noncurrentversiontransitions',
+  'abortincompletemultipartupload',
+  'abortmultipartupload',
+])
+
+const KNOWN_TRANSITION_KEYS = new Set(['days', 'date', 'storageclass'])
+const KNOWN_EXPIRATION_KEYS = new Set(['days', 'date', 'expiredobjectdeletemarker'])
+const KNOWN_NC_EXPIRATION_KEYS = new Set(['noncurrentdays', 'newernoncurrentversions'])
+const KNOWN_NC_TRANSITION_KEYS = new Set([
+  'noncurrentdays',
+  'newernoncurrentversions',
+  'storageclass',
+])
+const KNOWN_ABORT_MPU_KEYS = new Set(['daysafterinitiation', 'days'])
+
+function readRawField(obj: Record<string, unknown>, ...names: string[]): unknown {
+  const lower = new Set(names.map((n) => n.toLowerCase()))
+  for (const [k, v] of Object.entries(obj)) {
+    if (lower.has(k.toLowerCase()) && v !== undefined && v !== null) return v
+  }
+  return undefined
+}
+
+function readFiniteNonNegInt(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return Math.trunc(v)
+  if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+    const n = Number(v.trim())
+    if (Number.isFinite(n) && n >= 0) return Math.trunc(n)
+  }
+  return undefined
+}
+
+function readIsoDate(v: unknown): string | undefined {
+  if (v instanceof Date && !Number.isNaN(v.getTime())) return v.toISOString()
+  if (typeof v === 'string' && v.trim()) return v.trim()
+  return undefined
+}
+
+function readStrictBool(v: unknown): boolean | undefined {
+  if (typeof v === 'boolean') return v
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase()
+    if (s === 'true') return true
+    if (s === 'false') return false
+  }
+  return undefined
+}
+
+function toRecordArray(v: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(v)) {
+    return v.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+  }
+  if (v && typeof v === 'object') return [v as Record<string, unknown>]
+  return []
+}
+
+function collectUnknownKeys(
+  obj: Record<string, unknown>,
+  known: Set<string>,
+  scope: string,
+  out: string[],
+): void {
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined || v === null) continue
+    if (!known.has(k.toLowerCase())) {
+      out.push(`${scope}.${k}`)
+    }
+  }
+}
+
+interface ParsedLifecycleExtras {
+  transitions: Array<{ days?: number; date?: string; storageClass: string }>
+  expirationDays?: number
+  expirationDate?: string
+  expiredObjectDeleteMarker?: boolean
+  noncurrentDays?: number
+  newerNoncurrentVersions?: number
+  noncurrentTransitions: Array<{
+    noncurrentDays?: number
+    newerNoncurrentVersions?: number
+    storageClass: string
+  }>
+  abortIncompleteMultipartDays?: number
+  unsupportedFields: string[]
+}
+
+function extractLifecycleExtras(r: LifecycleRuleView): ParsedLifecycleExtras {
+  const unsupportedFields: string[] = []
+  const raw = r.raw && typeof r.raw === 'object' ? (r.raw as Record<string, unknown>) : undefined
+
+  if (raw) {
+    for (const [k, v] of Object.entries(raw)) {
+      if (v === undefined || v === null) continue
+      if (!KNOWN_RULE_RAW_KEYS.has(k.toLowerCase())) {
+        unsupportedFields.push(k)
+      }
+    }
+  }
+
+  // Transitions (prefer raw when present so Date & extra keys are inspected faithfully)
+  const transitions: Array<{ days?: number; date?: string; storageClass: string }> = []
+  const rawTransitions = raw ? toRecordArray(readRawField(raw, 'Transitions', 'Transition')) : []
+  if (rawTransitions.length > 0) {
+    for (const t of rawTransitions) {
+      collectUnknownKeys(t, KNOWN_TRANSITION_KEYS, 'Transition', unsupportedFields)
+      const sc = String(readRawField(t, 'StorageClass') ?? '').trim()
+      const days = readFiniteNonNegInt(readRawField(t, 'Days'))
+      const date = readIsoDate(readRawField(t, 'Date'))
+      if (sc) {
+        transitions.push({
+          ...(days !== undefined ? { days } : {}),
+          ...(date ? { date } : {}),
+          storageClass: sc,
+        })
+      }
+    }
+  } else if (Array.isArray(r.transitions)) {
+    for (const tr of r.transitions) {
+      transitions.push({
+        ...(typeof tr.days === 'number' && Number.isFinite(tr.days)
+          ? { days: Math.trunc(tr.days) }
+          : {}),
+        storageClass: tr.storageClass,
+      })
+    }
+  }
+
+  // Expiration
+  let expirationDays =
+    typeof r.expirationDays === 'number' && Number.isFinite(r.expirationDays)
+      ? Math.trunc(r.expirationDays)
+      : undefined
+  let expirationDate: string | undefined
+  let expiredObjectDeleteMarker: boolean | undefined
+  const rawExp = raw ? readRawField(raw, 'Expiration') : undefined
+  if (rawExp && typeof rawExp === 'object') {
+    const expObj = rawExp as Record<string, unknown>
+    collectUnknownKeys(expObj, KNOWN_EXPIRATION_KEYS, 'Expiration', unsupportedFields)
+    if (expirationDays === undefined) {
+      expirationDays = readFiniteNonNegInt(readRawField(expObj, 'Days'))
+    }
+    expirationDate = readIsoDate(readRawField(expObj, 'Date'))
+    expiredObjectDeleteMarker = readStrictBool(readRawField(expObj, 'ExpiredObjectDeleteMarker'))
+  }
+
+  // NoncurrentVersionExpiration
+  let noncurrentDays =
+    typeof r.noncurrentExpirationDays === 'number' && Number.isFinite(r.noncurrentExpirationDays)
+      ? Math.trunc(r.noncurrentExpirationDays)
+      : undefined
+  let newerNoncurrentVersions: number | undefined
+  const rawNcExp = raw ? readRawField(raw, 'NoncurrentVersionExpiration') : undefined
+  if (rawNcExp && typeof rawNcExp === 'object') {
+    const ncObj = rawNcExp as Record<string, unknown>
+    collectUnknownKeys(
+      ncObj,
+      KNOWN_NC_EXPIRATION_KEYS,
+      'NoncurrentVersionExpiration',
+      unsupportedFields,
+    )
+    if (noncurrentDays === undefined) {
+      noncurrentDays = readFinitePositiveInt(readRawField(ncObj, 'NoncurrentDays'))
+    }
+    newerNoncurrentVersions = readFinitePositiveInt(readRawField(ncObj, 'NewerNoncurrentVersions'))
+  }
+
+  // NoncurrentVersionTransitions
+  const noncurrentTransitions: Array<{
+    noncurrentDays?: number
+    newerNoncurrentVersions?: number
+    storageClass: string
+  }> = []
+  const rawNcTransitions = raw
+    ? toRecordArray(
+        readRawField(raw, 'NoncurrentVersionTransitions', 'NoncurrentVersionTransition'),
+      )
+    : []
+  for (const nt of rawNcTransitions) {
+    collectUnknownKeys(
+      nt,
+      KNOWN_NC_TRANSITION_KEYS,
+      'NoncurrentVersionTransition',
+      unsupportedFields,
+    )
+    const sc = String(readRawField(nt, 'StorageClass') ?? '').trim()
+    const ncDays = readFinitePositiveInt(readRawField(nt, 'NoncurrentDays'))
+    const newer = readFinitePositiveInt(readRawField(nt, 'NewerNoncurrentVersions'))
+    if (sc) {
+      noncurrentTransitions.push({
+        ...(ncDays !== undefined ? { noncurrentDays: ncDays } : {}),
+        ...(newer !== undefined ? { newerNoncurrentVersions: newer } : {}),
+        storageClass: sc,
+      })
+    }
+  }
+
+  // AbortIncompleteMultipartUpload
+  let abortIncompleteMultipartDays =
+    typeof r.abortIncompleteMultipartDays === 'number' &&
+    Number.isFinite(r.abortIncompleteMultipartDays)
+      ? Math.trunc(r.abortIncompleteMultipartDays)
+      : undefined
+  const rawAbort = raw
+    ? readRawField(raw, 'AbortIncompleteMultipartUpload', 'AbortMultipartUpload')
+    : undefined
+  if (rawAbort && typeof rawAbort === 'object') {
+    const abObj = rawAbort as Record<string, unknown>
+    collectUnknownKeys(
+      abObj,
+      KNOWN_ABORT_MPU_KEYS,
+      'AbortIncompleteMultipartUpload',
+      unsupportedFields,
+    )
+    if (abortIncompleteMultipartDays === undefined) {
+      abortIncompleteMultipartDays = readFinitePositiveInt(
+        readRawField(abObj, 'DaysAfterInitiation', 'Days'),
+      )
+    }
+  }
+
+  return {
+    transitions,
+    expirationDays,
+    expirationDate,
+    expiredObjectDeleteMarker,
+    noncurrentDays,
+    newerNoncurrentVersions,
+    noncurrentTransitions,
+    abortIncompleteMultipartDays,
+    unsupportedFields,
+  }
+}
+
 export function renderBucketLifecycleHcl(
   bucket: string,
   rules: LifecycleRuleView[],
@@ -286,6 +530,12 @@ export function renderBucketLifecycleHcl(
       if (f.unsupportedKeys.length > 0) {
         unsupportedNotes.push(
           `rule "${r.id}" contains unsupported provider filter key(s): ${f.unsupportedKeys.join(', ')}`,
+        )
+      }
+      const ex = extractLifecycleExtras(r)
+      if (ex.unsupportedFields.length > 0) {
+        unsupportedNotes.push(
+          `rule "${r.id}" contains unsupported provider lifecycle field(s): ${ex.unsupportedFields.join(', ')}`,
         )
       }
       const hasPrefix = f.prefix.length > 0
@@ -328,33 +578,66 @@ export function renderBucketLifecycleHcl(
       } else {
         lines.push(`    filter { prefix = ${hclString(f.prefix || '')} }`)
       }
-      if (Array.isArray(r.transitions)) {
-        for (const tr of r.transitions) {
-          lines.push('    transition {')
-          if (typeof tr.days === 'number' && Number.isFinite(tr.days)) {
-            lines.push(`      days          = ${Math.trunc(tr.days)}`)
-          }
-          lines.push(`      storage_class = ${hclString(tr.storageClass)}`)
+      for (const tr of ex.transitions) {
+        lines.push('    transition {')
+        if (tr.days !== undefined) {
+          lines.push(`      days          = ${tr.days}`)
+        }
+        if (tr.date) {
+          lines.push(`      date          = ${hclString(tr.date)}`)
+        }
+        lines.push(`      storage_class = ${hclString(tr.storageClass)}`)
+        lines.push('    }')
+      }
+      if (
+        ex.expirationDays !== undefined ||
+        ex.expirationDate !== undefined ||
+        ex.expiredObjectDeleteMarker !== undefined
+      ) {
+        const expFields: string[] = []
+        if (ex.expirationDays !== undefined) expFields.push(`days = ${ex.expirationDays}`)
+        if (ex.expirationDate !== undefined) {
+          expFields.push(`date = ${hclString(ex.expirationDate)}`)
+        }
+        if (ex.expiredObjectDeleteMarker !== undefined) {
+          expFields.push(`expired_object_delete_marker = ${ex.expiredObjectDeleteMarker}`)
+        }
+        if (expFields.length === 1) {
+          lines.push(`    expiration { ${expFields[0]} }`)
+        } else {
+          lines.push('    expiration {')
+          for (const ef of expFields) lines.push(`      ${ef}`)
           lines.push('    }')
         }
       }
-      if (typeof r.expirationDays === 'number' && Number.isFinite(r.expirationDays)) {
-        lines.push(`    expiration { days = ${Math.trunc(r.expirationDays)} }`)
+      if (ex.noncurrentDays !== undefined || ex.newerNoncurrentVersions !== undefined) {
+        if (ex.noncurrentDays !== undefined && ex.newerNoncurrentVersions === undefined) {
+          lines.push(`    noncurrent_version_expiration { noncurrent_days = ${ex.noncurrentDays} }`)
+        } else {
+          lines.push('    noncurrent_version_expiration {')
+          if (ex.noncurrentDays !== undefined) {
+            lines.push(`      noncurrent_days           = ${ex.noncurrentDays}`)
+          }
+          if (ex.newerNoncurrentVersions !== undefined) {
+            lines.push(`      newer_noncurrent_versions = ${ex.newerNoncurrentVersions}`)
+          }
+          lines.push('    }')
+        }
       }
-      if (
-        typeof r.noncurrentExpirationDays === 'number' &&
-        Number.isFinite(r.noncurrentExpirationDays)
-      ) {
-        lines.push(
-          `    noncurrent_version_expiration { noncurrent_days = ${Math.trunc(r.noncurrentExpirationDays)} }`,
-        )
+      for (const nt of ex.noncurrentTransitions) {
+        lines.push('    noncurrent_version_transition {')
+        if (nt.noncurrentDays !== undefined) {
+          lines.push(`      noncurrent_days           = ${nt.noncurrentDays}`)
+        }
+        if (nt.newerNoncurrentVersions !== undefined) {
+          lines.push(`      newer_noncurrent_versions = ${nt.newerNoncurrentVersions}`)
+        }
+        lines.push(`      storage_class             = ${hclString(nt.storageClass)}`)
+        lines.push('    }')
       }
-      if (
-        typeof r.abortIncompleteMultipartDays === 'number' &&
-        Number.isFinite(r.abortIncompleteMultipartDays)
-      ) {
+      if (ex.abortIncompleteMultipartDays !== undefined) {
         lines.push(
-          `    abort_incomplete_multipart_upload { days_after_initiation = ${Math.trunc(r.abortIncompleteMultipartDays)} }`,
+          `    abort_incomplete_multipart_upload { days_after_initiation = ${ex.abortIncompleteMultipartDays} }`,
         )
       }
       lines.push('  }')
@@ -365,9 +648,9 @@ export function renderBucketLifecycleHcl(
   const rendered = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = ${hclString(bucket)}\n${blocks}\n}${note}`
   if (unsupportedNotes.length > 0) {
     const banner = [
-      `# REFUSED EXECUTABLE EXPORT: cannot safely preserve provider lifecycle filter(s) (${unsupportedNotes.join('; ')}).`,
-      '# Applying a simplified filter could widen expiration/transition rules to unintended objects.',
-      '# Review and translate provider-specific filter constraints manually before running terraform apply:',
+      `# REFUSED EXECUTABLE EXPORT: cannot safely preserve provider lifecycle rule attribute(s) (${unsupportedNotes.join('; ')}).`,
+      '# Applying a simplified rule could widen expiration/transition scope or drop version retention protections.',
+      '# Review and translate provider-specific attributes manually before running terraform apply:',
     ].join('\n')
     const commented = rendered
       .split('\n')
