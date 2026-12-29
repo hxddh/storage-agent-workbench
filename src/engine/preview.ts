@@ -1,66 +1,63 @@
 /**
- * Zero-Download Object Preview Engine.
- *
- * - Parquet: reads schema, row groups, and first N rows via HTTP Range requests using `hyparquet`
- *   + `hyparquet-compressors` — never downloads a multi-GB Parquet file just to inspect it!
- * - CSV / TSV / JSON / JSONL / Gzip: bounded Range peek + structured table / pretty JSON rendering.
- * - Images / SVG / Text / Logs / Code: instant preview with byte/line safety limits.
+ * Object previews: Parquet, CSV, TSV and JSONL as tables, text and JSON as their exact source text,
+ * images inline, anything else as hex. Reads are bounded and every cut is reported.
  */
-import { createGunzip, constants as zlibConstants } from 'node:zlib'
-import { parquetMetadataAsync, parquetReadObjects } from 'hyparquet'
-import { compressors } from 'hyparquet-compressors'
-import type { StorageDriver } from '../drivers/types.js'
+import type { ObjectStat, StorageDriver } from '../drivers/types.js'
+import {
+  assertUnchanged,
+  type Cell,
+  ExactNumber,
+  type ObjectRef,
+  openObjectBytes,
+  openParquet,
+  ParquetBudgetError,
+  type ParquetColumnSchema,
+  prettyJson,
+  readTextTable,
+  type TextTableFormat,
+  textTableFormat,
+} from './tabular.js'
 
-function boundedGunzip(
-  raw: Uint8Array,
-  maxBytes: number,
-): Promise<{ bytes: Uint8Array; truncated: boolean } | null> {
-  return new Promise((resolve) => {
-    const gunzip = createGunzip({ finishFlush: zlibConstants.Z_SYNC_FLUSH })
-    const chunks: Buffer[] = []
-    let total = 0
-    let truncated = false
-    let settled = false
-    const finish = (ok: boolean) => {
-      if (settled) return
-      settled = true
-      if (!ok && total === 0) {
-        resolve(null)
-        return
-      }
-      resolve({ bytes: new Uint8Array(Buffer.concat(chunks).subarray(0, maxBytes)), truncated })
-    }
-    gunzip.on('data', (chunk: Buffer) => {
-      const remaining = maxBytes - total
-      if (chunk.length > remaining) {
-        if (remaining > 0) chunks.push(chunk.subarray(0, remaining))
-        total = maxBytes
-        truncated = true
-        gunzip.destroy()
-        finish(true)
-        return
-      }
-      chunks.push(chunk)
-      total += chunk.length
-    })
-    gunzip.on('end', () => finish(true))
-    gunzip.on('error', () => finish(total > 0))
-    gunzip.end(Buffer.from(raw))
-  })
+export type { ParquetColumnSchema } from './tabular.js'
+
+const MiB = 1024 * 1024
+const MAX_PARQUET_FETCH_BYTES = 16 * MiB
+const MAX_IMAGE_BYTES = 4 * MiB
+const MAX_TEXT_BYTES = 4 * MiB
+const MAX_GZIP_FETCH_BYTES = 2 * MiB
+
+/**
+ * Why a text cannot be saved back byte for byte:
+ * `truncated` - only part was read, a larger `maxBytes` would read all of it;
+ * `too_large` - larger than the 4 MiB any preview can read;
+ * `mixed_eol` - it mixes line-break styles, which a text editor would unify.
+ */
+export type ReadOnlyReason = 'truncated' | 'too_large' | 'gzip' | 'not_utf8' | 'mixed_eol'
+
+/**
+ * The exact source text. To save an edit: use `eol` for every line break, put a byte order mark
+ * back when `hasBom`, and send `etag` as the write precondition.
+ */
+export interface EditableText {
+  /** Decoded source without the byte order mark. Never reformatted. */
+  text: string
+  editable: boolean
+  readOnlyReason?: ReadOnlyReason
+  etag?: string
+  hasBom: boolean
+  eol: 'lf' | 'crlf' | 'mixed' | 'none'
 }
 
-export interface ParquetColumnSchema {
-  name: string
-  type: string
-  repetition?: string
-  convertedType?: string
+interface PreviewBase {
+  key: string
+  size: number
+  /** Things the reader must know, such as skipped rows or damaged data. */
+  warnings: string[]
 }
 
 export type ObjectPreviewResult =
-  | {
+  | (PreviewBase & {
       kind: 'parquet'
-      key: string
-      size: number
       rangeBytesFetched: number
       rowCount: number
       rowGroupCount: number
@@ -68,87 +65,43 @@ export type ObjectPreviewResult =
       columns: string[]
       rows: Array<Record<string, unknown>>
       truncated: boolean
-    }
-  | {
+      /** The rows were too large to read. `rows` is empty because of that, not because there are none. */
+      schemaOnly: boolean
+    })
+  | (PreviewBase & {
       kind: 'table'
-      format: 'csv' | 'tsv' | 'jsonl'
-      key: string
-      size: number
+      format: TextTableFormat
       columns: string[]
       rows: Array<Record<string, unknown>>
       truncated: boolean
-    }
-  | {
-      kind: 'json'
-      key: string
-      size: number
-      text: string
-      truncated: boolean
-    }
-  | {
+      badRows: number
+    })
+  | (PreviewBase & EditableText & { kind: 'json'; pretty: string; truncated: boolean })
+  | (PreviewBase & {
       kind: 'image'
-      key: string
-      size: number
       contentType: string
       dataUrl: string
-    }
-  | {
-      kind: 'text'
-      key: string
-      size: number
-      language: string
-      text: string
       truncated: boolean
-    }
-  | {
-      kind: 'binary'
-      key: string
-      size: number
-      contentType: string
-      hexPreview: string
-    }
+    })
+  | (PreviewBase & EditableText & { kind: 'text'; language: string; truncated: boolean })
+  | (PreviewBase & { kind: 'binary'; contentType: string; hexPreview: string })
 
-function sanitizeValue(v: unknown): unknown {
-  if (typeof v === 'bigint') return v.toString()
-  if (v instanceof Date) return v.toISOString()
+/** Values as they are shown: numbers JSON would round become text. */
+function display(v: Cell | unknown): unknown {
+  if (typeof v === 'bigint') return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString()
+  if (v instanceof ExactNumber) return String(Number(v.text)) === v.text ? Number(v.text) : v.text
   if (v instanceof Uint8Array) return `<bytes:${v.byteLength}>`
-  if (Array.isArray(v)) return v.map(sanitizeValue)
+  if (Array.isArray(v)) return v.map(display)
   if (v && typeof v === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-      out[k] = sanitizeValue(val)
-    }
-    return out
+    return Object.fromEntries(Object.entries(v).map(([k, val]) => [k, display(val)]))
   }
   return v
 }
 
-function parseCsvLine(line: string, delim: string): string[] {
-  const out: string[] = []
-  let cur = ''
-  let inQuotes = false
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!
-    if (inQuotes) {
-      if (ch === '"' && line[i + 1] === '"') {
-        cur += '"'
-        i++
-      } else if (ch === '"') {
-        inQuotes = false
-      } else {
-        cur += ch
-      }
-    } else if (ch === '"') {
-      inQuotes = true
-    } else if (ch === delim) {
-      out.push(cur)
-      cur = ''
-    } else {
-      cur += ch
-    }
-  }
-  out.push(cur)
-  return out
+function toRecords(columns: string[], rows: Cell[][], missing: unknown) {
+  return rows.map((row) =>
+    Object.fromEntries(columns.map((c, i) => [c, i < row.length ? display(row[i]) : missing])),
+  )
 }
 
 function detectLanguage(key: string): string {
@@ -166,16 +119,100 @@ function detectLanguage(key: string): string {
   return 'text'
 }
 
-function clampFiniteInt(
-  value: number | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
-  const n = Math.trunc(value)
-  if (n < 1) return fallback
-  return Math.min(max, Math.max(min, n))
+const IMAGE_TYPES: Record<string, string> = {
+  svg: 'image/svg+xml',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  ico: 'image/x-icon',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+}
+
+function hexDump(bytes: Uint8Array): string {
+  const lines: string[] = []
+  for (let off = 0; off < Math.min(512, bytes.length); off += 16) {
+    const part = [...bytes.subarray(off, Math.min(512, off + 16))]
+    const hex = part.map((b) => b.toString(16).padStart(2, '0')).join(' ')
+    const ascii = part.map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join('')
+    lines.push(`${off.toString(16).padStart(6, '0')}  ${hex.padEnd(47, ' ')}  ${ascii}`)
+  }
+  return lines.join('\n')
+}
+
+function describeText(
+  bytes: Uint8Array,
+  stat: ObjectStat,
+  read: { truncated: boolean; gzip: boolean },
+): EditableText {
+  const hasBom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+  let valid = !bytes.includes(0)
+  let text: string
+  try {
+    // `stream` tolerates a character split by the cut, which is not an encoding problem.
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: read.truncated })
+  } catch {
+    valid = false
+    text = new TextDecoder('utf-8').decode(bytes)
+  }
+  const crlf = text.match(/\r\n/g)?.length ?? 0
+  const lf = (text.match(/\n/g)?.length ?? 0) - crlf
+  const cr = (text.match(/\r/g)?.length ?? 0) - crlf
+  const eol = cr > 0 || (crlf > 0 && lf > 0) ? 'mixed' : crlf > 0 ? 'crlf' : lf > 0 ? 'lf' : 'none'
+  const readOnlyReason: ReadOnlyReason | undefined = read.gzip
+    ? 'gzip'
+    : stat.size > MAX_TEXT_BYTES
+      ? 'too_large'
+      : read.truncated
+        ? 'truncated'
+        : !valid
+          ? 'not_utf8'
+          : eol === 'mixed'
+            ? 'mixed_eol'
+            : undefined
+  return {
+    text,
+    editable: readOnlyReason === undefined,
+    ...(readOnlyReason ? { readOnlyReason } : {}),
+    ...(stat.etag ? { etag: stat.etag } : {}),
+    hasBom,
+    eol,
+  }
+}
+
+function clampFiniteInt(value: number | undefined, fallback: number, min: number, max: number) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(value)))
+}
+
+async function previewParquet(ref: ObjectRef, maxRows: number): Promise<ObjectPreviewResult> {
+  const file = await openParquet(ref, MAX_PARQUET_FETCH_BYTES)
+  const columns = file.columns.map((c) => c.name)
+  const warnings: string[] = []
+  let rows: Cell[][] = []
+  let schemaOnly = false
+  try {
+    rows = (await file.readRows({ columns, maxRows })).rows
+  } catch (err) {
+    if (!(err instanceof ParquetBudgetError)) throw err
+    schemaOnly = true
+    warnings.push(`Only the schema is shown. ${err.message} A SQL query on a few columns may work.`)
+  }
+  await assertUnchanged(ref)
+  return {
+    kind: 'parquet',
+    key: ref.key,
+    size: ref.stat.size,
+    warnings,
+    rangeBytesFetched: file.bytesFetched(),
+    rowCount: file.rowCount,
+    rowGroupCount: file.rowGroupCount,
+    schema: file.schema,
+    columns,
+    rows: toRecords(columns, rows, null),
+    truncated: file.rowCount > rows.length,
+    schemaOnly,
+  }
 }
 
 export async function previewObject(
@@ -185,227 +222,82 @@ export async function previewObject(
   opts?: { maxRows?: number; maxBytes?: number },
 ): Promise<ObjectPreviewResult> {
   const maxRows = clampFiniteInt(opts?.maxRows, 100, 1, 10_000)
-  const maxBytes = clampFiniteInt(opts?.maxBytes, 256 * 1024, 16 * 1024, 4 * 1024 * 1024)
+  const maxBytes = clampFiniteInt(opts?.maxBytes, 256 * 1024, 16 * 1024, MAX_TEXT_BYTES)
   const stat = await driver.statObject(bucket, key)
+  const ref: ObjectRef = { driver, bucket, key, stat }
   const lower = key.toLowerCase()
+  const base = { key, size: stat.size }
 
-  // 1. Parquet via zero-download HTTP Range AsyncBuffer (single read for small files <= 256 KiB)
   if (lower.endsWith('.parquet') || stat.contentType?.includes('parquet')) {
-    if (stat.size === 0) {
-      throw new Error('Cannot preview empty (0-byte) Parquet object.')
-    }
-    const MAX_PARQUET_RANGE_BYTES = 16 * 1024 * 1024
-    let rangeBytesFetched = 0
-    let fullSmallBuf: Uint8Array | null = null
-    if (stat.size <= 256 * 1024) {
-      fullSmallBuf = await driver.getObjectRange(bucket, key, 0, stat.size - 1)
-      rangeBytesFetched = fullSmallBuf.byteLength
-    }
-    const asyncBuffer = {
-      byteLength: stat.size,
-      slice: async (start: number, end?: number): Promise<ArrayBuffer> => {
-        const s = Math.max(0, start)
-        const e = Math.min(stat.size, end ?? stat.size) - 1
-        if (s > e) return new ArrayBuffer(0)
-        if (fullSmallBuf) {
-          const sub = fullSmallBuf.subarray(s, e + 1)
-          return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength) as ArrayBuffer
-        }
-        const reqLen = e - s + 1
-        if (rangeBytesFetched + reqLen > MAX_PARQUET_RANGE_BYTES) {
-          throw new Error(
-            `Parquet preview exceeded ${Math.round(MAX_PARQUET_RANGE_BYTES / 1024 / 1024)} MiB range read safety budget.`,
-          )
-        }
-        const chunk = await driver.getObjectRange(bucket, key, s, e)
-        rangeBytesFetched += chunk.byteLength
-        return chunk.buffer.slice(
-          chunk.byteOffset,
-          chunk.byteOffset + chunk.byteLength,
-        ) as ArrayBuffer
-      },
-    }
-    const meta = await parquetMetadataAsync(asyncBuffer)
-    const schema: ParquetColumnSchema[] = (meta.schema || [])
-      .filter((s) => Boolean(s.type))
-      .map((s) => ({
-        name: s.name,
-        type: String(s.type || 'UNKNOWN'),
-        repetition: s.repetition_type,
-        convertedType: s.converted_type ? String(s.converted_type) : undefined,
-      }))
-
-    const rawRows = await parquetReadObjects({
-      file: asyncBuffer,
-      compressors,
-      rowStart: 0,
-      rowEnd: maxRows,
-    })
-    const rows = rawRows.map((r) => sanitizeValue(r) as Record<string, unknown>)
-    const columns = rows.length > 0 ? Object.keys(rows[0]!) : schema.map((s) => s.name)
-    const totalRows = Number(meta.num_rows ?? rows.length)
-    return {
-      kind: 'parquet',
-      key,
-      size: stat.size,
-      rangeBytesFetched,
-      rowCount: totalRows,
-      rowGroupCount: meta.row_groups?.length ?? 0,
-      schema,
-      columns,
-      rows,
-      truncated: totalRows > rows.length,
-    }
+    return previewParquet(ref, maxRows)
   }
 
-  // 2. Images (up to 4 MiB)
-  if (/\.(png|jpe?g|gif|webp|svg|ico)$/i.test(lower) || stat.contentType?.startsWith('image/')) {
-    const cap = Math.min(stat.size, 4 * 1024 * 1024)
+  const imageExt = /\.(png|jpe?g|gif|webp|svg|ico)$/.exec(lower)?.[1]
+  if (imageExt || stat.contentType?.startsWith('image/')) {
+    const cap = Math.min(stat.size, MAX_IMAGE_BYTES)
     const bytes = cap > 0 ? await driver.getObjectRange(bucket, key, 0, cap - 1) : new Uint8Array(0)
-    const mime =
-      stat.contentType ||
-      (lower.endsWith('.svg')
-        ? 'image/svg+xml'
-        : lower.endsWith('.png')
-          ? 'image/png'
-          : lower.endsWith('.webp')
-            ? 'image/webp'
-            : 'image/jpeg')
+    const contentType = stat.contentType || IMAGE_TYPES[imageExt ?? 'jpg']!
+    const truncated = bytes.byteLength < stat.size
     return {
       kind: 'image',
-      key,
-      size: stat.size,
-      contentType: mime,
-      dataUrl: `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`,
+      ...base,
+      warnings: truncated ? ['Only the first 4 MiB were read, so the image is incomplete.'] : [],
+      contentType,
+      dataUrl: `data:${contentType};base64,${Buffer.from(bytes).toString('base64')}`,
+      truncated,
     }
   }
 
-  // 3. Range-read bytes (with transparent gzip decompression when file is small enough)
-  const isGz = lower.endsWith('.gz') || stat.contentEncoding === 'gzip'
-  const fetchLimit = isGz ? Math.min(stat.size, 2 * 1024 * 1024) : Math.min(stat.size, maxBytes)
-  const rawBytes =
-    fetchLimit > 0 ? await driver.getObjectRange(bucket, key, 0, fetchLimit - 1) : new Uint8Array(0)
-  let bytes = rawBytes
-  let truncated = stat.size > fetchLimit
+  const named = lower.endsWith('.gz') || stat.contentEncoding === 'gzip'
+  const maxFetchBytes = named ? MAX_GZIP_FETCH_BYTES : maxBytes
+  const source = openObjectBytes(ref, { maxFetchBytes, maxBytes, chunkBytes: maxFetchBytes })
+  const parts: Uint8Array[] = []
+  for await (const chunk of source.chunks) parts.push(chunk)
+  const bytes = Buffer.concat(parts)
+  const { truncated: cut, damaged, gzip } = source.state
 
-  if (isGz && rawBytes.byteLength >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b) {
-    const gunzipped = await boundedGunzip(rawBytes, maxBytes)
-    if (gunzipped) {
-      bytes = gunzipped.bytes
-      if (gunzipped.truncated) truncated = true
-    }
-  }
-
-  const effectiveLower = lower.replace(/\.gz$/, '')
-  const text = Buffer.from(bytes)
-    .toString('utf8')
-    .replace(/^\uFEFF/, '')
-
-  // Detect non-text binary (null byte in first 4 KiB)
-  const probeLen = Math.min(bytes.byteLength, 4096)
-  let nullBytes = 0
-  for (let i = 0; i < probeLen; i++) {
-    if (bytes[i] === 0) nullBytes++
-  }
-  if (nullBytes > 0) {
-    const hexLines: string[] = []
-    const slice = bytes.subarray(0, 512)
-    for (let off = 0; off < slice.length; off += 16) {
-      const part = slice.subarray(off, off + 16)
-      const hex = [...part].map((b) => b.toString(16).padStart(2, '0')).join(' ')
-      const ascii = [...part]
-        .map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.'))
-        .join('')
-      hexLines.push(`${off.toString(16).padStart(6, '0')}  ${hex.padEnd(47, ' ')}  ${ascii}`)
-    }
+  if (bytes.subarray(0, 4096).includes(0)) {
     return {
       kind: 'binary',
-      key,
-      size: stat.size,
+      ...base,
+      warnings: damaged ? ['The gzip data is damaged.'] : [],
       contentType: stat.contentType || 'application/octet-stream',
-      hexPreview: hexLines.join('\n'),
+      hexPreview: hexDump(bytes),
     }
   }
 
-  // 4. JSONL / NDJSON table
-  if (effectiveLower.endsWith('.jsonl') || effectiveLower.endsWith('.ndjson')) {
-    const lines = text.split(/\r?\n/).filter((l) => l.trim())
-    const rows: Array<Record<string, unknown>> = []
-    const colSet = new Set<string>()
-    for (const ln of lines.slice(0, maxRows)) {
-      try {
-        const obj = JSON.parse(ln) as unknown
-        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-          const rec = sanitizeValue(obj) as Record<string, unknown>
-          for (const k of Object.keys(rec)) colSet.add(k)
-          rows.push(rec)
-        }
-      } catch {
-        // skip truncated final line
-      }
-    }
-    if (rows.length > 0) {
+  const format = textTableFormat(key)
+  if (format) {
+    const chunks = (async function* () {
+      yield bytes
+    })()
+    const data = await readTextTable({ chunks, state: source.state }, format, maxRows)
+    if (format === 'jsonl' ? data.rows.length > 0 : data.columns.length > 0) {
       return {
         kind: 'table',
-        format: 'jsonl',
-        key,
-        size: stat.size,
-        columns: [...colSet],
-        rows,
-        truncated: truncated || lines.length > maxRows,
+        format,
+        ...base,
+        warnings: data.warnings,
+        columns: data.columns,
+        rows: toRecords(data.columns, data.rows, ''),
+        truncated: data.truncated,
+        badRows: data.badRows,
       }
     }
   }
 
-  // 5. CSV / TSV table
-  if (effectiveLower.endsWith('.csv') || effectiveLower.endsWith('.tsv')) {
-    const delim = effectiveLower.endsWith('.tsv') ? '\t' : ','
-    const lines = text.split(/\r?\n/).filter((l) => l.trim())
-    if (lines.length >= 1) {
-      const columns = parseCsvLine(lines[0]!, delim).map((c, i) => c || `col_${i + 1}`)
-      const rows: Array<Record<string, unknown>> = []
-      for (const ln of lines.slice(1, 1 + maxRows)) {
-        const vals = parseCsvLine(ln, delim)
-        const rec: Record<string, unknown> = {}
-        columns.forEach((col, i) => {
-          rec[col] = vals[i] ?? ''
-        })
-        rows.push(rec)
-      }
-      return {
-        kind: 'table',
-        format: effectiveLower.endsWith('.tsv') ? 'tsv' : 'csv',
-        key,
-        size: stat.size,
-        columns,
-        rows,
-        truncated: truncated || lines.length - 1 > maxRows,
-      }
-    }
-  }
-
-  // 6. Pretty JSON
-  if (effectiveLower.endsWith('.json')) {
+  const truncated = cut || damaged
+  const text = describeText(bytes, stat, { truncated, gzip })
+  const warnings = damaged
+    ? ['The gzip data is damaged. Only the part before the damage is shown.']
+    : []
+  if (detectLanguage(key) === 'json' && !truncated) {
     try {
-      const parsed = JSON.parse(text)
-      return {
-        kind: 'json',
-        key,
-        size: stat.size,
-        text: JSON.stringify(parsed, null, 2),
-        truncated,
-      }
+      JSON.parse(text.text)
+      return { kind: 'json', ...base, warnings, ...text, pretty: prettyJson(text.text), truncated }
     } catch {
-      // truncated JSON or JSONL
+      // Not valid JSON: show it as plain text.
     }
   }
-
-  return {
-    kind: 'text',
-    key,
-    size: stat.size,
-    language: detectLanguage(key),
-    text,
-    truncated,
-  }
+  return { kind: 'text', ...base, warnings, ...text, language: detectLanguage(key), truncated }
 }

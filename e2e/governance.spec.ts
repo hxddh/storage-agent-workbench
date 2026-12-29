@@ -1,0 +1,211 @@
+import type { Page } from '@playwright/test'
+import { bucket, changeDialog, expect, fail, openGovernance, patchJson, test } from './fixtures'
+
+const BUCKET = 'prod-datalake'
+const policy = (page: Page) => page.getByLabel('存储桶策略 (Bucket Policy JSON)')
+const cors = (page: Page) => page.getByLabel('跨域规则 (CORS Rules JSON)')
+const savePolicy = (page: Page) => page.getByRole('button', { name: '保存策略' })
+const DRAFT = '{"Version":"2012-10-17","Statement":[]}'
+
+test.beforeEach(({ open }) => open())
+
+test('saves a policy after showing the diff', async ({ page, api }) => {
+  await openGovernance(page, 'config')
+  await expect(savePolicy(page)).toBeDisabled()
+  await policy(page).fill('')
+  await savePolicy(page).click()
+  await expect(changeDialog(page).getByTestId('change-diff')).toContainText('LegacyPartnerRead')
+  await page.getByTestId('change-confirm').click()
+  await expect(page.getByText('已完成: 修改桶策略')).toBeVisible()
+  await expect(savePolicy(page)).toBeDisabled()
+  await expect(policy(page)).toHaveValue('')
+  expect((await api.config(BUCKET)).policy).toBeNull()
+})
+
+test('Cancel keeps the draft and writes nothing', async ({ page, api }) => {
+  await openGovernance(page, 'config')
+  await policy(page).fill('')
+  await savePolicy(page).click()
+  await changeDialog(page).getByRole('button', { name: '取消' }).click()
+  await expect(policy(page)).toHaveValue('')
+  await page.getByRole('button', { name: '放弃修改' }).click()
+  await expect(policy(page)).toHaveValue(/LegacyPartnerRead/)
+  expect((await api.config(BUCKET)).policy).not.toBeNull()
+})
+
+test('a setting that someone else changed is not overwritten', async ({
+  page,
+  api,
+  expectFailure,
+}) => {
+  expectFailure(/^409 POST .*\/api\/changes$/)
+  await openGovernance(page, 'config')
+  await policy(page).fill('')
+  const theirs = {
+    Version: '2012-10-17',
+    Statement: [
+      {
+        Sid: 'TheirRule',
+        Effect: 'Deny',
+        Principal: '*',
+        Action: 's3:GetObject',
+        Resource: `arn:aws:s3:::${BUCKET}/secret/*`,
+      },
+    ],
+  }
+  const { versions } = await api.config(BUCKET)
+  await api.change(BUCKET, {
+    type: 'config',
+    section: 'policy',
+    value: theirs,
+    baseVersion: versions.policy,
+  })
+  await savePolicy(page).click()
+  await expect(page.getByText(/在你打开之后被改过/)).toBeVisible()
+  await expect(changeDialog(page)).toHaveCount(0)
+  await expect(policy(page)).toHaveValue('')
+  expect((await api.config(BUCKET)).policy?.Statement[0]?.Sid).toBe('TheirRule')
+})
+
+test('a section that could not be read cannot be edited or saved', async ({ page }) => {
+  await patchJson(page, '**/api/governance?**', (gov) => {
+    gov.unreadableSections = ['policy']
+    gov.policy = null
+    delete gov.versions.policy
+  })
+  await openGovernance(page, 'config')
+  await expect(page.getByText('无法读取，不能编辑')).toHaveCount(1)
+  await expect(policy(page)).not.toBeEditable()
+  await expect(savePolicy(page)).toBeDisabled()
+  // The sections that were read still can.
+  await expect(cors(page)).toBeEditable()
+})
+
+test('an incomplete audit has no score and says what is missing', async ({ page }) => {
+  await patchJson(page, '**/api/audit', (audit) => {
+    audit.complete = false
+    audit.incompleteReasons = ['policy: AccessDenied (simulated)']
+    audit.healthScore = { score: null, grade: '?', projectedScore: null, projectedGrade: '?' }
+  })
+  await openGovernance(page)
+  await expect(page.getByText('体检不完整，不给分')).toBeVisible()
+  await expect(page.getByTestId('audit-incomplete')).toContainText('AccessDenied (simulated)')
+  await expect(page.getByText(/\d+\/100/)).toHaveCount(0)
+})
+
+test('looking at another tab does not run the audit again', async ({ page }) => {
+  let audits = 0
+  page.on('request', (r) => {
+    if (r.url().includes('/api/audit')) audits += 1
+  })
+  await openGovernance(page)
+  await expect(page.getByText(/\d+\/100/).first()).toBeVisible()
+  await openGovernance(page, 'config')
+  await expect(policy(page)).toBeVisible()
+  await openGovernance(page)
+  await expect(page.getByText(/\d+\/100/).first()).toBeVisible()
+  expect(audits).toBe(1)
+})
+
+test('switching buckets removes the old settings at once and shows a failure', async ({
+  page,
+  expectFailure,
+}) => {
+  expectFailure(/api\/governance/)
+  await openGovernance(page, 'config')
+  await expect(policy(page)).toHaveValue(/LegacyPartnerRead/)
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route(/api\/governance.*media-cdn-assets/, async (route) => {
+    await gate
+    await route.fulfill({ status: 500, json: { error: 'Simulated settings failure' } })
+  })
+  await bucket(page, 'media-cdn-assets').click()
+  await expect(policy(page)).toHaveCount(0)
+  release()
+  await expect(page.getByText('加载存储桶配置失败')).toBeVisible()
+  await expect(page.getByText('Simulated settings failure')).toBeVisible()
+  await page.unroute(/api\/governance.*media-cdn-assets/)
+  await page.getByRole('button', { name: '重试加载' }).click()
+  await expect(policy(page)).toHaveValue('')
+})
+
+test('unsaved settings keep the version they started from after a refresh', async ({
+  page,
+  api,
+  expectFailure,
+}) => {
+  expectFailure(/^409 POST .*\/api\/changes$/)
+  await openGovernance(page, 'config')
+  await policy(page).fill(DRAFT)
+  // Another change makes the page read the settings again.
+  const { versions } = await api.config(BUCKET)
+  const reloaded = page.waitForResponse('**/api/governance?**')
+  await api.change(BUCKET, {
+    type: 'config',
+    section: 'policy',
+    value: null,
+    baseVersion: versions.policy,
+  })
+  await (await reloaded).finished()
+  await expect(policy(page)).toHaveValue(DRAFT)
+  await savePolicy(page).click()
+  await expect(page.getByText(/在你打开之后被改过/)).toBeVisible()
+  expect((await api.config(BUCKET)).policy).toBeNull()
+})
+
+test('restores a deleted object', async ({ page, api }) => {
+  expect(await api.read(BUCKET, 'finance/2026-Q4-tax-export.json')).toBeNull()
+  await openGovernance(page, 'tools')
+  const line = page.getByRole('row').filter({ hasText: 'finance/2026-Q4-tax-export.json' })
+  await line.getByRole('button', { name: '立即恢复' }).click()
+  await expect(page.getByText('已完成: 恢复 1 个已删除对象')).toBeVisible()
+  await expect(line).toHaveCount(0)
+  expect(await api.read(BUCKET, 'finance/2026-Q4-tax-export.json')).not.toBeNull()
+})
+
+test('a failed scan and a failed restore of deleted objects are shown', async ({
+  page,
+  expectFailure,
+}) => {
+  expectFailure(/api\/deleted|^500 POST .*api\/changes$/)
+  await fail(page, '**/api/deleted**', 'Simulated scan failure')
+  await openGovernance(page, 'tools')
+  await expect(page.getByText('Simulated scan failure')).toBeVisible()
+  await page.unroute('**/api/deleted**')
+  await page.getByRole('button', { name: '重试扫描' }).click()
+  await fail(page, '**/api/changes', 'Simulated restore failure')
+  await page.getByRole('button', { name: '立即恢复' }).first().click()
+  await expect(page.getByText('Simulated restore failure')).toBeVisible()
+  await expect(page.getByRole('button', { name: '立即恢复' }).first()).toBeEnabled()
+})
+
+test('explains why a presigned URL fails', async ({ page }) => {
+  await openGovernance(page, 'tools')
+  await page.getByRole('button', { name: 'URL 诊断' }).click()
+  await page
+    .locator('main textarea')
+    .fill(
+      'https://prod-datalake.s3.us-east-1.amazonaws.com/reports/demo.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIA1234567890EXAMPLE%2F20200101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20200101T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef',
+    )
+  await page.getByRole('button', { name: '解析并诊断' }).click()
+  await expect(page.getByText('链接已过期', { exact: true })).toBeVisible()
+  await expect(page.getByText(/^\[URL_EXPIRED\]/)).toBeVisible()
+  await expect(page.getByText(/^\[MISSING_STS_SECURITY_TOKEN\]/)).toBeVisible()
+})
+
+test('a blocked CORS request can be fixed from the probe', async ({ page }) => {
+  await openGovernance(page, 'tools')
+  await page.getByRole('button', { name: 'CORS 探针' }).click()
+  await page.getByPlaceholder('https://your-frontend.com').fill('https://new.example.com')
+  await page.getByRole('button', { name: '执行跨域探测' }).click()
+  await page.getByRole('button', { name: '预览并应用建议 CORS 规则' }).click()
+  await expect(changeDialog(page).getByTestId('change-diff')).toContainText('new.example.com')
+  await page.getByTestId('change-confirm').click()
+  await expect(changeDialog(page)).toHaveCount(0)
+  await page.getByRole('button', { name: '执行跨域探测' }).click()
+  await expect(page.getByRole('button', { name: '预览并应用建议 CORS 规则' })).toHaveCount(0)
+  await expect(page.getByText(/规则模拟/)).toBeVisible()
+})

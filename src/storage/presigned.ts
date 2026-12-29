@@ -13,7 +13,7 @@ export interface PresignedIssue {
 
 export interface PresignedDiagnosis {
   valid: boolean
-  scheme: 'aws-sigv4' | 'aws-sigv2' | 'gcs-v4' | 'oss' | 'cos' | 'unknown'
+  scheme: 'aws-sigv4' | 'aws-sigv2' | 'gcs-v4' | 'oss-v4' | 'oss' | 'cos' | 'unknown'
   host: string
   bucket?: string
   key?: string
@@ -35,7 +35,7 @@ export interface PresignedDiagnosis {
 export function isLikelyPresignedUrl(text: string): boolean {
   const s = text.trim()
   if (!/^https?:\/\/\S+$/i.test(s) || /\s/.test(s)) return false
-  return /[?&](?:X-Amz-Signature|X-Amz-Algorithm|X-Goog-Signature|X-Goog-Algorithm|Signature|OSSAccessKeyId|q-signature)=/i.test(
+  return /[?&](?:X-Amz-Signature|X-Amz-Algorithm|X-Goog-Signature|X-Goog-Algorithm|Signature|OSSAccessKeyId|x-oss-signature|q-signature)=/i.test(
     s,
   )
 }
@@ -74,7 +74,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   let bucket: string | undefined
   let key: string | undefined
   const vhMatch =
-    /^([^.]+)\.(?:s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com|oss-[a-z0-9-]+\.aliyuncs\.com|cos\.[a-z0-9-]+\.myqcloud\.com)$/i.exec(
+    /^(.+?)\.(?:s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?|oss-[a-z0-9-]+\.aliyuncs\.com|cos\.[a-z0-9-]+\.myqcloud\.com)$/i.exec(
       u.hostname,
     )
   if (vhMatch) {
@@ -90,6 +90,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   if (getCI('X-Amz-Algorithm')) scheme = 'aws-sigv4'
   else if (getCI('X-Goog-Algorithm')) scheme = 'gcs-v4'
   else if (getCI('q-sign-algorithm')) scheme = 'cos'
+  else if (getCI('x-oss-signature-version')) scheme = 'oss-v4'
   else if (getCI('OSSAccessKeyId')) scheme = 'oss'
   else if (getCI('AWSAccessKeyId') && getCI('Signature')) scheme = 'aws-sigv2'
 
@@ -104,17 +105,21 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   let humanTimeDelta: string | undefined
   let signedHeaders: string[] = []
   const hasSecurityToken = Boolean(
-    getCI('X-Amz-Security-Token') || getCI('security-token') || getCI('x-cos-security-token'),
+    getCI('X-Amz-Security-Token') ||
+      getCI('x-oss-security-token') ||
+      getCI('security-token') ||
+      getCI('x-cos-security-token'),
   )
 
-  if (scheme === 'aws-sigv4' || scheme === 'gcs-v4') {
-    const isGcs = scheme === 'gcs-v4'
-    const cred = getCI(isGcs ? 'X-Goog-Credential' : 'X-Amz-Credential') || ''
+  if (scheme === 'aws-sigv4' || scheme === 'gcs-v4' || scheme === 'oss-v4') {
+    // The three V4 schemes share one layout and differ in the parameter prefix.
+    const p = { 'aws-sigv4': 'X-Amz-', 'gcs-v4': 'X-Goog-', 'oss-v4': 'x-oss-' }[scheme]
+    const cred = getCI(`${p}Credential`) || ''
     const credParts = cred.split('/')
     if (credParts.length >= 4) {
       const ak = credParts[0]!
       accessKeyPrefix = ak.length > 8 ? `${ak.slice(0, 4)}...${ak.slice(-4)}` : ak
-      isTemporaryStsKey = /^ASIA/i.test(ak)
+      isTemporaryStsKey = /^(ASIA|STS\.)/i.test(ak)
       region = credParts[2]
       service = credParts[3]
     } else {
@@ -122,12 +127,12 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
         severity: 'critical',
         code: 'MALFORMED_CREDENTIAL',
         message: 'Credential query parameter is missing or malformed.',
-        fix: 'Re-generate URL with a valid AWS/GCS SDK signer.',
+        fix: 'Generate the URL again with an official SDK.',
       })
     }
 
-    const rawDate = getCI(isGcs ? 'X-Goog-Date' : 'X-Amz-Date')
-    const rawExp = getCI(isGcs ? 'X-Goog-Expires' : 'X-Amz-Expires')
+    const rawDate = getCI(`${p}Date`)
+    const rawExp = getCI(`${p}Expires`)
     const parsedDate = rawDate ? parseAmzDate(rawDate) : null
     const expSec = rawExp ? Number(rawExp) : Number.NaN
 
@@ -149,7 +154,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
           issues.push({
             severity: 'critical',
             code: 'EXPIRES_EXCEEDS_7_DAYS',
-            message: `Expires (${expSec}s) exceeds SigV4 hard maximum of 604800s (7 days).`,
+            message: `Expires (${expSec}s) exceeds the V4 maximum of 604800s (7 days).`,
             fix: 'Reduce expires to <= 604800 seconds (or use CloudFront signed URLs for longer TTLs).',
           })
         }
@@ -172,24 +177,27 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
       }
     }
 
-    const rawHeaders = getCI(isGcs ? 'X-Goog-SignedHeaders' : 'X-Amz-SignedHeaders') || ''
+    const rawHeaders =
+      getCI(scheme === 'oss-v4' ? 'x-oss-additional-headers' : `${p}SignedHeaders`) || ''
     signedHeaders = rawHeaders
       .split(';')
       .map((h) => h.trim().toLowerCase())
       .filter(Boolean)
 
-    if (!isGcs && isTemporaryStsKey && !hasSecurityToken) {
+    if (isTemporaryStsKey && !hasSecurityToken) {
       issues.push({
         severity: 'critical',
         code: 'MISSING_STS_SECURITY_TOKEN',
-        message:
-          'URL was signed with a temporary STS key (ASIA...) but X-Amz-Security-Token is missing!',
-        fix: 'Include X-Amz-Security-Token in the canonical query string when signing with IAM Role / SSO / STS credentials.',
+        message: `The URL was signed with a temporary key, but ${p}Security-Token is missing.`,
+        fix: 'Sign with the session token of the temporary credentials.',
       })
     }
 
     // Host region vs credential scope region check
-    const hostRegionMatch = /\.s3[.-]([a-z]{2}-[a-z]+-\d)\.amazonaws\.com$/i.exec(u.hostname)
+    const hostRegionMatch =
+      scheme === 'oss-v4'
+        ? /(?:^|\.)oss-(?!accelerate)([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$/i.exec(u.hostname)
+        : /\.s3[.-]([a-z]{2}-[a-z]+-\d)\.amazonaws\.com$/i.exec(u.hostname)
     if (hostRegionMatch && region && hostRegionMatch[1]!.toLowerCase() !== region.toLowerCase()) {
       issues.push({
         severity: 'critical',
@@ -199,7 +207,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
       })
     }
 
-    if (!getCI(isGcs ? 'X-Goog-Signature' : 'X-Amz-Signature')) {
+    if (!getCI(`${p}Signature`)) {
       issues.push({
         severity: 'critical',
         code: 'MISSING_SIGNATURE',
@@ -234,12 +242,72 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
         fix: 'Upgrade signer to AWS Signature Version 4 (AWS4-HMAC-SHA256).',
       })
     }
+  } else if (scheme === 'cos') {
+    const ak = getCI('q-ak') || ''
+    accessKeyPrefix = ak.length > 8 ? `${ak.slice(0, 4)}...${ak.slice(-4)}` : ak || undefined
+    isTemporaryStsKey = hasSecurityToken
+    region = /\.cos\.([a-z0-9-]+)\.myqcloud\.com$/i.exec(u.hostname)?.[1]
+    signedHeaders = (getCI('q-header-list') || '')
+      .split(';')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean)
+    // Both hold "start;end" in Unix seconds. The signature works only while both are in range.
+    const windows = ['q-sign-time', 'q-key-time'].map((p) =>
+      /^(\d{1,11});(\d{1,11})$/.exec(getCI(p)?.trim() ?? ''),
+    )
+    if (windows.every((w) => w !== null)) {
+      const start = Math.max(...windows.map((w) => Number(w![1])))
+      const end = Math.min(...windows.map((w) => Number(w![2])))
+      const nowSec = now.getTime() / 1000
+      signedAt = new Date(start * 1000).toISOString()
+      expiresAt = new Date(end * 1000).toISOString()
+      expiresInSeconds = end - start
+      if (end <= nowSec) {
+        status = 'expired'
+        humanTimeDelta = `expired ${formatDuration(nowSec - end)} ago`
+        issues.push({
+          severity: 'critical',
+          code: 'URL_EXPIRED',
+          message: `Presigned URL ${humanTimeDelta} (expired at ${expiresAt}).`,
+          fix: 'Generate a fresh presigned URL.',
+        })
+      } else if (start > nowSec) {
+        status = 'not-yet-valid'
+        humanTimeDelta = `starts in ${formatDuration(start - nowSec)}`
+        issues.push({
+          severity: 'critical',
+          code: 'NOT_YET_VALID',
+          message: `The signature ${humanTimeDelta} (at ${signedAt}).`,
+          fix: 'Sync the clock (NTP) on the signing host, or wait until the start time.',
+        })
+      } else {
+        status = 'active'
+        humanTimeDelta = `valid for ${formatDuration(end - nowSec)}`
+      }
+    }
+    if (!getCI('q-signature')) {
+      issues.push({
+        severity: 'critical',
+        code: 'MISSING_SIGNATURE',
+        message: 'Signature query parameter is missing.',
+        fix: 'Ensure the full URL was not truncated by a terminal/chat wrap.',
+      })
+    }
   } else if (scheme === 'unknown') {
     issues.push({
       severity: 'warning',
       code: 'NOT_PRESIGNED',
       message: 'No presigned authentication query parameters detected (public/unsigned URL).',
       fix: 'If bucket is private, generate a SigV4 presigned URL.',
+    })
+  }
+
+  if (scheme !== 'unknown' && !expiresAt) {
+    issues.push({
+      severity: 'critical',
+      code: 'MISSING_EXPIRY',
+      message: 'The signing or expiry time is missing or malformed, so the URL cannot be valid.',
+      fix: 'Copy the complete URL again, or generate a fresh one.',
     })
   }
 

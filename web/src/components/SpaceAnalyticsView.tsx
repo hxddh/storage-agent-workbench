@@ -15,7 +15,7 @@ import {
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
-import type { DiscoveredInventoryRef, SpaceAnalyticsReport } from '../types'
+import type { DiscoveredInventoryRef, ReadState, SpaceAnalyticsReport } from '../types'
 import { LakehouseView } from './LakehouseView'
 
 export function SpaceAnalyticsView(props: {
@@ -247,16 +247,24 @@ export function SpaceAnalyticsView(props: {
   const hasSmallAlert = Boolean(report && report.smallObjectCount > 0)
   const hasWasteAlert = Boolean(
     report &&
-      (report.hiddenWaste.noncurrentVersionCount > 0 ||
-        report.hiddenWaste.incompleteMultipartCount > 0),
+      ((report.hiddenWaste.noncurrentVersionCount ?? 0) > 0 ||
+        (report.hiddenWaste.incompleteMultipartCount ?? 0) > 0),
   )
+  /** A count with its certainty: "12", "at least 12", or why it is unknown. */
+  const wasteCount = (state: ReadState, count: number | undefined) => {
+    if (state === 'unreadable' || count === undefined) {
+      return t(props.lang, report?.coverage === 'inventory' ? 'notInInventory' : 'unreadable')
+    }
+    const n = count.toLocaleString()
+    return state === 'partial' ? `${t(props.lang, 'atLeast')} ${n}` : n
+  }
   const formatMonthlyCost = (usd: number) => {
     if (usd <= 0) return '$0.00/mo'
     if (usd < 0.01) return '< $0.01/mo'
     return `$${usd.toFixed(2)}/mo`
   }
 
-  const coverage = report?.coverage || (report?.truncated ? 'stratified-sample' : 'exact')
+  const coverage = report?.coverage
   const discoveredInvs = report?.discoveredInventories || []
 
   return (
@@ -498,6 +506,10 @@ export function SpaceAnalyticsView(props: {
                   <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-800 dark:text-amber-300">
                     {zh ? '分层抽样（非全桶总额）' : 'Stratified Sample (Not Full Bucket Total)'}
                   </span>
+                ) : coverage === 'objects-only' ? (
+                  <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-800 dark:text-amber-300">
+                    {t(props.lang, 'objectsOnly')}
+                  </span>
                 ) : (
                   <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
                     {zh ? '精确全量' : 'Exact'}
@@ -531,9 +543,9 @@ export function SpaceAnalyticsView(props: {
                     {zh ? '缓存' : 'cached'}
                   </span>
                 )}
-                {report.versionsTimedOut && (
+                {coverage === 'inventory' && report.truncated && (
                   <span className="rounded-md bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
-                    {zh ? '版本探测超时已跳过' : 'Version probe timed out'}
+                    {t(props.lang, 'inventoryPartial')}
                   </span>
                 )}
               </div>
@@ -572,6 +584,20 @@ export function SpaceAnalyticsView(props: {
                 )}
               </div>
             </div>
+
+            {!effectiveInventory &&
+              discoveredInvs.length === 0 &&
+              (report?.inventoryProblems?.length ?? 0) > 0 && (
+                <div
+                  className="text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                  title={report!.inventoryProblems!.join('\n')}
+                >
+                  {zh
+                    ? '没能确认有没有离线清单：部分位置无法读取。'
+                    : 'Could not tell if there is an inventory: some places were not readable.'}
+                </div>
+              )}
 
             {customInvOpen && !effectiveInventory && (
               <form
@@ -693,21 +719,48 @@ export function SpaceAnalyticsView(props: {
                   />
                   <span>{t(props.lang, 'hiddenWaste')}</span>
                 </div>
-                <div
-                  className={`mt-2 font-mono-num text-[20px] font-semibold tracking-tight ${
-                    hasWasteAlert ? 'text-rose-600 dark:text-rose-400' : ''
-                  }`}
-                >
-                  {report.hiddenWaste.noncurrentVersionCount} {zh ? '旧版' : 'old'} ·{' '}
-                  {report.hiddenWaste.incompleteMultipartCount} MPU
-                </div>
-                <div
-                  className="mt-0.5 font-mono-num text-[11px]"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  {report.hiddenWaste.deleteMarkerCount} {zh ? '删除标记' : 'delete marker(s)'} ·{' '}
-                  {formatBytes(report.hiddenWaste.noncurrentVersionBytes)}
-                </div>
+                <dl className="mt-2 space-y-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <div>
+                    <dt>{t(props.lang, 'oldVersions')}</dt>
+                    <dd
+                      className={`font-mono-num text-[15px] font-semibold ${
+                        (report.hiddenWaste.noncurrentVersionCount ?? 0) > 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : ''
+                      }`}
+                    >
+                      {wasteCount(
+                        report.hiddenWaste.versionsRead,
+                        report.hiddenWaste.noncurrentVersionCount,
+                      )}
+                    </dd>
+                    {report.hiddenWaste.versionsRead !== 'unreadable' && (
+                      <dd className="font-mono-num">
+                        {formatBytes(report.hiddenWaste.noncurrentVersionBytes ?? 0)} ·{' '}
+                        {formatMonthlyCost(report.hiddenWaste.noncurrentMonthlyUsd ?? 0)} ·{' '}
+                        {report.hiddenWaste.deleteMarkerCount} {t(props.lang, 'deleteMarkers')}
+                      </dd>
+                    )}
+                  </div>
+                  <div>
+                    <dt>{t(props.lang, 'multipartUploads')}</dt>
+                    <dd
+                      className={`font-mono-num text-[15px] font-semibold ${
+                        (report.hiddenWaste.incompleteMultipartCount ?? 0) > 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : ''
+                      }`}
+                    >
+                      {wasteCount(
+                        report.hiddenWaste.multipartsRead,
+                        report.hiddenWaste.incompleteMultipartCount,
+                      )}
+                    </dd>
+                    {(report.hiddenWaste.incompleteMultipartCount ?? 0) > 0 && (
+                      <dd>{t(props.lang, 'uploadSizeUnknown')}</dd>
+                    )}
+                  </div>
+                </dl>
               </div>
             </div>
 
@@ -728,8 +781,8 @@ export function SpaceAnalyticsView(props: {
                     onClick={() =>
                       props.onAskCopilot?.(
                         zh
-                          ? `请结合当前桶 ${props.bucket}${props.prefix ? `/${props.prefix}` : ''} 的空间统计（${report.smallObjectCount} 个小文件，低频计费膨胀 +${formatBytes(report.smallFileIaPenaltyBytes)}，${report.hiddenWaste.noncurrentVersionCount} 个历史旧版，${report.hiddenWaste.incompleteMultipartCount} 个未完成分片），给出 Top 3 可直接落地的降本与生命周期优化方案。`
-                          : `Based on ${props.bucket}${props.prefix ? `/${props.prefix}` : ''} analytics (${report.smallObjectCount} small files with +${formatBytes(report.smallFileIaPenaltyBytes)} IA billing penalty, ${report.hiddenWaste.noncurrentVersionCount} noncurrent versions, ${report.hiddenWaste.incompleteMultipartCount} incomplete MPUs), recommend the top 3 concrete cost-saving lifecycle actions.`,
+                          ? `请结合当前桶 ${props.bucket}${props.prefix ? `/${props.prefix}` : ''} 的空间统计（${report.smallObjectCount} 个小文件，低频计费膨胀 +${formatBytes(report.smallFileIaPenaltyBytes)}，历史旧版本：${wasteCount(report.hiddenWaste.versionsRead, report.hiddenWaste.noncurrentVersionCount)}，未完成分片上传：${wasteCount(report.hiddenWaste.multipartsRead, report.hiddenWaste.incompleteMultipartCount)}），给出 Top 3 可直接落地的降本与生命周期优化方案。`
+                          : `Based on ${props.bucket}${props.prefix ? `/${props.prefix}` : ''} analytics (${report.smallObjectCount} small files with +${formatBytes(report.smallFileIaPenaltyBytes)} IA billing penalty, noncurrent versions: ${wasteCount(report.hiddenWaste.versionsRead, report.hiddenWaste.noncurrentVersionCount)}, incomplete multipart uploads: ${wasteCount(report.hiddenWaste.multipartsRead, report.hiddenWaste.incompleteMultipartCount)}), recommend the top 3 concrete cost-saving lifecycle actions.`,
                       )
                     }
                     className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium text-indigo-600 hover:border-indigo-500/40 dark:text-indigo-400"
@@ -796,7 +849,9 @@ export function SpaceAnalyticsView(props: {
                                 }`}
                               />
                             )}
-                            <span className="truncate">{node.name}</span>
+                            <span className="truncate">
+                              {node.name === '(other)' ? t(props.lang, 'otherPrefixes') : node.name}
+                            </span>
                           </span>
                           <span
                             className={`font-mono-num text-[11.5px] font-semibold ${

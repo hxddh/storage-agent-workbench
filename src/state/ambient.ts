@@ -1,0 +1,127 @@
+/** Ambient AWS credentials: environment variables, ~/.aws files, and SSO/AssumeRole via the aws CLI. */
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { registerRuntimeSecret } from '../safety/redact.js'
+import type { StorageProfile } from './files.js'
+
+const exportedAwsCredCache = new Map<
+  string,
+  { profile: StorageProfile | null; expiresAt: number }
+>()
+
+function tryExportAwsCliCredentials(
+  target: string,
+  cfg?: Record<string, string>,
+): StorageProfile | null {
+  const cached = exportedAwsCredCache.get(target)
+  if (cached && cached.expiresAt > Date.now()) return cached.profile
+
+  try {
+    const args = ['configure', 'export-credentials', '--format', 'env-no-export']
+    if (target && target !== 'default') args.push('--profile', target)
+    const out = execFileSync('aws', args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2500,
+    })
+    const vars: Record<string, string> = {}
+    for (const line of out.split(/\r?\n/)) {
+      const eq = line.indexOf('=')
+      if (eq > 0) vars[line.slice(0, eq).trim()] = line.slice(eq + 1).trim()
+    }
+    if (!vars.AWS_ACCESS_KEY_ID || !vars.AWS_SECRET_ACCESS_KEY) {
+      exportedAwsCredCache.set(target, { profile: null, expiresAt: Date.now() + 30_000 })
+      return null
+    }
+    registerRuntimeSecret(vars.AWS_SECRET_ACCESS_KEY)
+    registerRuntimeSecret(vars.AWS_SESSION_TOKEN)
+    const profile: StorageProfile = {
+      name: `aws:${target}`,
+      provider: 'aws',
+      region:
+        cfg?.region || process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1',
+      endpoint:
+        cfg?.endpoint_url ||
+        process.env.AWS_ENDPOINT_URL_S3 ||
+        process.env.AWS_ENDPOINT_URL ||
+        undefined,
+      accessKeyId: vars.AWS_ACCESS_KEY_ID,
+      secretAccessKey: vars.AWS_SECRET_ACCESS_KEY,
+      sessionToken: vars.AWS_SESSION_TOKEN || undefined,
+    }
+    exportedAwsCredCache.set(target, { profile, expiresAt: Date.now() + 60_000 })
+    return profile
+  } catch {
+    exportedAwsCredCache.set(target, { profile: null, expiresAt: Date.now() + 30_000 })
+    return null
+  }
+}
+
+export function readAmbientAwsProfile(profileName?: string): StorageProfile | null {
+  if (
+    (!profileName || profileName === 'aws-env') &&
+    process.env.AWS_ACCESS_KEY_ID &&
+    process.env.AWS_SECRET_ACCESS_KEY
+  ) {
+    registerRuntimeSecret(process.env.AWS_SECRET_ACCESS_KEY)
+    registerRuntimeSecret(process.env.AWS_SESSION_TOKEN)
+    return {
+      name: 'aws-env',
+      provider: 'aws',
+      region: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1',
+      endpoint: process.env.AWS_ENDPOINT_URL_S3 || process.env.AWS_ENDPOINT_URL || undefined,
+      accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+      secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+      sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
+    }
+  }
+
+  const rawTarget = profileName || process.env.AWS_PROFILE || 'default'
+  const target = rawTarget.startsWith('aws:') ? rawTarget.slice(4) || 'default' : rawTarget
+  const parseIni = (filePath: string): Record<string, Record<string, string>> => {
+    if (!existsSync(filePath)) return {}
+    const sections: Record<string, Record<string, string>> = {}
+    let cur = ''
+    for (const rawLine of readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line || line.startsWith('#') || line.startsWith(';')) continue
+      const sec = /^\[(?:profile\s+)?([^\]]+)\]$/.exec(line)
+      if (sec) {
+        cur = sec[1]!.trim()
+        sections[cur] ||= {}
+        continue
+      }
+      const eq = line.indexOf('=')
+      if (eq > 0 && cur) {
+        sections[cur]![line.slice(0, eq).trim().toLowerCase()] = line.slice(eq + 1).trim()
+      }
+    }
+    return sections
+  }
+
+  const credsFile =
+    process.env.AWS_SHARED_CREDENTIALS_FILE || join(homedir(), '.aws', 'credentials')
+  const configFile = process.env.AWS_CONFIG_FILE || join(homedir(), '.aws', 'config')
+  const creds = parseIni(credsFile)[target]
+  const cfg = parseIni(configFile)[target]
+  if (creds?.aws_access_key_id && creds?.aws_secret_access_key) {
+    registerRuntimeSecret(creds.aws_secret_access_key)
+    registerRuntimeSecret(creds.aws_session_token)
+    return {
+      name: `aws:${target}`,
+      provider: 'aws',
+      region: cfg?.region || process.env.AWS_REGION || 'us-east-1',
+      endpoint: cfg?.endpoint_url || process.env.AWS_ENDPOINT_URL || undefined,
+      accessKeyId: creds.aws_access_key_id,
+      secretAccessKey: creds.aws_secret_access_key,
+      sessionToken: creds.aws_session_token || undefined,
+    }
+  }
+  // Transparently support AWS SSO, IAM AssumeRole, credential_process & MFA via aws CLI
+  if (cfg || profileName || process.env.AWS_PROFILE) {
+    return tryExportAwsCliCredentials(target, cfg)
+  }
+  return null
+}

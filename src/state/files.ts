@@ -1,13 +1,7 @@
 /**
- * Files-as-State persistence (zero SQLite!) + Zero-Config Ambient Cloud Probe.
- *
- * Everything is plain, inspectable files:
- * - Sessions : ~/.sagent/sessions/<id>.jsonl
- * - Memory   : ~/.sagent/MEMORY.md + ./STORAGE.md (project-scoped context)
- * - Config   : ~/.sagent/config.json (optional default model)
- * - Temp/Log : ~/.sagent/tmp/ (large command output spillover)
+ * Settings and connections (stored in state.db), chat sessions (JSONL), project notes, and a passive
+ * look at which cloud credentials already exist on this machine.
  */
-import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   appendFileSync,
@@ -26,7 +20,11 @@ import {
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ModelMessage } from 'ai'
-import { registerRuntimeSecret } from '../safety/redact.js'
+import { readProjectMarkdown, redactSecrets, registerRuntimeSecret } from '../safety/redact.js'
+import { readAmbientAwsProfile } from './ambient.js'
+import { getDb, getHomeDir, transact } from './db.js'
+
+export { getHomeDir } from './db.js'
 
 export interface SessionMeta {
   id: string
@@ -39,35 +37,23 @@ export interface SessionMeta {
 
 export interface SessionData {
   meta: SessionMeta
+  /** The full transcript. Summarising never removes anything from it. */
   messages: ModelMessage[]
+  /** What the model gets in place of `messages[0..upTo)`. */
+  summary?: { text: string; upTo: number }
 }
 
 export interface AmbientEnv {
   cwd: string
-  shell: 'bash' | 'powershell'
-  tools: string[]
+  connections: Array<{ name: string; provider: string; region: string; defaultBucket?: string }>
   awsProfiles: string[]
   awsEnvActive: boolean
-  gcpAdc: boolean
-  gcpProject?: string
-  azureCli: boolean
   rcloneRemotes: string[]
   minioAliases: string[]
-  sagentProfiles: Array<{ name: string; provider: string; region: string; defaultBucket?: string }>
-}
-
-export function getHomeDir(): string {
-  return process.env.SAGENT_HOME || join(homedir(), '.sagent')
 }
 
 export function getSessionsDir(): string {
   const dir = join(getHomeDir(), 'sessions')
-  mkdirSync(dir, { recursive: true })
-  return dir
-}
-
-export function getTmpDir(): string {
-  const dir = join(getHomeDir(), 'tmp')
   mkdirSync(dir, { recursive: true })
   return dir
 }
@@ -95,16 +81,22 @@ export function createSession(cwd: string, title = 'New Session', model?: string
   return { meta, messages: [] }
 }
 
-export function appendSessionMessage(id: string, message: ModelMessage): void {
+function appendLine(id: string, line: object): void {
   const file = sessionPath(id)
   if (!existsSync(file)) return
-  appendFileSync(
-    file,
-    `${JSON.stringify({ type: 'msg', ts: new Date().toISOString(), message })}\n`,
-    'utf8',
-  )
+  appendFileSync(file, `${JSON.stringify(line)}\n`, 'utf8')
 }
 
+export function appendSessionMessage(id: string, message: ModelMessage): void {
+  appendLine(id, { type: 'msg', ts: new Date().toISOString(), message })
+}
+
+export function setSessionSummary(data: SessionData, summary: { text: string; upTo: number }) {
+  data.summary = summary
+  appendLine(data.meta.id, { type: 'summary', ...summary })
+}
+
+/** Replace the whole transcript atomically: a crash leaves either the old file or the new one. */
 export function rewriteSession(data: SessionData): void {
   data.meta.updatedAt = new Date().toISOString()
   const lines = [
@@ -112,23 +104,31 @@ export function rewriteSession(data: SessionData): void {
     ...data.messages.map((message) =>
       JSON.stringify({ type: 'msg', ts: data.meta.updatedAt, message }),
     ),
+    ...(data.summary ? [JSON.stringify({ type: 'summary', ...data.summary })] : []),
   ]
-  writeFileSync(sessionPath(data.meta.id), `${lines.join('\n')}\n`, { mode: 0o600 })
+  const file = sessionPath(data.meta.id)
+  const tmp = `${file}.${process.pid}.tmp`
+  writeFileSync(tmp, `${lines.join('\n')}\n`, { mode: 0o600 })
+  renameSync(tmp, file)
 }
 
 export function loadSession(id: string): SessionData | null {
   const file = sessionPath(id)
   if (!existsSync(file)) return null
-  const lines = readFileSync(file, 'utf8')
-    .split('\n')
-    .filter((l) => l.trim())
+  const raw = readFileSync(file, 'utf8')
+  // A crash can cut the last line short. End it, so the next message starts on a line of its own.
+  if (raw && !raw.endsWith('\n')) appendFileSync(file, '\n')
+  const lines = raw.split('\n').filter((l) => l.trim())
   let meta: SessionMeta | null = null
   const messages: ModelMessage[] = []
+  let summary: SessionData['summary']
   for (const line of lines) {
     try {
       const parsed = JSON.parse(line) as {
         type?: string
         message?: ModelMessage
+        text?: string
+        upTo?: number
       } & Partial<SessionMeta>
       if (parsed.type === 'meta' && parsed.id) {
         meta = {
@@ -141,6 +141,8 @@ export function loadSession(id: string): SessionData | null {
         }
       } else if (parsed.type === 'msg' && parsed.message) {
         messages.push(parsed.message)
+      } else if (parsed.type === 'summary' && parsed.text && parsed.upTo) {
+        summary = { text: parsed.text, upTo: parsed.upTo }
       }
     } catch {
       // skip corrupt tail line gracefully
@@ -152,7 +154,7 @@ export function loadSession(id: string): SessionData | null {
   } catch {
     // ignore
   }
-  return { meta, messages }
+  return { meta, messages, ...(summary ? { summary } : {}) }
 }
 
 function readSessionMetaFast(file: string): SessionMeta | null {
@@ -217,20 +219,12 @@ export function deleteSession(id: string): boolean {
 
 export function loadMemory(cwd: string): { globalMemory: string; projectContext: string } {
   const globalPath = join(getHomeDir(), 'MEMORY.md')
-  const projectPath = join(cwd, 'STORAGE.md')
   return {
-    globalMemory: existsSync(globalPath) ? readFileSync(globalPath, 'utf8').slice(0, 6000) : '',
-    projectContext: existsSync(projectPath) ? readFileSync(projectPath, 'utf8').slice(0, 8000) : '',
+    globalMemory: existsSync(globalPath)
+      ? redactSecrets(readFileSync(globalPath, 'utf8')).slice(0, 6000)
+      : '',
+    projectContext: (readProjectMarkdown(cwd, join(cwd, 'STORAGE.md')) ?? '').slice(0, 8000),
   }
-}
-
-export function appendMemory(note: string): string {
-  const dir = getHomeDir()
-  mkdirSync(dir, { recursive: true })
-  const file = join(dir, 'MEMORY.md')
-  const line = `- [${new Date().toISOString().slice(0, 10)}] ${note.trim()}\n`
-  appendFileSync(file, line, 'utf8')
-  return file
 }
 
 export interface StorageProfile {
@@ -259,228 +253,115 @@ export interface UserConfig {
   maxUploadBytes?: number
 }
 
-export function getConfigPath(): string {
-  return join(getHomeDir(), 'config.json')
-}
-
-export function getSecretsPath(): string {
-  return join(getHomeDir(), 'secrets.json')
-}
-
-interface StoredSecrets {
-  apiKeys?: Partial<Record<'anthropic' | 'openai' | 'gemini' | 'compatible', string>>
-  storageSecrets?: Record<string, { secretAccessKey: string; sessionToken?: string }>
-}
-
-function readStoredSecrets(): StoredSecrets {
-  const p = getSecretsPath()
-  if (!existsSync(p)) return {}
-  try {
-    return JSON.parse(readFileSync(p, 'utf8')) as StoredSecrets
-  } catch {
-    return {}
-  }
-}
-
 function registerConfigSecrets(cfg: UserConfig): void {
-  if (cfg.apiKeys) {
-    for (const v of Object.values(cfg.apiKeys)) registerRuntimeSecret(v)
-  }
+  for (const v of Object.values(cfg.apiKeys || {})) registerRuntimeSecret(v)
   for (const sp of cfg.storageProfiles || []) {
     registerRuntimeSecret(sp.secretAccessKey)
     registerRuntimeSecret(sp.sessionToken)
   }
 }
 
+type Settings = Omit<UserConfig, 'storageProfiles'>
+
 export function readUserConfig(): UserConfig {
-  const p = getConfigPath()
-  let base: UserConfig = {}
-  if (existsSync(p)) {
-    try {
-      base = JSON.parse(readFileSync(p, 'utf8')) as UserConfig
-    } catch {
-      base = {}
-    }
+  const db = getDb()
+  const cfg: Record<string, unknown> = {}
+  for (const row of db.prepare('SELECT key, value FROM setting').all()) {
+    cfg[String(row.key)] = JSON.parse(String(row.value))
   }
-  const sec = readStoredSecrets()
-  const merged: UserConfig = {
-    ...base,
-    apiKeys: {
-      ...(base.apiKeys || {}),
-      ...(sec.apiKeys || {}),
-    },
-    storageProfiles: (base.storageProfiles || []).map((sp) => {
-      const s = sec.storageSecrets?.[sp.name]
-      return {
-        ...sp,
-        secretAccessKey: s?.secretAccessKey || sp.secretAccessKey || '',
-        ...(s?.sessionToken || sp.sessionToken
-          ? { sessionToken: s?.sessionToken || sp.sessionToken }
-          : {}),
-      }
-    }),
-  }
-  registerConfigSecrets(merged)
-  return merged
+  cfg.storageProfiles = db
+    .prepare('SELECT profile FROM connection ORDER BY position, name')
+    .all()
+    .map((row) => JSON.parse(String(row.profile)) as StorageProfile)
+  const out = cfg as UserConfig
+  registerConfigSecrets(out)
+  return out
 }
 
-function writeAtomicPrivateFile(targetPath: string, content: string): void {
-  const tmpPath = `${targetPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-  try {
-    writeFileSync(tmpPath, content, { mode: 0o600 })
-    renameSync(tmpPath, targetPath)
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true })
-    } catch {
-      // ignore
+function writeSettings(next: Settings): void {
+  transact((db) => {
+    const put = db.prepare(
+      'INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+    )
+    const drop = db.prepare('DELETE FROM setting WHERE key = ?')
+    for (const [key, value] of Object.entries(next)) {
+      if (value === undefined) drop.run(key)
+      else put.run(key, JSON.stringify(value))
     }
-    throw err
-  }
-}
-
-export function writeUserConfig(cfg: UserConfig): void {
-  const dir = getHomeDir()
-  mkdirSync(dir, { recursive: true })
-
-  // Split secrets strictly into ~/.sagent/secrets.json (0600); keep config.json secret-free
-  const storageSecrets: Record<string, { secretAccessKey: string; sessionToken?: string }> = {}
-  const cleanProfiles = (cfg.storageProfiles || []).map((sp) => {
-    if (sp.secretAccessKey || sp.sessionToken) {
-      storageSecrets[sp.name] = {
-        secretAccessKey: sp.secretAccessKey,
-        ...(sp.sessionToken ? { sessionToken: sp.sessionToken } : {}),
-      }
-    }
-    const { secretAccessKey: _sk, sessionToken: _st, ...rest } = sp
-    return { ...rest, secretAccessKey: '' }
   })
-
-  const { apiKeys, ...restCfg } = cfg
-  const nonSecretCfg = { ...restCfg, storageProfiles: cleanProfiles }
-  writeAtomicPrivateFile(getConfigPath(), `${JSON.stringify(nonSecretCfg, null, 2)}\n`)
-
-  const secretsPayload: StoredSecrets = {
-    ...(apiKeys && Object.keys(apiKeys).length > 0 ? { apiKeys } : {}),
-    ...(Object.keys(storageSecrets).length > 0 ? { storageSecrets } : {}),
-  }
-  const secretsPath = getSecretsPath()
-  if (Object.keys(secretsPayload).length > 0) {
-    writeAtomicPrivateFile(secretsPath, `${JSON.stringify(secretsPayload, null, 2)}\n`)
-  } else if (existsSync(secretsPath)) {
-    writeAtomicPrivateFile(secretsPath, '{}\n')
-  }
-  registerConfigSecrets(cfg)
 }
 
-export function updateUserConfig(patch: Partial<UserConfig>): UserConfig {
-  const cur = readUserConfig()
-  const targetProvider = patch.provider ?? cur.provider
-  const providerSwitched = Boolean(
-    patch.provider && cur.provider && patch.provider !== cur.provider,
-  )
-  const nextBaseUrls = {
-    ...(cur.baseUrls || {}),
-    ...(patch.baseUrls || {}),
-  }
-  if (patch.baseUrl !== undefined && targetProvider) {
-    if (patch.baseUrl.trim()) nextBaseUrls[targetProvider] = patch.baseUrl.trim()
-    else delete nextBaseUrls[targetProvider]
-  }
-  const next: UserConfig = {
-    ...cur,
-    ...patch,
-    ...(Object.keys(nextBaseUrls).length > 0
-      ? { baseUrls: nextBaseUrls }
-      : { baseUrls: undefined }),
-    apiKeys: {
-      ...(cur.apiKeys || {}),
-      ...(patch.apiKeys || {}),
-    },
-  }
-  // Never let a legacy top-level baseUrl leak into a newly selected provider or survive explicit clearing
-  if (providerSwitched && patch.baseUrl === undefined) {
-    delete next.baseUrl
-  } else if (patch.baseUrl !== undefined && !patch.baseUrl.trim()) {
-    delete next.baseUrl
-  }
-  writeUserConfig(next)
-  return next
+/** Update settings. Connections are changed only by upsertStorageProfile / removeStorageProfile. */
+export function updateUserConfig(patch: Settings): UserConfig {
+  return transact(() => {
+    const cur = readUserConfig()
+    const provider = patch.provider ?? cur.provider
+    const switched = Boolean(patch.provider && cur.provider && patch.provider !== cur.provider)
+    const baseUrls = { ...cur.baseUrls, ...patch.baseUrls }
+    const next: Settings = { ...patch }
+    if (patch.baseUrl !== undefined && provider) {
+      const url = patch.baseUrl.trim()
+      if (url) baseUrls[provider] = url
+      else delete baseUrls[provider]
+      next.baseUrl = url || undefined
+    } else if (switched) {
+      // The top-level base URL belongs to the provider it was entered for.
+      next.baseUrl = undefined
+    }
+    next.baseUrls = Object.keys(baseUrls).length > 0 ? baseUrls : undefined
+    if (patch.apiKeys) next.apiKeys = { ...cur.apiKeys, ...patch.apiKeys }
+    writeSettings(next)
+    return readUserConfig()
+  })
 }
 
 export function upsertStorageProfile(profile: StorageProfile, makeDefault = true): UserConfig {
-  const cur = readUserConfig()
-  const list = (cur.storageProfiles || []).filter(
-    (p) => p.name.toLowerCase() !== profile.name.toLowerCase(),
-  )
-  list.push(profile)
-  return updateUserConfig({
-    storageProfiles: list,
-    ...(makeDefault || !cur.defaultStorageProfile ? { defaultStorageProfile: profile.name } : {}),
+  return transact((db) => {
+    db.prepare(
+      `INSERT INTO connection (name, position, profile)
+       VALUES (?, (SELECT COALESCE(MAX(position), 0) + 1 FROM connection), ?)
+       ON CONFLICT (name) DO UPDATE SET name = excluded.name, profile = excluded.profile`,
+    ).run(profile.name, JSON.stringify(profile))
+    if (makeDefault || !readUserConfig().defaultStorageProfile) {
+      writeSettings({ defaultStorageProfile: profile.name })
+    }
+    return readUserConfig()
   })
 }
 
 export function removeStorageProfile(name: string): boolean {
-  const cur = readUserConfig()
-  const before = cur.storageProfiles || []
-  const after = before.filter((p) => p.name.toLowerCase() !== name.toLowerCase())
-  if (after.length === before.length) return false
-  updateUserConfig({
-    storageProfiles: after,
-    defaultStorageProfile:
-      cur.defaultStorageProfile?.toLowerCase() === name.toLowerCase()
-        ? after[0]?.name
-        : cur.defaultStorageProfile,
-  })
-  return true
-}
-
-function hasBinary(bin: string): boolean {
-  try {
-    execFileSync(process.platform === 'win32' ? 'where' : 'which', [bin], {
-      stdio: 'ignore',
-      timeout: 800,
-    })
+  return transact((db) => {
+    if (db.prepare('DELETE FROM connection WHERE name = ?').run(name).changes === 0) return false
+    const cfg = readUserConfig()
+    if (cfg.defaultStorageProfile?.toLowerCase() === name.toLowerCase()) {
+      writeSettings({ defaultStorageProfile: cfg.storageProfiles?.[0]?.name })
+    }
     return true
-  } catch {
-    return false
-  }
+  })
 }
 
-/** Detect best available shell executable (prefers Git Bash on Windows for POSIX skill compatibility). */
-export function detectPreferredShell(): { kind: 'bash' | 'powershell'; executable: string } {
-  if (process.platform !== 'win32') {
-    return { kind: 'bash', executable: 'bash' }
-  }
-  const gitBashCandidates = [
-    process.env.SAGENT_BASH,
-    'C:\\Program Files\\Git\\bin\\bash.exe',
-    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
-  ].filter(Boolean) as string[]
-  for (const p of gitBashCandidates) {
-    if (existsSync(p)) return { kind: 'bash', executable: p }
-  }
-  return { kind: 'powershell', executable: 'powershell.exe' }
+export class NoConnectionError extends Error {}
+
+/** Named connection, else the default one, else ambient AWS credentials. */
+export function resolveStorageProfile(name?: string): StorageProfile {
+  const cfg = readUserConfig()
+  const profiles = cfg.storageProfiles || []
+  const wanted = name || cfg.defaultStorageProfile
+  const saved = wanted && profiles.find((p) => p.name.toLowerCase() === wanted.toLowerCase())
+  if (saved) return saved
+  if (!name && profiles[0]) return profiles[0]
+  const ambient = readAmbientAwsProfile(name)
+  if (ambient) return ambient
+  throw new NoConnectionError(
+    name
+      ? `Storage connection "${name}" not found.`
+      : 'No storage connection or AWS credentials found. Run "sagent storage" to add one.',
+  )
 }
 
-/** Fast (<20ms), zero-network passive probe of installed storage CLIs & ambient cloud credentials. */
+/** Passive and offline: which storage credentials are already configured on this machine. */
 export function probeEnvironment(cwd: string): AmbientEnv {
   const home = homedir()
-  const candidates = [
-    'aws',
-    'gcloud',
-    'gsutil',
-    'az',
-    'rclone',
-    'mc',
-    'duckdb',
-    'python3',
-    'terraform',
-    'jq',
-    'rg',
-  ]
-  const tools = candidates.filter(hasBinary)
-
   const awsProfiles = new Set<string>()
   for (const f of [join(home, '.aws', 'config'), join(home, '.aws', 'credentials')]) {
     if (!existsSync(f)) continue
@@ -496,26 +377,6 @@ export function probeEnvironment(cwd: string): AmbientEnv {
   const awsEnvActive = Boolean(
     process.env.AWS_ACCESS_KEY_ID || process.env.AWS_SESSION_TOKEN || process.env.AWS_PROFILE,
   )
-
-  const adcPath =
-    process.env.GOOGLE_APPLICATION_CREDENTIALS ||
-    join(home, '.config', 'gcloud', 'application_default_credentials.json')
-  let gcpAdc = false
-  let gcpProject = process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT
-  if (existsSync(adcPath)) {
-    gcpAdc = true
-    try {
-      const parsed = JSON.parse(readFileSync(adcPath, 'utf8')) as {
-        project_id?: string
-        quota_project_id?: string
-      }
-      gcpProject = gcpProject || parsed.project_id || parsed.quota_project_id
-    } catch {
-      // ignore
-    }
-  }
-
-  const azureCli = existsSync(join(home, '.azure', 'azureProfile.json'))
 
   const rcloneRemotes: string[] = []
   const rcloneConf = process.env.RCLONE_CONFIG || join(home, '.config', 'rclone', 'rclone.conf')
@@ -542,25 +403,31 @@ export function probeEnvironment(cwd: string): AmbientEnv {
     }
   }
 
-  const userCfg = readUserConfig()
-  const sagentProfiles = (userCfg.storageProfiles || []).map((p) => ({
-    name: p.name,
-    provider: p.provider,
-    region: p.region,
-    defaultBucket: p.defaultBucket,
-  }))
-
   return {
     cwd,
-    shell: detectPreferredShell().kind,
-    tools,
+    connections: (readUserConfig().storageProfiles || []).map((p) => ({
+      name: p.name,
+      provider: p.provider,
+      region: p.region,
+      defaultBucket: p.defaultBucket,
+    })),
     awsProfiles: [...awsProfiles],
     awsEnvActive,
-    gcpAdc,
-    gcpProject,
-    azureCli,
     rcloneRemotes,
     minioAliases,
-    sagentProfiles,
   }
+}
+
+const MIB = 1024 * 1024
+
+/** The sandbox keeps objects in memory, so its limit is much lower. */
+export function getMaxUploadBytes(connectionId?: string): number {
+  const positive = (raw: unknown) => {
+    const n = Number(raw)
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined
+  }
+  const general =
+    positive(process.env.SAGENT_MAX_UPLOAD_BYTES) ?? readUserConfig().maxUploadBytes ?? 512 * MIB
+  if (connectionId !== 'sandbox') return general
+  return Math.min(general, positive(process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES) ?? 64 * MIB)
 }

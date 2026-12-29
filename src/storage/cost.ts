@@ -1,13 +1,9 @@
 /**
- * Deterministic Object Storage Cost Math Engine (`sagent cost`).
- *
- * Eliminates LLM billing hallucinations by calculating exact storage tier economics:
- *   - 128 KiB minimum billable object size amplification (Standard-IA / OneZone-IA / Glacier IR)
- *   - Lifecycle transition PUT request fees ($0.01 - $0.05 per 1,000 objects)
- *   - Minimum storage duration early-deletion risk (30d / 90d / 180d)
- *   - Incomplete multipart & noncurrent version monthly waste
- *   - Exact breakeven months & TRAP_MORE_EXPENSIVE detection
+ * Storage tier economics (`sagent cost`): minimum billable sizes, per-object archive overhead,
+ * transition fees, minimum storage durations and payback time.
  */
+import type { CloudProvider } from '../drivers/types.js'
+
 export type StorageTier =
   | 'STANDARD'
   | 'STANDARD_IA'
@@ -17,88 +13,201 @@ export type StorageTier =
   | 'DEEP_ARCHIVE'
   | 'INTELLIGENT_TIERING'
   | 'R2_STANDARD'
+  | 'R2_IA'
   | 'OSS_STANDARD'
   | 'OSS_IA'
+  | 'OSS_ARCHIVE'
+  | 'COS_STANDARD'
+  | 'COS_IA'
+  | 'COS_ARCHIVE'
 
-interface TierSpec {
+export interface TierSpec {
   gbMonthUsd: number
+  /** Smaller objects are billed as if they had this size. */
   minBillableBytes: number
+  /** Added to every object and billed at this tier's rate. */
+  overheadBytes: number
+  /** Added to every object and billed at the STANDARD rate. */
+  standardOverheadBytes: number
   minDays: number
   transitionPer1kUsd: number
   monitoringPer1kUsd: number
+  /** `list-price` was checked against the provider's published price; `estimate` was not. */
+  basis: 'list-price' | 'estimate'
+  asOf: string
+  source: string
 }
 
-/** Reference US-East-1 / global baseline rates (USD). */
-export const TIER_PRICING: Record<StorageTier, TierSpec> = {
+const KIB = 1024
+const AWS = {
+  basis: 'list-price',
+  asOf: '2026-12-14',
+  source: 'AWS Price List, us-east-1, first 50 TB',
+} as const
+const R2 = {
+  basis: 'list-price',
+  asOf: '2026-12-29',
+  source: 'Cloudflare R2 pricing page',
+} as const
+const ESTIMATE = {
+  basis: 'estimate',
+  asOf: '2026-12-29',
+  source: 'Unverified; varies by region',
+} as const
+
+/** The one storage price table, in USD per GB-month before discounts and volume tiers. */
+export const TIER_PRICING: Readonly<Record<StorageTier, TierSpec>> = {
   STANDARD: {
     gbMonthUsd: 0.023,
     minBillableBytes: 0,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
     minDays: 0,
     transitionPer1kUsd: 0,
     monitoringPer1kUsd: 0,
+    ...AWS,
   },
   STANDARD_IA: {
     gbMonthUsd: 0.0125,
-    minBillableBytes: 131_072, // 128 KiB minimum!
+    minBillableBytes: 128 * KIB,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
     minDays: 30,
     transitionPer1kUsd: 0.01,
     monitoringPer1kUsd: 0,
+    ...AWS,
   },
   ONEZONE_IA: {
     gbMonthUsd: 0.01,
-    minBillableBytes: 131_072,
+    minBillableBytes: 128 * KIB,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
     minDays: 30,
     transitionPer1kUsd: 0.01,
     monitoringPer1kUsd: 0,
+    ...AWS,
   },
   GLACIER_IR: {
     gbMonthUsd: 0.004,
-    minBillableBytes: 131_072,
+    minBillableBytes: 128 * KIB,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
     minDays: 90,
     transitionPer1kUsd: 0.02,
     monitoringPer1kUsd: 0,
+    ...AWS,
   },
   GLACIER_FLEXIBLE: {
     gbMonthUsd: 0.0036,
-    minBillableBytes: 40_960, // 40 KiB metadata overhead
+    minBillableBytes: 0,
+    overheadBytes: 32 * KIB,
+    standardOverheadBytes: 8 * KIB,
     minDays: 90,
     transitionPer1kUsd: 0.03,
     monitoringPer1kUsd: 0,
+    ...AWS,
   },
   DEEP_ARCHIVE: {
     gbMonthUsd: 0.00099,
-    minBillableBytes: 40_960,
+    minBillableBytes: 0,
+    overheadBytes: 32 * KIB,
+    standardOverheadBytes: 8 * KIB,
     minDays: 180,
     transitionPer1kUsd: 0.05,
     monitoringPer1kUsd: 0,
+    ...AWS,
   },
+  // Assumes the Infrequent Access tier. Objects under 128 KiB stay in the Frequent tier, unmonitored.
   INTELLIGENT_TIERING: {
-    gbMonthUsd: 0.0125, // assuming IA tier reached
-    minBillableBytes: 0, // objects <128 KiB stay in Frequent tier (no monitoring fee)
-    minDays: 0,
-    transitionPer1kUsd: 0,
-    monitoringPer1kUsd: 0.0025,
-  },
-  R2_STANDARD: {
-    gbMonthUsd: 0.015,
+    gbMonthUsd: 0.0125,
     minBillableBytes: 0,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
+    minDays: 0,
+    transitionPer1kUsd: 0.01,
+    monitoringPer1kUsd: 0.0025,
+    ...AWS,
+  },
+  // The rate for new subscriptions from 2027-01-01 and for all from 2027-03-15. It was 0.015.
+  R2_STANDARD: {
+    gbMonthUsd: 0.0185,
+    minBillableBytes: 0,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
     minDays: 0,
     transitionPer1kUsd: 0,
     monitoringPer1kUsd: 0,
+    ...R2,
+  },
+  R2_IA: {
+    gbMonthUsd: 0.01,
+    minBillableBytes: 0,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
+    minDays: 30,
+    transitionPer1kUsd: 0,
+    monitoringPer1kUsd: 0,
+    ...R2,
   },
   OSS_STANDARD: {
     gbMonthUsd: 0.017,
     minBillableBytes: 0,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
     minDays: 0,
     transitionPer1kUsd: 0,
     monitoringPer1kUsd: 0,
+    ...ESTIMATE,
   },
   OSS_IA: {
     gbMonthUsd: 0.011,
-    minBillableBytes: 65_536, // Aliyun OSS IA 64 KiB minimum
+    minBillableBytes: 64 * KIB,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
     minDays: 30,
     transitionPer1kUsd: 0.01,
     monitoringPer1kUsd: 0,
+    ...ESTIMATE,
+  },
+  OSS_ARCHIVE: {
+    gbMonthUsd: 0.0045,
+    minBillableBytes: 64 * KIB,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
+    minDays: 60,
+    transitionPer1kUsd: 0.01,
+    monitoringPer1kUsd: 0,
+    ...ESTIMATE,
+  },
+  COS_STANDARD: {
+    gbMonthUsd: 0.0165,
+    minBillableBytes: 0,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
+    minDays: 0,
+    transitionPer1kUsd: 0,
+    monitoringPer1kUsd: 0,
+    ...ESTIMATE,
+  },
+  COS_IA: {
+    gbMonthUsd: 0.011,
+    minBillableBytes: 64 * KIB,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
+    minDays: 30,
+    transitionPer1kUsd: 0.01,
+    monitoringPer1kUsd: 0,
+    ...ESTIMATE,
+  },
+  COS_ARCHIVE: {
+    gbMonthUsd: 0.0045,
+    minBillableBytes: 64 * KIB,
+    overheadBytes: 0,
+    standardOverheadBytes: 0,
+    minDays: 90,
+    transitionPer1kUsd: 0.01,
+    monitoringPer1kUsd: 0,
+    ...ESTIMATE,
   },
 }
 
@@ -123,8 +232,31 @@ export interface TransitionSimulationResult {
   monthlySavingsUsd: number
   oneTimeTransitionFeeUsd: number
   breakevenMonths: number | null
+  /** Where the prices come from. `estimate` when either tier's price is unverified. */
+  pricing: { basis: TierSpec['basis']; asOf: string; source: string }
   verdict: 'RECOMMENDED' | 'LONG_PAYBACK' | 'TRAP_MORE_EXPENSIVE' | 'EARLY_DELETION_RISK'
   warnings: string[]
+}
+
+/** Classes that bill a small object as if it had this size. Only clouds whose docs say so. */
+export function minimumBillableBytes(provider: CloudProvider, storageClass = ''): number {
+  const sc = storageClass.toUpperCase()
+  if (provider === 'aws' || provider === 'sandbox') {
+    return ['STANDARD_IA', 'ONEZONE_IA', 'GLACIER_IR'].includes(sc) ? 128 * KIB : 0
+  }
+  if (provider === 'oss') {
+    return /^(IA|ARCHIVE|COLD_?ARCHIVE|DEEP_?COLD_?ARCHIVE)$/.test(sc) ? 64 * KIB : 0
+  }
+  if (provider === 'cos') return /^(STANDARD_IA|ARCHIVE|DEEP_ARCHIVE)$/.test(sc) ? 64 * KIB : 0
+  return 0
+}
+
+/** Metadata that AWS archive classes add to every object: at the class's own rate, and at STANDARD's. */
+export function archiveOverhead(provider: CloudProvider, storageClass = '') {
+  const isAws = provider === 'aws' || provider === 'sandbox'
+  if (!isAws || !/^(GLACIER|DEEP_ARCHIVE)$/i.test(storageClass)) return { own: 0, standard: 0 }
+  const { overheadBytes, standardOverheadBytes } = TIER_PRICING.DEEP_ARCHIVE
+  return { own: overheadBytes, standard: standardOverheadBytes }
 }
 
 const GIB = 1024 ** 3
@@ -142,26 +274,20 @@ export function simulateStorageTransition(
   const avgBytes = Math.max(0, input.avgObjectBytes)
   const actualTotalGiB = (count * avgBytes) / GIB
 
-  const billablePerObjFrom = Math.max(avgBytes, fromSpec.minBillableBytes)
-  const billablePerObjTo =
-    toTier === 'INTELLIGENT_TIERING' && avgBytes < 131_072
-      ? avgBytes
-      : Math.max(avgBytes, toSpec.minBillableBytes)
-
-  const billableGiBFrom = (count * billablePerObjFrom) / GIB
-  const billableGiBTo = (count * billablePerObjTo) / GIB
-
-  const effectiveToRate =
-    toTier === 'INTELLIGENT_TIERING' && avgBytes < 131_072
-      ? TIER_PRICING.STANDARD.gbMonthUsd
-      : toSpec.gbMonthUsd
-  const monitoringUsd =
-    toTier === 'INTELLIGENT_TIERING' && avgBytes >= 131_072
-      ? (count / 1000) * toSpec.monitoringPer1kUsd
-      : 0
-
-  const monthlyCostFromUsd = billableGiBFrom * fromSpec.gbMonthUsd
-  const monthlyCostToUsd = billableGiBTo * effectiveToRate + monitoringUsd
+  const bill = (tier: StorageTier) => {
+    const spec = TIER_PRICING[tier]
+    const smallIntelligent = tier === 'INTELLIGENT_TIERING' && avgBytes < 128 * KIB
+    const tierGiB = (count * (Math.max(avgBytes, spec.minBillableBytes) + spec.overheadBytes)) / GIB
+    const standardGiB = (count * spec.standardOverheadBytes) / GIB
+    const rate = smallIntelligent ? TIER_PRICING.STANDARD.gbMonthUsd : spec.gbMonthUsd
+    const monitoring = smallIntelligent ? 0 : (count / 1000) * spec.monitoringPer1kUsd
+    return {
+      gib: tierGiB + standardGiB,
+      usd: tierGiB * rate + standardGiB * TIER_PRICING.STANDARD.gbMonthUsd + monitoring,
+    }
+  }
+  const { gib: billableGiBFrom, usd: monthlyCostFromUsd } = bill(fromTier)
+  const { gib: billableGiBTo, usd: monthlyCostToUsd } = bill(toTier)
   const monthlySavingsUsd = monthlyCostFromUsd - monthlyCostToUsd
   const oneTimeTransitionFeeUsd = (count / 1000) * toSpec.transitionPer1kUsd
   const breakevenMonths = monthlySavingsUsd > 0 ? oneTimeTransitionFeeUsd / monthlySavingsUsd : null
@@ -172,6 +298,16 @@ export function simulateStorageTransition(
     warnings.push(
       `Minimum billable size trap: avg object (${Math.round(avgBytes / 1024)} KiB) < ${Math.round(toSpec.minBillableBytes / 1024)} KiB minimum on ${toTier} (${ratio.toFixed(1)}x storage billing amplification).`,
     )
+  }
+  const overhead = toSpec.overheadBytes + toSpec.standardOverheadBytes
+  if (overhead > avgBytes / 10) {
+    warnings.push(
+      `${toTier} adds ${overhead / KIB} KiB of billed metadata to every object (average object: ${Math.round(avgBytes / KIB)} KiB).`,
+    )
+  }
+  const estimated = [fromSpec, toSpec].find((spec) => spec.basis === 'estimate')
+  if (estimated) {
+    warnings.push(`Prices are estimates as of ${estimated.asOf}. Check the provider's price list.`)
   }
   if (
     input.expectedRetentionDays !== undefined &&
@@ -188,6 +324,16 @@ export function simulateStorageTransition(
     )
   }
 
+  const neverPaysBack =
+    input.expectedRetentionDays !== undefined &&
+    breakevenMonths !== null &&
+    breakevenMonths * 30 > input.expectedRetentionDays
+  if (neverPaysBack) {
+    warnings.push(
+      `The objects are gone after ${input.expectedRetentionDays} days, before the transition fee is paid back (${round2(breakevenMonths)} months).`,
+    )
+  }
+
   let verdict: TransitionSimulationResult['verdict'] = 'RECOMMENDED'
   if (monthlySavingsUsd <= 0) {
     verdict = 'TRAP_MORE_EXPENSIVE'
@@ -200,7 +346,7 @@ export function simulateStorageTransition(
     input.expectedRetentionDays < toSpec.minDays
   ) {
     verdict = 'EARLY_DELETION_RISK'
-  } else if (breakevenMonths !== null && breakevenMonths > 6) {
+  } else if (neverPaysBack || (breakevenMonths !== null && breakevenMonths > 6)) {
     verdict = 'LONG_PAYBACK'
   }
 
@@ -217,6 +363,7 @@ export function simulateStorageTransition(
     monthlySavingsUsd: round2(monthlySavingsUsd),
     oneTimeTransitionFeeUsd: round2(oneTimeTransitionFeeUsd),
     breakevenMonths: breakevenMonths !== null ? round2(breakevenMonths) : null,
+    pricing: (({ basis, asOf, source }) => ({ basis, asOf, source }))(estimated ?? toSpec),
     verdict,
     warnings,
   }
@@ -258,6 +405,7 @@ export function formatCostTerminal(sim: TransitionSimulationResult): string {
     `  Billable (${sim.toTier.padEnd(11)}): ${sim.billableGiBTo} GiB   →  $${sim.monthlyCostToUsd}/mo`,
     `  Monthly impact     : ${deltaStr}`,
     `  Transition PUT fee : $${sim.oneTimeTransitionFeeUsd} one-time${sim.breakevenMonths !== null ? ` (payback: ${sim.breakevenMonths} months)` : ' (never pays back)'}`,
+    dim(`  Prices: ${sim.pricing.basis}, ${sim.pricing.source}, as of ${sim.pricing.asOf}`),
   ]
 
   if (sim.warnings.length > 0) {

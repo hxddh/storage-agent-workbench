@@ -47,9 +47,15 @@ export interface ObjectStat {
   storageClass?: string
   cacheControl?: string
   contentEncoding?: string
+  contentDisposition?: string
+  contentLanguage?: string
   versionId?: string
   metadata: Record<string, string>
   tags: Record<string, string>
+  /** The tag read failed: `tags` is empty because it is unknown, not because there are none. */
+  tagsUnreadable?: boolean
+  /** The driver's own request fields that a rewrite must repeat, or they are lost: encryption, expiry. */
+  native?: Record<string, unknown>
 }
 
 export interface ObjectVersion {
@@ -63,10 +69,23 @@ export interface ObjectVersion {
   storageClass?: string
 }
 
+/** One page of versions + delete markers. `truncated` must be honoured: never treat a page as everything. */
+export interface ObjectVersionPage {
+  versions: ObjectVersion[]
+  truncated: boolean
+  nextCursor?: string
+}
+
 export interface MultipartUploadInfo {
   key: string
   uploadId: string
   initiated?: string
+}
+
+export interface MultipartUploadPage {
+  uploads: MultipartUploadInfo[]
+  truncated: boolean
+  nextCursor?: string
 }
 
 export interface CorsRule {
@@ -111,6 +130,9 @@ export type GovernanceSection =
   | 'encryption'
   | 'acl'
   | 'referer'
+  | 'ownership'
+  | 'logging'
+  | 'multiparts'
 
 export interface BucketGovernance {
   bucket: string
@@ -119,16 +141,23 @@ export interface BucketGovernance {
   versioning: 'Enabled' | 'Suspended' | 'Disabled' | 'Unknown'
   encryption: string
   encryptionKmsKeyId?: string
+  encryptionBucketKey?: boolean
   ownership?: string
   acl?: string
   publicAccessBlock?: PublicAccessBlockConfig | null
   referer?: RefererConfig | null
   policy?: Record<string, unknown> | null
   lifecycleRules: LifecycleRuleView[]
+  /** AWS `TransitionDefaultMinimumObjectSize`; a lifecycle write that omits it silently resets it. */
+  lifecycleTransitionMinSize?: string
   corsRules: CorsRule[]
   loggingEnabled?: boolean
   incompleteMultiparts: MultipartUploadInfo[]
-  /** Sections denied with 403 AccessDenied so audit & Safe Fix never overwrite unseen rules. */
+  incompleteMultipartsTruncated?: boolean
+  /**
+   * Sections whose read FAILED for any reason other than "not configured" (403, 5xx, unparsable).
+   * Their value here is a placeholder: never show it as empty, never score it, never overwrite it.
+   */
   unreadableSections?: GovernanceSection[]
 }
 
@@ -146,8 +175,52 @@ export interface PutObjectOptions {
   contentLength?: number
   storageClass?: string
   cacheControl?: string
+  contentEncoding?: string
+  contentDisposition?: string
+  contentLanguage?: string
   metadata?: Record<string, string>
+  tags?: Record<string, string>
+  /** `ObjectStat.native` of the object being rewritten. Only valid within one connection. */
+  native?: Record<string, unknown>
+  acl?: string
+  signal?: AbortSignal
   onProgress?: (loaded: number, total?: number) => void
+}
+
+/** Write preconditions. A driver sends the ones its provider documents and ignores the others. */
+export interface WritePrecondition {
+  /** Destination must currently have this ETag. */
+  ifMatch?: string
+  /** Destination must not exist. */
+  ifNoneMatch?: '*'
+}
+
+export interface CopyObjectOptions extends WritePrecondition {
+  acl?: string
+  storageClass?: string
+  metadata?: Record<string, string>
+  contentType?: string
+  /** Source must still have this ETag. */
+  sourceIfMatch?: string
+}
+
+export interface DeleteObjectItem {
+  key: string
+  versionId?: string
+  ifMatch?: string
+}
+
+export interface DeleteObjectsResult {
+  deleted: number
+  /** Per-key outcome; `deleteMarkerVersionId` is what makes a versioned delete undoable. */
+  items: Array<{ key: string; versionId?: string; deleteMarkerVersionId?: string }>
+  errors: Array<{ key: string; message: string }>
+}
+
+export interface EncryptionConfig {
+  algorithm: 'AES256' | 'aws:kms' | 'aws:kms:dsse'
+  kmsKeyId?: string
+  bucketKeyEnabled?: boolean
 }
 
 export interface StorageDriver {
@@ -179,19 +252,16 @@ export interface StorageDriver {
     bucket: string,
     key: string,
     body: Buffer | Uint8Array | Readable,
-    opts?: PutObjectOptions,
+    opts?: PutObjectOptions & WritePrecondition,
   ): Promise<{ etag?: string }>
   copyObject(
     sourceBucket: string,
     sourceKey: string,
     destBucket: string,
     destKey: string,
-    opts?: { storageClass?: string; metadata?: Record<string, string>; contentType?: string },
+    opts?: CopyObjectOptions,
   ): Promise<{ etag?: string }>
-  deleteObjects(
-    bucket: string,
-    items: Array<{ key: string; versionId?: string }>,
-  ): Promise<{ deleted: number; errors: Array<{ key: string; message: string }> }>
+  deleteObjects(bucket: string, items: DeleteObjectItem[]): Promise<DeleteObjectsResult>
   getPresignedUrl(
     bucket: string,
     key: string,
@@ -200,23 +270,34 @@ export interface StorageDriver {
   ): Promise<string>
   listObjectVersions(
     bucket: string,
-    opts?: { prefix?: string; maxKeys?: number },
-  ): Promise<ObjectVersion[]>
-  listMultipartUploads(bucket: string, maxUploads?: number): Promise<MultipartUploadInfo[]>
+    opts?: { prefix?: string; cursor?: string; maxKeys?: number },
+  ): Promise<ObjectVersionPage>
+  /** Throws on failure: a denied listing is not "no uploads". */
+  listMultipartUploads(
+    bucket: string,
+    opts?: { cursor?: string; maxUploads?: number },
+  ): Promise<MultipartUploadPage>
   abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void>
+  /**
+   * The object's own canned ACL, `custom` when it grants access to specific accounts, or null when it
+   * has none. Rewriting an object resets it.
+   */
+  getObjectAcl(bucket: string, key: string): Promise<string | null>
   setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void>
   getBucketGovernance(bucket: string): Promise<BucketGovernance>
-  putBucketPublicAccessBlock?(bucket: string, cfg: PublicAccessBlockConfig): Promise<void>
+  /** `null` removes the configuration. */
+  putBucketPublicAccessBlock?(bucket: string, cfg: PublicAccessBlockConfig | null): Promise<void>
   putBucketPolicy?(bucket: string, policy: Record<string, unknown> | null): Promise<void>
   putBucketCors?(bucket: string, rules: CorsRule[]): Promise<void>
-  putBucketLifecycle?(bucket: string, rules: LifecycleRuleView[]): Promise<void>
-  putBucketEncryption?(
+  putBucketLifecycle?(
     bucket: string,
-    algorithm: 'AES256' | 'aws:kms',
-    kmsKeyId?: string,
+    rules: LifecycleRuleView[],
+    opts?: { transitionMinSize?: string },
   ): Promise<void>
-  deleteBucketEncryption?(bucket: string): Promise<void>
-  putBucketReferer?(bucket: string, cfg: RefererConfig): Promise<void>
+  /** `null` removes the default-encryption configuration. */
+  putBucketEncryption?(bucket: string, cfg: EncryptionConfig | null): Promise<void>
+  /** `null` restores the provider default (no referer restriction). */
+  putBucketReferer?(bucket: string, cfg: RefererConfig | null): Promise<void>
   /** O(1) cloud-native bucket statistics (e.g. Aliyun OSS getBucketStat) for billion-object buckets. */
   getBucketStat?(bucket: string): Promise<NativeBucketStat | null>
   /** Discover configured offline bucket inventory exports (e.g. AWS S3 Inventory). */

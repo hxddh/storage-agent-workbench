@@ -1,0 +1,673 @@
+/** Turns an Intent into a frozen ChangeOp by reading everything it touches. Writes nothing. */
+import { classifyStorageError, isNotFound } from '../drivers/errors.js'
+import type { ListPage, ObjectStat, ObjectVersion, StorageDriver } from '../drivers/types.js'
+import { publicStatements } from '../storage/policy-eval.js'
+import {
+  canonicalStatement,
+  canWriteSection,
+  parseSection,
+  policyStatements,
+  sameJson,
+  sectionFrom,
+  sectionVersion,
+} from './config.js'
+import { ChangeError } from './errors.js'
+import { eachLimit } from './jobs.js'
+import type { ChangeOp, ConfigSection, ConfigValues, CopyItem, FixId, Intent } from './types.js'
+
+export const MAX_ITEMS = 1000
+export const MAX_SYNC_OBJECTS = 20_000
+const MAX_LISTING = 200_000
+const PARALLEL_READS = 12
+
+export interface Resolved {
+  title: string
+  op: ChangeOp
+  notes: string[]
+  /** Versioning of the bucket that is written to. */
+  keepsVersions: boolean
+}
+
+export interface ResolveContext {
+  driver: StorageDriver
+  bucket: string
+  connect: (connectionId: string) => StorageDriver
+  signal?: AbortSignal
+  /** When undoing a delete: the markers it made. A later delete by someone else is left alone. */
+  ownMarkers?: ReadonlyMap<string, string>
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+export async function statOrNull(
+  driver: StorageDriver,
+  bucket: string,
+  key: string,
+): Promise<ObjectStat | null> {
+  try {
+    return await driver.statObject(bucket, key)
+  } catch (err) {
+    if (isNotFound(err)) return null
+    throw err
+  }
+}
+
+function requireKeys(keys: string[]): string[] {
+  const unique = [...new Set(keys)]
+  if (unique.length === 0 || unique.some((k) => !k)) {
+    throw new ChangeError(
+      'invalid',
+      'At least one object key is required, and keys cannot be empty.',
+    )
+  }
+  if (unique.length > MAX_ITEMS) {
+    throw new ChangeError(
+      'invalid',
+      `${unique.length} objects is more than one change can hold (${MAX_ITEMS}). Split it, or use sync for a whole prefix.`,
+    )
+  }
+  return unique
+}
+
+async function keepsVersions(driver: StorageDriver, bucket: string): Promise<boolean> {
+  return (await driver.getBucketGovernance(bucket)).versioning === 'Enabled'
+}
+
+async function statAll(driver: StorageDriver, bucket: string, keys: string[]) {
+  const stats = new Map<string, ObjectStat | null>()
+  await eachLimit(keys, PARALLEL_READS, async (key) => {
+    stats.set(key, await statOrNull(driver, bucket, key))
+  })
+  return stats
+}
+
+async function presentOnly(driver: StorageDriver, bucket: string, keys: string[], notes: string[]) {
+  const stats = await statAll(driver, bucket, keys)
+  const found = keys.flatMap((k) => stats.get(k) ?? [])
+  if (found.length === 0) throw new ChangeError('not_found', 'None of these objects exist.')
+  if (found.length < keys.length) {
+    const missing = keys.filter((k) => !stats.get(k))
+    notes.push(
+      `${missing.length} key(s) do not exist and are left out: ${missing.slice(0, 5).join(', ')}`,
+    )
+  }
+  return found
+}
+
+export function configOp<S extends ConfigSection>(
+  section: S,
+  before: ConfigValues[S],
+  after: ConfigValues[S],
+): Extract<ChangeOp, { kind: 'config' }> {
+  const beforeVersion = sectionVersion(section, before)
+  const afterVersion = sectionVersion(section, after)
+  if (beforeVersion === afterVersion) {
+    throw new ChangeError('noop', `The ${section} already has exactly these settings.`)
+  }
+  return { kind: 'config', section, before, after, beforeVersion, afterVersion }
+}
+
+const FIX_SECTION: Record<FixId, ConfigSection> = {
+  enable_bpa: 'publicAccessBlock',
+  remove_public_policy: 'policy',
+  enable_encryption: 'encryption',
+  add_abort_multipart_rule: 'lifecycle',
+  add_noncurrent_expiration_rule: 'lifecycle',
+  add_cors_rule: 'cors',
+}
+
+function fixValue(
+  intent: Extract<Intent, { type: 'fix' }>,
+  read: <S extends ConfigSection>(section: S) => ConfigValues[S],
+): { title: string; value: ConfigValues[ConfigSection] } {
+  const lifecycleWith = (rule: ConfigValues['lifecycle']['rules'][number]) => {
+    const cur = read('lifecycle')
+    if (cur.rules.some((r) => r.id === rule.id)) {
+      throw new ChangeError(
+        'conflict',
+        `A lifecycle rule "${rule.id}" already exists. Edit it instead.`,
+      )
+    }
+    return { ...cur, rules: [...cur.rules, rule] }
+  }
+  switch (intent.fix) {
+    case 'enable_bpa':
+      return {
+        title: 'Turn on all four Block Public Access settings',
+        value: {
+          blockPublicAcls: true,
+          ignorePublicAcls: true,
+          blockPublicPolicy: true,
+          restrictPublicBuckets: true,
+        },
+      }
+    case 'remove_public_policy': {
+      const policy = read('policy')
+      const open = publicStatements(policy).map((s) => JSON.stringify(canonicalStatement(s)))
+      if (!policy || open.length === 0) {
+        throw new ChangeError('noop', 'The bucket policy has no public statement to remove.')
+      }
+      const kept = policyStatements(policy).filter(
+        (s) => !open.includes(JSON.stringify(canonicalStatement(s))),
+      )
+      const field = 'statement' in policy ? 'statement' : 'Statement'
+      return {
+        title: `Remove ${plural(open.length, 'public policy statement')}`,
+        value: kept.length > 0 ? { ...policy, [field]: kept } : null,
+      }
+    }
+    case 'enable_encryption':
+      if (read('encryption')) throw new ChangeError('noop', 'Default encryption is already on.')
+      return { title: 'Turn on default encryption (AES256)', value: { algorithm: 'AES256' } }
+    case 'add_abort_multipart_rule': {
+      const days = intent.days ?? 7
+      return {
+        title: `Discard unfinished multipart uploads after ${days} days`,
+        value: lifecycleWith({
+          id: `abort-incomplete-multipart-${days}d`,
+          status: 'Enabled',
+          prefix: '',
+          abortIncompleteMultipartDays: days,
+        }),
+      }
+    }
+    case 'add_noncurrent_expiration_rule': {
+      const days = intent.days ?? 90
+      return {
+        title: `Delete old object versions after ${days} days`,
+        value: lifecycleWith({
+          id: `expire-noncurrent-${days}d`,
+          status: 'Enabled',
+          prefix: '',
+          noncurrentExpirationDays: days,
+        }),
+      }
+    }
+    case 'add_cors_rule': {
+      if (!intent.corsRule)
+        throw new ChangeError('invalid', 'corsRule is required for add_cors_rule.')
+      const [rule] = parseSection('cors', [intent.corsRule], [])
+      return {
+        title: `Allow CORS from ${rule!.allowedOrigins.join(', ')}`,
+        value: [...read('cors'), rule!],
+      }
+    }
+  }
+}
+
+/** All delete markers above the newest real version, or why the key cannot be restored. */
+async function markersToRemove(
+  driver: StorageDriver,
+  bucket: string,
+  key: string,
+  own?: string,
+): Promise<{ markers: string[] } | { reason: string }> {
+  const mine: ObjectVersion[] = []
+  let cursor: string | undefined
+  do {
+    const page = await driver.listObjectVersions(bucket, { prefix: key, cursor, maxKeys: 1000 })
+    mine.push(...page.versions.filter((v) => v.key === key))
+    // Keys are listed in order, so once other keys show up after ours we have all of ours.
+    if (mine.length > 0 && page.versions.some((v) => v.key > key)) break
+    cursor = page.truncated ? page.nextCursor : undefined
+  } while (cursor)
+  if (!mine.some((v) => v.isLatest && v.isDeleteMarker)) return { reason: 'is not deleted' }
+  if (own && !mine.some((v) => v.isLatest && v.versionId === own)) {
+    return { reason: 'was changed and deleted again since' }
+  }
+  const real = mine.filter((v) => !v.isDeleteMarker)
+  if (real.length === 0) return { reason: 'has no older version left to restore' }
+  if (own) return { markers: [own] }
+  const newestReal = real.reduce((a, b) => (a.lastModified >= b.lastModified ? a : b)).lastModified
+  const markers = mine.filter(
+    (v) => v.isDeleteMarker && (v.isLatest || v.lastModified >= newestReal),
+  )
+  return { markers: markers.map((v) => v.versionId) }
+}
+
+async function listAll(
+  driver: StorageDriver,
+  bucket: string,
+  prefix: string,
+  cap: number,
+  signal?: AbortSignal,
+): Promise<{ objects: ListPage['objects']; capped: boolean }> {
+  const objects: ListPage['objects'] = []
+  let cursor: string | undefined
+  for (;;) {
+    signal?.throwIfAborted()
+    const page = await driver.listObjects(bucket, { prefix, delimiter: '', cursor, maxKeys: 1000 })
+    objects.push(...page.objects.filter((o) => !o.isFolder))
+    if (!page.truncated || !page.nextCursor) return { objects, capped: false }
+    if (objects.length >= cap) return { objects: objects.slice(0, cap), capped: true }
+    cursor = page.nextCursor
+  }
+}
+
+const isMd5 = (etag?: string) => Boolean(etag && /^[0-9a-f]{32}$/i.test(etag))
+
+/** Same content? Unknown counts as different: copying again is safe, skipping a change is not. */
+export function looksIdentical(
+  src: { size: number; etag?: string; lastModified?: string },
+  dst: { size: number; etag?: string; lastModified?: string },
+): boolean {
+  if (src.size !== dst.size) return false
+  if (src.etag && src.etag.toLowerCase() === dst.etag?.toLowerCase()) return true
+  if (isMd5(src.etag) && isMd5(dst.etag)) return false
+  // Multipart ETags depend on part sizes; fall back to "destination was written after the source".
+  return Boolean(src.lastModified && dst.lastModified && dst.lastModified > src.lastModified)
+}
+
+const asDir = (prefix = '') => (prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix)
+/** Only for a destination. Dropping the slash from a source would copy other objects. */
+const asDestDir = (prefix = '') => asDir(prefix.replace(/^\/+/, ''))
+
+/**
+ * A bucket of that name, whoever owns it. Listing buckets is not proof: it can be denied, or limited
+ * to the default bucket.
+ */
+export async function assertNoSuchBucket(driver: StorageDriver, bucket: string): Promise<void> {
+  try {
+    await driver.listObjects(bucket, { maxKeys: 1 })
+  } catch (err) {
+    const kind = classifyStorageError(err)
+    if (kind === 'bucket_not_found' || kind === 'not_found') return
+    if (kind !== 'forbidden') throw err
+  }
+  throw new ChangeError(
+    'conflict',
+    `A bucket named "${bucket}" already exists. Bucket names are shared with other accounts, so it may not be yours.`,
+  )
+}
+
+/** What the copies are stored as, where that is not simply "the same". */
+function classNote(from: StorageDriver, to: StorageDriver, storageClass?: string): string[] {
+  if (storageClass) return [`The copies are stored as ${storageClass}.`]
+  if (from.provider === to.provider) return []
+  return [
+    "The copies get the destination's default storage class, because providers name them differently.",
+  ]
+}
+
+export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promise<Resolved> {
+  const { driver, bucket } = ctx
+  const notes: string[] = []
+  const where = `in ${bucket}`
+
+  switch (intent.type) {
+    case 'config':
+    case 'fix': {
+      const gov = await driver.getBucketGovernance(bucket)
+      const section = intent.type === 'config' ? intent.section : FIX_SECTION[intent.fix]
+      if (!canWriteSection(driver, section)) {
+        throw new ChangeError(
+          'unsupported',
+          `${driver.provider} connections cannot change ${section} here.`,
+        )
+      }
+      const before = sectionFrom(gov, section)
+      if (intent.type === 'config' && intent.baseVersion !== sectionVersion(section, before)) {
+        throw new ChangeError(
+          'conflict',
+          `The ${section} of "${bucket}" changed after you read it. Reload it and make your change again.`,
+        )
+      }
+      const { title, value } =
+        intent.type === 'fix'
+          ? fixValue(intent, (s) => sectionFrom(gov, s))
+          : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
+      return {
+        title: `${title} ${where}`,
+        op: configOp(section, before, value as ConfigValues[typeof section]),
+        notes,
+        keepsVersions: gov.versioning === 'Enabled',
+      }
+    }
+
+    case 'delete': {
+      const versioned = await keepsVersions(driver, bucket)
+      const exact = intent.items.filter((i) => i.versionId)
+      const keys = intent.items.filter((i) => !i.versionId).map((i) => i.key)
+      if (exact.length > MAX_ITEMS)
+        throw new ChangeError('invalid', `At most ${MAX_ITEMS} versions.`)
+      const items: Extract<ChangeOp, { kind: 'delete' }>['items'] = exact.map((i) => ({
+        key: i.key,
+        versionId: i.versionId,
+      }))
+      if (keys.length > 0 || exact.length === 0) {
+        const found = await presentOnly(driver, bucket, requireKeys(keys), notes)
+        items.push(...found.map((s) => ({ key: s.key, etag: s.etag, size: s.size })))
+      }
+      return {
+        title: `Delete ${plural(items.length, exact.length > 0 ? 'version' : 'object')} ${where}`,
+        op: { kind: 'delete', items, versioned },
+        notes,
+        keepsVersions: versioned,
+      }
+    }
+
+    case 'undelete': {
+      const keys = requireKeys(intent.keys)
+      const items: Array<{ key: string; markerVersionIds: string[] }> = []
+      await eachLimit(keys, PARALLEL_READS, async (key) => {
+        const found = await markersToRemove(driver, bucket, key, ctx.ownMarkers?.get(key))
+        if ('markers' in found) items.push({ key, markerVersionIds: found.markers })
+        else notes.push(`"${key}" ${found.reason}, so it is left out.`)
+      })
+      if (items.length === 0) throw new ChangeError('noop', notes[0] ?? 'Nothing to restore.')
+      items.sort((a, b) => a.key.localeCompare(b.key))
+      return {
+        title: `Restore ${plural(items.length, 'deleted object')} ${where}`,
+        op: { kind: 'undelete', items },
+        notes,
+        keepsVersions: true,
+      }
+    }
+
+    case 'abort_multiparts': {
+      const hours = intent.olderThanHours ?? 24
+      const cutoff = Date.now() - hours * 3600_000
+      const uploads: Array<{ key: string; uploadId: string; initiated?: string }> = []
+      let recent = 0
+      let cursor: string | undefined
+      do {
+        const page = await driver.listMultipartUploads(bucket, { cursor })
+        for (const u of page.uploads) {
+          if (u.initiated && Date.parse(u.initiated) <= cutoff) uploads.push(u)
+          else recent++
+        }
+        cursor = page.truncated ? page.nextCursor : undefined
+      } while (cursor && uploads.length < MAX_ITEMS)
+      if (recent > 0) {
+        notes.push(
+          `${plural(recent, 'upload')} started within ${hours} hours (or of unknown age) are kept.`,
+        )
+      }
+      if (cursor) notes.push(`There are more; this change covers the first ${uploads.length}.`)
+      if (uploads.length === 0) {
+        throw new ChangeError(
+          'noop',
+          `No unfinished upload is older than ${hours} hours. ${notes.join(' ')}`.trim(),
+        )
+      }
+      return {
+        title: `Discard ${plural(uploads.length, 'unfinished upload')} ${where}`,
+        op: { kind: 'abort_multiparts', uploads },
+        notes,
+        keepsVersions: false,
+      }
+    }
+
+    case 'copy': {
+      const destConnectionId = intent.destConnectionId || driver.id
+      const dest = ctx.connect(destConnectionId)
+      const found = await presentOnly(driver, bucket, requireKeys(intent.keys), notes)
+      const pairs = found.map((s) => ({
+        src: s,
+        destKey: `${asDestDir(intent.destPrefix)}${s.key}`,
+      }))
+      if (dest.id === driver.id && intent.destBucket === bucket && !asDestDir(intent.destPrefix)) {
+        throw new ChangeError('invalid', 'Source and destination are the same.')
+      }
+      const existing = await statAll(
+        dest,
+        intent.destBucket,
+        pairs.map((p) => p.destKey),
+      )
+      const items: CopyItem[] = pairs.map(({ src, destKey }) => ({
+        key: src.key,
+        destKey,
+        size: src.size,
+        etag: src.etag,
+        destEtag: existing.get(destKey) ? (existing.get(destKey)!.etag ?? '') : null,
+      }))
+      return {
+        title: `Copy ${plural(items.length, 'object')} from ${bucket} to ${dest.id}/${intent.destBucket}/${asDestDir(intent.destPrefix)}`,
+        op: {
+          kind: 'copy',
+          items,
+          destConnectionId: dest.id,
+          destBucket: intent.destBucket,
+          storageClass: intent.storageClass,
+          skipped: 0,
+        },
+        notes: [...notes, ...classNote(driver, dest, intent.storageClass)],
+        keepsVersions: await keepsVersions(dest, intent.destBucket),
+      }
+    }
+
+    case 'sync': {
+      const dest = ctx.connect(intent.destConnectionId || driver.id)
+      const srcPrefix = asDir(intent.prefix)
+      const destPrefix = asDestDir(intent.destPrefix)
+      const sameBucket = dest.id === driver.id && intent.destBucket === bucket
+      if (sameBucket && (destPrefix.startsWith(srcPrefix) || srcPrefix.startsWith(destPrefix))) {
+        throw new ChangeError('invalid', 'Source and destination overlap.')
+      }
+      const [src, dst] = await Promise.all([
+        listAll(driver, bucket, srcPrefix, MAX_LISTING, ctx.signal),
+        listAll(dest, intent.destBucket, destPrefix, MAX_LISTING, ctx.signal),
+      ])
+      if (src.capped || dst.capped) {
+        throw new ChangeError(
+          'unsupported',
+          `The ${src.capped ? 'source' : 'destination'} prefix holds more than ${MAX_LISTING} objects, which is too many to compare. Use a narrower prefix.`,
+        )
+      }
+      if (src.objects.length === 0)
+        throw new ChangeError('not_found', `No objects under "${srcPrefix}".`)
+      const there = new Map(dst.objects.map((o) => [o.key, o]))
+      const items: CopyItem[] = []
+      let skipped = 0
+      let assumed = 0
+      let more = false
+      for (const o of src.objects) {
+        const destKey = `${destPrefix}${o.key.slice(srcPrefix.length)}`
+        const current = there.get(destKey)
+        if (current && looksIdentical(o, current)) {
+          skipped++
+          if (o.etag?.toLowerCase() !== current.etag?.toLowerCase()) assumed++
+        } else if (items.length >= MAX_SYNC_OBJECTS) {
+          more = true
+          break
+        } else {
+          items.push({
+            key: o.key,
+            destKey,
+            size: o.size,
+            etag: o.etag,
+            destEtag: current ? (current.etag ?? '') : null,
+          })
+        }
+      }
+      if (more) {
+        notes.push(
+          `PARTIAL: this copies the first ${MAX_SYNC_OBJECTS} objects that differ. Run it again afterwards for the rest.`,
+        )
+      }
+      if (assumed > 0) {
+        notes.push(
+          `${assumed} of the up-to-date objects were compared by size and date only, because their checksums cannot be compared.`,
+        )
+      }
+      if (items.length === 0) {
+        throw new ChangeError(
+          'noop',
+          `All ${skipped} listed objects are already up to date. ${notes.join(' ')}`.trim(),
+        )
+      }
+      const replaced = items.filter((i) => i.destEtag !== null).length
+      notes.push(
+        `${items.length - replaced} new, ${replaced} replaced, ${skipped} already up to date. Nothing is deleted at the destination.`,
+      )
+      return {
+        title: `Sync ${bucket}/${srcPrefix} to ${dest.id}/${intent.destBucket}/${destPrefix}`,
+        op: {
+          kind: 'copy',
+          items,
+          destConnectionId: dest.id,
+          destBucket: intent.destBucket,
+          storageClass: intent.storageClass,
+          skipped,
+        },
+        notes: [...notes, ...classNote(driver, dest, intent.storageClass)],
+        keepsVersions: await keepsVersions(dest, intent.destBucket),
+      }
+    }
+
+    case 'storage_class': {
+      const storageClass = intent.storageClass.trim()
+      if (!storageClass) throw new ChangeError('invalid', 'storageClass is required.')
+      const found = await presentOnly(driver, bucket, requireKeys(intent.keys), notes)
+      const items = found
+        .filter((s) => (s.storageClass || 'STANDARD').toUpperCase() !== storageClass.toUpperCase())
+        .map((s) => ({ key: s.key, etag: s.etag, size: s.size }))
+      if (items.length === 0)
+        throw new ChangeError('noop', `These objects are already ${storageClass}.`)
+      const versioned = await keepsVersions(driver, bucket)
+      if (versioned)
+        notes.push('The bucket keeps versions, so the old copies stay and are billed too.')
+      return {
+        title: `Move ${plural(items.length, 'object')} to ${storageClass} ${where}`,
+        op: { kind: 'storage_class', items, storageClass },
+        notes,
+        keepsVersions: versioned,
+      }
+    }
+
+    case 'tags': {
+      const stat = await driver.statObject(bucket, intent.key)
+      if (stat.tagsUnreadable) {
+        throw new ChangeError(
+          'unreadable',
+          `The current tags of "${intent.key}" could not be read, and writing tags replaces all of them.`,
+        )
+      }
+      if (intent.baseTags && !sameJson(intent.baseTags, stat.tags)) {
+        throw new ChangeError(
+          'conflict',
+          `The tags of "${intent.key}" changed after you read them.`,
+        )
+      }
+      if (sameJson(stat.tags, intent.tags))
+        throw new ChangeError('noop', 'The tags are already set.')
+      return {
+        title: `Change tags of ${intent.key} ${where}`,
+        op: { kind: 'tags', key: intent.key, before: stat.tags, after: intent.tags },
+        notes,
+        keepsVersions: false,
+      }
+    }
+
+    case 'folder': {
+      const prefix = intent.prefix
+      const segments = prefix.slice(0, -1).split('/')
+      const bad =
+        !prefix.endsWith('/') ||
+        segments.some((s) => !s || s === '.' || s === '..') ||
+        /[\\\p{Cc}]/u.test(prefix)
+      if (bad) {
+        throw new ChangeError(
+          'invalid',
+          'A folder name must end with "/", and cannot contain empty, "." or ".." parts, backslashes or control characters.',
+        )
+      }
+      if (await statOrNull(driver, bucket, prefix)) {
+        throw new ChangeError('noop', `Folder "${prefix}" already exists.`)
+      }
+      return {
+        title: `Create folder ${prefix} ${where}`,
+        op: { kind: 'folder', prefix },
+        notes,
+        keepsVersions: false,
+      }
+    }
+
+    case 'create_bucket': {
+      const valid =
+        /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) &&
+        !/\.\.|\.-|-\./.test(bucket) &&
+        !/^\d{1,3}(\.\d{1,3}){3}$/.test(bucket)
+      if (!valid) {
+        throw new ChangeError(
+          'invalid',
+          'A bucket name is 3-63 lowercase letters, digits, hyphens or dots, starting and ending with a letter or digit.',
+        )
+      }
+      if (!driver.createBucket) {
+        throw new ChangeError(
+          'unsupported',
+          `${driver.provider} connections cannot create buckets here.`,
+        )
+      }
+      // us-east-1 answers a repeated CreateBucket with success and resets the bucket's ACL.
+      await assertNoSuchBucket(driver, bucket)
+      return {
+        title: `Create bucket ${bucket} on ${driver.id}`,
+        op: { kind: 'create_bucket' },
+        notes,
+        keepsVersions: false,
+      }
+    }
+
+    case 'share': {
+      const method = intent.method ?? 'GET'
+      const expiresInSec = Math.trunc(intent.expiresInSec)
+      if (!(expiresInSec >= 60 && expiresInSec <= 604_800)) {
+        throw new ChangeError('invalid', 'A link can last from 60 seconds to 7 days.')
+      }
+      if (method === 'GET' && !(await statOrNull(driver, bucket, intent.key))) {
+        throw new ChangeError('not_found', `"${intent.key}" does not exist.`)
+      }
+      notes.push(
+        'Anyone who has the link can use it until it expires. It cannot be listed or revoked here.',
+      )
+      return {
+        title: `Create a ${method === 'GET' ? 'download' : 'upload'} link for ${intent.key} ${where}`,
+        op: { kind: 'share', key: intent.key, expiresInSec, method },
+        notes,
+        keepsVersions: false,
+      }
+    }
+
+    case 'put': {
+      if (!intent.key) throw new ChangeError('invalid', 'An object key is required.')
+      const stat = await statOrNull(driver, bucket, intent.key)
+      const editing = intent.baseEtag !== undefined
+      if (editing && (!stat || stat.etag !== intent.baseEtag)) {
+        throw new ChangeError(
+          'conflict',
+          stat
+            ? `"${intent.key}" was changed by someone else after you opened it.`
+            : `"${intent.key}" was deleted after you opened it.`,
+        )
+      }
+      if (editing && stat?.tagsUnreadable) {
+        throw new ChangeError(
+          'unreadable',
+          `The tags of "${intent.key}" could not be read, so saving would drop them.`,
+        )
+      }
+      return {
+        title: `${editing ? 'Save' : 'Upload'} ${intent.key} ${where}`,
+        op: {
+          kind: 'put',
+          key: intent.key,
+          size: intent.size,
+          contentType: intent.contentType,
+          storageClass: intent.storageClass,
+          destEtag: stat ? (stat.etag ?? '') : null,
+          preserve: editing,
+        },
+        notes,
+        keepsVersions: stat ? await keepsVersions(driver, bucket) : false,
+      }
+    }
+  }
+}
+
+export function describeError(err: unknown): string {
+  const kind = classifyStorageError(err)
+  const message = err instanceof Error ? err.message : String(err)
+  return kind === 'forbidden' ? `Access denied: ${message}` : message
+}

@@ -10,8 +10,13 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { readUserConfig, type StorageProfile, upsertStorageProfile } from '../state/files.js'
-import { resolveStorageProfile } from '../storage/s3.js'
+import {
+  NoConnectionError,
+  readUserConfig,
+  resolveStorageProfile,
+  type StorageProfile,
+  upsertStorageProfile,
+} from '../state/files.js'
 import { CosStorageDriver } from './cos.js'
 import { OssStorageDriver } from './oss.js'
 import { S3StorageDriver } from './s3.js'
@@ -44,36 +49,27 @@ export function createDriverFromProfile(profile: StorageProfile): StorageDriver 
   return new S3StorageDriver(profile)
 }
 
+/** Which provider, endpoint and account a connection name stands for right now. */
+export function connectionTarget(connectionId: string): { place: string; account: string } {
+  if (connectionId === 'sandbox') return { place: 'sandbox', account: '' }
+  const { provider, endpoint, accessKeyId } = resolveStorageProfile(connectionId)
+  return {
+    place: `${provider} ${endpoint?.trim() ?? ''}`,
+    account: createHash('sha256').update(accessKeyId).digest('hex').slice(0, 16),
+  }
+}
+
 export function getDriver(connectionId?: string): StorageDriver {
   const id = (connectionId || '').trim()
   if (id === 'sandbox') return getSandboxDriver()
 
-  const cfg = readUserConfig()
-  const profiles = cfg.storageProfiles || []
-  let chosen: StorageProfile | undefined
-  if (id) {
-    chosen = profiles.find((p) => p.name.toLowerCase() === id.toLowerCase())
-    if (!chosen) {
-      try {
-        chosen = resolveStorageProfile(id)
-      } catch {
-        throw new Error(`Storage connection "${id}" not found.`)
-      }
-    }
-  } else if (cfg.defaultStorageProfile) {
-    chosen =
-      profiles.find((p) => p.name.toLowerCase() === cfg.defaultStorageProfile!.toLowerCase()) ||
-      profiles[0]
-  } else {
-    chosen = profiles[0]
-  }
-
-  if (!chosen) {
-    try {
-      chosen = resolveStorageProfile()
-    } catch {
-      return getSandboxDriver()
-    }
+  let chosen: StorageProfile
+  try {
+    chosen = resolveStorageProfile(id || undefined)
+  } catch (err) {
+    // Nothing is connected yet: show the demo data. A named connection must exist.
+    if (err instanceof NoConnectionError && !id) return getSandboxDriver()
+    throw err
   }
 
   const secretHash = createHash('sha256')
@@ -312,6 +308,44 @@ export function importDiscoveredConnection(conn: DiscoveredConnection): StorageP
   return profile
 }
 
+export interface ConnectionInfo {
+  id: string
+  name: string
+  provider: string
+  region: string
+  endpoint?: string
+  defaultBucket?: string
+  isDefault: boolean
+  builtIn: boolean
+}
+
+/** Saved connections without their secrets, then the built-in sandbox. */
+export function listConnections(): ConnectionInfo[] {
+  const cfg = readUserConfig()
+  const saved = cfg.storageProfiles ?? []
+  const fallback = cfg.defaultStorageProfile?.toLowerCase() ?? saved[0]?.name.toLowerCase()
+  return [
+    ...saved.map((p) => ({
+      id: p.name,
+      name: p.name,
+      provider: p.provider,
+      region: p.region,
+      endpoint: p.endpoint,
+      defaultBucket: p.defaultBucket,
+      isDefault: p.name.toLowerCase() === fallback,
+      builtIn: false,
+    })),
+    {
+      id: 'sandbox',
+      name: 'Sandbox (Demo)',
+      provider: 'sandbox',
+      region: 'us-east-1',
+      isDefault: saved.length === 0,
+      builtIn: true,
+    },
+  ]
+}
+
 export const PROVIDER_CATALOG = [
   {
     id: 'aws',
@@ -328,12 +362,12 @@ export const PROVIDER_CATALOG = [
       'cn-north-1',
       'cn-northwest-1',
     ],
-    endpointPlaceholder: '(留空即使用 AWS 标准区域端点)',
+    endpointPlaceholder: 'https://s3.us-east-1.amazonaws.com',
     requiresEndpoint: false,
   },
   {
     id: 'oss',
-    label: '阿里云 OSS',
+    label: 'Alibaba Cloud OSS (阿里云)',
     badge: 'OSS',
     defaultRegion: 'oss-cn-hangzhou',
     regions: [
@@ -344,12 +378,12 @@ export const PROVIDER_CATALOG = [
       'oss-cn-hongkong',
       'oss-ap-southeast-1',
     ],
-    endpointPlaceholder: '可选，如 https://oss-cn-hangzhou.aliyuncs.com',
+    endpointPlaceholder: 'https://oss-cn-hangzhou.aliyuncs.com',
     requiresEndpoint: false,
   },
   {
     id: 'cos',
-    label: '腾讯云 COS',
+    label: 'Tencent Cloud COS (腾讯云)',
     badge: 'COS',
     defaultRegion: 'ap-guangzhou',
     regions: [
@@ -361,7 +395,7 @@ export const PROVIDER_CATALOG = [
       'ap-hongkong',
       'ap-singapore',
     ],
-    endpointPlaceholder: '可选（自动按 Region 路由，桶名含 -AppID）',
+    endpointPlaceholder: 'https://cos.ap-guangzhou.myqcloud.com',
     requiresEndpoint: false,
   },
   {
@@ -384,7 +418,7 @@ export const PROVIDER_CATALOG = [
   },
   {
     id: 's3-compatible',
-    label: '通用 S3 兼容',
+    label: 'S3-compatible',
     badge: 'S3',
     defaultRegion: 'us-east-1',
     regions: ['us-east-1'],

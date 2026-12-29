@@ -1,37 +1,48 @@
 ---
 name: s3-403-triage
-description: Diagnose AWS S3 HTTP 403 AccessDenied across all 9 authorization layers (SCP, VPCe, Permission Boundary, Session Policy, Account+Bucket BPA, Bucket/AccessPoint Policy, ObjectWriter ACL ownership, IAM Identity, SSE-KMS :root delegation) using bundled deterministic eval-access.mjs.
+description: Find out why an S3 request gets 403 AccessDenied - bucket policy, Block Public Access, object ownership, IAM, KMS, SCP, VPC endpoint, or an expired presigned URL.
 ---
 
-# S3 403 AccessDenied Triage
+# S3 403 AccessDenied
 
-Never guess the cause of an S3 403. Collect live policy layers in parallel with read-only `aws` CLI calls, then run the bundled `eval-access.mjs` script for a deterministic verdict.
+Do not guess. Collect the facts, say which policy layers you could not see, and give a verdict only for what you saw.
 
-## Step 1 — Collect Live Layers (Read-Only)
-Run via `bash`:
+## Step 1: read the error
+Ask for the full error text, the caller's ARN, the action and the key. For callers in the same account or organization, AWS names the cause:
+- `with an explicit deny in a <type> policy`: that policy has a matching Deny. Adding an Allow elsewhere does not help.
+- `because no <type> policy allows the <action> action`: an Allow is missing there.
+- Plain `Access Denied` is normal across organizations and names nothing.
+
+S3 also returns 403 for a missing key if the caller has no `s3:ListBucket`. For a presigned URL, start with `inspect_storage` operation `explain_url`: it shows expiry, region and signing problems.
+
+## Step 2: collect what you can see (`inspect_storage`)
+- `bucket_config`: policy, bucket-level Block Public Access, ownership, encryption key. Unreadable means unknown.
+- `stat` on the object: whether it exists for this connection, and its details.
+
+You see the bucket through the saved connection, not as the failing caller. You cannot see IAM policies, SCPs, KMS key policies, VPC endpoint policies, object ACLs or account-level Block Public Access.
+
+## Step 3: ask the user for the rest (you cannot run these)
+Only what the case needs, for example:
 ```bash
-aws s3api get-public-access-block --bucket "$BUCKET"
-aws s3control get-public-access-block --account-id "$ACCOUNT_ID"
-aws s3api get-bucket-policy --bucket "$BUCKET"
-aws s3api get-bucket-ownership-controls --bucket "$BUCKET"
-aws s3api get-bucket-acl --bucket "$BUCKET"
-aws s3api head-object --bucket "$BUCKET" --key "$KEY"
-aws s3api get-object-acl --bucket "$BUCKET" --key "$KEY"
-```
-If `head-object` returns `SSEKMSKeyId`:
-```bash
-aws kms get-key-policy --key-id "$KMS_KEY_ARN" --policy-name default
+aws sts get-caller-identity
+aws iam list-attached-role-policies --role-name ROLE
+aws s3control get-public-access-block --account-id ACCOUNT_ID
+aws kms get-key-policy --key-id KEY_ARN --policy-name default
+aws s3api get-object-acl --bucket BUCKET --key KEY
 ```
 
-## Step 2 — Run Deterministic 9-Layer Evaluator
-Write a JSON payload `{ "request": { ... }, "state": { ... } }` to `~/.sagent/tmp/access.json` and run:
-```bash
-sagent eval-access --input ~/.sagent/tmp/access.json
-```
+## Step 4: evaluate
+Call `eval_access` with:
+- `request`: `action`, `bucket`, `key`, `principalArn`, `kmsKeyArn` for KMS-encrypted objects, and `context` for condition keys you know (for example `aws:SourceIp`).
+- `state`: `bucketOwnerAccountId`, `bucketPolicy`, `bucketBpa`, `accountBpa`, `ownershipControls`, `bucketAcl`, `objectAcl`, `identityPolicy`, `permissionBoundary`, `sessionPolicy`, `scpPolicy`, `vpcePolicy`, `kmsKeyPolicy`.
 
-## Classic S3 403 Traps to Always Check
-1. **Cross-account requires BOTH**: Bucket Policy Allow **AND** Caller IAM Identity Allow (plus KMS Key Policy + IAM KMS Allow if SSE-KMS).
-2. **KMS `:root` delegation trap**: `Principal: arn:aws:iam::<acct>:root` in a KMS Key Policy ONLY delegates to IAM — it does NOT directly grant access unless the caller's IAM policy explicitly grants `kms:Decrypt` (and `kms:GenerateDataKey` for `PutObject`/`CopyObject`).
-3. **ObjectWriter ownership 403**: When `OwnershipControls != BucketOwnerEnforced` and a partner account uploaded an object without `bucket-owner-full-control`, the bucket owner's bucket policy CANNOT grant access to that object.
-4. **CloudFront OAC**: Bucket policy MUST allow `Service: cloudfront.amazonaws.com` scoped with `Condition: { StringEquals: { "AWS:SourceArn": "arn:aws:cloudfront::..." } }`, AND if SSE-KMS is enabled, the KMS Key Policy must also grant `kms:Decrypt` to `cloudfront.amazonaws.com` with `AWS:SourceArn`.
-5. **Presigned URL 403**: Check expiry (`X-Amz-Date + X-Amz-Expires`), STS `ASIA...` missing `X-Amz-Security-Token`, host/region mismatch, or extra unsigned headers.
+For each layer: leave it out if you do not have it (not checked), give `null` if you read it and there is none. Never guess. The verdict is `INDETERMINATE` when a missing layer could change it; name that layer to the user and ask for it. An ALLOW result holds only for the layers you gave.
+
+## Common causes
+1. **Cross-account**: both the bucket policy and the caller's IAM policy must allow it. For SSE-KMS, the key policy and the caller's IAM policy must allow the key as well.
+2. **KMS `:root`**: a key policy that names the account root lets IAM policies grant access; the caller still needs `kms:Decrypt` (reads) or `kms:GenerateDataKey` (writes) in IAM. The AWS managed key `aws/s3` cannot be shared across accounts.
+3. **Object ownership**: unless ownership is `BucketOwnerEnforced`, objects uploaded by another account can belong to that account, and the bucket policy does not cover them.
+4. **RestrictPublicBuckets**: one public statement makes the whole policy public, which also blocks the other accounts it names.
+5. **CloudFront OAC**: the bucket policy must allow `cloudfront.amazonaws.com` with `AWS:SourceArn` set to the distribution. With SSE-KMS, the key policy must allow it too.
+
+Suggest the smallest Allow that fixes the cause. Bucket-side fixes go through `propose_change`; IAM, KMS and organization changes are for the user to make. Never suggest making the bucket public to clear a 403.

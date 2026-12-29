@@ -1,21 +1,12 @@
-/**
- * Storage Agent Workbench Server (`src/web/server.ts`).
- *
- * Serves the Vite-built React 19 + Tailwind v4 Workbench UI (`EMBEDDED_WEB_ASSETS` or `dist-web/`)
- * and exposes the complete Multi-Cloud Object Storage + Analytics + Lakehouse + Transfer + Ops
- * + Context-Aware AI Copilot REST & SSE API.
- */
+/** The workbench: serves the UI and the local HTTP API behind one access token. */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { extname, join, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { generateText } from 'ai'
-import { type AgentActionCard, extractActionCardsFromToolResult } from '../agent/cards.js'
+import { type AgentActionCard, cardsFromToolResult } from '../agent/cards.js'
 import { runAgentTurn } from '../agent/loop.js'
 import {
-  formatFriendlyError,
+  describeModelError,
   hasConfiguredModel,
   type ProviderName,
   parseModelSpec,
@@ -24,318 +15,83 @@ import {
   verifyModelConnection,
   WORKBENCH_MODEL_PRESETS,
 } from '../agent/model.js'
+import { readBucket } from '../change/config.js'
+import { parseIntent } from '../change/intent.js'
+import { jobs, type TransferJob } from '../change/jobs.js'
+import {
+  applyChange,
+  changeEvents,
+  changeView,
+  proposeChange,
+  proposeUndo,
+  rejectChange,
+} from '../change/kernel.js'
+import { externalWriteCounter, getChange, listChanges } from '../change/store.js'
+import type { Change } from '../change/types.js'
 import {
   clearDriverCache,
   createDriverFromProfile,
   discoverAmbientConnections,
   getDriver,
   importDiscoveredConnection,
+  listConnections,
   PROVIDER_CATALOG,
 } from '../drivers/registry.js'
-import type { CorsRule, PublicAccessBlockConfig, RefererConfig } from '../drivers/types.js'
-import { analyzeBucketSpace, type SpaceAnalyticsReport } from '../engine/analytics.js'
-import {
-  analyzeBucketInventory,
-  discoverBucketInventories,
-  InventoryValidationError,
-} from '../engine/inventory.js'
-import {
-  inspectCloudLakehouseDetailed,
-  type LakehouseInspectionResult,
-} from '../engine/lakehouse.js'
-import {
-  applyUnifiedSnapshot,
-  listUnifiedSnapshots,
-  loadUnifiedSnapshot,
-  previewSafeFix,
-  probeCors,
-  restoreDeletedObjects,
-  rollbackUnifiedSnapshot,
-  runDriverAudit,
-  type SafeFixActionId,
-  scanDeletedObjects,
-} from '../engine/ops.js'
+import { analyzeBucketSpace } from '../engine/analytics.js'
+import { type AuditReport, renderAuditHtml, runAudit, runDemoAudit } from '../engine/audit.js'
+import { probeCors } from '../engine/cors.js'
+import { scanDeletedObjects } from '../engine/deleted.js'
+import { analyzeBucketInventory, discoverBucketInventories } from '../engine/inventory.js'
+import { inspectCloudLakehouseDetailed } from '../engine/lakehouse.js'
 import { previewObject } from '../engine/preview.js'
 import { searchBucketObjects } from '../engine/search.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
-import { getMaxUploadBytes, type TransferJob, transferManager } from '../engine/transfers.js'
-import { APP_VERSION, EMBEDDED_WEB_ASSETS } from '../generated/assets.js'
+import { APP_VERSION } from '../generated/assets.js'
 import {
   type ApprovalDecision,
   type ApprovalRequest,
   PermissionGate,
+  SAFETY_MODES,
   type SafetyMode,
 } from '../safety/policy.js'
 import { registerRuntimeSecret } from '../safety/redact.js'
 import {
   assertSafeCosEndpoint,
   assertSafeExternalUrl,
-  parseStrictBpaConfig,
-  validateBucketName,
+  isMetadataOrLinkLocalHost,
 } from '../safety/url.js'
+import { findLegacyHome } from '../state/db.js'
 import {
   createSession,
   deleteSession,
+  getMaxUploadBytes,
   listSessions,
   loadSession,
   probeEnvironment,
-  readUserConfig,
   removeStorageProfile,
+  type SessionData,
   type StorageProfile,
   updateUserConfig,
   upsertStorageProfile,
 } from '../state/files.js'
 import { listSkillSummaries } from '../state/skills.js'
-import {
-  type AuditReport,
-  computeHealthScore,
-  renderAuditHtml,
-  runDemoStorageAudit,
-} from '../storage/audit.js'
-import { listSnapshots } from '../storage/mutate.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
-import { listSafeStorageProfiles } from '../storage/s3.js'
 import { type ConnectedMcp, connectMcpServers } from '../tools/mcp.js'
-
-class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message)
-    this.name = 'HttpError'
-  }
-}
-
-function safeDecodeURIComponent(raw: string, label = 'parameter'): string {
-  try {
-    return decodeURIComponent(raw)
-  } catch {
-    throw new HttpError(400, `Malformed URL-encoded ${label}.`)
-  }
-}
-
-const MIME_BY_EXT: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-  '.json': 'application/json; charset=utf-8',
-}
-
-function safeInt(raw: unknown, fallback: number, min: number, max: number): number {
-  if (raw === null || raw === undefined) return fallback
-  if (typeof raw === 'string' && raw.trim() === '') return fallback
-  const n = Number(raw)
-  if (!Number.isFinite(n)) return fallback
-  return Math.min(max, Math.max(min, Math.trunc(n)))
-}
-
-function resolveDiskWebAsset(pathname: string): { contentType: string; buf: Buffer } | null {
-  try {
-    const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
-    const distWeb = resolve(join(root, 'dist-web'))
-    if (!existsSync(distWeb)) return null
-    const rel = pathname === '/' ? '/index.html' : pathname
-    const safe = resolve(distWeb, `.${rel}`)
-    if (safe !== distWeb && !safe.startsWith(`${distWeb}${sep}`)) return null
-    if (!existsSync(safe) || !statSync(safe).isFile()) return null
-    const buf = readFileSync(safe)
-    const ct = MIME_BY_EXT[extname(safe).toLowerCase()] || 'application/octet-stream'
-    return { contentType: ct, buf }
-  } catch {
-    return null
-  }
-}
-
-function serveWebAsset(pathname: string, res: ServerResponse): boolean {
-  const key = pathname === '/' ? '/index.html' : pathname
-  const disk = resolveDiskWebAsset(key)
-  if (disk) {
-    res.writeHead(200, {
-      'content-type': disk.contentType,
-      'cache-control': key.startsWith('/assets/')
-        ? 'public, max-age=31536000, immutable'
-        : 'no-cache',
-    })
-    res.end(disk.buf)
-    return true
-  }
-  const emb = EMBEDDED_WEB_ASSETS[key]
-  if (emb) {
-    const body = emb.encoding === 'base64' ? Buffer.from(emb.data, 'base64') : emb.data
-    res.writeHead(200, {
-      'content-type': emb.contentType,
-      'cache-control': key.startsWith('/assets/')
-        ? 'public, max-age=31536000, immutable'
-        : 'no-cache',
-    })
-    res.end(body)
-    return true
-  }
-  return false
-}
-
-async function readJsonBody(
-  req: IncomingMessage,
-  maxBytes = 2 * 1024 * 1024,
-): Promise<Record<string, any>> {
-  const rawLen =
-    typeof req.headers['content-length'] === 'string' ? req.headers['content-length'].trim() : ''
-  if (/^\d+$/.test(rawLen) && Number(rawLen) > maxBytes) {
-    throw new HttpError(413, 'Request body too large')
-  }
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const chunk of req) {
-    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
-    total += b.length
-    if (total > maxBytes) throw new HttpError(413, 'Request body too large')
-    chunks.push(b)
-  }
-  const raw = Buffer.concat(chunks).toString('utf8').trim()
-  if (!raw) return {}
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    throw new HttpError(400, 'Invalid JSON request body')
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new HttpError(400, 'Request body must be a JSON object')
-  }
-  return parsed as Record<string, any>
-}
-
-export function isNewerSemver(candidate: string, current: string): boolean {
-  const parse = (v: string) =>
-    v
-      .trim()
-      .replace(/^v/i, '')
-      .split('-')[0]!
-      .split('.')
-      .map((n) => Number.parseInt(n, 10) || 0)
-  const a = parse(candidate)
-  const b = parse(current)
-  for (let i = 0; i < 3; i++) {
-    const av = a[i] ?? 0
-    const bv = b[i] ?? 0
-    if (av !== bv) return av > bv
-  }
-  return false
-}
-
-interface UpdateCheckResult {
-  currentVersion: string
-  latestVersion: string
-  updateAvailable: boolean
-  releaseUrl: string | null
-  enabled: boolean
-  checked: boolean
-}
-
-const UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000
-let updateCheckCache: { expiresAt: number; data: UpdateCheckResult } | null = null
-
-export function resetUpdateCheckCache(): void {
-  updateCheckCache = null
-}
-
-function isUpdateCheckDisabledByEnv(): boolean {
-  return process.env.SAGENT_NO_UPDATE_CHECK === '1'
-}
-
-async function checkLatestRelease(opts?: {
-  manual?: boolean
-  force?: boolean
-}): Promise<UpdateCheckResult> {
-  const disabledByEnv = isUpdateCheckDisabledByEnv()
-  const autoEnabled = !disabledByEnv && readUserConfig().autoUpdateCheck === true
-  const fallback: UpdateCheckResult = {
-    currentVersion: APP_VERSION,
-    latestVersion: APP_VERSION,
-    updateAvailable: false,
-    releaseUrl: null,
-    enabled: autoEnabled,
-    checked: false,
-  }
-  if (disabledByEnv || (!opts?.manual && !autoEnabled)) {
-    return fallback
-  }
-  const now = Date.now()
-  if (!opts?.force && updateCheckCache && updateCheckCache.expiresAt > now) {
-    return { ...updateCheckCache.data, enabled: autoEnabled }
-  }
-  try {
-    const res = await fetch(
-      'https://api.github.com/repos/hxddh/storage-agent-workbench/releases/latest',
-      {
-        headers: {
-          accept: 'application/vnd.github+json',
-          'user-agent': `storage-agent/${APP_VERSION}`,
-        },
-        signal: AbortSignal.timeout(4500),
-      },
-    )
-    if (!res.ok) {
-      void res.body?.cancel().catch(() => {})
-      return fallback
-    }
-    const json = (await res.json()) as { tag_name?: string; html_url?: string }
-    const latest = String(json.tag_name || '')
-      .trim()
-      .replace(/^v/i, '')
-    if (!/^\d+\.\d+\.\d+$/.test(latest)) return fallback
-    const data: UpdateCheckResult = {
-      currentVersion: APP_VERSION,
-      latestVersion: latest,
-      updateAvailable: isNewerSemver(latest, APP_VERSION),
-      releaseUrl:
-        typeof json.html_url === 'string' && json.html_url.startsWith('https://')
-          ? json.html_url
-          : `https://github.com/hxddh/storage-agent-workbench/releases/tag/v${latest}`,
-      enabled: autoEnabled,
-      checked: true,
-    }
-    updateCheckCache = { expiresAt: now + UPDATE_CHECK_TTL_MS, data }
-    return data
-  } catch {
-    return fallback
-  }
-}
-
-function sendJson(
-  res: ServerResponse,
-  status: number,
-  data: unknown,
-  extraHeaders?: Record<string, string>,
-): void {
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
-    ...(extraHeaders || {}),
-  })
-  res.end(JSON.stringify(data))
-}
-
-function parseCookies(header?: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  if (!header) return out
-  for (const part of header.split(';')) {
-    const eq = part.indexOf('=')
-    if (eq <= 0) continue
-    const k = part.slice(0, eq).trim()
-    const rawVal = part.slice(eq + 1).trim()
-    try {
-      out[k] = decodeURIComponent(rawVal)
-    } catch {
-      out[k] = rawVal
-    }
-  }
-  return out
-}
+import {
+  errorResponse,
+  HttpError,
+  openEvents,
+  parseCookies,
+  readJson,
+  sendJson,
+  serveAsset,
+} from './http.js'
+import { ScanCache } from './scan-cache.js'
+import {
+  autoUpdateCheckEnabled,
+  checkLatestRelease,
+  updateCheckDisabledByEnv,
+} from './update-check.js'
 
 export interface WebServerOptions {
   cwd: string
@@ -344,8 +100,143 @@ export interface WebServerOptions {
   host?: string
   port?: number
   token?: string
-  /** Optional programmatic language model override used exclusively by automated tests. */
+  /** Used only by tests. */
   testModel?: ResolvedModel
+}
+
+const COOKIE = 'sagent_auth'
+const MODEL_PROVIDERS = ['anthropic', 'openai', 'gemini', 'compatible'] as const
+const STORAGE_PROVIDERS = ['aws', 'r2', 'oss', 'cos', 'minio', 's3-compatible'] as const
+const DEFAULT_REGION: Record<StorageProfile['provider'], string> = {
+  aws: 'us-east-1',
+  r2: 'auto',
+  oss: 'oss-cn-hangzhou',
+  cos: 'ap-guangzhou',
+  minio: 'us-east-1',
+  's3-compatible': 'us-east-1',
+}
+
+/** Returned by a route that wrote the response itself. */
+const DONE = Symbol('done')
+
+interface Ctx {
+  req: IncomingMessage
+  res: ServerResponse
+  query: URLSearchParams
+  /** Decoded `:name` parts of the path. */
+  params: string[]
+  json: () => Promise<Record<string, unknown>>
+}
+type Handler = (c: Ctx) => unknown
+
+const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+const optional = (v: unknown) => text(v) || undefined
+
+function required(source: URLSearchParams | Record<string, unknown>, name: string): string {
+  const raw = source instanceof URLSearchParams ? source.get(name) : source[name]
+  // Object keys can start or end with spaces, so only emptiness is checked.
+  if (typeof raw !== 'string' || !raw) throw new HttpError(400, `${name} is required`)
+  return raw
+}
+
+function intParam(q: URLSearchParams, name: string, fallback: number, min: number, max: number) {
+  const raw = q.get(name)
+  if (raw === null || raw === '') return fallback
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new HttpError(400, `${name} must be a whole number from ${min} to ${max}`)
+  }
+  return n
+}
+
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], name: string): T {
+  const found = allowed.find((a) => a === value)
+  if (!found) throw new HttpError(400, `${name} must be one of: ${allowed.join(', ')}`)
+  return found
+}
+
+function profileFrom(body: Record<string, unknown>): StorageProfile {
+  const provider = oneOf(body.provider, STORAGE_PROVIDERS, 'provider')
+  const name = text(body.name)
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u.test(name)) {
+    throw new HttpError(
+      400,
+      'The connection name must start with a letter or digit and use only letters, digits, spaces, dots, dashes or underscores (64 at most).',
+    )
+  }
+  if (name.toLowerCase() === 'sandbox') {
+    throw new HttpError(400, 'The name "sandbox" is reserved for the built-in demo.')
+  }
+  const profile: StorageProfile = {
+    name,
+    provider,
+    region: text(body.region) || DEFAULT_REGION[provider],
+    endpoint: optional(body.endpoint),
+    accessKeyId: text(body.accessKeyId),
+    secretAccessKey: text(body.secretAccessKey),
+    sessionToken: optional(body.sessionToken),
+    defaultBucket: optional(body.defaultBucket),
+    forcePathStyle: typeof body.forcePathStyle === 'boolean' ? body.forcePathStyle : undefined,
+  }
+  if (!profile.accessKeyId || !profile.secretAccessKey) {
+    throw new HttpError(400, 'Access Key ID and Secret Access Key are required.')
+  }
+  if (profile.endpoint) {
+    try {
+      if (provider === 'cos') {
+        assertSafeCosEndpoint(profile.endpoint, profile.region, profile.defaultBucket)
+      } else {
+        assertSafeExternalUrl(
+          profile.endpoint.includes('://') ? profile.endpoint : `https://${profile.endpoint}`,
+          'storage endpoint',
+        )
+      }
+    } catch (err) {
+      throw new HttpError(400, err instanceof Error ? err.message : String(err))
+    }
+  }
+  return profile
+}
+
+/** The view the person has open, as plain lines for the system prompt. */
+function describeWorkbench(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const wb = raw as Record<string, unknown>
+  const quoted = (v: unknown) => JSON.stringify(String(v).slice(0, 1024))
+  if (!text(wb.bucket)) return undefined
+  const selected = Array.isArray(wb.selectedKeys) ? wb.selectedKeys : []
+  return [
+    `connection: ${quoted(wb.conn || 'sandbox')}`,
+    `bucket: ${quoted(wb.bucket)}`,
+    `prefix: ${quoted(wb.prefix || '')}`,
+    `view: ${quoted(wb.activeTab || 'objects')}`,
+    ...(text(wb.inspectedKey) ? [`open object: ${quoted(wb.inspectedKey)}`] : []),
+    ...(selected.length > 0
+      ? [
+          `selected: ${selected.length} object(s)${selected.length > 10 ? ', first 10' : ''}: ${selected.slice(0, 10).map(quoted).join(', ')}`,
+        ]
+      : []),
+  ].join('\n')
+}
+
+/** Rebuilds the cards of past tool calls so a reopened session looks like it did live. */
+function sessionCards(data: SessionData): Record<string, AgentActionCard[]> {
+  const inputs = new Map<string, unknown>()
+  const cards: Record<string, AgentActionCard[]> = {}
+  for (const m of data.messages) {
+    if (typeof m.content === 'string') continue
+    for (const part of m.content) {
+      if (part.type === 'tool-call') inputs.set(part.toolCallId, part.input)
+      if (part.type !== 'tool-result' || part.output.type !== 'text') continue
+      const found = cardsFromToolResult(
+        part.toolName,
+        inputs.get(part.toolCallId),
+        part.output.value,
+      )
+      if (found.length > 0) cards[part.toolCallId] = found
+    }
+  }
+  return cards
 }
 
 export async function startWebServer(opts: WebServerOptions): Promise<{
@@ -356,1937 +247,940 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const host = opts.host ?? '127.0.0.1'
   const token = opts.token || randomBytes(24).toString('hex')
   registerRuntimeSecret(token)
-  const tokenBuf = Buffer.from(token)
-  const cookieName = 'sagent_auth'
-  let actualPort = opts.port ?? 7420
+  const tokenHash = createHash('sha256').update(token).digest()
+  let port = opts.port ?? 7420
 
-  const safeMatch = (candidate: string): boolean => {
-    const candBuf = Buffer.from(candidate)
-    return candBuf.length === tokenBuf.length && timingSafeEqual(candBuf, tokenBuf)
-  }
+  let mode: SafetyMode = opts.mode
+  let modelSpec = opts.modelSpec
+  // Fail at startup, not in the middle of a conversation, if the user's deny rules are broken.
+  new PermissionGate(mode)
 
-  const checkOrigin = (req: IncomingMessage): boolean => {
-    const origin = req.headers.origin
+  const matches = (candidate: string) =>
+    timingSafeEqual(createHash('sha256').update(candidate).digest(), tokenHash)
+
+  const sameOrigin = (req: IncomingMessage): boolean => {
+    const { origin } = req.headers
     if (!origin) return true
     try {
       const u = new URL(origin)
       if (u.protocol === 'tauri:') return true
-      const reqHost = (req.headers.host || '').toLowerCase()
-      if ((host === '0.0.0.0' || host === '::') && reqHost && u.host.toLowerCase() === reqHost) {
-        return true
-      }
-      const allowedHost =
-        u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === host
-      return (
-        allowedHost && (u.port === String(actualPort) || u.port === '5173' || u.port === '1420')
-      )
+      if ((host === '0.0.0.0' || host === '::') && u.host === req.headers.host) return true
+      return ['127.0.0.1', 'localhost', host].includes(u.hostname) && u.port === String(port)
     } catch {
       return false
     }
   }
 
-  const checkAuth = (req: IncomingMessage): boolean => {
-    const auth = req.headers.authorization || ''
-    if (auth.startsWith('Bearer ') && safeMatch(auth.slice(7).trim())) return true
-    const cookieTok = parseCookies(req.headers.cookie)[cookieName]
-    if (cookieTok && safeMatch(cookieTok)) {
-      if (req.method !== 'GET' && req.method !== 'HEAD' && !checkOrigin(req)) return false
-      return true
-    }
-    return false
+  const authorised = (req: IncomingMessage): boolean => {
+    const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')
+    if (bearer && matches(bearer[1]!.trim())) return true
+    const cookie = parseCookies(req.headers.cookie)[COOKIE]
+    if (!cookie || !matches(cookie)) return false
+    return req.method === 'GET' || req.method === 'HEAD' || sameOrigin(req)
   }
+  const authCookie = `${COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`
 
-  const makeCookieHeader = () =>
-    `${cookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`
-
-  let currentMode: SafetyMode = opts.mode
-  let currentModel: string | undefined = opts.modelSpec
-  let lastAuditReport: AuditReport | null = null
-
-  const pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>()
-  const activeTurns = new Map<string, { ac: AbortController; steerQueue: string[] }>()
-  const sseClosers = new Set<() => void>()
-  const turnGateStore = new AsyncLocalStorage<PermissionGate>()
-
-  // Bounded 2-minute TTL cache + ref-counted single-flight for Space Lens & Lakehouse Insights
-  const INSIGHTS_CACHE_TTL_MS = 120_000
-  const INSIGHTS_CACHE_MAX = 64
-  let insightsCacheEpoch = 0
-  const insightsCache = new Map<string, { expiresAt: number; value: unknown }>()
-  const insightsInFlight = new Map<
+  const scans = new ScanCache()
+  const audits = new Map<string, AuditReport>()
+  const approvals = new Map<string, (decision: ApprovalDecision) => void>()
+  const turns = new Map<
     string,
-    { promise: Promise<unknown>; ac: AbortController; waiters: number }
+    { abort: AbortController; steerQueue: string[]; context?: string }
   >()
-  const invalidateInsightsCache = (connPrefix?: string) => {
-    insightsCacheEpoch++
-    if (!connPrefix) {
-      insightsCache.clear()
-      return
-    }
-    for (const k of insightsCache.keys()) {
-      if (k.includes(`\0${connPrefix}\0`)) insightsCache.delete(k)
+  const grants = new Map<string, Set<string>>()
+  const streams = new Set<() => void>()
+  const turnGate = new AsyncLocalStorage<PermissionGate>()
+
+  let mcp: ConnectedMcp = { tools: {}, names: [], problems: [], close: async () => {} }
+  let mcpReady: Promise<void> = Promise.resolve()
+
+  const onChange = (change: Change) => {
+    if (change.status !== 'pending' && change.status !== 'rejected') scans.clear()
+  }
+  changeEvents.on('change', onChange)
+
+  const modelState = () => {
+    const parsed = parseModelSpec(modelSpec)
+    return {
+      mode,
+      model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
+      configured: Boolean(opts.testModel) || hasConfiguredModel(modelSpec),
+      autoUpdateCheck: autoUpdateCheckEnabled(),
+      updateCheckDisabledByEnv: updateCheckDisabledByEnv(),
     }
   }
-  const runCachedInsight = async <T>(
-    cacheKey: string,
-    force: boolean,
-    res: ServerResponse,
-    fn: (signal: AbortSignal) => Promise<T>,
-  ): Promise<{ value: T; cached: boolean }> => {
-    if (!force) {
-      const hit = insightsCache.get(cacheKey)
-      if (hit && hit.expiresAt > Date.now()) {
-        return { value: hit.value as T, cached: true }
-      }
-      if (hit) insightsCache.delete(cacheKey)
-    }
 
-    let entry = !force ? insightsInFlight.get(cacheKey) : undefined
-    if (entry?.ac.signal.aborted) {
-      insightsInFlight.delete(cacheKey)
-      entry = undefined
+  /** Stops the read when the browser goes away. */
+  const untilClosed = (res: ServerResponse): AbortSignal => {
+    const abort = new AbortController()
+    res.once('close', () => {
+      if (!res.writableEnded) abort.abort(new Error('The client went away'))
+    })
+    return abort.signal
+  }
+
+  const scan = async <T extends object>(
+    c: Ctx,
+    key: string[],
+    work: (signal: AbortSignal) => Promise<T>,
+  ) => {
+    const { value, cached } = await scans.get(
+      JSON.stringify(key),
+      { force: c.query.get('force') === '1', res: c.res },
+      work,
+    )
+    return { ...value, cached }
+  }
+
+  const apply = async (id: string, confirmed: boolean, background: boolean) => {
+    const change = await applyChange(id, { confirmed, background })
+    return changeView(change)
+  }
+
+  const chat: Handler = async (c) => {
+    const body = await c.json()
+    const prompt = text(body.prompt)
+    if (!prompt) throw new HttpError(400, 'prompt is required')
+    const wantedId = text(body.sessionId)
+    const running = turns.get(wantedId)
+    if (running) {
+      // The person may have moved to another bucket since the turn began.
+      const here = describeWorkbench(body.workbenchContext)
+      running.steerQueue.push(
+        here && here !== running.context
+          ? `[The workbench now shows]\n${here}\n\n${prompt}`
+          : prompt,
+      )
+      sendJson(c.res, 202, { steered: true, sessionId: wantedId })
+      return DONE
     }
-    const isShared = Boolean(entry)
-    if (!entry) {
-      const ac = new AbortController()
-      const startEpoch = insightsCacheEpoch
-      const promise = fn(ac.signal).then((val) => {
-        if (insightsCacheEpoch === startEpoch) {
-          if (insightsCache.size >= INSIGHTS_CACHE_MAX) {
-            const oldestKey = insightsCache.keys().next().value
-            if (oldestKey !== undefined) insightsCache.delete(oldestKey)
-          }
-          insightsCache.set(cacheKey, {
-            expiresAt: Date.now() + INSIGHTS_CACHE_TTL_MS,
-            value: val,
-          })
+    if (body.steerOnly) throw new HttpError(409, 'No active turn to steer', { steered: false })
+    const loaded = wantedId ? loadSession(wantedId) : null
+    if (wantedId && !loaded) throw new HttpError(404, 'Session not found')
+    const session = loaded ?? createSession(opts.cwd, prompt.slice(0, 60), modelSpec)
+    const { id } = session.meta
+
+    const abort = new AbortController()
+    const steerQueue: string[] = []
+    const context = describeWorkbench(body.workbenchContext)
+    turns.set(id, { abort, steerQueue, context })
+    const send = openEvents(c.res)
+    send('session', { sessionId: id, title: session.meta.title })
+    c.res.on('close', () => {
+      if (!c.res.writableEnded) abort.abort(new Error('The client went away'))
+    })
+
+    const prompter = (req: ApprovalRequest) =>
+      new Promise<ApprovalDecision>((resolve) => {
+        const settle = (decision: ApprovalDecision) => {
+          approvals.delete(req.id)
+          abort.signal.removeEventListener('abort', cancel)
+          changeEvents.off('change', decidedElsewhere)
+          resolve(decision)
         }
-        return val
+        const cancel = () => settle('deny')
+        const decidedElsewhere = (change: Change) => {
+          if (change.id === req.change?.id && change.status !== 'pending') settle('deny')
+        }
+        if (abort.signal.aborted) return resolve('deny')
+        approvals.set(req.id, settle)
+        abort.signal.addEventListener('abort', cancel, { once: true })
+        changeEvents.on('change', decidedElsewhere)
+        send('approval_request', req)
       })
-      entry = { promise, ac, waiters: 0 }
-      if (!force) insightsInFlight.set(cacheKey, entry)
-      // Attach .catch(() => {}) so rejected/aborted scans never trigger Node 22 ERR_UNHANDLED_REJECTION
-      void promise
-        .finally(() => {
-          if (!force && insightsInFlight.get(cacheKey) === entry) {
-            insightsInFlight.delete(cacheKey)
-          }
-        })
-        .catch(() => {})
-    }
+    if (!grants.has(id)) grants.set(id, new Set())
 
-    entry.waiters++
-    const currentEntry = entry
-    let released = false
-    const onClose = () => {
-      if (released || res.writableEnded) return
-      released = true
-      currentEntry.waiters = Math.max(0, currentEntry.waiters - 1)
-      if (currentEntry.waiters === 0) {
-        if (!force && insightsInFlight.get(cacheKey) === currentEntry) {
-          insightsInFlight.delete(cacheKey)
-        }
-        currentEntry.ac.abort()
-      }
-    }
-    res.once('close', onClose)
     try {
-      const value = (await currentEntry.promise) as T
-      return { value, cached: isShared }
+      const gate = new PermissionGate(mode, prompter, grants.get(id))
+      await mcpReady
+      const result = await turnGate.run(gate, () =>
+        runAgentTurn({
+          session,
+          prompt,
+          workbenchContext: context,
+          cwd: opts.cwd,
+          mode,
+          model: opts.testModel,
+          modelSpec,
+          gate,
+          signal: abort.signal,
+          extraTools: mcp.tools,
+          steerQueue,
+          onEvent: (ev) => send(ev.type, ev),
+        }),
+      )
+      // The page resends these with the context each was typed in.
+      send('done', { sessionId: id, ...result, unconsumedSteers: steerQueue.splice(0).length })
+    } catch (err) {
+      send('error', { message: errorResponse(new Error(describeModelError(err))).body.error })
     } finally {
-      released = true
-      res.off('close', onClose)
+      turns.delete(id)
+      if (!c.res.writableEnded) c.res.end()
     }
+    return DONE
   }
 
-  let mcp: ConnectedMcp = { tools: {}, names: [], close: async () => {} }
-  let resolveMcpReady!: () => void
-  const mcpReady = new Promise<void>((resolve) => {
-    resolveMcpReady = resolve
-  })
-
-  const buildConnectionsList = () => {
-    const saved = listSafeStorageProfiles().map((p) => ({
-      id: p.name,
-      name: p.name,
-      provider: p.provider,
-      region: p.region,
-      endpoint: p.endpoint,
-      defaultBucket: p.defaultBucket,
-      isDefault: p.isDefault,
-      builtIn: false,
-    }))
-    return [
-      ...saved,
-      {
-        id: 'sandbox',
-        name: 'Sandbox (Demo)',
-        provider: 'sandbox',
-        region: 'us-east-1',
-        endpoint: 'sandbox://local',
-        defaultBucket: undefined,
-        isDefault: saved.length === 0,
-        builtIn: true,
-      },
-    ]
-  }
-
-  const server = createServer(async (req, res) => {
-    try {
-      const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`)
-      const path = url.pathname
-
-      // Auto-authenticate browser on `/?token=...` (and preserve native desktop shell hint)
-      if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
-        const qTok = url.searchParams.get('token')
-        if (qTok && safeMatch(qTok)) {
-          const cookies = [makeCookieHeader()]
-          const desk = url.searchParams.get('desktop')
-          if (desk && ['macos', 'windows', 'linux'].includes(desk)) {
-            cookies.push(`sagent_desktop=${desk}; SameSite=Strict; Path=/`)
-          }
-          res.writeHead(302, { location: '/', 'set-cookie': cookies })
-          res.end()
-          return
-        }
-        if (serveWebAsset('/index.html', res)) return
-      }
-
-      // Serve static built React/Vite assets (JS/CSS/SVG/favicon)
-      if (req.method === 'GET' && !path.startsWith('/api/')) {
-        if (serveWebAsset(path, res)) return
-        // SPA fallback
-        if (serveWebAsset('/index.html', res)) return
-      }
-
-      if (req.method === 'GET' && path === '/api/health') {
-        const parsed = parseModelSpec(currentModel)
-        sendJson(res, 200, {
-          ok: true,
-          version: APP_VERSION,
-          mode: currentMode,
-          model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
-          configured: hasConfiguredModel(currentModel),
-        })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/auth') {
-        const body = await readJsonBody(req)
-        const provided = typeof body.token === 'string' ? body.token : ''
-        if (!safeMatch(provided)) {
-          sendJson(res, 401, { error: 'Invalid access token' })
-          return
-        }
-        sendJson(res, 200, { ok: true }, { 'set-cookie': makeCookieHeader() })
-        return
-      }
-
-      if (!checkAuth(req)) {
-        sendJson(res, 401, { error: 'Unauthorized: invalid Bearer token' })
-        return
-      }
-
-      // ── Workbench State & Discovery ───────────────────────────────────────────────────────
-      if (req.method === 'GET' && path === '/api/state') {
+  const routes: Array<[method: string, path: string, handler: Handler]> = [
+    // ── State and connections ───────────────────────────────────────────────────────────
+    [
+      'GET',
+      '/api/state',
+      async () => {
         await mcpReady
-        const parsed = parseModelSpec(currentModel)
-        const disabledByEnv = isUpdateCheckDisabledByEnv()
-        sendJson(res, 200, {
+        const connections = listConnections()
+        const legacyHome = connections.length === 1 ? findLegacyHome() : undefined
+        return {
           version: APP_VERSION,
           cwd: opts.cwd,
-          mode: currentMode,
-          model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
-          configured: hasConfiguredModel(currentModel),
-          autoUpdateCheck: !disabledByEnv && readUserConfig().autoUpdateCheck === true,
-          updateCheckDisabledByEnv: disabledByEnv,
+          ...modelState(),
           maxUploadBytes: getMaxUploadBytes(),
           sandboxMaxUploadBytes: getMaxUploadBytes('sandbox'),
-          connections: buildConnectionsList(),
+          connections,
+          /** Data of an older version exists and is not read. Tell the person to connect again. */
+          ...(legacyHome ? { legacyHome } : {}),
           providerCatalog: PROVIDER_CATALOG,
           modelPresets: WORKBENCH_MODEL_PRESETS,
           env: probeEnvironment(opts.cwd),
           skills: listSkillSummaries(opts.cwd),
           sessions: listSessions(30),
-          snapshotsCount: listUnifiedSnapshots(100).length,
-          transfers: transferManager.listJobs(30),
+          pendingChanges: listChanges({ limit: 200 }).filter((x) => x.status === 'pending').length,
+          transfers: jobs.list(30),
           mcpServers: mcp.names,
-        })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/update-check') {
-        const manual =
-          url.searchParams.get('manual') === '1' || url.searchParams.get('manual') === 'true'
-        const force =
-          manual ||
-          url.searchParams.get('force') === '1' ||
-          url.searchParams.get('force') === 'true'
-        sendJson(res, 200, await checkLatestRelease({ manual, force }))
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/connections/discover') {
-        const discovered = discoverAmbientConnections().map((d) => ({
-          source: d.source,
-          suggestedName: d.suggestedName,
-          provider: d.provider,
-          region: d.region,
-          endpoint: d.endpoint,
-          detail: d.detail,
-        }))
-        sendJson(res, 200, { discovered })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/connections/import') {
-        const body = await readJsonBody(req)
-        const targetName = String(body.suggestedName || '')
-        const all = discoverAmbientConnections()
-        const match = all.find((d) => d.suggestedName === targetName)
-        if (!match) {
-          sendJson(res, 404, { error: `Discovered connection "${targetName}" not found.` })
-          return
+          mcpProblems: mcp.problems,
         }
+      },
+    ],
+    ['GET', '/api/update-check', (c) => checkLatestRelease(c.query.get('manual') === '1')],
+    [
+      'GET',
+      '/api/connections/discover',
+      () => ({
+        discovered: discoverAmbientConnections().map(
+          ({ source, suggestedName, provider, region, endpoint, detail }) => ({
+            source,
+            suggestedName,
+            provider,
+            region,
+            endpoint,
+            detail,
+          }),
+        ),
+      }),
+    ],
+    [
+      'POST',
+      '/api/connections/import',
+      async (c) => {
+        const name = required(await c.json(), 'suggestedName')
+        const match = discoverAmbientConnections().find((d) => d.suggestedName === name)
+        if (!match) throw new HttpError(404, `No credentials named "${name}" were found.`)
         importDiscoveredConnection(match)
-        sendJson(res, 200, { ok: true, connections: buildConnectionsList() })
-        return
-      }
-
-      if (
-        req.method === 'POST' &&
-        (path === '/api/connections/test' ||
-          path === '/api/connections' ||
-          path === '/api/storage/test' ||
-          path === '/api/storage')
-      ) {
-        const body = await readJsonBody(req)
-        const provider = String(body.provider || 'aws') as StorageProfile['provider']
-        const rawName = String(body.name || `${provider}-default`).trim()
-        let safeName = rawName
-          .replace(/[^a-zA-Z0-9._-]/g, '-')
-          .replace(/-+/g, '-')
-          .replace(/^-|-$/g, '')
-        if (!safeName || safeName !== rawName.replace(/\s+/g, '-')) {
-          const suffix = createHash('sha256').update(rawName).digest('hex').slice(0, 6)
-          safeName = safeName ? `${safeName}-${suffix}` : `${provider}-${suffix}`
-        }
-        if (safeName.toLowerCase() === 'sandbox') {
-          sendJson(res, 400, {
-            error: 'Connection name "sandbox" is reserved for the built-in Sandbox.',
+        return { ok: true, connections: listConnections() }
+      },
+    ],
+    [
+      'POST',
+      '/api/connections/test',
+      async (c) => createDriverFromProfile(profileFrom(await c.json())).testConnection(),
+    ],
+    [
+      'POST',
+      '/api/connections',
+      async (c) => {
+        const body = await c.json()
+        const profile = profileFrom(body)
+        const exists = listConnections().some(
+          (x) => x.name.toLowerCase() === profile.name.toLowerCase(),
+        )
+        if (exists && body.replace !== true) {
+          throw new HttpError(409, `A connection named "${profile.name}" already exists.`, {
+            code: 'exists',
           })
-          return
-        }
-        const profile: StorageProfile = {
-          name: safeName,
-          provider,
-          region: String(
-            body.region ||
-              (provider === 'r2'
-                ? 'auto'
-                : provider === 'oss'
-                  ? 'oss-cn-hangzhou'
-                  : provider === 'cos'
-                    ? 'ap-guangzhou'
-                    : 'us-east-1'),
-          ).trim(),
-          endpoint:
-            typeof body.endpoint === 'string' ? body.endpoint.trim() || undefined : undefined,
-          accessKeyId: String(body.accessKeyId || '').trim(),
-          secretAccessKey: String(body.secretAccessKey || '').trim(),
-          sessionToken:
-            typeof body.sessionToken === 'string'
-              ? body.sessionToken.trim() || undefined
-              : undefined,
-          defaultBucket:
-            typeof body.defaultBucket === 'string'
-              ? body.defaultBucket.trim() || undefined
-              : undefined,
-          forcePathStyle:
-            typeof body.forcePathStyle === 'boolean' ? body.forcePathStyle : undefined,
-        }
-        if (!profile.accessKeyId || !profile.secretAccessKey) {
-          sendJson(res, 400, { error: 'Access Key ID and Secret Access Key are required.' })
-          return
-        }
-        if (profile.endpoint) {
-          try {
-            if (profile.provider === 'cos') {
-              assertSafeCosEndpoint(profile.endpoint, profile.region, profile.defaultBucket)
-            } else {
-              assertSafeExternalUrl(
-                profile.endpoint.includes('://') ? profile.endpoint : `https://${profile.endpoint}`,
-                'storage endpoint',
-              )
-            }
-          } catch (err) {
-            sendJson(res, 400, { error: formatFriendlyError(err) })
-            return
-          }
-        }
-        if (path.endsWith('/test')) {
-          const drv = createDriverFromProfile(profile)
-          try {
-            sendJson(res, 200, await drv.testConnection())
-          } finally {
-            try {
-              ;(drv as { destroy?: () => void }).destroy?.()
-            } catch {
-              // ignore cleanup errors
-            }
-          }
-          return
         }
         upsertStorageProfile(profile, true)
         clearDriverCache(profile.name)
-        invalidateInsightsCache(profile.name)
-        sendJson(res, 200, {
-          ok: true,
-          connections: buildConnectionsList(),
-          profiles: listSafeStorageProfiles(),
-        })
-        return
-      }
-
-      const connDel = /^\/api\/(?:connections|storage)\/([^/]+)$/.exec(path)
-      if (req.method === 'DELETE' && connDel) {
-        const id = safeDecodeURIComponent(connDel[1]!, 'connection ID')
-        const deleted = removeStorageProfile(id)
+        scans.clear()
+        return { ok: true, id: profile.name, connections: listConnections() }
+      },
+    ],
+    [
+      'DELETE',
+      '/api/connections/:id',
+      ({ params: [id] }) => {
+        if (!removeStorageProfile(id!)) throw new HttpError(404, `Connection "${id}" not found.`)
         clearDriverCache(id)
-        invalidateInsightsCache(id)
-        sendJson(res, 200, {
-          deleted,
-          connections: buildConnectionsList(),
-          profiles: listSafeStorageProfiles(),
-        })
-        return
-      }
+        scans.clear()
+        return { deleted: true, connections: listConnections() }
+      },
+    ],
 
-      // ── Buckets & Objects Data Plane ──────────────────────────────────────────────────────
-      if (req.method === 'GET' && (path === '/api/buckets' || path === '/api/storage/buckets')) {
-        const conn = url.searchParams.get('conn') || url.searchParams.get('profile') || undefined
-        try {
-          const driver = getDriver(conn)
-          const buckets = await driver.listBuckets()
-          sendJson(res, 200, {
-            ok: true,
-            connectionId: driver.id,
-            provider: driver.provider,
-            buckets: path === '/api/storage/buckets' ? buckets.map((b) => b.name) : buckets,
-            bucketDetails: buckets,
-          })
-        } catch (err) {
-          sendJson(res, 200, {
-            ok: false,
-            buckets: [],
-            bucketDetails: [],
-            error: formatFriendlyError(err),
-          })
-        }
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/buckets') {
-        const body = await readJsonBody(req)
-        const checked = validateBucketName(body.name)
-        if (!checked.ok) {
-          sendJson(res, 400, { error: checked.error })
-          return
-        }
-        const name = checked.name
-        const driver = getDriver(body.conn)
-        if (!driver.createBucket) {
-          sendJson(res, 400, {
-            error: `Driver "${driver.provider}" does not support creating buckets.`,
-          })
-          return
-        }
-        const beforeNames = new Set((await driver.listBuckets().catch(() => [])).map((b) => b.name))
-        try {
-          await driver.createBucket(name)
-        } catch (err) {
-          const msg = formatFriendlyError(err)
-          if (/already exists/i.test(msg)) {
-            sendJson(res, 409, { error: msg })
-            return
-          }
-          if (/invalid bucket name|required|between 3 and 63/i.test(msg)) {
-            sendJson(res, 400, { error: msg })
-            return
-          }
-          throw err
-        }
-        const buckets = await driver.listBuckets().catch(() => [])
-        const createdBucket =
-          buckets.find((b) => b.name === name)?.name ||
-          buckets.find((b) => !beforeNames.has(b.name))?.name ||
-          name
-        sendJson(res, 201, { ok: true, bucket: createdBucket, bucketDetails: buckets })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/objects/search') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        const prefix = url.searchParams.get('prefix') || ''
-        const q = (url.searchParams.get('q') || '').trim().toLowerCase()
-        const maxScan = safeInt(url.searchParams.get('maxScan'), 3000, 100, 5000)
-        const limit = safeInt(url.searchParams.get('limit'), 500, 1, 500)
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket is required' })
-          return
-        }
-        const driver = getDriver(conn)
-        const result = await searchBucketObjects(driver, bucket, {
-          prefix,
-          query: q,
-          limit,
-          maxScan,
-          maxPages: 20,
-        })
-        sendJson(res, 200, {
-          bucket: result.bucket,
-          prefix: result.prefix,
-          q,
-          scanned: result.scanned,
-          truncated: result.truncated,
-          objects: result.objects.map((o) => ({ ...o, name: o.key.slice(prefix.length) || o.key })),
-        })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/objects/query') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '')
-        const key = String(body.key || '')
-        const sql = String(body.sql || '').trim()
-        if (!bucket || !key || !sql) {
-          sendJson(res, 400, { error: 'bucket, key, and sql are required.' })
-          return
-        }
-        const driver = getDriver(body.conn)
-        const resSql = await queryCloudObjectSql(
-          driver,
-          bucket,
-          key,
-          sql,
-          safeInt(body.maxScanRows, 5000, 10, 50000),
+    // ── Reads ───────────────────────────────────────────────────────────────────────────
+    [
+      'GET',
+      '/api/buckets',
+      async ({ query }) => {
+        const driver = getDriver(query.get('conn') ?? undefined)
+        const buckets = await driver.listBuckets()
+        return { connectionId: driver.id, provider: driver.provider, buckets }
+      },
+    ],
+    [
+      'GET',
+      '/api/governance',
+      ({ query }) =>
+        readBucket(getDriver(query.get('conn') ?? undefined), required(query, 'bucket')),
+    ],
+    [
+      'GET',
+      '/api/objects',
+      ({ query }) =>
+        getDriver(query.get('conn') ?? undefined).listObjects(required(query, 'bucket'), {
+          prefix: query.get('prefix') ?? '',
+          delimiter: '/',
+          cursor: query.get('cursor') || undefined,
+          maxKeys: intParam(query, 'maxKeys', 500, 1, 1000),
+        }),
+    ],
+    [
+      'GET',
+      '/api/objects/search',
+      async (c) => {
+        const prefix = c.query.get('prefix') ?? ''
+        const query = required(c.query, 'q').trim()
+        const found = await searchBucketObjects(
+          getDriver(c.query.get('conn') ?? undefined),
+          required(c.query, 'bucket'),
+          {
+            prefix,
+            query,
+            limit: intParam(c.query, 'limit', 500, 1, 1000),
+            maxScan: intParam(c.query, 'maxScan', 20_000, 100, 50_000),
+            signal: untilClosed(c.res),
+          },
         )
-        sendJson(res, 200, resSql)
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/objects/sql-assist') {
-        const body = await readJsonBody(req)
-        const instruction = String(body.instruction || '')
-          .trim()
-          .slice(0, 1000)
-        const currentSql =
-          typeof body.currentSql === 'string' ? body.currentSql.trim().slice(0, 2000) : ''
-        const lastError =
-          typeof body.lastError === 'string' ? body.lastError.trim().slice(0, 600) : ''
-        const BLOCKED_COLS = new Set(['__proto__', 'constructor', 'prototype'])
-        const SAFE_COL_RE = /^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$/
-        const columns = Array.isArray(body.columns)
-          ? body.columns
-              .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-              .map((c) => c.trim().slice(0, 128))
-              .filter((c) => SAFE_COL_RE.test(c) && !BLOCKED_COLS.has(c))
-              .slice(0, 60)
-          : []
-        const keyName = String(body.key || 'data').slice(0, 256)
-        if (!instruction && !lastError) {
-          sendJson(res, 400, { error: 'instruction or lastError is required.' })
-          return
+        return {
+          ...found,
+          objects: found.objects.map((o) => ({ ...o, name: o.key.slice(prefix.length) || o.key })),
         }
-
-        const sanitizeSql = (raw: string): string => {
-          const cleaned = raw
-            .replace(/^```(?:sql)?\s*/i, '')
-            .replace(/\s*```$/i, '')
-            .trim()
-            .replace(/;+\s*$/, '')
-          // Allow only a single SELECT statement
-          if (!/^SELECT\b/i.test(cleaned) || cleaned.includes(';')) {
-            return ''
-          }
-          return cleaned
-        }
-
-        const buildHeuristicSql = (): { sql: string; explanation: string } => {
-          const lower = instruction.toLowerCase()
-          const matchedCols = columns.filter((c) => lower.includes(c.toLowerCase()))
-          const firstCol = matchedCols[0] || columns[0]
-          const limitMatch = /(?:\b(?:top|limit)|前)\s*(\d{1,3})\b/i.exec(instruction)
-          const lim = limitMatch ? Math.max(1, Math.min(200, Number(limitMatch[1]))) : 50
-
-          if (/(?:count|总数|行数|多少条|条数)/i.test(instruction)) {
-            if (/(?:group|按|每个|分布|分组)/i.test(instruction) && firstCol) {
-              return {
-                sql: `SELECT ${firstCol}, COUNT(*) AS cnt FROM data GROUP BY ${firstCol} ORDER BY cnt DESC LIMIT ${lim}`,
-                explanation: `Grouped count by "${firstCol}"`,
-              }
-            }
-            return {
-              sql: 'SELECT COUNT(*) AS total_rows FROM data',
-              explanation: 'Count total scanned rows',
-            }
-          }
-          if (/(?:group|按|分组|汇总|分布)/i.test(instruction) && firstCol) {
-            return {
-              sql: `SELECT ${firstCol}, COUNT(*) AS cnt FROM data GROUP BY ${firstCol} ORDER BY cnt DESC LIMIT ${lim}`,
-              explanation: `Aggregated by "${firstCol}"`,
-            }
-          }
-          if (/(?:order|sort|最大|最高|排序|top|前)/i.test(instruction) && firstCol) {
-            const dir = /(?:asc|最小|最低|升序)/i.test(instruction) ? 'ASC' : 'DESC'
-            return {
-              sql: `SELECT * FROM data ORDER BY ${firstCol} ${dir} LIMIT ${lim}`,
-              explanation: `Sorted by "${firstCol}" ${dir}`,
-            }
-          }
-          return {
-            sql: `SELECT * FROM data LIMIT ${lim}`,
-            explanation: 'Preview top rows (configure an AI model for arbitrary NL-to-SQL)',
-          }
-        }
-
-        if (!hasConfiguredModel(currentModel)) {
-          const h = buildHeuristicSql()
-          sendJson(res, 200, { ...h, mode: 'heuristic', configured: false })
-          return
-        }
-
-        try {
-          const resolved = resolveLanguageModel(currentModel)
-          const promptLines = [
-            'You are a SQL generator for an in-process single-table SQL engine querying a cloud object.',
-            'STRICT DIALECT RULES:',
-            '- Output ONLY a single valid SELECT statement (no markdown fences, no commentary, no semicolon).',
-            '- The table name is ALWAYS `data`.',
-            '- Supported clauses: SELECT (columns, *, COUNT(*), SUM(col), AVG(col), MIN(col), MAX(col), AS alias), FROM data, WHERE (=, !=, <>, >, >=, <, <=, LIKE, IN, IS NULL, IS NOT NULL, AND, OR), GROUP BY, ORDER BY (ASC/DESC), LIMIT.',
-            '- NO JOINs, NO CTEs (WITH), NO subqueries, NO window functions.',
-            `Object key: ${keyName}`,
-            `Available columns: ${columns.length > 0 ? columns.join(', ') : '(unknown — use *)'}`,
-            ...(currentSql ? [`Current SQL: ${currentSql}`] : []),
-            ...(lastError ? [`Last execution error to fix: ${lastError}`] : []),
-            `User request: ${instruction || 'Fix the SQL syntax/column error above.'}`,
-          ]
-          const resAi = await generateText({
-            model: resolved.model,
-            prompt: promptLines.join('\n'),
-            abortSignal: AbortSignal.timeout(30_000),
-          })
-          const sqlOut = sanitizeSql(resAi.text)
-          if (!sqlOut) {
-            const fallback = buildHeuristicSql()
-            sendJson(res, 200, {
-              ...fallback,
-              mode: 'heuristic',
-              configured: true,
-              explanation: 'Model output was not a single SELECT query; applied safe template.',
-            })
-            return
-          }
-          sendJson(res, 200, {
-            sql: sqlOut,
-            mode: 'ai',
-            configured: true,
-            explanation: lastError ? 'Fixed SQL query' : 'Generated SQL from natural language',
-          })
-        } catch (err) {
-          sendJson(res, 502, { error: formatFriendlyError(err) })
-        }
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/governance') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket is required' })
-          return
-        }
-        const driver = getDriver(conn)
-        sendJson(res, 200, await driver.getBucketGovernance(bucket))
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/governance/save') {
-        const body = await readJsonBody(req)
-        const driver = getDriver(body.conn)
-        const bucket = String(body.bucket || '')
-        const kind = String(body.kind || '')
-        if (!bucket || !kind) {
-          sendJson(res, 400, { error: 'bucket and kind are required.' })
-          return
-        }
-        if (kind === 'policy') {
-          if (!driver.putBucketPolicy)
-            throw new Error('Driver does not support Bucket Policy editing.')
-          await driver.putBucketPolicy(bucket, body.policy ?? null)
-        } else if (kind === 'cors') {
-          if (!driver.putBucketCors) throw new Error('Driver does not support CORS editing.')
-          await driver.putBucketCors(bucket, (body.corsRules || []) as CorsRule[])
-        } else if (kind === 'bpa') {
-          if (!driver.putBucketPublicAccessBlock)
-            throw new Error('Driver does not support PublicAccessBlock.')
-          let strictBpa: PublicAccessBlockConfig
-          try {
-            strictBpa = parseStrictBpaConfig(body.publicAccessBlock)
-          } catch (err) {
-            sendJson(res, 400, { error: formatFriendlyError(err) })
-            return
-          }
-          await driver.putBucketPublicAccessBlock(bucket, strictBpa)
-        } else if (kind === 'referer') {
-          if (!driver.putBucketReferer) throw new Error('Driver does not support Referer editing.')
-          await driver.putBucketReferer(bucket, body.referer as RefererConfig)
-        } else if (kind === 'encryption') {
-          if (!driver.putBucketEncryption)
-            throw new Error('Driver does not support Encryption editing.')
-          await driver.putBucketEncryption(
-            bucket,
-            body.algorithm === 'aws:kms' ? 'aws:kms' : 'AES256',
-          )
-        } else {
-          sendJson(res, 400, { error: `Unsupported governance kind "${kind}"` })
-          return
-        }
-        sendJson(res, 200, { ok: true, governance: await driver.getBucketGovernance(bucket) })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/objects') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket query param is required' })
-          return
-        }
-        const prefix = url.searchParams.get('prefix') || ''
-        const cursor = url.searchParams.get('cursor') || undefined
-        const maxKeys = safeInt(url.searchParams.get('maxKeys'), 500, 1, 1000)
-        const driver = getDriver(conn)
-        const page = await driver.listObjects(bucket, { prefix, delimiter: '/', cursor, maxKeys })
-        sendJson(res, 200, page)
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/objects/stat') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        const key = url.searchParams.get('key') || ''
-        if (!bucket || !key) {
-          sendJson(res, 400, { error: 'bucket and key are required' })
-          return
-        }
-        const driver = getDriver(conn)
-        const [stat, versions] = await Promise.all([
+      },
+    ],
+    [
+      'GET',
+      '/api/objects/stat',
+      async ({ query }) => {
+        const driver = getDriver(query.get('conn') ?? undefined)
+        const bucket = required(query, 'bucket')
+        const key = required(query, 'key')
+        const [stat, page] = await Promise.all([
           driver.statObject(bucket, key),
-          driver.listObjectVersions(bucket, { prefix: key, maxKeys: 50 }).catch(() => []),
+          driver
+            .listObjectVersions(bucket, { prefix: key, maxKeys: 50 })
+            .catch((err) => ({ unreadable: String(errorResponse(err).body.error) })),
         ])
-        sendJson(res, 200, { stat, versions: versions.filter((v) => v.key === key) })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/objects/preview') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        const key = url.searchParams.get('key') || ''
-        const maxRows = safeInt(url.searchParams.get('maxRows'), 100, 1, 1000)
-        if (!bucket || !key) {
-          sendJson(res, 400, { error: 'bucket and key are required' })
-          return
+        if ('unreadable' in page) {
+          return { stat, versions: [], versionsUnreadable: page.unreadable }
         }
-        const driver = getDriver(conn)
-        const preview = await previewObject(driver, bucket, key, { maxRows })
-        sendJson(res, 200, preview)
-        return
-      }
-
-      if ((req.method === 'HEAD' || req.method === 'GET') && path === '/api/objects/download') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        const key = url.searchParams.get('key') || ''
-        if (!bucket || !key) {
-          if (req.method === 'HEAD') {
-            res.writeHead(400, { 'cache-control': 'no-store' })
-            res.end()
-          } else {
-            sendJson(res, 400, { error: 'bucket and key are required' })
-          }
-          return
+        return {
+          stat,
+          versions: page.versions.filter((v) => v.key === key),
+          versionsTruncated: page.truncated && page.versions.at(-1)?.key === key,
         }
-        const driver = getDriver(conn)
-        const rawBase = (key.split('/').pop() || 'download').replace(/[\r\n]/g, '')
-        const asciiBase = rawBase.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download'
-        const encodedName = encodeURIComponent(rawBase)
+      },
+    ],
+    [
+      'GET',
+      '/api/objects/preview',
+      ({ query }) =>
+        previewObject(
+          getDriver(query.get('conn') ?? undefined),
+          required(query, 'bucket'),
+          required(query, 'key'),
+          { maxRows: intParam(query, 'maxRows', 100, 1, 1000) },
+        ),
+    ],
+    [
+      'GET',
+      '/api/objects/download',
+      async ({ query, req, res }) => {
+        const driver = getDriver(query.get('conn') ?? undefined)
+        const bucket = required(query, 'bucket')
+        const key = required(query, 'key')
+        const name = (key.split('/').pop() || 'download').replace(/[\r\n]/g, '')
+        const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
+        const headers = (type: string | undefined, size: number) => ({
+          'content-type': type || 'application/octet-stream',
+          ...(size >= 0 ? { 'content-length': String(size) } : {}),
+          'content-disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        })
         if (req.method === 'HEAD') {
-          try {
-            const stat = await driver.statObject(bucket, key)
-            res.writeHead(200, {
-              'content-type': stat.contentType || 'application/octet-stream',
-              ...(stat.size >= 0 ? { 'content-length': String(stat.size) } : {}),
-              'content-disposition': `attachment; filename="${asciiBase}"; filename*=UTF-8''${encodedName}`,
-              'cache-control': 'no-store',
-            })
-            res.end()
-          } catch (err) {
-            const msg = formatFriendlyError(err)
-            const status = /not found|NoSuchKey|NoSuchBucket|404/i.test(msg)
-              ? 404
-              : /AccessDenied|Forbidden|403/i.test(msg)
-                ? 403
-                : 500
-            res.writeHead(status, { 'cache-control': 'no-store' })
-            res.end()
-          }
-          return
+          const stat = await driver.statObject(bucket, key)
+          res.writeHead(200, headers(stat.contentType, stat.size))
+          res.end()
+          return DONE
         }
         const { stream, size, contentType } = await driver.getObjectStream(bucket, key)
-        res.writeHead(200, {
-          'content-type': contentType || 'application/octet-stream',
-          ...(size > 0 ? { 'content-length': String(size) } : {}),
-          'content-disposition': `attachment; filename="${asciiBase}"; filename*=UTF-8''${encodedName}`,
-        })
-        stream.on('error', () => {
-          if (!res.writableEnded) res.destroy()
-        })
-        res.on('close', () => {
-          if (!res.writableEnded) stream.destroy()
-        })
+        res.writeHead(200, headers(contentType, size))
+        stream.on('error', () => res.destroy())
+        res.on('close', () => stream.destroy())
         stream.pipe(res)
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/objects/presign') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '').trim()
-        const key = String(body.key || '')
-        if (!bucket || !key) {
-          sendJson(res, 400, { error: 'bucket and key are required' })
-          return
-        }
-        const driver = getDriver(body.conn)
-        const expiresInSec = safeInt(body.expiresInSec, 3600, 60, 604800)
-        const shareUrl = await driver.getPresignedUrl(
-          bucket,
-          key,
-          expiresInSec,
-          body.method === 'PUT' ? 'PUT' : 'GET',
+        return DONE
+      },
+    ],
+    [
+      'POST',
+      '/api/objects/query',
+      async (c) => {
+        const body = await c.json()
+        return queryCloudObjectSql(
+          getDriver(optional(body.conn)),
+          required(body, 'bucket'),
+          required(body, 'key'),
+          required(body, 'sql'),
+          { signal: untilClosed(c.res) },
         )
-        sendJson(res, 200, { url: shareUrl, expiresInSec })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/objects/folder') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '').trim()
-        const rawPrefix = String(body.prefix || '').trim()
-        const hasControlChars = (s: string) => {
-          for (let i = 0; i < s.length; i++) {
-            const c = s.charCodeAt(i)
-            if (c < 0x20 || c === 0x7f) return true
-          }
-          return false
-        }
-        const validBucket =
-          /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) &&
-          !bucket.includes('..') &&
-          !bucket.includes('.-') &&
-          !bucket.includes('-.') &&
-          !/^\d{1,3}(\.\d{1,3}){3}$/.test(bucket)
-
-        if (!bucket || !rawPrefix) {
-          sendJson(res, 400, { error: 'bucket and prefix are required' })
-          return
-        }
-        if (!validBucket) {
-          sendJson(res, 400, {
-            error: 'Invalid bucket name (must be 3-63 lowercase letters, digits, hyphens, or dots)',
+      },
+    ],
+    [
+      'POST',
+      '/api/objects/sql-assist',
+      async (c) => {
+        const body = await c.json()
+        const instruction = text(body.instruction).slice(0, 1000)
+        const lastError = text(body.lastError).slice(0, 600)
+        if (!instruction && !lastError) throw new HttpError(400, 'instruction is required')
+        if (!opts.testModel && !hasConfiguredModel(modelSpec)) {
+          throw new HttpError(409, 'Connect an AI model in Settings to write SQL from text.', {
+            code: 'no_model',
           })
-          return
         }
-        if (hasControlChars(rawPrefix) || rawPrefix.includes('\\')) {
-          sendJson(res, 400, {
-            error: 'Invalid folder prefix (backslashes and control characters are not allowed)',
+        const columns = (Array.isArray(body.columns) ? body.columns : [])
+          .filter((x): x is string => typeof x === 'string')
+          .slice(0, 100)
+        let answer: string
+        try {
+          const model = opts.testModel ?? resolveLanguageModel(modelSpec)
+          const res = await generateText({
+            model: model.model,
+            abortSignal: AbortSignal.any([AbortSignal.timeout(30_000), untilClosed(c.res)]),
+            prompt: `Write one SQLite SELECT statement over the table "data". Reply with the SQL only.
+Quote column names with double quotes when they are not plain words.
+Columns: ${JSON.stringify(columns)}
+Current SQL: ${text(body.currentSql).slice(0, 4000) || '(none)'}
+${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'Fix the error.'}`,
           })
-          return
+          answer = res.text
+        } catch (err) {
+          throw new HttpError(502, describeModelError(err))
         }
-        if (rawPrefix.startsWith('/') || !rawPrefix.endsWith('/') || rawPrefix.includes('//')) {
-          sendJson(res, 400, {
-            error: 'Invalid folder prefix (must be relative, non-empty, and end with "/")',
-          })
-          return
-        }
-        const segments = rawPrefix.slice(0, -1).split('/')
-        if (segments.length === 0 || segments.some((s) => !s || s === '.' || s === '..')) {
-          sendJson(res, 400, {
-            error: 'Invalid folder prefix (path traversal segments "." or ".." are not allowed)',
-          })
-          return
-        }
-
-        const driver = getDriver(body.conn)
-        await driver.putObject(bucket, rawPrefix, Buffer.alloc(0), {
-          contentType: 'application/x-directory',
-        })
-        invalidateInsightsCache(driver.id)
-        sendJson(res, 201, { ok: true, prefix: rawPrefix })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/objects/upload') {
-        const conn = String(req.headers['x-sagent-conn'] || 'sandbox')
-        const bucket = safeDecodeURIComponent(
-          String(req.headers['x-sagent-bucket'] || ''),
-          'x-sagent-bucket',
+        const sql = answer.replace(/^\s*```\w*\s*|\s*```\s*$/g, '').trim()
+        if (!sql) throw new HttpError(502, 'The model did not return any SQL.')
+        return { sql }
+      },
+    ],
+    [
+      'GET',
+      '/api/analytics/space',
+      (c) => {
+        const driver = getDriver(c.query.get('conn') ?? undefined)
+        const bucket = required(c.query, 'bucket')
+        const prefix = c.query.get('prefix') ?? ''
+        const scanMode = oneOf(
+          c.query.get('mode') ?? 'quick',
+          ['quick', 'standard', 'deep'] as const,
+          'mode',
         )
-        const key = safeDecodeURIComponent(
-          String(req.headers['x-sagent-key'] || ''),
-          'x-sagent-key',
-        )
-        const storageClass = String(req.headers['x-sagent-storage-class'] || '') || undefined
-        const contentType = String(req.headers['content-type'] || 'application/octet-stream')
-        if (!bucket || !key) {
-          sendJson(res, 400, { error: 'x-sagent-bucket and x-sagent-key headers are required' })
-          return
-        }
-        const rawLenHeader =
-          typeof req.headers['content-length'] === 'string'
-            ? req.headers['content-length'].trim()
-            : ''
-        if (rawLenHeader && !/^\d+$/.test(rawLenHeader)) {
-          sendJson(res, 400, { error: 'Invalid Content-Length header' })
-          return
-        }
-        const contentLength = rawLenHeader ? Number(rawLenHeader) : undefined
-        const maxBytes = getMaxUploadBytes(conn)
-        if (contentLength !== undefined && contentLength > maxBytes) {
-          const limitMb = (maxBytes / (1024 * 1024)).toFixed(maxBytes % (1024 * 1024) === 0 ? 0 : 1)
-          res.once('finish', () => req.destroy())
-          sendJson(
-            res,
-            413,
-            {
-              ok: false,
-              code: 'UPLOAD_TOO_LARGE',
-              maxUploadBytes: maxBytes,
-              error: `Upload exceeds maximum allowed size of ${limitMb} MiB (override with SAGENT_MAX_UPLOAD_MB).`,
-            },
-            { connection: 'close' },
-          )
-          return
-        }
-        const data = contentLength === 0 ? Buffer.alloc(0) : req
-        const job = await transferManager.enqueueUpload({
-          connectionId: conn,
-          bucket,
-          key,
-          data,
-          contentLength,
-          contentType,
-          storageClass,
-          maxBytes,
+        return scan(c, ['space', driver.id, bucket, prefix, scanMode], async (signal) => {
+          const inventoryProblems: string[] = []
+          const [report, inventories] = await Promise.all([
+            analyzeBucketSpace(driver, bucket, { prefix, mode: scanMode, signal }),
+            discoverBucketInventories(driver, bucket, signal, inventoryProblems),
+          ])
+          return { ...report, discoveredInventories: inventories, inventoryProblems }
         })
-        if (job.status === 'completed') {
-          invalidateInsightsCache(conn)
-        }
-        const isTooLarge = job.errorCode === 'UPLOAD_TOO_LARGE'
-        if (isTooLarge) {
-          res.once('finish', () => req.destroy())
-        }
-        sendJson(
-          res,
-          job.status === 'completed' ? 200 : isTooLarge ? 413 : 500,
-          {
-            ok: job.status === 'completed',
-            ...(isTooLarge ? { code: 'UPLOAD_TOO_LARGE', maxUploadBytes: maxBytes } : {}),
-            ...(job.status !== 'completed' ? { error: job.error || 'Upload failed' } : {}),
-            job,
-          },
-          isTooLarge ? { connection: 'close' } : undefined,
-        )
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/objects/tags') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '').trim()
-        const key = String(body.key || '')
-        if (!bucket || !key) {
-          sendJson(res, 400, { error: 'bucket and key are required' })
-          return
-        }
-        if (
-          body.tags !== undefined &&
-          (!body.tags || typeof body.tags !== 'object' || Array.isArray(body.tags))
-        ) {
-          sendJson(res, 400, { error: 'tags must be an object' })
-          return
-        }
-        const driver = getDriver(body.conn)
-        await driver.setObjectTags(bucket, key, (body.tags || {}) as Record<string, string>)
-        sendJson(res, 200, { ok: true })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/objects/delete') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '').trim()
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket is required' })
-          return
-        }
-        const driver = getDriver(body.conn)
-        const items: Array<{ key: string; versionId?: string }> = Array.isArray(body.items)
-          ? body.items
-              .filter(
-                (it: unknown) =>
-                  it &&
-                  typeof it === 'object' &&
-                  typeof (it as any).key === 'string' &&
-                  (it as any).key,
-              )
-              .map((it: any) => ({
-                key: String(it.key),
-                ...(typeof it.versionId === 'string' && it.versionId
-                  ? { versionId: it.versionId }
-                  : {}),
-              }))
-          : Array.isArray(body.keys)
-            ? body.keys
-                .map((k: unknown) => String(k || ''))
-                .filter(Boolean)
-                .map((key: string) => ({ key }))
-            : []
-        if (items.length === 0) {
-          sendJson(res, 400, { error: 'At least one object key is required' })
-          return
-        }
-        const result = await driver.deleteObjects(bucket, items)
-        invalidateInsightsCache(driver.id)
-        sendJson(res, 200, result)
-        return
-      }
-
-      // ── Space & Cost Analytics, Offline Inventory & Cloud Lakehouse ───────────────────────
-      if (req.method === 'GET' && path === '/api/analytics/space') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        const prefix = url.searchParams.get('prefix') || ''
-        const rawMode = (url.searchParams.get('mode') || 'quick').toLowerCase()
-        const mode: 'quick' | 'standard' | 'deep' =
-          rawMode === 'deep' ? 'deep' : rawMode === 'standard' ? 'standard' : 'quick'
-        const defaultMax = mode === 'deep' ? 40_000 : mode === 'standard' ? 15_000 : 5_000
-        const maxObjects = safeInt(url.searchParams.get('maxObjects'), defaultMax, 100, 50_000)
-        const force = url.searchParams.get('force') === '1'
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket is required' })
-          return
-        }
-        const driver = getDriver(conn)
-        const cacheKey = `space\0${driver.id}\0${bucket}\0${prefix}\0${mode}\0${maxObjects}`
-        try {
-          const { value: report, cached } = await runCachedInsight<SpaceAnalyticsReport>(
-            cacheKey,
-            force,
-            res,
-            async (signal) => {
-              const [rep, invs] = await Promise.all([
-                analyzeBucketSpace(driver, bucket, { prefix, maxObjects, mode, signal }),
-                discoverBucketInventories(driver, bucket, signal).catch(() => []),
-              ])
-              return invs.length > 0 ? { ...rep, discoveredInventories: invs } : rep
-            },
-          )
-          if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { ...report, cached })
-        } catch (err) {
-          if (
-            res.writableEnded ||
-            res.destroyed ||
-            (err instanceof Error && err.message === 'Scan aborted')
-          ) {
-            return
-          }
-          throw err
-        }
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/analytics/inventories') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket is required' })
-          return
-        }
-        const driver = getDriver(conn)
-        const ac = new AbortController()
-        res.once('close', () => {
-          if (!res.writableEnded) ac.abort()
-        })
-        try {
-          const inventories = await discoverBucketInventories(driver, bucket, ac.signal)
-          if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { bucket, inventories })
-        } catch (err) {
-          if (
-            res.writableEnded ||
-            res.destroyed ||
-            (err instanceof Error && err.message === 'Scan aborted')
-          ) {
-            return
-          }
-          throw err
-        }
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/analytics/inventory') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        const inventoryBucket = url.searchParams.get('inventoryBucket') || undefined
-        const key = url.searchParams.get('key') || ''
-        const prefix = url.searchParams.get('prefix') || ''
-        const maxRows = safeInt(url.searchParams.get('maxRows'), 500_000, 1000, 2_000_000)
-        const force = url.searchParams.get('force') === '1'
-        if (!bucket || !key) {
-          sendJson(res, 400, { error: 'bucket and key (manifest.json or data file) are required' })
-          return
-        }
-        const driver = getDriver(conn)
-        const cacheKey = `inv\0${driver.id}\0${bucket}\0${inventoryBucket || bucket}\0${key}\0${prefix}\0${maxRows}`
-        try {
-          const { value: report, cached } = await runCachedInsight<SpaceAnalyticsReport>(
-            cacheKey,
-            force,
-            res,
-            (signal) =>
-              analyzeBucketInventory(driver, bucket, key, {
-                inventoryBucket,
-                prefix,
-                maxRows,
-                signal,
-              }),
-          )
-          if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { ...report, cached })
-        } catch (err) {
-          if (
-            res.writableEnded ||
-            res.destroyed ||
-            (err instanceof Error && err.message === 'Scan aborted')
-          ) {
-            return
-          }
-          if (err instanceof InventoryValidationError) {
-            sendJson(res, 400, { error: err.message })
-            return
-          }
-          throw err
-        }
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/lakehouse/inspect') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        const prefix = url.searchParams.get('prefix') || ''
-        const maxDepth = safeInt(url.searchParams.get('maxDepth'), 3, 1, 5)
-        const maxListCalls = safeInt(url.searchParams.get('maxListCalls'), 40, 5, 120)
-        const force = url.searchParams.get('force') === '1'
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket is required' })
-          return
-        }
-        const driver = getDriver(conn)
-        const cacheKey = `lakehouse\0${driver.id}\0${bucket}\0${prefix}\0${maxDepth}\0${maxListCalls}`
-        try {
-          const { value: result, cached } = await runCachedInsight<LakehouseInspectionResult>(
-            cacheKey,
-            force,
-            res,
-            (signal) =>
-              inspectCloudLakehouseDetailed(driver, bucket, prefix, {
-                maxDepth,
-                maxListCalls,
-                signal,
-              }),
-          )
-          if (!res.writableEnded && !res.destroyed) {
-            sendJson(res, 200, {
-              bucket,
-              prefix,
-              tables: result.tables,
-              apiCost: result.apiCost,
-              scannedDirs: result.scannedDirs,
-              scanTruncated: result.scanTruncated,
-              cached,
-            })
-          }
-        } catch (err) {
-          if (
-            res.writableEnded ||
-            res.destroyed ||
-            (err instanceof Error && err.message === 'Scan aborted')
-          ) {
-            return
-          }
-          throw err
-        }
-        return
-      }
-
-      // ── Audit, 1-Click Safe Fixes, Snapshots, Time-Travel Undelete & CORS Probe ───────────
-      if (req.method === 'POST' && path === '/api/audit') {
-        const body = await readJsonBody(req)
-        if (body.demo === true) {
-          const demo = runDemoStorageAudit()
-          lastAuditReport = demo
-          sendJson(res, 200, { ...demo, healthScore: computeHealthScore(demo) })
-          return
-        }
-        const driver = getDriver(body.conn || body.profile)
-        const report = await runDriverAudit(driver, body.bucket || undefined)
-        lastAuditReport = report
-        sendJson(res, 200, report)
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/audit/report.html') {
-        if (!lastAuditReport) {
-          sendJson(res, 404, { error: 'No audit report generated yet.' })
-          return
-        }
-        res.writeHead(200, {
-          'content-type': 'text/html; charset=utf-8',
-          'content-disposition': `inline; filename="storage-audit-${new Date().toISOString().slice(0, 10)}.html"`,
-        })
-        res.end(renderAuditHtml(lastAuditReport))
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/ops/fix/preview') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '').trim()
-        const actionId = String(body.actionId || '').trim() as SafeFixActionId
-        if (!bucket || !actionId) {
-          sendJson(res, 400, { error: 'bucket and actionId are required' })
-          return
-        }
-        const driver = getDriver(body.conn)
-        const snap = await previewSafeFix(
+      },
+    ],
+    [
+      'GET',
+      '/api/analytics/inventories',
+      async (c) => {
+        const bucket = required(c.query, 'bucket')
+        const driver = getDriver(c.query.get('conn') ?? undefined)
+        const problems: string[] = []
+        const inventories = await discoverBucketInventories(
           driver,
           bucket,
-          actionId,
-          body.corsRule ? { corsRule: body.corsRule as CorsRule } : undefined,
+          untilClosed(c.res),
+          problems,
         )
-        sendJson(res, 200, snap)
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/ops/fix/apply') {
-        const body = await readJsonBody(req)
-        const snapshotId = String(body.snapshotId || '').trim()
-        if (!snapshotId) {
-          sendJson(res, 400, { error: 'snapshotId is required' })
-          return
+        return { bucket, inventories, problems }
+      },
+    ],
+    [
+      'GET',
+      '/api/analytics/inventory',
+      (c) => {
+        const driver = getDriver(c.query.get('conn') ?? undefined)
+        const bucket = required(c.query, 'bucket')
+        const key = required(c.query, 'key')
+        const inventoryBucket = c.query.get('inventoryBucket') || undefined
+        const prefix = c.query.get('prefix') ?? ''
+        return scan(
+          c,
+          ['inventory', driver.id, bucket, inventoryBucket ?? '', key, prefix],
+          (signal) =>
+            analyzeBucketInventory(driver, bucket, key, { inventoryBucket, prefix, signal }),
+        )
+      },
+    ],
+    [
+      'GET',
+      '/api/lakehouse/inspect',
+      (c) => {
+        const driver = getDriver(c.query.get('conn') ?? undefined)
+        const bucket = required(c.query, 'bucket')
+        const prefix = c.query.get('prefix') ?? ''
+        return scan(c, ['lakehouse', driver.id, bucket, prefix], async (signal) => ({
+          bucket,
+          prefix,
+          ...(await inspectCloudLakehouseDetailed(driver, bucket, prefix, { signal })),
+        }))
+      },
+    ],
+    [
+      'POST',
+      '/api/audit',
+      async (c) => {
+        const body = await c.json()
+        if (body.demo === true) {
+          const report = await runDemoAudit()
+          audits.set('demo', report)
+          return { ...report, reportId: 'demo' }
         }
-        const driver = body.conn
-          ? getDriver(body.conn)
-          : snapshotId.startsWith('ops_')
-            ? getDriver(undefined)
-            : undefined
-        try {
-          const snap = await applyUnifiedSnapshot(snapshotId, driver)
-          sendJson(res, 200, { ok: true, snapshot: snap })
-        } catch (err) {
-          const msg = formatFriendlyError(err)
-          if (/not found/i.test(msg)) sendJson(res, 404, { error: msg })
-          else if (/belongs to connection/i.test(msg)) sendJson(res, 403, { error: msg })
-          else if (/already(?: been)? applied|already rolled back|concurrent drift/i.test(msg))
-            sendJson(res, 409, { error: msg })
-          else throw err
-        }
-        return
-      }
-
-      if (req.method === 'GET' && (path === '/api/ops/snapshots' || path === '/api/snapshots')) {
-        const unified = listUnifiedSnapshots(100)
-        sendJson(res, 200, {
-          opsSnapshots: unified,
-          snapshots: listSnapshots(50),
-        })
-        return
-      }
-
-      const opsSnapGet =
-        /^\/api\/ops\/snapshots\/([^/]+)$/.exec(path) || /^\/api\/snapshots\/([^/]+)$/.exec(path)
-      if (req.method === 'GET' && opsSnapGet) {
-        const snapId = safeDecodeURIComponent(opsSnapGet[1]!, 'snapshot ID')
-        const loaded = loadUnifiedSnapshot(snapId)
-        if (!loaded) {
-          sendJson(res, 404, { error: `Snapshot "${snapId}" not found` })
-          return
-        }
-        sendJson(res, 200, { snapshot: loaded.snapshot })
-        return
-      }
-
-      const unifiedRb =
-        /^\/api\/ops\/snapshots\/([^/]+)\/rollback$/.exec(path) ||
-        /^\/api\/snapshots\/([^/]+)\/rollback$/.exec(path)
-      if (req.method === 'POST' && unifiedRb) {
-        const snapId = safeDecodeURIComponent(unifiedRb[1]!, 'snapshot ID')
-        const body = await readJsonBody(req)
-        const loaded = loadUnifiedSnapshot(snapId)
-        if (!loaded) {
-          sendJson(res, 404, { error: `Snapshot "${snapId}" not found` })
-          return
-        }
-        const driver =
-          loaded.source === 'ops'
-            ? getDriver(body.conn || loaded.snapshot.connectionId)
-            : body.conn
-              ? getDriver(body.conn)
-              : undefined
-        try {
-          const snap = await rollbackUnifiedSnapshot(snapId, driver)
-          sendJson(res, 200, { ok: true, snapshot: snap })
-        } catch (err) {
-          const msg = formatFriendlyError(err)
-          if (/not found/i.test(msg)) sendJson(res, 404, { error: msg })
-          else if (/belongs to connection/i.test(msg)) sendJson(res, 403, { error: msg })
-          else if (/(?:not|never) applied|already rolled back|cannot be restored/i.test(msg))
-            sendJson(res, 409, { error: msg })
-          else throw err
-        }
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/ops/deleted') {
-        const conn = url.searchParams.get('conn') || undefined
-        const bucket = url.searchParams.get('bucket') || ''
-        const prefix = url.searchParams.get('prefix') || ''
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket is required' })
-          return
-        }
-        const driver = getDriver(conn)
-        const deleted = await scanDeletedObjects(driver, bucket, prefix)
-        sendJson(res, 200, { bucket, prefix, deleted })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/ops/undelete') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '').trim()
-        const items = Array.isArray(body.items) ? body.items : []
-        if (!bucket || items.length === 0) {
-          sendJson(res, 400, { error: 'bucket and at least one item are required' })
-          return
-        }
-        const driver = getDriver(body.conn)
-        const result = await restoreDeletedObjects(driver, bucket, items)
-        invalidateInsightsCache(driver.id)
-        sendJson(res, 200, result)
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/ops/cors-probe') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '').trim()
-        if (!bucket) {
-          sendJson(res, 400, { error: 'bucket is required' })
-          return
-        }
-        const driver = getDriver(body.conn)
-        const origin = String(body.origin || 'https://app.example.com')
-        const method = String(body.method || 'GET').toUpperCase()
-        try {
-          const result = await probeCors(driver, bucket, {
-            url: typeof body.url === 'string' ? body.url : undefined,
-            key: typeof body.key === 'string' ? body.key : undefined,
-            origin,
-            method,
-            requestHeaders: Array.isArray(body.requestHeaders)
-              ? body.requestHeaders.map(String)
-              : undefined,
-          })
-          sendJson(res, 200, result)
-        } catch (err) {
-          const msg = formatFriendlyError(err)
-          if (/Blocked|Invalid CORS probe URL|only http:\/\/ or https:\/\//i.test(msg)) {
-            sendJson(res, 400, {
-              error: msg,
-              allowed: false,
-              mode: 'live-http',
-              targetUrl: typeof body.url === 'string' ? body.url : '',
-              origin,
-              method,
-              responseHeaders: {},
-              diagnosis: msg,
-            })
-            return
-          }
-          throw err
-        }
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/explain-url') {
-        const body = await readJsonBody(req)
-        sendJson(res, 200, explainPresignedUrl(String(body.url || '').trim()))
-        return
-      }
-
-      // ── Transfers Queue & SSE Stream ──────────────────────────────────────────────────────
-      if (req.method === 'GET' && path === '/api/transfers') {
-        sendJson(res, 200, { jobs: transferManager.listJobs(50) })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/transfers/stream') {
+        const driver = getDriver(optional(body.conn))
+        const bucket = optional(body.bucket)
+        const report = await runAudit(driver, { bucket, signal: untilClosed(c.res) })
+        // Keyed by what was audited, so one tab never downloads another tab's report.
+        const reportId = createHash('sha256')
+          .update(JSON.stringify([driver.id, bucket ?? null]))
+          .digest('hex')
+          .slice(0, 16)
+        audits.set(reportId, report)
+        return { ...report, reportId }
+      },
+    ],
+    [
+      'GET',
+      '/api/audit/:id/report.html',
+      ({ params: [id], res }) => {
+        const report = audits.get(id!)
+        if (!report) throw new HttpError(404, 'Run the audit again to export it.')
         res.writeHead(200, {
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache, no-transform',
-          connection: 'keep-alive',
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+          'content-disposition': `inline; filename="storage-audit-${report.generatedAt.slice(0, 10)}.html"`,
         })
-        res.on('error', () => {})
-        const send = (ev: string, data: unknown) => {
-          if (!res.writableEnded) res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`)
+        res.end(renderAuditHtml(report))
+        return DONE
+      },
+    ],
+    [
+      'GET',
+      '/api/deleted',
+      (c) =>
+        scanDeletedObjects(
+          getDriver(c.query.get('conn') ?? undefined),
+          required(c.query, 'bucket'),
+          c.query.get('prefix') ?? '',
+          untilClosed(c.res),
+        ),
+    ],
+    [
+      'POST',
+      '/api/cors-probe',
+      async (c) => {
+        const body = await c.json()
+        const url = optional(body.url)
+        if (url) {
+          try {
+            assertSafeExternalUrl(url, 'CORS probe URL')
+          } catch (err) {
+            throw new HttpError(400, err instanceof Error ? err.message : String(err))
+          }
         }
-        send('init', { jobs: transferManager.listJobs(50) })
-        const onUpdate = (job: TransferJob) => send('update', job)
-        const onCleared = () => send('init', { jobs: transferManager.listJobs(50) })
-        transferManager.on('update', onUpdate)
-        transferManager.on('cleared', onCleared)
+        return probeCors(getDriver(optional(body.conn)), required(body, 'bucket'), {
+          url,
+          key: optional(body.key),
+          origin: required(body, 'origin'),
+          method: optional(body.method),
+          requestHeaders: Array.isArray(body.requestHeaders)
+            ? body.requestHeaders.map(String)
+            : undefined,
+        })
+      },
+    ],
+    [
+      'POST',
+      '/api/explain-url',
+      async (c) => explainPresignedUrl(required(await c.json(), 'url').trim()),
+    ],
+
+    // ── Changes: the only way to write ──────────────────────────────────────────────────
+    [
+      'GET',
+      '/api/changes',
+      ({ query }) => ({
+        changes: listChanges({
+          limit: intParam(query, 'limit', 100, 1, 500),
+          connectionId: query.get('conn') || undefined,
+          bucket: query.get('bucket') || undefined,
+        }).map((x) => changeView(x)),
+      }),
+    ],
+    [
+      'POST',
+      '/api/changes',
+      async (c) => {
+        // A copy of a thousand selected keys can be large.
+        const body = await readJson(c.req, 8 * 1024 * 1024)
+        const change = await proposeChange({
+          connectionId: optional(body.conn),
+          bucket: required(body, 'bucket'),
+          intent: parseIntent(body.intent),
+          actor: 'human',
+          signal: untilClosed(c.res),
+        })
+        // `apply` means: do it at once if there is nothing to confirm. Otherwise the UI shows the diff.
+        if (body.apply === true && !change.needsConfirm && change.op.kind !== 'put') {
+          return apply(change.id, false, true)
+        }
+        return changeView(change)
+      },
+    ],
+    [
+      'GET',
+      '/api/changes/:id',
+      ({ params: [id] }) => {
+        const change = getChange(id!)
+        if (!change) throw new HttpError(404, `Change "${id}" not found.`)
+        return changeView(change, true)
+      },
+    ],
+    [
+      'POST',
+      '/api/changes/:id/apply',
+      async (c) => apply(c.params[0]!, (await c.json()).confirm === true, true),
+    ],
+    [
+      'PUT',
+      '/api/changes/:id/content',
+      async (c) => {
+        const id = c.params[0]!
+        const change = getChange(id)
+        if (!change) throw new HttpError(404, `Change "${id}" not found.`)
+        const raw = c.req.headers['content-length']
+        const length = raw === undefined ? undefined : Number(raw)
+        const maxBytes = getMaxUploadBytes(change.connectionId)
+        if (length !== undefined && length > maxBytes) {
+          c.res.once('finish', () => c.req.destroy())
+          c.res.setHeader('connection', 'close')
+          throw new HttpError(
+            413,
+            `The upload is larger than the limit of ${Math.floor(maxBytes / 1024 / 1024)} MiB. Set SAGENT_MAX_UPLOAD_BYTES to raise it.`,
+            { code: 'too_large', maxUploadBytes: maxBytes },
+          )
+        }
+        const applied = await applyChange(id, {
+          confirmed: c.query.get('confirm') === '1',
+          body: { data: length === 0 ? Buffer.alloc(0) : c.req, length, maxBytes },
+        })
+        if (!c.req.readableEnded) {
+          c.res.setHeader('connection', 'close')
+          c.res.once('finish', () => c.req.destroy())
+        }
+        return changeView(applied)
+      },
+    ],
+    ['POST', '/api/changes/:id/reject', ({ params: [id] }) => changeView(rejectChange(id!))],
+    [
+      'POST',
+      '/api/changes/:id/undo',
+      async ({ params: [id] }) => changeView(await proposeUndo(id!, 'human')),
+    ],
+    ['GET', '/api/transfers', () => ({ jobs: jobs.list(50) })],
+    [
+      'POST',
+      '/api/transfers/:id/cancel',
+      ({ params: [id] }) => {
+        if (!jobs.cancel(id!)) throw new HttpError(404, 'This transfer is not running.')
+        return { ok: true }
+      },
+    ],
+    ['POST', '/api/transfers/clear', () => ({ cleared: jobs.clearFinished() })],
+    [
+      'GET',
+      '/api/events',
+      ({ res }) => {
+        const send = openEvents(res)
+        send('transfers', { jobs: jobs.list(50) })
+        const onJob = (job: TransferJob) => send('transfer', job)
+        const onCleared = () => send('transfers', { jobs: jobs.list(50) })
+        const onUpdate = ({ id, status, connectionId: conn, bucket, op }: Change) =>
+          send('change', {
+            id,
+            status,
+            kind: op.kind,
+            places: [
+              { conn, bucket },
+              ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
+            ],
+          })
+        jobs.on('update', onJob)
+        jobs.on('cleared', onCleared)
+        changeEvents.on('change', onUpdate)
+        let seen = externalWriteCounter()
+        const poll = setInterval(() => {
+          const now = externalWriteCounter()
+          if (now === seen) return
+          seen = now
+          scans.clear()
+          // Another process wrote to the queue; the page reloads its list.
+          send('change', {})
+        }, 2000)
         const ping = setInterval(() => {
           if (!res.writableEnded) res.write(': ping\n\n')
         }, 20_000)
-        const cleanup = () => {
+        const close = () => {
+          clearInterval(poll)
           clearInterval(ping)
-          transferManager.off('update', onUpdate)
-          transferManager.off('cleared', onCleared)
-          sseClosers.delete(closeStream)
-        }
-        const closeStream = () => {
-          cleanup()
+          jobs.off('update', onJob)
+          jobs.off('cleared', onCleared)
+          changeEvents.off('change', onUpdate)
+          streams.delete(close)
           if (!res.writableEnded) res.end()
         }
-        sseClosers.add(closeStream)
-        res.on('close', cleanup)
-        return
-      }
+        streams.add(close)
+        res.on('close', close)
+        return DONE
+      },
+    ],
 
-      if (req.method === 'POST' && path === '/api/transfers/copy') {
-        const body = await readJsonBody(req)
-        const sourceBucket = String(body.sourceBucket || '').trim()
-        const destBucket = String(body.destBucket || '').trim()
-        const sourceKeys = Array.isArray(body.sourceKeys)
-          ? body.sourceKeys.map((k: unknown) => String(k || '')).filter(Boolean)
-          : []
-        if (!sourceBucket || !destBucket || sourceKeys.length === 0) {
-          sendJson(res, 400, { error: 'sourceBucket, destBucket, and sourceKeys are required' })
-          return
-        }
-        const destConn = String(body.destConn || body.sourceConn || 'sandbox')
-        const job = transferManager.startCrossCloudCopy({
-          sourceConnectionId: String(body.sourceConn || 'sandbox'),
-          sourceBucket,
-          sourceKeys,
-          destConnectionId: destConn,
-          destBucket,
-          destPrefix: typeof body.destPrefix === 'string' ? body.destPrefix : '',
-          storageClass:
-            typeof body.storageClass === 'string' && body.storageClass
-              ? body.storageClass
-              : undefined,
+    // ── Model and agent ─────────────────────────────────────────────────────────────────
+    [
+      'POST',
+      '/api/test-model',
+      async (c) => {
+        const body = await c.json()
+        return verifyModelConnection({
+          provider: oneOf(body.provider, MODEL_PROVIDERS, 'provider'),
+          apiKey: optional(body.apiKey),
+          baseUrl: optional(body.baseUrl),
         })
-        invalidateInsightsCache(destConn)
-        sendJson(res, 200, { ok: true, job })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/transfers/sync') {
-        const body = await readJsonBody(req)
-        const sourceBucket = String(body.sourceBucket || '').trim()
-        const destBucket = String(body.destBucket || '').trim()
-        if (!sourceBucket || !destBucket) {
-          sendJson(res, 400, { error: 'sourceBucket and destBucket are required' })
-          return
-        }
-        const destConn = String(body.destConn || body.sourceConn || 'sandbox')
-        const job = transferManager.startPrefixSync({
-          sourceConnectionId: String(body.sourceConn || 'sandbox'),
-          sourceBucket,
-          sourcePrefix: String(body.sourcePrefix || ''),
-          destConnectionId: destConn,
-          destBucket,
-          destPrefix: String(body.destPrefix || ''),
-          storageClass:
-            typeof body.storageClass === 'string' && body.storageClass
-              ? body.storageClass
-              : undefined,
-        })
-        invalidateInsightsCache(destConn)
-        sendJson(res, 200, { ok: true, job })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/transfers/storage-class') {
-        const body = await readJsonBody(req)
-        const bucket = String(body.bucket || '').trim()
-        const keys = Array.isArray(body.keys)
-          ? body.keys.map((k: unknown) => String(k || '')).filter(Boolean)
-          : []
-        if (!bucket || keys.length === 0) {
-          sendJson(res, 400, { error: 'bucket and keys are required' })
-          return
-        }
-        const connId = String(body.conn || 'sandbox')
-        const job = transferManager.startBatchStorageClass({
-          connectionId: connId,
-          bucket,
-          keys,
-          storageClass: String(body.storageClass || 'STANDARD_IA'),
-        })
-        invalidateInsightsCache(connId)
-        sendJson(res, 200, { ok: true, job })
-        return
-      }
-
-      const txCancel = /^\/api\/transfers\/([^/]+)\/cancel$/.exec(path)
-      if (req.method === 'POST' && txCancel) {
-        sendJson(res, 200, {
-          cancelled: transferManager.cancelJob(
-            safeDecodeURIComponent(txCancel[1]!, 'transfer job ID'),
-          ),
-        })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/transfers/clear') {
-        sendJson(res, 200, { cleared: transferManager.clearFinished() })
-        return
-      }
-
-      // ── AI Model Config & Context-Aware AI Copilot ────────────────────────────────────────
-      if (req.method === 'POST' && path === '/api/test-model') {
-        const body = await readJsonBody(req)
-        const rawProvider = String(body.provider || 'compatible')
-        if (!['anthropic', 'openai', 'gemini', 'compatible'].includes(rawProvider)) {
-          sendJson(res, 400, { error: `Unsupported model provider "${rawProvider}"` })
-          return
-        }
-        const provider = rawProvider as ProviderName
-        const check = await verifyModelConnection({
-          provider,
-          apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
-          baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : undefined,
-        })
-        sendJson(res, 200, check)
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/config') {
-        const body = await readJsonBody(req)
-        if (
-          typeof body.mode === 'string' &&
-          ['default', 'plan', 'auto-edit', 'yolo'].includes(body.mode)
-        ) {
-          currentMode = body.mode as SafetyMode
-        }
-        const provider =
-          typeof body.provider === 'string' &&
-          ['anthropic', 'openai', 'gemini', 'compatible'].includes(body.provider)
-            ? (body.provider as ProviderName)
-            : undefined
-        const model =
-          typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined
-        const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : undefined
+      },
+    ],
+    [
+      'POST',
+      '/api/config',
+      async (c) => {
+        const body = await c.json()
+        const nextMode =
+          body.mode === undefined ? undefined : oneOf(body.mode, SAFETY_MODES, 'mode')
+        const provider: ProviderName | undefined =
+          body.provider === undefined
+            ? undefined
+            : oneOf(body.provider, MODEL_PROVIDERS, 'provider')
+        const model = optional(body.model)
         const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined
-        const autoUpdateCheck =
-          typeof body.autoUpdateCheck === 'boolean' ? body.autoUpdateCheck : undefined
-
-        if (
-          provider ||
-          model ||
-          apiKey !== undefined ||
-          baseUrl !== undefined ||
-          autoUpdateCheck !== undefined
-        ) {
-          const patch: Parameters<typeof updateUserConfig>[0] = {}
-          if (provider) {
-            patch.provider = provider
-            if (!model) {
-              currentModel = undefined
-            }
+        if (baseUrl) {
+          try {
+            const { hostname } = assertSafeExternalUrl(baseUrl, 'model base URL')
+            if (isMetadataOrLinkLocalHost(hostname)) throw new Error('Blocked model base URL.')
+          } catch (err) {
+            throw new HttpError(400, err instanceof Error ? err.message : String(err))
           }
-          if (model) {
-            const qualified =
-              provider && !model.toLowerCase().startsWith(`${provider}/`)
-                ? `${provider}/${model}`
-                : model
-            patch.model = qualified
-            currentModel = qualified
-          }
-          if (provider && apiKey) patch.apiKeys = { [provider]: apiKey }
-          if (provider && baseUrl !== undefined) {
-            patch.baseUrl = baseUrl
-            patch.baseUrls = { [provider]: baseUrl || undefined }
-          }
-          if (autoUpdateCheck !== undefined) {
-            patch.autoUpdateCheck = autoUpdateCheck
-            if (!autoUpdateCheck) updateCheckCache = null
-          }
-          updateUserConfig(patch)
         }
-        const parsed = parseModelSpec(currentModel)
-        const disabledByEnv = isUpdateCheckDisabledByEnv()
-        sendJson(res, 200, {
-          ok: true,
-          mode: currentMode,
-          model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
-          configured: hasConfiguredModel(currentModel),
-          autoUpdateCheck: !disabledByEnv && readUserConfig().autoUpdateCheck === true,
-          updateCheckDisabledByEnv: disabledByEnv,
+        const patch: Parameters<typeof updateUserConfig>[0] = {}
+        if (provider) patch.provider = provider
+        if (model) {
+          patch.model =
+            provider && !model.toLowerCase().startsWith(`${provider}/`)
+              ? `${provider}/${model}`
+              : model
+        }
+        const apiKey = optional(body.apiKey)
+        if (provider && apiKey) patch.apiKeys = { [provider]: apiKey }
+        if (provider && baseUrl !== undefined) patch.baseUrl = baseUrl
+        if (typeof body.autoUpdateCheck === 'boolean') patch.autoUpdateCheck = body.autoUpdateCheck
+        if (Object.keys(patch).length > 0) updateUserConfig(patch)
+        if (nextMode) mode = nextMode
+        if (model) modelSpec = patch.model
+        else if (provider) modelSpec = undefined
+        return { ok: true, ...modelState() }
+      },
+    ],
+    ['GET', '/api/sessions', () => ({ sessions: listSessions(30) })],
+    [
+      'GET',
+      '/api/sessions/:id',
+      ({ params: [id] }) => {
+        const data = loadSession(id!)
+        if (!data) throw new HttpError(404, 'Session not found')
+        return { ...data, cardsByCallId: sessionCards(data) }
+      },
+    ],
+    [
+      'DELETE',
+      '/api/sessions/:id',
+      ({ params: [id] }) => {
+        turns.get(id!)?.abort.abort(new Error('Session deleted'))
+        grants.delete(id!)
+        return { deleted: deleteSession(id!) }
+      },
+    ],
+    [
+      'POST',
+      '/api/approve',
+      async (c) => {
+        const body = await c.json()
+        const decision = oneOf(
+          body.decision,
+          ['allow-once', 'allow-session', 'deny'] as const,
+          'decision',
+        )
+        const settle = approvals.get(required(body, 'id'))
+        if (!settle) throw new HttpError(404, 'This question was already answered.')
+        settle(decision)
+        return { ok: true }
+      },
+    ],
+    [
+      'POST',
+      '/api/cancel',
+      async (c) => {
+        const turn = turns.get(required(await c.json(), 'sessionId'))
+        turn?.abort.abort(new Error('Cancelled by user'))
+        return { ok: true, cancelled: Boolean(turn) }
+      },
+    ],
+    ['POST', '/api/chat', chat],
+  ]
+
+  const table = routes.map(([method, path, handler]) => ({
+    method,
+    handler,
+    pattern: new RegExp(`^${path.replaceAll('.', '\\.').replace(/:\w+/g, '([^/]+)')}$`),
+  }))
+
+  const handle = async (req: IncomingMessage, res: ServerResponse) => {
+    const url = new URL(req.url || '/', 'http://localhost')
+    const path = url.pathname
+    const { method = 'GET' } = req
+
+    if (!path.startsWith('/api/')) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed')
+      const offered = url.searchParams.get('token')
+      if (path === '/' && offered && matches(offered)) {
+        const desktop = url.searchParams.get('desktop') ?? ''
+        res.writeHead(302, {
+          location: '/',
+          'referrer-policy': 'no-referrer',
+          'set-cookie': ['macos', 'windows', 'linux'].includes(desktop)
+            ? [authCookie, `sagent_desktop=${desktop}; SameSite=Strict; Path=/`]
+            : [authCookie],
         })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/sessions') {
-        sendJson(res, 200, { sessions: listSessions(30) })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/sessions') {
-        const body = await readJsonBody(req)
-        const title =
-          typeof body.title === 'string' && body.title.trim() ? body.title.trim() : 'New Session'
-        const sess = createSession(opts.cwd, title, currentModel)
-        sendJson(res, 201, sess.meta)
-        return
-      }
-
-      const sessMatch = /^\/api\/sessions\/([^/]+)$/.exec(path)
-      if (sessMatch) {
-        const id = safeDecodeURIComponent(sessMatch[1]!, 'session ID')
-        if (req.method === 'GET') {
-          const data = loadSession(id)
-          if (!data) {
-            sendJson(res, 404, { error: 'Session not found' })
-            return
-          }
-          // Reconstruct structured Action Cards for persisted tool calls so session reload restores full UI
-          const callInputs = new Map<string, { toolName: string; input: unknown }>()
-          const cardsByCallId: Record<string, AgentActionCard[]> = {}
-          for (const msg of data.messages) {
-            if (!Array.isArray(msg.content)) continue
-            for (const part of msg.content as Array<Record<string, unknown>>) {
-              if (part.type === 'tool-call' && typeof part.toolCallId === 'string') {
-                callInputs.set(part.toolCallId, {
-                  toolName: String(part.toolName || ''),
-                  input: part.input ?? part.args,
-                })
-              } else if (part.type === 'tool-result' && typeof part.toolCallId === 'string') {
-                const outObj =
-                  part.output && typeof part.output === 'object'
-                    ? (part.output as Record<string, unknown>)
-                    : null
-                const outType = outObj ? String(outObj.type || '') : ''
-                if (
-                  outType === 'error-text' ||
-                  outType === 'error-json' ||
-                  outType === 'execution-denied'
-                ) {
-                  continue
-                }
-                const meta = callInputs.get(part.toolCallId)
-                const toolName = String(part.toolName || meta?.toolName || '')
-                const rawOut =
-                  outObj && 'value' in outObj ? outObj.value : (part.output ?? part.result)
-                const cards = extractActionCardsFromToolResult(
-                  part.toolCallId,
-                  toolName,
-                  meta?.input,
-                  rawOut,
-                )
-                if (cards.length > 0) cardsByCallId[part.toolCallId] = cards
-              }
-            }
-          }
-          sendJson(res, 200, { ...data, cardsByCallId })
-          return
-        }
-        if (req.method === 'DELETE') {
-          sendJson(res, 200, { deleted: deleteSession(id) })
-          return
-        }
-      }
-
-      if (req.method === 'POST' && path === '/api/approve') {
-        const body = await readJsonBody(req)
-        const id = String(body.id || '').trim()
-        const rawDecision = String(body.decision || 'deny')
-        if (!id) {
-          sendJson(res, 400, { error: 'Approval id is required' })
-          return
-        }
-        if (!['allow-once', 'allow-session', 'deny'].includes(rawDecision)) {
-          sendJson(res, 400, { error: `Invalid approval decision "${rawDecision}"` })
-          return
-        }
-        const decision = rawDecision as ApprovalDecision
-        const resolver = pendingApprovals.get(id)
-        if (!resolver) {
-          sendJson(res, 404, { error: 'Approval request not found or already resolved' })
-          return
-        }
-        pendingApprovals.delete(id)
-        resolver(decision)
-        sendJson(res, 200, { ok: true })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/cancel') {
-        const body = await readJsonBody(req)
-        const entry = activeTurns.get(String(body.sessionId || ''))
-        if (entry) entry.ac.abort('Cancelled by user')
-        sendJson(res, 200, { ok: true })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/chat') {
-        const body = await readJsonBody(req)
-        const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
-        if (!rawPrompt) {
-          sendJson(res, 400, { error: 'prompt is required' })
-          return
-        }
-
-        // Build ephemeral Workbench UI focus context (injected via system prompt, never polluting persisted user JSONL)
-        const rawWb =
-          body.workbenchContext &&
-          typeof body.workbenchContext === 'object' &&
-          !Array.isArray(body.workbenchContext)
-            ? (body.workbenchContext as Record<string, unknown>)
-            : undefined
-        const cleanCtxStr = (v: unknown, maxLen = 512): string | undefined => {
-          if (typeof v !== 'string') return undefined
-          const cleaned = v
-            .replace(/[\r\n\0]+/g, ' ')
-            .replace(/[\]"]/g, '')
-            .trim()
-            .slice(0, maxLen)
-          return cleaned || undefined
-        }
-        const wbBucket = cleanCtxStr(rawWb?.bucket, 128)
-        const wbConn = cleanCtxStr(rawWb?.conn, 128) || 'sandbox'
-        const wbPrefix = cleanCtxStr(rawWb?.prefix, 512) || ''
-        const wbTab = cleanCtxStr(rawWb?.activeTab, 64) || 'objects'
-        const wbInspectedKey = cleanCtxStr(rawWb?.inspectedKey, 1024)
-        const wbSelectedKeys = Array.isArray(rawWb?.selectedKeys)
-          ? rawWb.selectedKeys
-              .filter((k): k is string => typeof k === 'string')
-              .map((k) => cleanCtxStr(k, 1024))
-              .filter((k): k is string => Boolean(k))
-              .slice(0, 10)
-          : []
-        let wbProvider = ''
-        try {
-          wbProvider = getDriver(wbConn).provider
-        } catch {
-          // ignore unknown connection
-        }
-        const ctxLines = wbBucket
-          ? [
-              `- active_connection: ${wbConn}${wbProvider ? ` (${wbProvider})` : ''}`,
-              `- active_bucket: ${wbBucket}`,
-              `- active_prefix: ${wbPrefix || '(root)'}`,
-              `- active_tab: ${wbTab}`,
-              ...(wbInspectedKey ? [`- currently_inspecting_object: ${wbInspectedKey}`] : []),
-              ...(wbSelectedKeys.length > 0
-                ? [
-                    `- selected_objects (${wbSelectedKeys.length}): ${JSON.stringify(wbSelectedKeys)}`,
-                  ]
-                : []),
-            ]
-          : []
-        const workbenchContext = ctxLines.length > 0 ? ctxLines.join('\n') : undefined
-
-        const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
-        const steerOnly = Boolean(body.steerOnly)
-        if (steerOnly) {
-          if (!sessionId || !activeTurns.has(sessionId)) {
-            sendJson(res, 409, { steered: false, error: 'No active turn to steer' })
-            return
-          }
-          activeTurns.get(sessionId)!.steerQueue.push(rawPrompt)
-          sendJson(res, 202, { steered: true, sessionId })
-          return
-        }
-
-        const session =
-          (sessionId ? loadSession(sessionId) : null) ??
-          createSession(opts.cwd, rawPrompt.slice(0, 60), currentModel)
-
-        if (activeTurns.has(session.meta.id)) {
-          activeTurns.get(session.meta.id)!.steerQueue.push(rawPrompt)
-          sendJson(res, 202, { steered: true, sessionId: session.meta.id })
-          return
-        }
-
-        res.writeHead(200, {
-          'content-type': 'text/event-stream; charset=utf-8',
-          'cache-control': 'no-cache, no-transform',
-          connection: 'keep-alive',
-        })
-        res.on('error', () => {})
-        const sendEvent = (event: string, data: unknown) => {
-          if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-        }
-        sendEvent('session', { sessionId: session.meta.id, title: session.meta.title })
-
-        const ac = new AbortController()
-        const steerQueue: string[] = []
-        activeTurns.set(session.meta.id, { ac, steerQueue })
-        // Node 22 destroys `req` once body is consumed; watch `res` for real client disconnect.
-        res.on('close', () => {
-          if (!res.writableEnded) ac.abort('Client disconnected')
-        })
-
-        const prompter = async (approvalReq: ApprovalRequest) => {
-          const id = `ap_${randomUUID().slice(0, 8)}`
-          sendEvent('approval_request', { ...approvalReq, id })
-          return new Promise<ApprovalDecision>((resolveDecision) => {
-            pendingApprovals.set(id, resolveDecision)
-            ac.signal.addEventListener(
-              'abort',
-              () => {
-                if (pendingApprovals.delete(id)) resolveDecision('deny')
-              },
-              { once: true },
-            )
-          })
-        }
-        const turnGate = new PermissionGate(currentMode, opts.cwd, prompter)
-
-        try {
-          await new Promise<void>((resolveWait) => {
-            if (ac.signal.aborted) {
-              resolveWait()
-              return
-            }
-            const onAbort = () => resolveWait()
-            ac.signal.addEventListener('abort', onAbort, { once: true })
-            void mcpReady.then(() => {
-              ac.signal.removeEventListener('abort', onAbort)
-              resolveWait()
-            })
-          })
-          if (ac.signal.aborted) return
-          const result = await turnGateStore.run(turnGate, () =>
-            runAgentTurn({
-              session,
-              prompt: rawPrompt,
-              workbenchContext,
-              cwd: opts.cwd,
-              mode: currentMode,
-              model: opts.testModel,
-              modelSpec: currentModel,
-              gate: turnGate,
-              signal: ac.signal,
-              extraTools: mcp.tools,
-              steerQueue,
-              onMutationApplied: (info) => {
-                invalidateInsightsCache(info.connectionId)
-              },
-              onEvent: (ev) => {
-                if (ev.type === 'done' || ev.type === 'error') return
-                sendEvent(ev.type, ev)
-              },
-              prompter,
-            }),
-          )
-          const unconsumedSteers = steerQueue
-            .splice(0, steerQueue.length)
-            .map((s) => s.trim())
-            .filter(Boolean)
-          sendEvent('done', {
-            sessionId: session.meta.id,
-            ...result,
-            ...(unconsumedSteers.length > 0 ? { unconsumedSteers } : {}),
-          })
-        } catch (err) {
-          sendEvent('error', { message: formatFriendlyError(err) })
-        } finally {
-          activeTurns.delete(session.meta.id)
-          if (!res.writableEnded) res.end()
-        }
-        return
-      }
-
-      sendJson(res, 404, { error: 'Not found' })
-    } catch (err) {
-      if (!res.headersSent) {
-        const status = err instanceof HttpError ? err.status : 500
-        sendJson(res, status, { error: formatFriendlyError(err) })
-      } else if (!res.writableEnded) {
         res.end()
+        return
       }
+      if (serveAsset(path, res) || serveAsset('/index.html', res)) return
+      throw new HttpError(404, 'Not found')
     }
-  })
 
-  await new Promise<void>((resolveListen, reject) => {
-    server.once('error', reject)
-    server.listen(opts.port ?? 7420, host, () => {
-      server.off('error', reject)
-      resolveListen()
+    if (method === 'GET' && path === '/api/health') {
+      const nonce = process.env.SAGENT_INSTANCE_NONCE
+      sendJson(res, 200, {
+        ok: true,
+        version: APP_VERSION,
+        // Lets the desktop shell check that this is the server it started.
+        ...(nonce ? { instance: createHash('sha256').update(nonce).digest('hex') } : {}),
+      })
+      return
+    }
+    if (method === 'POST' && path === '/api/auth') {
+      if (!matches(text((await readJson(req)).token))) throw new HttpError(401, 'Invalid token')
+      sendJson(res, 200, { ok: true }, { 'set-cookie': authCookie })
+      return
+    }
+    if (!authorised(req)) throw new HttpError(401, 'Unauthorized')
+
+    let known = false
+    for (const route of table) {
+      const match = route.pattern.exec(path)
+      if (!match) continue
+      known = true
+      if (route.method !== (method === 'HEAD' ? 'GET' : method)) continue
+      let params: string[]
+      try {
+        params = match.slice(1).map(decodeURIComponent)
+      } catch {
+        throw new HttpError(400, 'Malformed URL')
+      }
+      const out = await route.handler({
+        req,
+        res,
+        query: url.searchParams,
+        params,
+        json: () => readJson(req),
+      })
+      if (out !== DONE && !res.writableEnded && !res.destroyed) sendJson(res, 200, out)
+      return
+    }
+    throw known ? new HttpError(405, 'Method not allowed') : new HttpError(404, 'Not found')
+  }
+
+  const server = createServer((req, res) => {
+    handle(req, res).catch((err) => {
+      if (res.destroyed) return
+      if (res.headersSent) {
+        res.end()
+        return
+      }
+      const { status, body } = errorResponse(err)
+      sendJson(res, status, body)
     })
   })
-  const addr = server.address() as { port: number }
-  actualPort = addr.port
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, host, () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+  port = (server.address() as { port: number }).port
   const urlHost = host.includes(':') ? `[${host}]` : host === '0.0.0.0' ? '127.0.0.1' : host
 
-  // Connect optional external MCP servers only after port bind succeeds (prevents orphan spawns on EADDRINUSE)
-  try {
-    mcp = await connectMcpServers(
-      opts.cwd,
-      () => turnGateStore.getStore() ?? new PermissionGate(currentMode, opts.cwd),
-    )
-  } finally {
-    resolveMcpReady()
-  }
-
-  const onTransferSettled = (job: TransferJob) => {
-    const isTerminal =
-      job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
-    if (isTerminal && (job.status === 'completed' || job.itemsDone > 0)) {
-      invalidateInsightsCache()
-    }
-  }
-  transferManager.on('update', onTransferSettled)
+  // Only after the port is ours, so a second start does not leave stray MCP processes behind.
+  mcpReady = connectMcpServers(
+    opts.cwd,
+    () => turnGate.getStore() ?? new PermissionGate('plan'),
+  ).then((connected) => {
+    mcp = connected
+  })
+  await mcpReady
 
   return {
-    url: `http://${urlHost}:${actualPort}`,
+    url: `http://${urlHost}:${port}`,
     token,
     close: async () => {
-      transferManager.off('update', onTransferSettled)
-      for (const closeStream of [...sseClosers]) closeStream()
-      for (const { ac } of activeTurns.values()) ac.abort('shutdown')
-      for (const { ac } of insightsInFlight.values()) ac.abort('shutdown')
-      insightsInFlight.clear()
-      for (const [id, fn] of pendingApprovals) {
-        pendingApprovals.delete(id)
-        fn('deny')
-      }
-      await mcpReady
+      changeEvents.off('change', onChange)
+      for (const close of [...streams]) close()
+      for (const { abort } of turns.values()) abort.abort(new Error('Shutting down'))
+      for (const settle of [...approvals.values()]) settle('deny')
+      scans.close()
       await mcp.close().catch(() => {})
-      server.closeAllConnections?.()
-      await new Promise<void>((resolveClose) => {
-        server.close(() => resolveClose())
-      })
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
     },
   }
 }

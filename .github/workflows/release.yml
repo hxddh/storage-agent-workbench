@@ -7,13 +7,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   verify-and-build-linux-win:
     name: Verify Gates & Build Linux/Windows Binaries + npm Tarball
     runs-on: ubuntu-latest
+    outputs:
+      latest: ${{ steps.channel.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -25,7 +26,18 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.2.14
+          bun-version: 1.4.5
+      - name: Decide whether this tag is the latest stable release
+        id: channel
+        # Pre-releases and fixes for an older version must not become "latest".
+        run: |
+          tags=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||')
+          newest=$(printf '%s\n' "$tags" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" = "$newest" ]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          fi
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:version
       - run: pnpm lint
@@ -53,11 +65,6 @@ jobs:
           bun scripts/build-binary.mjs --target linux-arm64 --outfile dist-bin/linux-arm64/sagent
           bun scripts/build-binary.mjs --target windows-x64 --outfile dist-bin/windows-x64/sagent.exe
 
-          # Smoke-test native linux-x64 standalone binary (run from /tmp so zero repo files are adjacent)
-          SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/linux-x64/sagent --version
-          SAGENT_HOME=/tmp/sagent-smoke ./dist-bin/linux-x64/sagent doctor
-          SAGENT_HOME=/tmp/sagent-smoke bash -c 'cd /tmp && '"$GITHUB_WORKSPACE"'/dist-bin/linux-x64/sagent env' | grep -q '"skillsCount": 6'
-
           tar -czf "$GITHUB_WORKSPACE/release-artifacts/sagent-linux-x64.tar.gz" -C dist-bin/linux-x64 sagent
           tar -czf "$GITHUB_WORKSPACE/release-artifacts/sagent-linux-arm64.tar.gz" -C dist-bin/linux-arm64 sagent
           (cd dist-bin/windows-x64 && zip -q "$GITHUB_WORKSPACE/release-artifacts/sagent-windows-x64.zip" sagent.exe)
@@ -73,10 +80,35 @@ jobs:
           path: release-artifacts/*
           if-no-files-found: error
 
-  build-macos-arm64:
-    name: Build macOS Apple Silicon Binary & Native Desktop App (.dmg)
+  smoke:
+    name: Smoke-test ${{ matrix.archive }}
     needs: verify-and-build-linux-win
-    runs-on: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: sagent-linux-x64.tar.gz
+          - os: ubuntu-24.04-arm
+            archive: sagent-linux-arm64.tar.gz
+          - os: windows-latest
+            archive: sagent-windows-x64.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-win-npm
+          path: release-artifacts
+      - run: node scripts/smoke-release.mjs release-artifacts/${{ matrix.archive }}
+
+  build-macos-arm64:
+    name: Build & Smoke-test macOS Apple Silicon Binary & Native Desktop App (.dmg)
+    needs: verify-and-build-linux-win
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -88,11 +120,10 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.2.14
+          bun-version: 1.4.5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
@@ -102,11 +133,11 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/release-artifacts"
           pnpm build:web
           bun scripts/build-binary.mjs --target darwin-arm64 --outfile dist-bin/darwin-arm64/sagent
-          file dist-bin/darwin-arm64/sagent
-          file dist-bin/darwin-arm64/sagent | grep -q "arm64"
+          lipo dist-bin/darwin-arm64/sagent -verify_arch arm64
           codesign --force --sign - dist-bin/darwin-arm64/sagent
           codesign --verify --strict dist-bin/darwin-arm64/sagent
           tar -czf "$GITHUB_WORKSPACE/release-artifacts/sagent-darwin-arm64.tar.gz" -C dist-bin/darwin-arm64 sagent
+          node scripts/smoke-release.mjs "$GITHUB_WORKSPACE/release-artifacts/sagent-darwin-arm64.tar.gz"
 
       - name: Build Native macOS Desktop App (.dmg via Tauri v2)
         env:
@@ -119,16 +150,13 @@ jobs:
         run: |
           mkdir -p apps/desktop/src-tauri/binaries
           cp dist-bin/darwin-arm64/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-          cp dist-bin/darwin-arm64/sagent apps/desktop/src-tauri/binaries/sagent-x86_64-apple-darwin
           chmod +x apps/desktop/src-tauri/binaries/sagent-*
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
-          rm -f apps/desktop/src-tauri/binaries/sagent-x86_64-apple-darwin
-          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 build --target aarch64-apple-darwin --bundles app)
+          (cd apps/desktop && pnpm dlx @tauri-apps/cli@2.13.1 build --target aarch64-apple-darwin --bundles app)
           APP_BUNDLE="apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Storage Agent.app"
           test -d "$APP_BUNDLE"
-          file "$APP_BUNDLE/Contents/MacOS/"*
           for bin in "$APP_BUNDLE/Contents/MacOS/"*; do
-            file "$bin" | grep -q "arm64"
+            lipo "$bin" -verify_arch arm64
           done
 
           if [ -n "${SAGENT_APPLE_CERTIFICATE:-}" ] && [ -n "${SAGENT_APPLE_SIGNING_IDENTITY:-}" ]; then
@@ -153,21 +181,34 @@ jobs:
             codesign --force --sign - "$APP_BUNDLE"
           fi
           codesign --verify --deep --strict "$APP_BUNDLE"
+          # The final signature and entitlements can stop the engine from starting, so run it again.
+          SAGENT_HOME="$RUNNER_TEMP/sagent-app-smoke" "$APP_BUNDLE/Contents/MacOS/sagent" --version
 
           rm -rf /tmp/dmg-stage
           mkdir -p /tmp/dmg-stage
           cp -R "$APP_BUNDLE" /tmp/dmg-stage/
           ln -s /Applications /tmp/dmg-stage/Applications
-          DMG_OUT="$GITHUB_WORKSPACE/release-artifacts/Storage-Agent-darwin-arm64.dmg"
+
+          # Only a notarized build gets the plain file name.
+          LABEL="-unsigned"
+          if [ -n "${SAGENT_APPLE_CERTIFICATE:-}" ] && [ -n "${SAGENT_APPLE_SIGNING_IDENTITY:-}" ]; then
+            LABEL="-not-notarized"
+            if [ -n "${SAGENT_APPLE_ID:-}" ] && [ -n "${SAGENT_APPLE_PASSWORD:-}" ] && [ -n "${SAGENT_APPLE_TEAM_ID:-}" ]; then
+              LABEL=""
+            fi
+          fi
+          DMG_OUT="$GITHUB_WORKSPACE/release-artifacts/Storage-Agent-darwin-arm64${LABEL}.dmg"
           hdiutil create -volname "Storage Agent" -srcfolder /tmp/dmg-stage -ov -format UDZO "$DMG_OUT"
 
-          if [ -n "${SAGENT_APPLE_CERTIFICATE:-}" ] && [ -n "${SAGENT_APPLE_SIGNING_IDENTITY:-}" ]; then
+          if [ "$LABEL" != "-unsigned" ]; then
             codesign --force --timestamp --sign "$SAGENT_APPLE_SIGNING_IDENTITY" "$DMG_OUT"
-            if [ -n "${SAGENT_APPLE_ID:-}" ] && [ -n "${SAGENT_APPLE_PASSWORD:-}" ] && [ -n "${SAGENT_APPLE_TEAM_ID:-}" ]; then
-              echo "Submitting DMG to Apple notarization service..."
-              xcrun notarytool submit "$DMG_OUT" --apple-id "$SAGENT_APPLE_ID" --password "$SAGENT_APPLE_PASSWORD" --team-id "$SAGENT_APPLE_TEAM_ID" --wait
-              xcrun stapler staple "$DMG_OUT"
-            fi
+          fi
+          if [ -z "$LABEL" ]; then
+            echo "Submitting DMG to Apple notarization service..."
+            xcrun notarytool submit "$DMG_OUT" --apple-id "$SAGENT_APPLE_ID" --password "$SAGENT_APPLE_PASSWORD" --team-id "$SAGENT_APPLE_TEAM_ID" --wait
+            xcrun stapler staple "$DMG_OUT"
+          else
+            echo "::warning::The desktop app is not notarized; it is published as $(basename "$DMG_OUT")."
           fi
           ls -lh "$GITHUB_WORKSPACE/release-artifacts"
 
@@ -177,42 +218,15 @@ jobs:
           path: release-artifacts/*
           if-no-files-found: error
 
-  docker:
-    name: Build & Publish Docker Image (GHCR)
-    needs: verify-and-build-linux-win
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        if: startsWith(github.ref, 'refs/tags/v')
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
-        id: meta
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
   github-release:
     name: Publish GitHub Release
-    needs: [verify-and-build-linux-win, build-macos-arm64, docker]
+    needs: [verify-and-build-linux-win, smoke, build-macos-arm64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -221,11 +235,20 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist-release
         run: |
-          sha256sum * > SHA256SUMS.txt
+          sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Write the notes from CHANGELOG.md and say when the desktop app is not notarized
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="## $version" '$0 == v {on=1; next} /^## /{on=0} on' CHANGELOG.md > notes.md
+          for dmg in dist-release/*-unsigned.dmg dist-release/*-not-notarized.dmg; do
+            [ -e "$dmg" ] || continue
+            echo "**macOS desktop app:** \`$(basename "$dmg")\` is not notarized by Apple. macOS blocks its first launch until you allow it in System Settings → Privacy & Security." >> notes.md
+          done
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          prerelease: false
-          make_latest: true
+          body_path: notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ needs.verify-and-build-linux-win.outputs.latest }}
           files: dist-release/*

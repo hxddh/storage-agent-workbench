@@ -4,22 +4,29 @@
 
 # Storage Agent (`sagent`)
 
-**Cursor / TablePlus for Object Storage** — A serene, modern Object Storage Desktop App & Workbench + Context-Aware Storage Agent backed by **official multi-cloud SDKs** (AWS S3, 阿里云 OSS, 腾讯云 COS, Cloudflare R2, MinIO / Ceph, and generic S3-compatible stores).
+A workbench and an agent for object storage: AWS S3, Alibaba Cloud OSS (阿里云), Tencent Cloud COS (腾讯云), Cloudflare R2, MinIO / Ceph and other S3-compatible stores, through the official SDKs. It runs on your computer and talks to your clouds directly.
 
-> **Zero setup wall**: Works 100% out of the box with **zero AI API key** — includes a live interactive Sandbox with real Parquet, Delta Lake, Apache Iceberg & Lance tables, plus 1-click Auto-Import of local `~/.aws`, `~/.ossutilconfig`, `~/.cos.yaml`, `rclone.conf`, and `~/.mc/config.json`.
+**Anyone, person or agent, can read without worry. Every write takes the same path: you see it first, it does not overwrite newer data unasked, and it leaves a receipt.**
+
+It works without an AI key. A built-in sandbox has sample Parquet, Delta Lake, Iceberg and Lance tables, and the setup can import connections from `~/.aws`, `~/.ossutilconfig`, `~/.cos.yaml`, `rclone.conf` and `~/.mc/config.json`.
+
+> **Upgrading from v60 or earlier?** v61 starts with an empty configuration in `~/.storage-agent`, so connect your storage again. Your old `~/.sagent` is not read or changed. See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## Install & Open in 10 Seconds
+## Install
 
 ### macOS Native Desktop App (Apple Silicon `.dmg`)
 Download **`Storage-Agent-darwin-arm64.dmg`** directly from the [Latest GitHub Release](https://github.com/hxddh/storage-agent-workbench/releases/latest), drag **Storage Agent** into Applications, and launch.
 
-### CLI + Instant Local Workbench (macOS / Linux)
+If the release only has `Storage-Agent-darwin-arm64-unsigned.dmg` (or `-not-notarized.dmg`), that build was not notarized by Apple: macOS blocks the first launch until you allow it in **System Settings → Privacy & Security**.
+
+### CLI + Instant Local Workbench (macOS on Apple Silicon / Linux)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
 sagent
 ```
+The installer checks the SHA256 checksum and runs the new binary once before it replaces an existing one. No Node.js is needed; running from npm or source needs Node.js 22.16 or newer.
 
 ### Windows (PowerShell)
 ```powershell
@@ -27,14 +34,14 @@ irm https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts
 sagent
 ```
 
-Running `sagent` immediately opens the **Spatial Dual-Theme Workbench** in your browser (with HttpOnly cookie auth, `⌘K` Command Palette, `⌘B` collapsible sidebar, `⌘L` floating Agent panel, Dark/Light themes, and full 中文/English UI).
+`sagent` opens the workbench in your browser, in 中文 or English. `⌘K` opens the command palette, `⌘B` hides the sidebar and `⌘L` opens the agent. `sagent --help` lists the commands.
 
 <details>
-<summary>China / Proxy Mirror, Docker, and Local Tauri Desktop Build</summary>
+<summary>China / Proxy Mirror and Local Tauri Desktop Build</summary>
 
 **With GitHub Mirror (macOS / Linux)**
 ```bash
-SAGENT_MIRROR="https://gh-proxy.com" curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | SAGENT_MIRROR="https://gh-proxy.com" sh
 ```
 
 **With GitHub Mirror (Windows PowerShell)**
@@ -42,60 +49,46 @@ SAGENT_MIRROR="https://gh-proxy.com" curl -fsSL https://gh-proxy.com/https://raw
 $env:SAGENT_MIRROR="https://gh-proxy.com"; irm https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.ps1 | iex
 ```
 
-**Docker (GHCR)**
-```bash
-docker run -it --rm -p 7420:7420 \
-  -v "$HOME/.aws:/home/sagent/.aws:ro" \
-  ghcr.io/hxddh/storage-agent-workbench:latest
-```
-
-**Build Native Desktop App Locally (Tauri v2)**
+**Build Native Desktop App Locally (Tauri v2, needs Bun 1.4.5+ and Rust)**
 ```bash
 pnpm install && pnpm build:binary
 mkdir -p apps/desktop/src-tauri/binaries
 cp dist-bin/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-pnpm dlx @tauri-apps/cli@2 build --config apps/desktop/src-tauri/tauri.conf.json
+(cd apps/desktop && pnpm dlx @tauri-apps/cli@2.13.1 build)
 ```
 
 </details>
 
 ---
 
-## What Makes Storage Agent Different
+## How changes work
 
-### 1. Official Multi-Cloud SDK Engine (Zero Hand-Rolled XML Hacks)
-- **AWS S3 / Cloudflare R2 / MinIO / Ceph / S3-Compatible**: `@aws-sdk/client-s3` + `@aws-sdk/lib-storage` + `@aws-sdk/s3-request-presigner`
-- **阿里云 OSS**: Official `ali-oss` SDK (native regions, STS, Referer 防盗链, ACL, Lifecycle, CORS, Range reads)
-- **腾讯云 COS**: Official `cos-nodejs-sdk-v5` SDK (native AppID/Region, ACL, Policy, CORS, Versioning, Range reads)
-- **1-Click Local Credential Auto-Import**: Automatically detects `~/.aws/credentials`, `~/.ossutilconfig`, `~/.cos.yaml`, `~/.config/rclone/rclone.conf`, and `~/.mc/config.json`.
+The workbench, the agent, MCP clients and the CLI never write to your storage themselves. They propose a **change**:
 
-### 2. Effortless Object Explorer, Inline Editor & Cloud SQL Studio
-- **Spatial Floating-Sheet UI**: Borderless floating pill rows, hover micro-actions, full keyboard navigation (`↑`/`↓`/`↵`/`Backspace`/`/`/`⌘K`), draggable resizable Inspector splitter, and 1-click fullscreen focus mode.
-- **Zero-Download Parquet Preview & Cloud SQL (`hyparquet`)**: Inspect Schema, filter rows live, click any cell to copy, and run `SELECT ... WHERE ... GROUP BY ... ORDER BY` SQL directly against cloud Parquet/CSV/JSONL objects — exporting results to CSV/JSON.
-- **Live Inline Cloud Object Editor**: Syntax-highlighted JSON & text viewer with 1-click inline editing (`⌘S` to save directly back to S3/OSS/COS with JSON syntax validation).
-- **Recursive Folder Drag-Drop Upload** with live floating progress indicator, recursive bucket search, batch StorageClass updates, tag editing, and 1-click Presigned Share URLs.
+1. **Propose.** The current state is read and the exact effect is worked out: which objects, which settings, a diff.
+2. **Confirm.** Everything an agent or MCP client proposes waits for you. For your own changes, the workbench asks when one can lose data, make something public, lock you out, overwrite something or change bucket settings. Nothing switches this off.
+3. **Apply.** The state is read again. If someone changed it in the meantime, the change stops instead of overwriting it. The result is read back where the provider allows it.
+4. **Receipt.** **Governance → Change history** (or `sagent changes`) shows what was done, what failed and what can be undone. Undo is itself a change, with the same checks.
 
-### 3. Space & Cost Lens (Interactive Treemap + Small-File Trap Detector)
-- Click-to-drill-down **Prefix Space Treemap** to pinpoint which directory consumes 80% of storage & spend.
-- **Object Size Distribution Histogram** exposing `<128 KiB` (AWS) / `<64 KiB` (OSS/COS) Infrequent Access minimum-size billing traps.
-- **Hidden Waste Breakdown**: Noncurrent Versions, Delete Markers, and Incomplete Multipart Uploads with provider-specific pricing.
+A change can be undone only when the old state was kept, such as bucket settings, tags or a versioned delete. The receipt says so when it cannot.
 
-### 4. Streaming Cross-Cloud Transfers, Cloud Lakehouse & 1-Click Safe Ops
-- **Cross-Cloud Streaming Copy & Prefix Sync**: Stream directly between OSS ↔ S3 ↔ R2 ↔ MinIO in the background Transfer Queue with live MB/s speed and cancellation.
-- **Direct Cloud Lakehouse Inspector**: Reads `_delta_log/*.json` and Iceberg `metadata/*.metadata.json` directly from cloud buckets — detects orphan Parquet files and generates safe `OPTIMIZE` / `VACUUM` / `expire_snapshots` SQL.
-- **1-Click Safe Fixes (Zero AI Key Needed)**: Circular SVG Health Score audit, printable HTML/PDF report, Live Bucket Config Editor (BPA / Policy / CORS), LCS Unified Diff + Terraform HCL preview, pre-flight snapshots, and 1-click Rollback.
-- **Time-Travel Undelete**, **Live CORS Preflight Probe**, and **Offline Presigned URL 403 X-Ray**.
+## What it does
 
-### 5. Floating Context-Aware Storage Agent (`⌘L`) & Domain MCP
-- Glides open on demand and automatically knows your active Connection, Bucket, Prefix, and Selected Objects (`@prod-oss/events/`).
-- **1-Click Model Presets**: DeepSeek, 通义千问 Qwen, 智谱 GLM, 硅基流动 SiliconFlow, Anthropic Claude, OpenAI, Google Gemini, OpenRouter, **Local Ollama (zero key)**, or any OpenAI-compatible gateway.
-- **Plug Into Claude Code / Cursor / Codex**: Run `sagent mcp config` for instant 1-line MCP setup.
+- **Files:** browse, search, upload folders, copy and sync within and across clouds, edit text in place, share links, tags, storage classes, restore deleted objects in versioned buckets.
+- **Look inside data:** Parquet, CSV, TSV and JSON Lines previews, and SQL (SQLite) on them without downloading the whole file.
+- **Insights:** what takes the space, object sizes, old versions and unfinished uploads. It also reads Delta Lake, Iceberg and Lance table metadata.
+- **Governance:** an audit of access, encryption and lifecycle rules, an editor for bucket settings, Terraform for the result, a CORS check and an offline explanation of failing presigned URLs.
+- **Agent:** knows the bucket, folder and selection you are looking at. It reads freely and proposes changes. Works with Anthropic, OpenAI, Google Gemini, DeepSeek, Qwen, GLM, SiliconFlow, OpenRouter, local Ollama and OpenAI-compatible endpoints.
+- **MCP:** `sagent mcp config` prints the setup for Claude Code, Cursor or Codex. They get the same read tools and the same proposals. Only a person can apply one.
+- **CI:** `sagent audit <bucket> --fail-on high` exits 2 on findings and 3 when something could not be checked.
 
----
+When something could not be read or was read only in part, it says so instead of showing zero, "none" or a score. Costs are estimates from dated list prices.
 
-## Enterprise Security Boundary
-- **Physical Secret Isolation**: All cloud & model keys live exclusively in `~/.sagent/secrets.json` (`chmod 600`), blocked from agent file/shell tools alongside `~/.aws/credentials`, `~/.ssh/*`, and `rclone.conf`.
-- **Literal Secret Redaction**: Every loaded secret is dynamically scrubbed from tool outputs, logs, and session JSONL files.
+## Your credentials
+
+Connections, their keys and your settings are in `~/.storage-agent/state.db`, readable only by your user (`SAGENT_HOME` moves it). They are **not encrypted**. The agent has no shell and cannot write local files. The local files it can read exclude this folder and known credential files such as `~/.aws/credentials` and `~/.ssh`, and known secrets are removed from what it sees and from saved sessions.
+
+MCP servers you add in `~/.storage-agent/mcp.json` run with your permissions. A project's own MCP configuration is ignored. Tools of other servers count as writes unless you mark them as reads, and ask you first.
 
 ---
 
@@ -103,6 +96,7 @@ pnpm dlx @tauri-apps/cli@2 build --config apps/desktop/src-tauri/tauri.conf.json
 ```bash
 pnpm install
 pnpm lint && pnpm typecheck && pnpm test
-pnpm build          # Builds React Workbench (dist-web/) + Node backend (dist/)
-pnpm build:binary   # Builds standalone native binary -> dist-bin/sagent
+pnpm build          # the workbench (dist-web/) and the server (dist/)
+pnpm test:e2e       # browser tests against the build
+pnpm build:binary   # one self-contained binary: dist-bin/sagent
 ```

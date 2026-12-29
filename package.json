@@ -1,11 +1,11 @@
 {
   "name": "storage-agent",
-  "version": "60.0.0",
-  "description": "Storage Agent (sagent) — Cursor / TablePlus for Object Storage. Official multi-cloud SDK engine (AWS S3, Aliyun OSS, Tencent COS, Cloudflare R2, MinIO), Range Parquet preview, Tiered Space & Cost Lens + Offline Inventory, cross-cloud streaming transfers, Delta/Iceberg/Lance Lakehouse inspector, Time-Travel Undelete, CORS probe & context-aware Storage Agent.",
+  "version": "61.0.0",
+  "description": "A workbench and agent for object storage: AWS S3, Alibaba Cloud OSS, Tencent Cloud COS, Cloudflare R2, MinIO and S3-compatible stores. Every write goes through one path that shows it first, never overwrites newer data unasked, and leaves a receipt.",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.16.0"
   },
   "bin": {
     "sagent": "./dist/index.js"

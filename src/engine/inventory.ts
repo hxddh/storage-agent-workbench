@@ -10,7 +10,8 @@ import { type Readable, Transform } from 'node:stream'
 import { createGunzip } from 'node:zlib'
 import { parquetMetadataAsync, parquetReadObjects } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
-import type { StorageDriver } from '../drivers/types.js'
+import { isNotFound } from '../drivers/errors.js'
+import type { ObjectEntry, StorageDriver } from '../drivers/types.js'
 import {
   type DiscoveredInventoryRef,
   estimateSpaceApiUsd,
@@ -28,6 +29,7 @@ const COMMON_INVENTORY_PREFIXES = [
 
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 const MAX_INVENTORY_FILES = 12
+const MAX_PROBE_PAGES = 20
 const MAX_PARQUET_FILE_BYTES = 64 * 1024 * 1024
 const PARQUET_ROW_BATCH = 50_000
 const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024 // 256 MiB gunzip/stream cap (prevents gzip bomb OOM)
@@ -98,7 +100,13 @@ export async function discoverBucketInventories(
   driver: StorageDriver,
   bucket: string,
   signal?: AbortSignal,
+  /** Filled with the places that could not be read, so "none found" is not mistaken for "none". */
+  problems: string[] = [],
 ): Promise<DiscoveredInventoryRef[]> {
+  const unreadable = (what: string, err: unknown) => {
+    if (isNotFound(err)) return
+    problems.push(`${what} could not be read: ${err instanceof Error ? err.message : String(err)}`)
+  }
   const checkAbort = () => {
     if (signal?.aborted) throw new Error('Scan aborted')
   }
@@ -122,19 +130,33 @@ export async function discoverBucketInventories(
     checkAbort()
     let added = 0
     try {
-      const page = await driver.listObjects(targetBucket, {
-        prefix,
-        delimiter: '',
-        maxKeys: 200,
-      })
-      const manifests = page.objects
-        .filter((o) => !o.isFolder && /(?:^|\/)manifest\.json$/i.test(o.key))
-        .sort((a, b) => {
-          const ta = a.lastModified ? Date.parse(a.lastModified) : 0
-          const tb = b.lastModified ? Date.parse(b.lastModified) : 0
-          if (ta !== tb) return tb - ta
-          return b.key.localeCompare(a.key)
+      const all: ObjectEntry[] = []
+      let cursor: string | undefined
+      let pages = 0
+      do {
+        checkAbort()
+        const page = await driver.listObjects(targetBucket, {
+          prefix,
+          delimiter: '',
+          cursor,
+          maxKeys: 1000,
         })
+        all.push(
+          ...page.objects.filter((o) => !o.isFolder && /(?:^|\/)manifest\.json$/i.test(o.key)),
+        )
+        cursor = page.truncated ? page.nextCursor : undefined
+      } while (cursor && ++pages < MAX_PROBE_PAGES)
+      if (cursor) {
+        problems.push(
+          `${targetBucket}/${prefix} holds many objects and was not read to the end, so a newer inventory may exist.`,
+        )
+      }
+      const manifests = all.sort((a, b) => {
+        const ta = a.lastModified ? Date.parse(a.lastModified) : 0
+        const tb = b.lastModified ? Date.parse(b.lastModified) : 0
+        if (ta !== tb) return tb - ta
+        return b.key.localeCompare(a.key)
+      })
       for (const m of manifests.slice(0, 3)) {
         const segs = m.key.split('/')
         const derivedId =
@@ -149,8 +171,8 @@ export async function discoverBucketInventories(
         })
         if (found.length > before) added++
       }
-    } catch {
-      // ignore inaccessible inventory bucket/prefix
+    } catch (err) {
+      unreadable(`${targetBucket}/${prefix}`, err)
     }
     return added
   }
@@ -199,19 +221,23 @@ export async function discoverBucketInventories(
             source: 'bucket-config',
           })
           if (found.length > before) added++
-        } catch {
-          // folder may not have completed manifest yet
+        } catch (err) {
+          // The newest folder may have no finished manifest yet.
+          unreadable(`${targetBucket}/${manifestKey}`, err)
         }
       }
-    } catch {
-      // ignore inaccessible destination bucket
+    } catch (err) {
+      unreadable(`Inventory bucket ${targetBucket}`, err)
     }
     return added
   }
 
   // 1. Native bucket inventory configuration (e.g. AWS S3)
   if (typeof driver.listBucketInventories === 'function') {
-    const configs = await driver.listBucketInventories(bucket).catch(() => [])
+    const configs = await driver.listBucketInventories(bucket).catch((err) => {
+      unreadable('The inventory settings of the bucket', err)
+      return []
+    })
     for (const cfg of configs.slice(0, 4)) {
       if (cfg.enabled === false) continue
       const normDestPrefix = cfg.destinationPrefix
@@ -254,8 +280,8 @@ export async function discoverBucketInventories(
         await probePrefixForManifests(bucket, p, 'prefix-probe')
       }
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    unreadable(bucket, err)
   }
 
   return found
@@ -346,7 +372,7 @@ function parseCsvLine(line: string): string[] {
 }
 
 function safeDecodeInventoryKey(raw: string): string {
-  // AWS S3/OSS/COS Inventory URL-encodes object keys (spaces -> `+` or `%20`, literal `+` -> `%2B`)
+  // CSV inventories URL-encode keys (space -> `+` or `%20`, literal `+` -> `%2B`). Parquet does not.
   if (!raw.includes('%') && !raw.includes('+')) return raw
   try {
     return decodeURIComponent(raw.replace(/\+/g, ' '))
@@ -375,14 +401,30 @@ function resolveColumnMap(columns: string[]): {
   const lastModIdx = find('lastmodifieddate', 'lastmodified', 'mtime', 'modifiedat')
   const isLatestIdx = find('islatest', 'latest')
   const isDeleteMarkerIdx = find('isdeletemarker', 'deletemarker')
+  if (keyIdx < 0 || sizeIdx < 0) {
+    throw new InventoryValidationError(
+      `Inventory has no ${keyIdx < 0 ? 'Key' : 'Size'} column, so space use cannot be computed. Add it to the inventory configuration.`,
+    )
+  }
   return {
-    keyIdx: keyIdx >= 0 ? keyIdx : 1, // AWS default: Bucket(0), Key(1), ...
-    sizeIdx: sizeIdx >= 0 ? sizeIdx : 2,
+    keyIdx,
+    sizeIdx,
     classIdx,
     lastModIdx,
     isLatestIdx,
     isDeleteMarkerIdx,
   }
+}
+
+/** A live row without a valid size means the columns are not what we think: stop, do not count 0. */
+function parseSizeField(v: unknown, row: number): number {
+  const text = String(v ?? '').trim()
+  if (!/^\d+$/.test(text)) {
+    throw new InventoryValidationError(
+      `Inventory row ${row} has no valid size ("${text.slice(0, 40)}"). If this file has no header, open its manifest.json instead so the columns are known.`,
+    )
+  }
+  return Number(text)
 }
 
 function parseBoolField(v: unknown, fallback: boolean): boolean {
@@ -452,6 +494,13 @@ export async function analyzeBucketInventory(
     getCalls++
     const rawBytes = await driver.getObjectRange(invBucket, keyClean, 0, MAX_MANIFEST_BYTES - 1)
     const parsed = parseInventoryManifestJson(Buffer.from(rawBytes).toString('utf8'))
+    // One bucket often collects the inventories of several others.
+    const source = parsed.sourceBucket?.split(':').at(-1)
+    if (source && source !== bucket) {
+      throw new InventoryValidationError(
+        `This inventory describes the bucket "${source}", not "${bucket}". Open "${source}" to analyze it.`,
+      )
+    }
     format = parsed.format
     columns = parsed.columns
     files = parsed.files
@@ -479,6 +528,7 @@ export async function analyzeBucketInventory(
   let rowsProcessed = 0
   let filesProcessed = 0
   let truncated = false
+  let allFilesHaveVersions = true
 
   const ingestRecord = (rec: {
     key: string
@@ -489,17 +539,16 @@ export async function analyzeBucketInventory(
     isDeleteMarker: boolean
   }) => {
     if (!rec.key) return
-    const decodedKey = safeDecodeInventoryKey(rec.key)
-    if (prefix && !decodedKey.startsWith(prefix)) return
+    if (prefix && !rec.key.startsWith(prefix)) return
     if (rec.isDeleteMarker) {
       agg.addDeleteMarker()
       return
     }
     if (!rec.isLatest) {
-      agg.addNoncurrentVersion(rec.size)
+      agg.addNoncurrentVersion(rec.size, rec.storageClass)
       return
     }
-    agg.addObject(decodedKey, rec.size, rec.storageClass, rec.lastModified)
+    agg.addObject(rec.key, rec.size, rec.storageClass, rec.lastModified)
   }
 
   const filesToProcess = files.slice(0, maxFiles)
@@ -537,6 +586,11 @@ export async function analyzeBucketInventory(
         bytes.byteOffset + bytes.byteLength,
       ) as ArrayBuffer
       const meta = await parquetMetadataAsync(ab)
+      const colNames = meta.schema.filter((c) => !c.num_children).map((c) => c.name)
+      const cm = resolveColumnMap(colNames)
+      if (cm.isLatestIdx < 0) allFilesHaveVersions = false
+      const cell = (row: Record<string, unknown>, idx: number) =>
+        idx >= 0 ? row[colNames[idx]!] : undefined
       const totalFileRows = Number(meta.num_rows ?? 0)
       const budgetLeft = maxRows - rowsProcessed
       const toRead = Math.min(totalFileRows, budgetLeft)
@@ -554,23 +608,16 @@ export async function analyzeBucketInventory(
         })) as Array<Record<string, unknown>>
 
         for (const row of rows) {
-          const keyMap = new Map<string, unknown>()
-          for (const [k, v] of Object.entries(row)) keyMap.set(normalizeColName(k), v)
-          const objKey = String(
-            keyMap.get('key') ?? keyMap.get('objectkey') ?? keyMap.get('path') ?? '',
-          )
-          const sizeVal = Number(keyMap.get('size') ?? keyMap.get('objectsize') ?? 0)
-          const scVal = keyMap.get('storageclass')
-          const lmVal = keyMap.get('lastmodifieddate') ?? keyMap.get('lastmodified')
-          const isLatest = parseBoolField(keyMap.get('islatest'), true)
-          const isDeleteMarker = parseBoolField(keyMap.get('isdeletemarker'), false)
+          const lmVal = cell(row, cm.lastModIdx)
+          const scVal = cell(row, cm.classIdx)
+          const isDeleteMarker = parseBoolField(cell(row, cm.isDeleteMarkerIdx), false)
           ingestRecord({
-            key: objKey,
-            size: Number.isFinite(sizeVal) ? sizeVal : 0,
+            key: String(cell(row, cm.keyIdx) ?? ''),
+            size: isDeleteMarker ? 0 : parseSizeField(cell(row, cm.sizeIdx), rowsProcessed + 1),
             storageClass: scVal ? String(scVal) : undefined,
             lastModified:
               lmVal instanceof Date ? lmVal.toISOString() : lmVal ? String(lmVal) : undefined,
-            isLatest,
+            isLatest: parseBoolField(cell(row, cm.isLatestIdx), true),
             isDeleteMarker,
           })
           rowsProcessed++
@@ -666,8 +713,6 @@ export async function analyzeBucketInventory(
             break
           }
           const cm = colMap!
-          const objKey = fields[cm.keyIdx] || ''
-          const sizeVal = Number(fields[cm.sizeIdx] || 0)
           const scVal = cm.classIdx >= 0 ? fields[cm.classIdx] : undefined
           const lmVal = cm.lastModIdx >= 0 ? fields[cm.lastModIdx] : undefined
           const isLatest = cm.isLatestIdx >= 0 ? parseBoolField(fields[cm.isLatestIdx], true) : true
@@ -675,8 +720,8 @@ export async function analyzeBucketInventory(
             cm.isDeleteMarkerIdx >= 0 ? parseBoolField(fields[cm.isDeleteMarkerIdx], false) : false
 
           ingestRecord({
-            key: objKey,
-            size: Number.isFinite(sizeVal) ? sizeVal : 0,
+            key: safeDecodeInventoryKey(fields[cm.keyIdx] || ''),
+            size: isDeleteMarker ? 0 : parseSizeField(fields[cm.sizeIdx], rowsProcessed + 1),
             storageClass: scVal || undefined,
             lastModified: lmVal || undefined,
             isLatest,
@@ -691,6 +736,7 @@ export async function analyzeBucketInventory(
         signal?.removeEventListener('abort', onAbort)
         teardown()
       }
+      if (!colMap || colMap.isLatestIdx < 0) allFilesHaveVersions = false
       filesProcessed++
     }
   }
@@ -699,6 +745,10 @@ export async function analyzeBucketInventory(
     coverage: 'inventory',
     scanMode: 'inventory',
     truncated,
+    versionsRead:
+      !allFilesHaveVersions || filesProcessed === 0 ? 'unreadable' : truncated ? 'partial' : 'full',
+    // Inventories do not list incomplete uploads.
+    multiparts: { read: 'unreadable', count: 0 },
     inventorySource: {
       manifestKey: keyClean,
       format,

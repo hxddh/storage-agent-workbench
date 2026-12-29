@@ -61,13 +61,17 @@ export function Sidebar(props: {
   connections: ConnectionSummary[]
   bucketsByConn: Record<string, BucketInfo[]>
   loadingConn: Record<string, boolean>
+  /** Why the buckets of a connection could not be listed. */
+  connErrors: Record<string, string>
+  /** An older version's data folder, when its connections have to be added again. */
+  legacyHome?: string
   expandedConns: Record<string, boolean>
   activeConn: string
   activeBucket: string
   activeTransferCount: number
   totalTransferSpeed: number
   totalTransfers: number
-  snapshotsCount: number
+  pendingChanges: number
   version: string
   availableUpdate?: { version: string; url: string } | null
   onSelectTab: (tab: ActiveTab) => void
@@ -76,7 +80,7 @@ export function Sidebar(props: {
   onToggleLang: () => void
   onToggleTheme: () => void
   onToggleTransfers: () => void
-  onOpenSnapshots: () => void
+  onOpenChanges: () => void
   onToggleConn: (connId: string) => void
   onRefreshConn: (connId: string) => void
   onCreateBucket: (connId: string, name: string) => Promise<boolean>
@@ -344,6 +348,20 @@ export function Sidebar(props: {
                         <div className="h-3.5 w-32 animate-pulse rounded bg-current opacity-10" />
                         <div className="h-3.5 w-24 animate-pulse rounded bg-current opacity-10" />
                       </div>
+                    ) : props.connErrors[conn.id] ? (
+                      <div
+                        data-testid={`conn-error-${conn.id}`}
+                        className="space-y-1 rounded-lg bg-rose-500/8 px-2 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+                      >
+                        <div className="line-clamp-4 break-words">{props.connErrors[conn.id]}</div>
+                        <button
+                          type="button"
+                          onClick={() => props.onRefreshConn(conn.id)}
+                          className="font-medium underline"
+                        >
+                          {t(props.lang, 'bootRetry')}
+                        </button>
+                      </div>
                     ) : buckets.length === 0 ? (
                       <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                         {t(props.lang, 'noBuckets')}
@@ -376,6 +394,22 @@ export function Sidebar(props: {
             )
           })}
         </div>
+
+        {props.legacyHome && (
+          <div
+            data-testid="legacy-notice"
+            className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[11.5px] text-amber-800 dark:text-amber-300"
+          >
+            <div className="font-semibold">
+              {props.lang === 'zh' ? '需要重新连接存储' : 'Connect your storage again'}
+            </div>
+            <div className="mt-0.5 break-words leading-relaxed">
+              {props.lang === 'zh'
+                ? `新版本不读取旧数据，原来的文件仍在 ${props.legacyHome}，没有改动。`
+                : `This version does not read the old data. It is still in ${props.legacyHome}, unchanged.`}
+            </div>
+          </div>
+        )}
 
         {/* Gentle, non-shouting Connect CTA when only Sandbox Demo is connected */}
         {onlySandbox && (
@@ -421,12 +455,17 @@ export function Sidebar(props: {
 
           <button
             type="button"
-            onClick={props.onOpenSnapshots}
-            title={`${t(props.lang, 'snapshots')} (${props.snapshotsCount}) · v${props.version}`}
+            data-testid="open-changes"
+            onClick={props.onOpenChanges}
+            title={`${t(props.lang, 'changes')}${props.pendingChanges > 0 ? (props.lang === 'zh' ? `：${props.pendingChanges} 个待确认` : `: ${props.pendingChanges} waiting`) : ''} · v${props.version}`}
             className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 font-mono-num text-[11px]"
           >
             <History className="h-3.5 w-3.5" />
-            {props.snapshotsCount > 0 && <span>{props.snapshotsCount}</span>}
+            {props.pendingChanges > 0 && (
+              <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-white">
+                {props.pendingChanges}
+              </span>
+            )}
           </button>
 
           {props.availableUpdate && (

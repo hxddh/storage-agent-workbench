@@ -1,13 +1,9 @@
-/**
- * Multi-Provider LLM Factory powered by official Vercel AI SDK (`ai` + `@ai-sdk/*`).
- * Zero hand-rolled SSE parsers — supports Anthropic, OpenAI, Gemini, and any
- * OpenAI-compatible / local Ollama endpoint via env vars OR ~/.sagent/config.json.
- */
+/** Resolves a model spec, saved settings and environment into an AI SDK language model. */
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createGoogleGenerativeAI } from '@ai-sdk/google'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import type { LanguageModel } from 'ai'
+import { APICallError, type LanguageModel, LoadAPIKeyError, RetryError } from 'ai'
 import { isMetadataOrLinkLocalHost } from '../safety/url.js'
 import { readUserConfig } from '../state/files.js'
 
@@ -584,23 +580,26 @@ export async function verifyModelConnection(opts: {
   }
 }
 
-/** Translate raw SDK / HTTP / Cloud errors into crisp human-readable guidance. */
-export function formatFriendlyError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err)
-  if (/401|invalid.?x-api-key|incorrect api key|authentication_error|unauthenticated/i.test(msg)) {
-    return `Authentication failed: API key is invalid or expired.\n  Fix: run /connect (or "sagent setup") to update your key.`
+/** Turns an AI provider failure into advice. Any other error keeps its own message. */
+export function describeModelError(err: unknown): string {
+  if (RetryError.isInstance(err)) return describeModelError(err.lastError)
+  const message = err instanceof Error ? err.message : String(err)
+  if (LoadAPIKeyError.isInstance(err)) {
+    return 'No API key is set for this model. Add one in Settings, or run "sagent setup".'
   }
-  if (/429|rate.?limit|insufficient_quota|quota exceeded/i.test(msg)) {
-    return `Rate limit or quota exceeded by AI provider.\n  Fix: wait a moment, check provider credits, or switch models with /model.`
+  if (!APICallError.isInstance(err)) return message
+  const detail = message.slice(0, 300)
+  if (err.statusCode === 401 || err.statusCode === 403) {
+    return `The AI provider rejected the API key (${detail}). Update it in Settings, or run "sagent setup".`
   }
-  if (/ECONNREFUSED.*11434|fetch failed.*11434/i.test(msg)) {
-    return `Cannot reach local Ollama at 127.0.0.1:11434.\n  Fix: run "ollama serve" or switch to a cloud provider via /connect.`
+  if (err.statusCode === 404) {
+    return `The AI provider does not have this model (${detail}). Pick another one.`
   }
-  if (/ExpiredToken|SSO.*expired|Token has expired/i.test(msg)) {
-    return `Cloud temporary credentials expired.\n  Fix: run "aws sso login" (or refresh your STS/GCP login).`
+  if (err.statusCode === 429) {
+    return `The AI provider's rate limit or quota was reached (${detail}). Wait, or switch models.`
   }
-  if (/model.*not found|does not exist/i.test(msg)) {
-    return `Model not found on provider (${msg.slice(0, 160)}).\n  Fix: run /model or /connect to pick an available model.`
+  if (err.statusCode === undefined && err.url.includes(':11434')) {
+    return 'Ollama is not reachable at port 11434. Start it with "ollama serve".'
   }
-  return msg
+  return `The AI provider returned an error: ${detail}`
 }

@@ -1,0 +1,226 @@
+/**
+ * The one write contract. Every mutation of cloud storage, by a person, the agent or an MCP client,
+ * is an Intent that the kernel resolves into a frozen Change, and nothing else may write.
+ */
+import type {
+  CorsRule,
+  EncryptionConfig,
+  LifecycleRuleView,
+  PublicAccessBlockConfig,
+  RefererConfig,
+} from '../drivers/types.js'
+
+export type Actor = 'human' | 'agent' | 'mcp'
+
+export interface ConfigValues {
+  policy: Record<string, unknown> | null
+  cors: CorsRule[]
+  lifecycle: { rules: LifecycleRuleView[]; transitionMinSize?: string }
+  publicAccessBlock: PublicAccessBlockConfig | null
+  encryption: EncryptionConfig | null
+  referer: RefererConfig | null
+}
+export type ConfigSection = keyof ConfigValues
+export const CONFIG_SECTIONS = [
+  'policy',
+  'cors',
+  'lifecycle',
+  'publicAccessBlock',
+  'encryption',
+  'referer',
+] as const satisfies readonly ConfigSection[]
+
+export const FIX_IDS = [
+  'enable_bpa',
+  'remove_public_policy',
+  'enable_encryption',
+  'add_abort_multipart_rule',
+  'add_noncurrent_expiration_rule',
+  'add_cors_rule',
+] as const
+export type FixId = (typeof FIX_IDS)[number]
+
+/** What a caller asks for. */
+export type Intent =
+  | {
+      type: 'config'
+      section: ConfigSection
+      value: unknown
+      /** Version of the section the caller read. Refused if the section has moved on since. */
+      baseVersion: string
+    }
+  | { type: 'fix'; fix: FixId; corsRule?: CorsRule; days?: number }
+  | { type: 'delete'; items: Array<{ key: string; versionId?: string }> }
+  | { type: 'undelete'; keys: string[] }
+  | { type: 'abort_multiparts'; olderThanHours?: number }
+  | {
+      type: 'copy'
+      keys: string[]
+      destConnectionId?: string
+      destBucket: string
+      destPrefix?: string
+      storageClass?: string
+    }
+  | {
+      type: 'sync'
+      prefix: string
+      destConnectionId?: string
+      destBucket: string
+      destPrefix?: string
+      storageClass?: string
+    }
+  | { type: 'storage_class'; keys: string[]; storageClass: string }
+  | { type: 'tags'; key: string; tags: Record<string, string>; baseTags?: Record<string, string> }
+  | { type: 'folder'; prefix: string }
+  | { type: 'create_bucket' }
+  | { type: 'share'; key: string; expiresInSec: number; method?: 'GET' | 'PUT' }
+  | {
+      type: 'put'
+      key: string
+      size?: number
+      contentType?: string
+      storageClass?: string
+      /** Editing an existing object: refuse if its ETag moved, and keep its headers, metadata and tags. */
+      baseEtag?: string
+    }
+
+/** One object write, frozen at proposal time. `destEtag: null` means "must not exist". */
+export interface CopyItem {
+  key: string
+  destKey: string
+  size: number
+  etag?: string
+  destEtag: string | null
+}
+
+/** What will be done, fully resolved. Applying never looks anything up that the approver did not see. */
+export type ChangeOp =
+  | {
+      kind: 'config'
+      section: ConfigSection
+      before: unknown
+      after: unknown
+      beforeVersion: string
+      afterVersion: string
+    }
+  | {
+      kind: 'delete'
+      items: Array<{ key: string; versionId?: string; etag?: string; size?: number }>
+      versioned: boolean
+    }
+  | { kind: 'undelete'; items: Array<{ key: string; markerVersionIds: string[] }> }
+  | {
+      kind: 'abort_multiparts'
+      uploads: Array<{ key: string; uploadId: string; initiated?: string }>
+    }
+  | {
+      kind: 'copy'
+      items: CopyItem[]
+      destConnectionId: string
+      destBucket: string
+      storageClass?: string
+      skipped: number
+    }
+  | {
+      kind: 'storage_class'
+      items: Array<{ key: string; etag?: string; size: number }>
+      storageClass: string
+    }
+  | {
+      kind: 'tags'
+      key: string
+      before: Record<string, string>
+      after: Record<string, string>
+    }
+  | { kind: 'folder'; prefix: string }
+  | { kind: 'create_bucket' }
+  | { kind: 'share'; key: string; expiresInSec: number; method: 'GET' | 'PUT' }
+  | {
+      kind: 'put'
+      key: string
+      size?: number
+      contentType?: string
+      storageClass?: string
+      destEtag: string | null
+      preserve: boolean
+    }
+
+export type RiskCode =
+  /** Data or versions are removed, now or later by a lifecycle rule. */
+  | 'data_loss'
+  /** Access gets wider than it is today. */
+  | 'public_access'
+  /** The change may stop you from administering the bucket. */
+  | 'lockout'
+  /** Existing objects are replaced and the bucket keeps no old versions. */
+  | 'overwrite'
+
+export interface Risk {
+  code: RiskCode
+  message: string
+}
+
+export type ChangeStatus =
+  | 'pending'
+  | 'applying'
+  | 'applied'
+  /** Some items were written, others were refused or failed; see the receipt. */
+  | 'partial'
+  /** Nothing was written: the target moved since the proposal. */
+  | 'conflict'
+  | 'failed'
+  | 'rejected'
+  | 'expired'
+  /** The process died mid-apply. The outcome is unknown until someone looks. */
+  | 'interrupted'
+
+export interface ChangeReceipt {
+  finishedAt: string
+  itemsTotal: number
+  itemsDone: number
+  /** For config writes: what a fresh read showed afterwards. */
+  verified?: 'verified' | 'mismatch' | 'unreadable'
+  observed?: unknown
+  observedVersion?: string
+  problems: Array<{ key: string; reason: 'conflict' | 'error'; message: string }>
+  problemsTotal: number
+  deleted?: Array<{ key: string; deleteMarkerVersionId?: string }>
+  /** Returned to the caller once; never stored, because the link itself grants access. */
+  shareUrl?: string
+  /** Written, but with something the reader should know, e.g. tags that could not be read. */
+  warnings?: string[]
+  error?: string
+}
+
+export interface ConnectionTarget {
+  /** Provider and endpoint, which decide what bucket a name means. */
+  place: string
+  /** Fingerprint of the access key ID. */
+  account: string
+}
+
+export interface Change {
+  id: string
+  createdAt: string
+  updatedAt: string
+  actor: Actor
+  connectionId: string
+  provider: string
+  bucket: string
+  title: string
+  op: ChangeOp
+  /** The accounts it was prepared for. Not the names: a connection can be edited to point elsewhere. */
+  targets: ConnectionTarget[]
+  /** Facts the approver must know that are not risks, e.g. "source listing stopped at 20,000 objects". */
+  notes: string[]
+  risks: Risk[]
+  /** True for every agent/MCP change, and for human changes that carry a risk. */
+  needsConfirm: boolean
+  status: ChangeStatus
+  diff: string
+  terraformHcl?: string
+  jobId?: string
+  undoOf?: string
+  undoneBy?: string
+  receipt?: ChangeReceipt
+}

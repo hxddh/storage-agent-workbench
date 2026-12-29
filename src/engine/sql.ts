@@ -1,735 +1,524 @@
 /**
- * Zero-Dependency Cloud Object SQL Query Engine (`src/engine/sql.ts`).
+ * SQL over one Parquet, CSV, TSV or JSONL object. The rows are loaded into an in-memory SQLite
+ * table called `data` in a separate process, which then runs exactly one SELECT.
  *
- * Lets users run interactive analytical SQL directly on cloud Parquet, CSV, TSV, JSONL,
- * and Gzipped log files without needing DuckDB installed:
- *   SELECT bucket, operation, COUNT(*) AS reqs, AVG(latency_ms) AS avg_ms
- *   FROM data
- *   WHERE http_status >= 400 AND bucket LIKE '%prod%'
- *   GROUP BY bucket, operation
- *   ORDER BY reqs DESC
- *   LIMIT 50
+ * How values are stored:
+ *   - 64-bit integers are exact; results beyond 2^53 come back as strings.
+ *   - Dates are `YYYY-MM-DD` and timestamps `YYYY-MM-DD HH:MM:SS[.fff]` in UTC, the ISO form that
+ *     SQLite's own date functions produce, so they sort and compare correctly.
+ *   - Booleans are 1 and 0. Lists and objects are JSON text. NaN is NULL.
+ *   - Empty CSV cells are NULL. A CSV column is numeric only if every value is a plain number.
+ *   - Numbers SQLite cannot hold exactly are rounded in `col` and kept as text in `col_exact`.
  */
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { dirname, parse } from 'node:path'
 import type { StorageDriver } from '../drivers/types.js'
-import { previewObject } from './preview.js'
+import { SQL_CHILD_SOURCE } from './sql-child.js'
+import {
+  assertUnchanged,
+  type Cell,
+  type ColumnHint,
+  ExactNumber,
+  type ObjectRef,
+  openObjectBytes,
+  openParquet,
+  ParquetBudgetError,
+  readTextTable,
+  textTableFormat,
+  toJsonText,
+  uniqueColumnNames,
+} from './tabular.js'
+
+const MiB = 1024 * 1024
+const TIMEOUT_MS = 10_000
+const MAX_CONCURRENT = 2
+const MAX_WAITING = 16
+const MAX_MEMORY_BYTES = 768 * MiB
+const MAX_RESULT_BYTES = 8 * MiB
+const MAX_FETCH_BYTES = 64 * MiB
+const MAX_TEXT_BYTES = 64 * MiB
+/** `COUNT(*)` needs no cell data, only the row count from the Parquet footer. */
+const MAX_BLANK_ROWS = 5_000_000
+
+export interface CloudSqlOptions {
+  maxScanRows?: number
+  maxResultRows?: number
+  signal?: AbortSignal
+}
 
 export interface SqlQueryResult {
   sql: string
   columns: string[]
   rows: Array<Record<string, unknown>>
-  totalMatched: number
+  /** Rows the statement produces over the scanned rows. Absent when counting them took too long. */
+  totalMatched?: number
+  /** More result rows exist than `rows` holds. */
+  resultTruncated: boolean
   scannedRows: number
+  /** The object has rows that were not scanned, so every count, sum and extreme is partial. */
   truncatedSource: boolean
   elapsedMs: number
-  engine: 'builtin-sql'
+  engine: 'sqlite'
+  /** Plain-language facts the reader needs to interpret the result. */
+  notes: string[]
 }
 
-type Row = Record<string, unknown>
+// ---------------------------------------------------------------------------------------------
+// Statement checks
+// ---------------------------------------------------------------------------------------------
 
-interface SelectExpr {
-  raw: string
-  alias: string
-  agg?: 'COUNT' | 'SUM' | 'AVG' | 'MIN' | 'MAX'
-  field: string
+interface SqlToken {
+  kind: 'word' | 'quoted' | 'string' | 'symbol'
+  text: string
 }
 
-function scanSqlStringEnd(input: string, start: number): number {
-  const quote = input[start]!
-  for (let i = start + 1; i < input.length; i++) {
-    if (input[i] === quote) {
-      if (input[i + 1] === quote) {
-        i++
-        continue
-      }
-      return i
-    }
-  }
-  return -1
-}
+const TOKEN_RE =
+  /\s+|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'((?:[^']|'')*)'|"((?:[^"]|"")*)"|`((?:[^`]|``)*)`|\[([^\]]*)\]|([A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*)|(\d[\w.]*|\.\d[\w.]*)|([\s\S])/gy
 
-function splitTopLevel(input: string, sep: string, opts?: { allowEmpty?: boolean }): string[] {
-  const out: string[] = []
-  let cur = ''
-  let depth = 0
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i]!
-    if (ch === "'" || ch === '"') {
-      const end = scanSqlStringEnd(input, i)
-      if (end === -1) {
-        throw new Error(`Unterminated string literal in SQL expression: "${input}"`)
-      }
-      cur += input.slice(i, end + 1)
-      i = end
-      continue
-    }
-    if (ch === '(') depth++
-    else if (ch === ')') {
-      depth--
-      if (depth < 0) throw new Error('Invalid SQL syntax: unbalanced closing parenthesis.')
-    }
-    if (depth === 0 && input.slice(i, i + sep.length) === sep) {
-      const trimmed = cur.trim()
-      if (!trimmed && !opts?.allowEmpty) {
-        throw new Error(`Invalid SQL syntax: empty item before "${sep}".`)
-      }
-      out.push(trimmed)
-      cur = ''
-      i += sep.length - 1
-      continue
-    }
-    cur += ch
-  }
-  if (depth !== 0) throw new Error('Invalid SQL syntax: unbalanced parentheses.')
-  const tail = cur.trim()
-  if (tail) {
-    out.push(tail)
-  } else if (out.length > 0 && !opts?.allowEmpty) {
-    throw new Error(`Invalid SQL syntax: trailing "${sep}" with missing item.`)
-  }
-  return out
-}
-
-const VALID_IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_.-]*$/
-const VALID_NUMBER_LITERAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/
-
-function assertValidIdentifier(ident: string, context: string): string {
-  const s = ident.trim()
-  if (!VALID_IDENTIFIER_RE.test(s)) {
-    throw new Error(`Invalid SQL ${context} identifier: "${ident}"`)
-  }
-  if (BLOCKED_IDENTIFIERS.has(s)) {
-    throw new Error(`Disallowed SQL ${context}: "${s}"`)
-  }
-  return s
-}
-
-function parseQuotedStringLiteral(raw: string): string {
-  const s = raw.trim()
-  if (!s.startsWith("'") && !s.startsWith('"')) {
-    throw new Error(`Expected quoted SQL string literal, got: "${raw}"`)
-  }
-  const quote = s[0]!
-  if (s.length < 2 || scanSqlStringEnd(s, 0) !== s.length - 1) {
-    throw new Error(`Invalid SQL string literal: ${raw}`)
-  }
-  const inner = s.slice(1, -1)
-  return inner.split(`${quote}${quote}`).join(quote)
-}
-
-function parseLiteral(raw: string): unknown {
-  const s = raw.trim()
-  if (!s) throw new Error('Invalid SQL syntax: missing literal value.')
-  if (s.startsWith("'") || s.startsWith('"')) {
-    return parseQuotedStringLiteral(s)
-  }
-  if (/^null$/i.test(s)) return null
-  if (/^true$/i.test(s)) return true
-  if (/^false$/i.test(s)) return false
-  if (VALID_NUMBER_LITERAL_RE.test(s)) {
-    const n = Number(s)
-    if (Number.isFinite(n)) return n
-  }
-  throw new Error(
-    `Invalid SQL literal "${s}": quote string values with single quotes (e.g. '${s.replace(/'/g, "''")}').`,
-  )
-}
-
-const BLOCKED_IDENTIFIERS = new Set(['__proto__', 'constructor', 'prototype'])
-
-function readRowField(row: Row, field: string): unknown {
-  if (BLOCKED_IDENTIFIERS.has(field)) return undefined
-  return Object.hasOwn(row, field) ? row[field] : undefined
-}
-
-function compareValues(a: unknown, b: unknown): number {
-  if (a === b) return 0
-  if (a === null || a === undefined) return -1
-  if (b === null || b === undefined) return 1
-  if (typeof a !== 'boolean' && typeof b !== 'boolean') {
-    const na = Number(a)
-    const nb = Number(b)
-    if (!Number.isNaN(na) && !Number.isNaN(nb) && a !== '' && b !== '') {
-      return na - nb
-    }
-  }
-  return String(a).localeCompare(String(b))
-}
-
-function matchSegmentAt(s: string, offset: number, seg: string): boolean {
-  for (let k = 0; k < seg.length; k++) {
-    const pc = seg[k]
-    if (pc !== '_' && pc !== s[offset + k]) return false
-  }
-  return true
-}
-
-function findSegmentIndex(
-  s: string,
-  seg: string,
-  start: number,
-  endLimit: number,
-  budget: { remaining: number },
-): number {
-  const maxStart = endLimit - seg.length
-  if (start > maxStart) return -1
-  if (!seg.includes('_')) {
-    const idx = s.indexOf(seg, start)
-    return idx !== -1 && idx <= maxStart ? idx : -1
-  }
-  // Pick the longest literal (non-`_`) run inside `seg` as a fast native indexOf anchor
-  let anchorStart = -1
-  let anchorLen = 0
-  let curStart = -1
-  for (let i = 0; i <= seg.length; i++) {
-    if (i < seg.length && seg[i] !== '_') {
-      if (curStart === -1) curStart = i
-    } else if (curStart !== -1) {
-      const len = i - curStart
-      if (len >= anchorLen) {
-        anchorLen = len
-        anchorStart = curStart
-      }
-      curStart = -1
-    }
-  }
-  if (anchorLen === 0) return start // all `_` wildcard segment
-  const anchor = seg.slice(anchorStart, anchorStart + anchorLen)
-  let searchFrom = start + anchorStart
-  while (searchFrom <= maxStart + anchorStart) {
-    const hit = s.indexOf(anchor, searchFrom)
-    if (hit === -1) return -1
-    const cand = hit - anchorStart
-    if (cand > maxStart) return -1
-    budget.remaining -= seg.length
-    if (budget.remaining < 0) {
-      throw new Error('SQL LIKE pattern exceeded work budget; simplify wildcard pattern.')
-    }
-    if (matchSegmentAt(s, cand, seg)) return cand
-    searchFrom = hit + 1
-  }
-  return -1
-}
-
-function likeMatch(val: unknown, pattern: string): boolean {
-  const s = String(val ?? '').toLowerCase()
-  const p = pattern.toLowerCase().replace(/%+/g, '%')
-  if (!p.includes('%')) {
-    if (s.length !== p.length) return false
-    return p.includes('_') ? matchSegmentAt(s, 0, p) : s === p
-  }
-  const parts = p.split('%')
-  const first = parts[0]!
-  const last = parts[parts.length - 1]!
-  let pos = 0
-  if (first.length > 0) {
-    if (s.length < first.length || !matchSegmentAt(s, 0, first)) return false
-    pos = first.length
-  }
-  let endLimit = s.length
-  if (last.length > 0) {
-    endLimit = s.length - last.length
-    if (endLimit < pos || !matchSegmentAt(s, endLimit, last)) return false
-  }
-  const budget = { remaining: 500_000 }
-  for (let k = 1; k < parts.length - 1; k++) {
-    const seg = parts[k]!
-    if (seg.length === 0) continue
-    const idx = findSegmentIndex(s, seg, pos, endLimit, budget)
-    if (idx === -1) return false
-    pos = idx + seg.length
-  }
-  return true
-}
-
-function stripOuterParens(expr: string): string {
-  let s = expr.trim()
-  while (s.startsWith('(') && s.endsWith(')')) {
-    let depth = 0
-    let wrapsAll = true
-    for (let i = 0; i < s.length; i++) {
-      const ch = s[i]!
-      if (ch === "'" || ch === '"') {
-        const end = scanSqlStringEnd(s, i)
-        if (end === -1) {
-          throw new Error(`Unterminated string literal in WHERE clause: "${expr}"`)
-        }
-        i = end
-        continue
-      }
-      if (ch === '(') depth++
-      else if (ch === ')') {
-        depth--
-        if (depth < 0) throw new Error('Invalid SQL WHERE clause: unbalanced parentheses.')
-        if (depth === 0 && i < s.length - 1) {
-          wrapsAll = false
-          break
-        }
-      }
-    }
-    if (depth !== 0) throw new Error('Invalid SQL WHERE clause: unbalanced parentheses.')
-    if (!wrapsAll) break
-    s = s.slice(1, -1).trim()
-    if (!s) throw new Error('Invalid SQL WHERE clause: empty parentheses "()".')
-  }
-  return s
-}
-
-function splitTopLevelLogical(expr: string, keyword: 'AND' | 'OR'): string[] {
-  const out: string[] = []
-  let depth = 0
-  let start = 0
-  let matched = false
-  const upper = expr.toUpperCase()
-  const kwLen = keyword.length
-  const isBoundary = (ch: string | undefined) => !ch || /[\s()'"`]/.test(ch)
-
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i]!
-    if (ch === "'" || ch === '"') {
-      const end = scanSqlStringEnd(expr, i)
-      if (end === -1) throw new Error(`Unterminated string literal in WHERE clause: "${expr}"`)
-      i = end
-      continue
-    }
-    if (ch === '(') {
-      depth++
-      continue
-    }
-    if (ch === ')') {
-      depth--
-      if (depth < 0) throw new Error('Invalid SQL WHERE clause: unbalanced parentheses.')
-      continue
-    }
+/** Splits a statement into tokens and rejects everything except one SELECT or WITH query. */
+export function checkSelect(sql: string): SqlToken[] {
+  if (sql.includes('\0')) throw new Error('The SQL contains a NUL character.')
+  const tokens: SqlToken[] = []
+  let ended = false
+  for (const m of sql.matchAll(TOKEN_RE)) {
+    const [, str, dq, tick, bracket, word, num, symbol] = m
     if (
-      depth === 0 &&
-      upper.startsWith(keyword, i) &&
-      isBoundary(expr[i - 1]) &&
-      isBoundary(expr[i + kwLen])
+      str === undefined &&
+      dq === undefined &&
+      tick === undefined &&
+      bracket === undefined &&
+      word === undefined &&
+      num === undefined &&
+      symbol === undefined
     ) {
-      matched = true
-      const part = expr.slice(start, i).trim()
-      if (!part) throw new Error(`Invalid SQL WHERE clause: missing operand before ${keyword}`)
-      out.push(part)
-      i += kwLen - 1
-      start = i + 1
+      continue
     }
+    if (symbol === ';') {
+      ended = true
+      continue
+    }
+    if (ended) throw new Error('Only one SQL statement can be run at a time.')
+    if (symbol && `'"\`[`.includes(symbol)) throw new Error(`Unterminated ${symbol} in the SQL.`)
+    if (symbol && '?@:$'.includes(symbol)) {
+      throw new Error(`SQL parameters are not supported (found "${symbol}").`)
+    }
+    if (word !== undefined) tokens.push({ kind: 'word', text: word })
+    else if (str !== undefined) tokens.push({ kind: 'string', text: str.replaceAll("''", "'") })
+    else if (dq !== undefined) tokens.push({ kind: 'quoted', text: dq.replaceAll('""', '"') })
+    else if (tick !== undefined) tokens.push({ kind: 'quoted', text: tick.replaceAll('``', '`') })
+    else if (bracket !== undefined) tokens.push({ kind: 'quoted', text: bracket })
+    else tokens.push({ kind: 'symbol', text: num ?? symbol! })
   }
-  if (depth !== 0) throw new Error('Invalid SQL WHERE clause: unbalanced parentheses.')
-  const tail = expr.slice(start).trim()
-  if (matched && !tail) {
-    throw new Error(`Invalid SQL WHERE clause: missing operand after ${keyword}`)
+  const first = tokens[0]
+  if (first?.kind !== 'word' || !/^(select|with)$/i.test(first.text)) {
+    throw new Error('Only read-only SELECT (or WITH ... SELECT) queries are supported.')
   }
-  if (tail) out.push(tail)
-  return out
+  return tokens
 }
 
-type WherePredicate = (row: Row) => boolean
-
-function compileSimpleCondition(cond: string): WherePredicate {
-  const c = stripOuterParens(cond)
-  if (!c) throw new Error('Invalid SQL WHERE clause: empty condition.')
-
-  // Handle IS NOT NULL / IS NULL
-  const nullM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s+IS\s+(NOT\s+)?NULL$/i.exec(c)
-  if (nullM) {
-    const field = assertValidIdentifier(nullM[1]!, 'column')
-    const negate = Boolean(nullM[2])
-    return (row) => {
-      const v = readRowField(row, field)
-      const isNull = v === null || v === undefined || v === ''
-      return negate ? !isNull : isNull
+/** The columns a query can touch, or every column when that cannot be known from its text. */
+function neededColumns(tokens: SqlToken[], columns: string[]): string[] {
+  const names = new Set<string>()
+  for (let i = 0; i < tokens.length; i++) {
+    const { kind, text } = tokens[i]!
+    const prev = tokens[i - 1]
+    if (kind !== 'symbol') {
+      const name = text.toLowerCase()
+      if (kind === 'word' && (name === 'natural' || /^(pragma|sqlite)_/.test(name))) return columns
+      names.add(name)
+    } else if (text === '*') {
+      const isStar =
+        (prev?.kind === 'word' && /^(select|distinct|all)$/i.test(prev.text)) ||
+        (prev?.kind === 'symbol' && (prev.text === ',' || prev.text === '.'))
+      const isCount = prev?.text === '(' && /^count$/i.test(tokens[i - 2]?.text ?? '')
+      if (isStar || (prev?.text === '(' && !isCount)) return columns
     }
   }
-
-  // Handle IN (...) / NOT IN (...)
-  const inM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s+(NOT\s+)?IN\s*\((.*)\)$/is.exec(c)
-  if (inM) {
-    const field = assertValidIdentifier(inM[1]!, 'column')
-    const negate = Boolean(inM[2])
-    const inner = inM[3]!.trim()
-    if (!inner) throw new Error(`Invalid SQL IN clause: empty list for "${field}".`)
-    const list = splitTopLevel(inner, ',').map(parseLiteral)
-    if (list.length === 0) throw new Error(`Invalid SQL IN clause: empty list for "${field}".`)
-    return (row) => {
-      const val = readRowField(row, field)
-      const hit = list.some((it) => compareValues(val, it) === 0)
-      return negate ? !hit : hit
-    }
-  }
-
-  // Handle LIKE / NOT LIKE (strictly requires quoted string pattern)
-  const likeM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s+(NOT\s+)?(?:I?LIKE)\s+(.+)$/is.exec(c)
-  if (likeM) {
-    const field = assertValidIdentifier(likeM[1]!, 'column')
-    const negate = Boolean(likeM[2])
-    const pat = parseQuotedStringLiteral(likeM[3]!)
-    return (row) => {
-      const val = readRowField(row, field)
-      const hit = likeMatch(val, pat)
-      return negate ? !hit : hit
-    }
-  }
-
-  // Handle binary comparison operators
-  const opM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/s.exec(c)
-  if (opM) {
-    const field = assertValidIdentifier(opM[1]!, 'column')
-    const op = opM[2]!
-    const right = parseLiteral(opM[3]!)
-    return (row) => {
-      const left = readRowField(row, field)
-      const cmp = compareValues(left, right)
-      if (op === '=') return cmp === 0
-      if (op === '!=' || op === '<>') return cmp !== 0
-      if (op === '>') return cmp > 0
-      if (op === '>=') return cmp >= 0
-      if (op === '<') return cmp < 0
-      return cmp <= 0
-    }
-  }
-
-  throw new Error(`Unsupported WHERE condition: "${c}"`)
+  return columns.filter((c) => names.has(c.toLowerCase()) || names.has(`${c.toLowerCase()}_exact`))
 }
 
-function compileWhere(whereClause: string): WherePredicate {
-  const cleaned = stripOuterParens(whereClause)
-  if (!cleaned) throw new Error('Invalid SQL WHERE clause: empty expression.')
-  const orParts = splitTopLevelLogical(cleaned, 'OR')
-  if (orParts.length > 1) {
-    const preds = orParts.map((part) => compileWhere(part))
-    return (row) => preds.some((p) => p(row))
-  }
-  const andParts = splitTopLevelLogical(cleaned, 'AND')
-  if (andParts.length > 1) {
-    const preds = andParts.map((part) => compileWhere(part))
-    return (row) => preds.every((p) => p(row))
-  }
-  return compileSimpleCondition(cleaned)
+// ---------------------------------------------------------------------------------------------
+// Column typing
+// ---------------------------------------------------------------------------------------------
+
+interface SqlTable {
+  columns: Array<{ name: string; type: 'INTEGER' | 'REAL' | 'TEXT' | '' }>
+  rows: Cell[][]
+  notes: string[]
 }
 
-const AGG_EXPR_RE = /^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-zA-Z_][a-zA-Z0-9_.-]*)\s*\)$/i
+const INT_RE = /^(?:0|-?[1-9]\d*)$/
+const REAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]\d+|(?<=\.\d+)[eE]\d+)?$/
+/** "1,234.50", "$5", "12%": numbers to a reader, but not to SQLite. */
+const FORMATTED_NUMBER_RE = /^[-+]?[$¥€£]?\s?\d[\d,]*(?:\.\d+)?\s?%?$/
+const INT64_MIN = -(2n ** 63n)
+const INT64_MAX = 2n ** 63n - 1n
 
-function parseSelectList(selectPart: string): SelectExpr[] {
-  const items = splitTopLevel(selectPart, ',')
-  if (items.length === 0) throw new Error('Invalid SQL SELECT list: no columns specified.')
-  const parsed = items.map((raw) => {
-    const aliasM = /^(.+?)\s+AS\s+([a-zA-Z_][a-zA-Z0-9_]*)$/i.exec(raw)
-    const expr = (aliasM ? aliasM[1]! : raw).trim()
-    const explicitAlias = aliasM ? aliasM[2]!.trim() : ''
-    if (explicitAlias && BLOCKED_IDENTIFIERS.has(explicitAlias)) {
-      throw new Error(`Disallowed SQL column alias: "${explicitAlias}"`)
-    }
+const isInt64 = (v: bigint) => v >= INT64_MIN && v <= INT64_MAX
+const digitCount = (text: string) =>
+  text
+    .replace(/[eE].*$/, '')
+    .replace(/[-.]/g, '')
+    .replace(/^0+/, '').length
 
-    const aggM = AGG_EXPR_RE.exec(expr)
-    if (aggM) {
-      const agg = aggM[1]!.toUpperCase() as NonNullable<SelectExpr['agg']>
-      const field = aggM[2]!
-      if (field === '*' && agg !== 'COUNT') {
-        throw new Error(`Invalid SQL aggregate: ${agg}(*) is not supported (only COUNT(*)).`)
-      }
-      if (field !== '*') assertValidIdentifier(field, 'column')
-      const alias = explicitAlias || `${agg.toLowerCase()}_${field === '*' ? 'all' : field}`
-      return { raw, alias, agg, field }
-    }
-    if (expr === '*') {
-      if (explicitAlias) throw new Error('Invalid SQL syntax: "*" cannot have an alias.')
-      return { raw, alias: '*', field: '*' }
-    }
-    const validField = assertValidIdentifier(expr, 'column')
-    return {
-      raw,
-      alias: explicitAlias || validField,
-      field: validField,
-    }
-  })
-  if (parsed.length > 1 && parsed.some((e) => !e.agg && e.field === '*')) {
-    throw new Error('Invalid SQL syntax: "*" cannot be combined with explicit columns.')
-  }
-  return parsed
+function isCsvNumber(text: string): boolean {
+  if (INT_RE.test(text)) return isInt64(BigInt(text))
+  return REAL_RE.test(text) && digitCount(text) <= 17 && Number.isFinite(Number(text))
 }
 
-function computeAgg(agg: NonNullable<SelectExpr['agg']>, field: string, group: Row[]): unknown {
-  if (agg === 'COUNT') {
-    if (field === '*') return group.length
-    return group.filter((r) => {
-      const v = readRowField(r, field)
-      return v !== null && v !== undefined
-    }).length
-  }
-  const nums: number[] = []
-  for (const r of group) {
-    const v = readRowField(r, field)
-    if (v === null || v === undefined || v === '' || typeof v === 'boolean') continue
-    const n = Number(v)
-    if (Number.isFinite(n)) nums.push(n)
-  }
-  if (nums.length === 0) return null
-  if (agg === 'SUM') return Math.round(nums.reduce((a, b) => a + b, 0) * 10000) / 10000
-  if (agg === 'AVG') return Math.round((nums.reduce((a, b) => a + b, 0) / nums.length) * 100) / 100
-  if (agg === 'MIN') {
-    let minVal = nums[0]!
-    for (let i = 1; i < nums.length; i++) {
-      if (nums[i]! < minVal) minVal = nums[i]!
+/** Turns a text column into numbers when, and only when, no value loses anything by it. */
+function typeCsvColumn(name: string, cells: Cell[], notes: string[]): Cell[] {
+  const values = cells.filter((c): c is string => typeof c === 'string')
+  const odd = values.find((v) => !isCsvNumber(v))
+  if (values.length === 0) return cells
+  if (odd === undefined) {
+    const allInts = values.every((v) => INT_RE.test(v))
+    if (allInts) return cells.map((c) => (c === null ? null : BigInt(c as string)))
+    if (values.every((v) => !INT_RE.test(v) || digitCount(v) <= 15)) {
+      return cells.map((c) => (c === null ? null : Number(c)))
     }
-    return minVal
-  }
-  let maxVal = nums[0]!
-  for (let i = 1; i < nums.length; i++) {
-    if (nums[i]! > maxVal) maxVal = nums[i]!
-  }
-  return maxVal
-}
-
-interface ParsedSqlClauses {
-  sql: string
-  selectRaw: string
-  whereRaw: string
-  groupRaw: string
-  orderRaw: string
-  limit: number
-  hasExplicitLimit: boolean
-  offset: number
-}
-
-function parseSqlClauses(rawSql: string): ParsedSqlClauses {
-  const trimmed = rawSql.trim()
-  const sql = trimmed.endsWith(';') ? trimmed.slice(0, -1).trim() : trimmed
-  const syntaxErr = () =>
-    new Error(
-      'Supported SQL syntax: SELECT <cols|agg> FROM data [WHERE ...] [GROUP BY ...] [ORDER BY ... ASC|DESC] [LIMIT N]',
+  } else if (
+    values.filter((v) => isCsvNumber(v) || FORMATTED_NUMBER_RE.test(v)).length >
+    values.length / 2
+  ) {
+    notes.push(
+      `Column "${name}" is text because it holds values such as "${odd.slice(0, 40)}". CAST, SUM and AVG count such a value as 0 or by its first digits only. Exclude them with WHERE, or remove thousands separators with REPLACE(..., ',', ''), before CAST(... AS REAL).`,
     )
-  if (!/^SELECT\s+/i.test(sql)) throw syntaxErr()
-
-  type ClauseName = 'FROM' | 'WHERE' | 'GROUP BY' | 'ORDER BY' | 'LIMIT' | 'OFFSET'
-  const hits: Array<{ name: ClauseName; start: number; end: number }> = []
-  const isBound = (ch: string | undefined) => !ch || /[\s()'"`]/.test(ch)
-
-  let depth = 0
-  for (let i = 6; i < sql.length; i++) {
-    const ch = sql[i]!
-    if (ch === "'" || ch === '"') {
-      const end = scanSqlStringEnd(sql, i)
-      if (end === -1) throw new Error('Unterminated string literal in SQL query.')
-      i = end
-      continue
-    }
-    if (ch === ';') {
-      throw new Error('Invalid SQL syntax: multiple statements or unexpected ";" are not allowed.')
-    }
-    if (ch === '(') {
-      depth++
-      continue
-    }
-    if (ch === ')') {
-      depth--
-      if (depth < 0) throw new Error('Invalid SQL syntax: unbalanced parentheses.')
-      continue
-    }
-    if (depth !== 0 || !isBound(sql[i - 1])) continue
-    const slice = sql.slice(i)
-    const m = /^(FROM|WHERE|GROUP\s+BY|ORDER\s+BY|LIMIT|OFFSET)(?=[\s(]|$)/i.exec(slice)
-    if (m) {
-      const normalized = m[1]!.toUpperCase().replace(/\s+/g, ' ') as ClauseName
-      hits.push({ name: normalized, start: i, end: i + m[0].length })
-      i += m[0].length - 1
-    }
   }
-  if (depth !== 0) throw new Error('Invalid SQL syntax: unbalanced parentheses.')
-
-  if (hits.length === 0 || hits[0]!.name !== 'FROM') throw syntaxErr()
-  const selectRaw = sql.slice(6, hits[0]!.start).trim()
-  if (!selectRaw) throw syntaxErr()
-
-  const orderRank: Record<ClauseName, number> = {
-    FROM: 0,
-    WHERE: 1,
-    'GROUP BY': 2,
-    'ORDER BY': 3,
-    LIMIT: 4,
-    OFFSET: 5,
-  }
-  const sections: Partial<Record<ClauseName, string>> = {}
-  let prevRank = -1
-  for (let k = 0; k < hits.length; k++) {
-    const cur = hits[k]!
-    const rank = orderRank[cur.name]
-    if (rank <= prevRank) throw syntaxErr()
-    prevRank = rank
-    const nextStart = hits[k + 1]?.start ?? sql.length
-    sections[cur.name] = sql.slice(cur.end, nextStart).trim()
-  }
-
-  const fromTarget = sections.FROM || ''
-  if (!/^[a-zA-Z0-9_."`'-]+$/.test(fromTarget)) throw syntaxErr()
-
-  if (sections.WHERE !== undefined && !sections.WHERE) {
-    throw new Error('Invalid SQL syntax: empty WHERE clause.')
-  }
-  if (sections['GROUP BY'] !== undefined && !sections['GROUP BY']) {
-    throw new Error('Invalid SQL syntax: empty GROUP BY clause.')
-  }
-  if (sections['ORDER BY'] !== undefined && !sections['ORDER BY']) {
-    throw new Error('Invalid SQL syntax: empty ORDER BY clause.')
-  }
-
-  let limit = 200
-  let hasExplicitLimit = false
-  if (sections.LIMIT !== undefined) {
-    if (!/^\d+$/.test(sections.LIMIT)) throw syntaxErr()
-    hasExplicitLimit = true
-    limit = Math.min(5000, Math.max(0, Number(sections.LIMIT)))
-  }
-  let offset = 0
-  if (sections.OFFSET !== undefined) {
-    if (!/^\d+$/.test(sections.OFFSET)) throw syntaxErr()
-    offset = Math.max(0, Number(sections.OFFSET))
-  }
-
-  return {
-    sql,
-    selectRaw,
-    whereRaw: sections.WHERE || '',
-    groupRaw: sections['GROUP BY'] || '',
-    orderRaw: sections['ORDER BY'] || '',
-    limit,
-    hasExplicitLimit,
-    offset,
-  }
+  return cells
 }
 
-function parseOrderSpecs(
-  orderRaw: string,
-  exprs: SelectExpr[],
-): Array<{ field: string; dir: 1 | -1 }> {
-  const parts = splitTopLevel(orderRaw, ',')
-  if (parts.length === 0) throw new Error('Invalid SQL syntax: empty ORDER BY clause.')
-  return parts.map((part) => {
-    const dirM = /^(.+?)(?:\s+(ASC|DESC))$/i.exec(part)
-    const targetRaw = (dirM ? dirM[1]! : part).trim()
-    const dir: 1 | -1 = (dirM?.[2] || 'ASC').toUpperCase() === 'DESC' ? -1 : 1
+function buildTable(
+  source: Array<{ name: string; hint?: ColumnHint; csv?: boolean }>,
+  rows: Cell[][],
+  allNames: string[],
+): SqlTable {
+  const notes: string[] = []
+  const columns: SqlTable['columns'] = []
+  const data: Cell[][] = []
+  const taken = [...allNames]
+  const booleans: string[] = []
 
-    const aggM = AGG_EXPR_RE.exec(targetRaw)
-    if (aggM) {
-      const agg = aggM[1]!.toUpperCase() as NonNullable<SelectExpr['agg']>
-      const field = aggM[2]!
-      if (field === '*' && agg !== 'COUNT') {
-        throw new Error(`Invalid SQL ORDER BY aggregate: ${agg}(*) is not supported.`)
-      }
-      if (field !== '*') assertValidIdentifier(field, 'ORDER BY column')
-      const matched = exprs.find((e) => e.agg === agg && e.field === field)
-      const alias = matched?.alias || `${agg.toLowerCase()}_${field === '*' ? 'all' : field}`
-      return { field: alias, dir }
+  source.forEach(({ name, hint, csv }, index) => {
+    let cells = rows.map((r) => r[index] ?? null)
+    if (csv) {
+      cells = cells.map((c) => (c === '' ? null : c))
+      const typed = typeCsvColumn(name, cells, notes)
+      if (typed !== cells && typed.some((c) => typeof c === 'number')) hint = 'float'
+      cells = typed
+    }
+    if (hint === 'timestamp') {
+      cells = cells.map((c) => (typeof c === 'string' ? c.replace('T', ' ').replace(/Z$/, '') : c))
     }
 
-    if (!VALID_IDENTIFIER_RE.test(targetRaw)) {
-      throw new Error(`Invalid SQL ORDER BY expression: "${part}"`)
+    let ints = false
+    let reals = hint === 'float'
+    let texts = false
+    let blobs = false
+    let bools = false
+    let lossy = false
+    for (const c of cells) {
+      if (c === null) continue
+      if (typeof c === 'boolean') bools = true
+      else if (typeof c === 'number') {
+        if (Number.isSafeInteger(c)) ints = true
+        else reals = true
+      } else if (typeof c === 'bigint') {
+        ints = true
+        if (!isInt64(c)) lossy = true
+      } else if (c instanceof ExactNumber) {
+        if (INT_RE.test(c.text) || /^-?0$/.test(c.text)) {
+          ints = true
+          if (!isInt64(BigInt(c.text))) lossy = true
+        } else {
+          reals = true
+          if (digitCount(c.text) > 15) lossy = true
+        }
+      } else if (c instanceof Uint8Array) blobs = true
+      else texts = true
     }
-    const field = assertValidIdentifier(targetRaw, 'ORDER BY column')
-    return { field, dir }
+    const numeric = ints || reals
+    // An integer beyond 2^53 next to fractions would be rounded by the REAL column.
+    if (reals && !lossy) {
+      lossy = cells.some(
+        (c) =>
+          (typeof c === 'bigint' && !Number.isSafeInteger(Number(c))) ||
+          (c instanceof ExactNumber && !c.text.includes('.') && digitCount(c.text) > 15),
+      )
+    }
+    if (bools && !texts) booleans.push(name)
+    const mixed = [numeric || bools, texts, blobs].filter(Boolean).length > 1
+    if (mixed) notes.push(`Column "${name}" mixes numbers and text; they never compare as equal.`)
+    const asReal = numeric && (reals || lossy)
+    columns.push({
+      name,
+      type: mixed || blobs ? '' : asReal ? 'REAL' : numeric || bools ? 'INTEGER' : 'TEXT',
+    })
+    data.push(
+      cells.map((c) => {
+        if (typeof c === 'boolean') return c ? 1 : 0
+        if (typeof c === 'bigint') return asReal ? Number(c) : c
+        if (c instanceof ExactNumber) return asReal ? Number(c.text) : BigInt(c.text)
+        if (c !== null && typeof c === 'object' && !(c instanceof Uint8Array)) return toJsonText(c)
+        return c
+      }),
+    )
+    if (lossy) {
+      const exact = uniqueColumnNames([...taken, `${name}_exact`]).at(-1)!
+      taken.push(exact)
+      columns.push({ name: exact, type: 'TEXT' })
+      data.push(
+        cells.map((c) =>
+          c instanceof ExactNumber
+            ? c.text
+            : c === null
+              ? null
+              : toJsonText(c).replace(/^"|"$/g, ''),
+        ),
+      )
+      notes.push(
+        `Column "${name}" holds numbers too long for SQLite, so it is rounded. "${exact}" keeps the exact digits as text.`,
+      )
+    }
   })
+  if (booleans.length > 0) notes.push(`Booleans are 1 and 0: ${booleans.join(', ')}.`)
+  return { columns, rows: rows.map((_, r) => data.map((col) => col[r]!)), notes }
 }
 
-export function executeSqlOnRows(
-  rows: Row[],
-  sourceColumns: string[],
-  rawSql: string,
-  opts?: { maxResultRows?: number },
-): Omit<SqlQueryResult, 'scannedRows' | 'truncatedSource' | 'elapsedMs' | 'engine'> {
-  const { sql, selectRaw, whereRaw, groupRaw, orderRaw, limit, hasExplicitLimit, offset } =
-    parseSqlClauses(rawSql)
+function encodeCell(v: Cell): unknown {
+  if (typeof v === 'bigint') return { i: v.toString() }
+  if (typeof v === 'number' && !Number.isFinite(v)) return Number.isNaN(v) ? null : { f: String(v) }
+  if (v instanceof Uint8Array) return { b: Buffer.from(v).toString('base64') }
+  return v
+}
 
-  // Always compile & validate all clauses upfront (even when input rows are empty!)
-  const wherePredicate = whereRaw ? compileWhere(whereRaw) : null
-  const exprs = parseSelectList(selectRaw)
-  const hasAgg = exprs.some((e) => Boolean(e.agg))
-  const selectAliasMap = new Map<string, string>()
-  for (const e of exprs) {
-    if (!e.agg && e.alias && e.field !== '*') {
-      selectAliasMap.set(e.alias, e.field)
-    }
-  }
-  const groupFields = groupRaw
-    ? splitTopLevel(groupRaw, ',').map((f) => {
-        const ident = assertValidIdentifier(f, 'GROUP BY column')
-        return selectAliasMap.get(ident) || ident
-      })
-    : []
-  const orderSpecs = orderRaw ? parseOrderSpecs(orderRaw, exprs) : []
+// ---------------------------------------------------------------------------------------------
+// Child process
+// ---------------------------------------------------------------------------------------------
 
-  const filtered = wherePredicate ? rows.filter((r) => wherePredicate(r)) : rows
+let running = 0
+const waiting: Array<() => void> = []
 
-  let resultRows: Row[] = []
-  let resultCols: string[] = []
-
-  if (groupFields.length > 0 || hasAgg) {
-    const groups = new Map<string, Row[]>()
-    if (groupFields.length === 0) {
-      groups.set('__all__', filtered)
-    } else {
-      for (const r of filtered) {
-        const gk = JSON.stringify(groupFields.map((f) => readRowField(r, f) ?? null))
-        const arr = groups.get(gk) || []
-        arr.push(r)
-        groups.set(gk, arr)
+async function withSlot<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+  signal?.throwIfAborted()
+  if (running >= MAX_CONCURRENT) {
+    if (waiting.length >= MAX_WAITING)
+      throw new Error('Too many SQL queries are running. Try again.')
+    await new Promise<void>((resolve, reject) => {
+      const grant = () => {
+        signal?.removeEventListener('abort', cancel)
+        resolve()
       }
-    }
-
-    resultCols = exprs.map((e) => e.alias)
-    for (const grp of groups.values()) {
-      const out: Row = Object.create(null) as Row
-      const first = grp[0] || {}
-      for (const e of exprs) {
-        out[e.alias] = e.agg
-          ? computeAgg(e.agg, e.field, grp)
-          : (readRowField(first, e.field) ?? null)
+      const cancel = () => {
+        waiting.splice(waiting.indexOf(grant), 1)
+        reject(signal!.reason)
       }
-      resultRows.push({ ...out })
-    }
-  } else if (exprs.length === 1 && exprs[0]!.field === '*') {
-    resultCols = sourceColumns
-    resultRows = filtered
-  } else {
-    resultCols = exprs.map((e) => e.alias)
-    resultRows = filtered.map((r) => {
-      const out: Row = Object.create(null) as Row
-      for (const e of exprs) out[e.alias] = readRowField(r, e.field) ?? null
-      return { ...out }
+      waiting.push(grant)
+      signal?.addEventListener('abort', cancel, { once: true })
     })
+  } else running++
+  try {
+    return await fn()
+  } finally {
+    // Hand the slot over directly so a newcomer cannot take it first.
+    const next = waiting.shift()
+    if (next) next()
+    else running--
   }
+}
 
-  if (orderSpecs.length > 0) {
-    resultRows = [...resultRows].sort((a, b) => {
-      for (const s of orderSpecs) {
-        const c = compareValues(readRowField(a, s.field), readRowField(b, s.field))
-        if (c !== 0) return c * s.dir
+interface ChildResult {
+  error?: string
+  columns: string[]
+  rows: unknown[][]
+  total: number | null
+}
+
+async function runChild(
+  header: Record<string, unknown>,
+  rows: Cell[][],
+  signal?: AbortSignal,
+): Promise<ChildResult> {
+  signal?.throwIfAborted()
+  const isBun = Boolean(process.versions.bun)
+  // Only what the runtime needs: never this process's environment, which holds cloud credentials.
+  const env: Record<string, string> = {}
+  if (isBun) env.BUN_BE_BUN = '1'
+  if (process.platform === 'win32') env.SystemRoot = process.env.SystemRoot ?? 'C:\\Windows'
+  const child = spawn(
+    process.execPath,
+    isBun
+      ? ['-e', SQL_CHILD_SOURCE]
+      : ['--no-warnings', '--input-type=commonjs', '-e', SQL_CHILD_SOURCE],
+    {
+      env,
+      // Not the user's folder: Bun would load .env and bunfig.toml from it.
+      cwd: parse(dirname(process.execPath)).root,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    },
+  )
+  let timedOut = false
+  const kill = () => child.kill('SIGKILL')
+  const timer = setTimeout(() => {
+    timedOut = true
+    kill()
+  }, TIMEOUT_MS)
+  signal?.addEventListener('abort', kill, { once: true })
+
+  const out: Buffer[] = []
+  child.stdout.on('data', (chunk: Buffer) => out.push(chunk))
+  // The child may exit early with an error message; its closed pipe is not a failure of its own.
+  child.stdin.on('error', () => {})
+  const closed = new Promise<void>((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', () => resolve())
+  })
+  const gone = closed.catch(() => {})
+  try {
+    let batch = `${JSON.stringify(header)}\n`
+    for (const row of rows) {
+      batch += `${JSON.stringify(row.map(encodeCell))}\n`
+      if (batch.length > 256 * 1024) {
+        const ready = child.stdin.write(batch)
+        batch = ''
+        if (!ready) await Promise.race([once(child.stdin, 'drain').catch(() => {}), gone])
+        if (child.exitCode !== null || child.signalCode !== null) break
       }
-      return 0
-    })
+    }
+    child.stdin.end(batch)
+    await closed
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', kill)
   }
+  signal?.throwIfAborted()
+  if (timedOut) throw new Error(`The query was stopped after ${TIMEOUT_MS / 1000} seconds.`)
+  const text = Buffer.concat(out).toString('utf8')
+  if (child.signalCode !== null || !text) {
+    throw new Error('The query was stopped because it used too much memory or crashed.')
+  }
+  return JSON.parse(text) as ChildResult
+}
 
-  const totalMatched = resultRows.length
-  const hasMaxResult =
-    typeof opts?.maxResultRows === 'number' &&
-    Number.isFinite(opts.maxResultRows) &&
-    Math.trunc(opts.maxResultRows) >= 1
-  const cappedResult = hasMaxResult ? Math.min(5000, Math.trunc(opts!.maxResultRows!)) : undefined
-  const effectiveLimit =
-    cappedResult !== undefined
-      ? hasExplicitLimit
-        ? Math.min(limit, cappedResult)
-        : cappedResult
-      : limit
+function explainError(message: string, columns: string[]): string {
+  const unknown = /^no such column: (.+?)(?: - should this be .*)?$/.exec(message)
+  if (unknown) {
+    const list = columns.slice(0, 50).map((c) => (/^[a-z_]\w*$/i.test(c) ? c : `"${c}"`))
+    const more = columns.length > list.length ? ', ...' : ''
+    return `Unknown column ${unknown[1]}. Columns: ${list.join(', ')}${more}. Text values need single quotes.`
+  }
+  const table = /^no such table: (.+)$/.exec(message)
+  if (table) return `Unknown table ${table[1]}. The object is available as the table "data".`
+  if (/readonly database|not authorized|prohibited/i.test(message)) {
+    return 'Only read-only SELECT (or WITH ... SELECT) queries are supported.'
+  }
+  return `SQL error: ${message}`
+}
+
+// ---------------------------------------------------------------------------------------------
+// Query
+// ---------------------------------------------------------------------------------------------
+
+function clampRows(value: number | undefined, fallback: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return fallback
+  return Math.min(max, Math.trunc(value))
+}
+
+interface LoadedSource {
+  allColumns: string[]
+  table: SqlTable
+  scannedRows: number
+  blankRows?: number
+  truncated: boolean
+  warnings: string[]
+}
+
+async function loadParquet(
+  ref: ObjectRef,
+  tokens: SqlToken[],
+  maxRows: number,
+  signal?: AbortSignal,
+): Promise<LoadedSource> {
+  const file = await openParquet(ref, MAX_FETCH_BYTES)
+  const allColumns = file.columns.map((c) => c.name)
+  const needed = neededColumns(tokens, allColumns)
+  if (needed.length === 0) {
+    const blankRows = Math.min(file.rowCount, MAX_BLANK_ROWS)
+    return {
+      allColumns,
+      // SQLite needs one column. Any name the query does not mention will do.
+      table: {
+        columns: [
+          { name: uniqueColumnNames([...tokens.map((t) => t.text), '_row']).at(-1)!, type: '' },
+        ],
+        rows: [],
+        notes: [],
+      },
+      scannedRows: blankRows,
+      blankRows,
+      truncated: blankRows < file.rowCount,
+      warnings: [],
+    }
+  }
+  const source = file.columns.filter((c) => needed.includes(c.name))
+  const literal = tokens.find(
+    (t) => t.kind === 'string' && /^\d{4}-\d\d-\d\d(?:T\d|.*\d(?:Z|[+-]\d\d:?\d\d)$)/.test(t.text),
+  )
+  if (literal && source.some((c) => c.hint === 'timestamp')) {
+    throw new Error(
+      `Timestamps are UTC text like '2024-01-31 09:00:00'. Write '${literal.text}' in that form.`,
+    )
+  }
+  try {
+    const { rows, truncated } = await file.readRows({ columns: needed, maxRows, signal })
+    return {
+      allColumns,
+      table: buildTable(source, rows, allColumns),
+      scannedRows: rows.length,
+      truncated,
+      warnings: [],
+    }
+  } catch (err) {
+    if (!(err instanceof ParquetBudgetError)) throw err
+    const list = file.columns.slice(0, 50).map((c) => c.name)
+    throw new Error(
+      `${err.message} The query was not run. Select fewer columns. The file has ${file.rowCount} rows and ${allColumns.length} columns: ${list.join(', ')}${allColumns.length > 50 ? ', ...' : ''}.`,
+    )
+  }
+}
+
+async function loadText(
+  ref: ObjectRef,
+  maxRows: number,
+  signal?: AbortSignal,
+): Promise<LoadedSource & { requests: number }> {
+  const format = textTableFormat(ref.key)
+  if (!format) {
+    throw new Error('SQL works on Parquet, CSV, TSV and JSONL objects (optionally gzipped).')
+  }
+  const source = openObjectBytes(ref, {
+    maxFetchBytes: MAX_FETCH_BYTES,
+    maxBytes: MAX_TEXT_BYTES,
+    chunkBytes: MiB,
+    signal,
+  })
+  const data = await readTextTable(source, format, maxRows)
+  if (data.columns.length === 0) throw new Error('No rows could be read from this object.')
+  const csv = format !== 'jsonl'
   return {
-    sql,
-    columns: resultCols,
-    rows: resultRows.slice(offset, offset + effectiveLimit),
-    totalMatched,
+    allColumns: data.columns,
+    table: buildTable(
+      data.columns.map((name) => ({ name, csv })),
+      data.rows,
+      data.columns,
+    ),
+    scannedRows: data.rows.length,
+    truncated: data.truncated,
+    warnings: data.warnings,
+    requests: source.state.requests,
   }
-}
-
-export interface CloudSqlOptions {
-  maxScanRows?: number
-  maxResultRows?: number
 }
 
 export async function queryCloudObjectSql(
@@ -737,39 +526,58 @@ export async function queryCloudObjectSql(
   bucket: string,
   key: string,
   sql: string,
-  optsOrScanRows: number | CloudSqlOptions = 5000,
+  opts: CloudSqlOptions = {},
 ): Promise<SqlQueryResult> {
   const start = Date.now()
-  // Validate SQL grammar upfront before performing any cloud Range-GET
-  executeSqlOnRows([], [], sql)
+  const tokens = checkSelect(sql)
+  const maxScanRows = clampRows(opts.maxScanRows, 5000, 50_000)
+  const maxResultRows = clampRows(opts.maxResultRows, 1000, 5000)
+  const { signal } = opts
 
-  const rawScan = typeof optsOrScanRows === 'number' ? optsOrScanRows : optsOrScanRows?.maxScanRows
-  const parsedScan =
-    typeof rawScan === 'number' && Number.isFinite(rawScan) ? Math.trunc(rawScan) : 0
-  const safeMaxScanRows = Math.min(50_000, Math.max(1, parsedScan >= 1 ? parsedScan : 5000))
+  return withSlot(signal, async () => {
+    const ref: ObjectRef = { driver, bucket, key, stat: await driver.statObject(bucket, key) }
+    const isParquet =
+      key.toLowerCase().endsWith('.parquet') || Boolean(ref.stat.contentType?.includes('parquet'))
+    let source: LoadedSource
+    if (isParquet) {
+      source = await loadParquet(ref, tokens, maxScanRows, signal)
+      await assertUnchanged(ref)
+    } else {
+      const loaded = await loadText(ref, maxScanRows, signal)
+      if (loaded.requests > 1) await assertUnchanged(ref)
+      source = loaded
+    }
+    if (source.table.columns.length > 2000) {
+      throw new Error('This object has more than 2,000 columns. Name the columns you need.')
+    }
 
-  const rawResult = typeof optsOrScanRows === 'object' ? optsOrScanRows?.maxResultRows : undefined
-  const parsedResult =
-    typeof rawResult === 'number' && Number.isFinite(rawResult) ? Math.trunc(rawResult) : 0
-  const safeMaxResultRows = parsedResult >= 1 ? Math.min(5000, parsedResult) : undefined
-
-  const prev = await previewObject(driver, bucket, key, {
-    maxRows: safeMaxScanRows,
-    maxBytes: 2 * 1024 * 1024,
-  })
-  if (prev.kind !== 'parquet' && prev.kind !== 'table') {
-    throw new Error(
-      `SQL queries are supported on Parquet, CSV, TSV, and JSONL/Gzip files (detected "${prev.kind}").`,
+    const res = await runChild(
+      {
+        sql,
+        columns: source.table.columns,
+        blankRows: source.blankRows ?? 0,
+        maxRows: maxResultRows,
+        maxResultBytes: MAX_RESULT_BYTES,
+        maxMemoryBytes: MAX_MEMORY_BYTES,
+        timeoutMs: TIMEOUT_MS,
+      },
+      source.table.rows,
+      signal,
     )
-  }
-  const executed = executeSqlOnRows(prev.rows, prev.columns, sql, {
-    ...(safeMaxResultRows !== undefined ? { maxResultRows: safeMaxResultRows } : {}),
+    if (res.error !== undefined) throw new Error(explainError(res.error, source.allColumns))
+
+    const columns = uniqueColumnNames(res.columns)
+    return {
+      sql,
+      columns,
+      rows: res.rows.map((r) => Object.fromEntries(columns.map((c, i) => [c, r[i]]))),
+      ...(res.total === null ? {} : { totalMatched: res.total }),
+      resultTruncated: res.total === null || res.total > res.rows.length,
+      scannedRows: source.scannedRows,
+      truncatedSource: source.truncated,
+      elapsedMs: Date.now() - start,
+      engine: 'sqlite' as const,
+      notes: [...source.warnings, ...source.table.notes],
+    }
   })
-  return {
-    ...executed,
-    scannedRows: prev.rows.length,
-    truncatedSource: prev.truncated,
-    elapsedMs: Date.now() - start,
-    engine: 'builtin-sql',
-  }
 }

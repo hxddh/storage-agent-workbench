@@ -1,4 +1,26 @@
-import type { ObjectEntry, TransferJob } from './types'
+import type { Lang } from './i18n'
+import type { ChangeView, Intent, ObjectEntry } from './types'
+import { toChinese } from './zh'
+
+export class ApiError extends Error {
+  readonly status: number
+  readonly code?: string
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+let shownIn: Lang = 'en'
+export const setServerTextLang = (lang: Lang) => {
+  shownIn = lang
+}
+/** Text written by the server, in the language of the workbench. */
+export const serverText = (text: string) => (shownIn === 'zh' ? toChinese(text) : text)
+
+export const messageOf = (err: unknown) =>
+  serverText(err instanceof Error ? err.message : String(err))
 
 export async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -21,7 +43,7 @@ export async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!res.ok) {
-    throw new Error(parsed?.error || `HTTP ${res.status}`)
+    throw new ApiError(parsed?.error || `HTTP ${res.status}`, res.status, parsed?.code)
   }
   return parsed as T
 }
@@ -81,69 +103,21 @@ export function searchObjects(params: {
   return apiJson<SearchObjectsResponse>(`/api/objects/search${qs(params)}`)
 }
 
-export function createFolder(params: { conn: string; bucket: string; prefix: string }) {
-  return apiJson<{ ok: boolean; prefix: string }>('/api/objects/folder', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  })
-}
-
-export function deleteObjects(params: {
-  conn: string
-  bucket: string
-  items: Array<{ key: string; versionId?: string }>
-}) {
-  return apiJson<{ deleted: number; errors: Array<{ key: string; message: string }> }>(
-    '/api/objects/delete',
-    {
-      method: 'POST',
-      body: JSON.stringify(params),
-    },
-  )
-}
-
 export interface SqlQueryResponse {
   sql: string
   columns: string[]
   rows: Array<Record<string, unknown>>
-  totalMatched: number
+  /** Absent when counting every result row took too long. */
+  totalMatched?: number
+  resultTruncated: boolean
   scannedRows: number
   truncatedSource: boolean
   elapsedMs: number
-  engine: string
+  notes: string[]
 }
 
-export function queryObjectSql(params: {
-  conn: string
-  bucket: string
-  key: string
-  sql: string
-  maxScanRows?: number
-}) {
+export function queryObjectSql(params: { conn: string; bucket: string; key: string; sql: string }) {
   return apiJson<SqlQueryResponse>('/api/objects/query', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  })
-}
-
-export function restoreDeletedItems(params: {
-  conn: string
-  bucket: string
-  items: Array<{ key: string; deleteMarkerVersionId: string }>
-}) {
-  return apiJson<{ restored: number }>('/api/ops/undelete', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  })
-}
-
-export function batchSetStorageClass(params: {
-  conn: string
-  bucket: string
-  keys: string[]
-  storageClass: string
-}) {
-  return apiJson<{ ok: boolean; job: TransferJob }>('/api/transfers/storage-class', {
     method: 'POST',
     body: JSON.stringify(params),
   })
@@ -200,25 +174,43 @@ export async function triggerSafeDownload(
   }
 }
 
-export function uploadObjectStream(params: {
+const post = <T>(url: string, body: unknown = {}) =>
+  apiJson<T>(url, { method: 'POST', body: JSON.stringify(body) })
+
+export interface ChangeRequest {
   conn: string
   bucket: string
-  key: string
-  file: File
-  onProgress?: (loaded: number, total: number) => void
-}): Promise<{ ok: boolean; job?: TransferJob }> {
+  intent: Intent
+}
+
+export const proposeChange = (req: ChangeRequest, apply = false) =>
+  post<ChangeView>('/api/changes', { ...req, apply })
+
+export const fetchChange = (id: string) =>
+  apiJson<ChangeView>(`/api/changes/${encodeURIComponent(id)}`)
+
+export const applyChange = (id: string, confirm: boolean) =>
+  post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/apply`, { confirm })
+
+export const rejectChange = (id: string) =>
+  post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/reject`)
+
+export const proposeUndo = (id: string) =>
+  post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/undo`)
+
+/** Sends the content of a proposed upload. XHR, because fetch cannot report upload progress. */
+export function putChangeContent(
+  id: string,
+  body: Blob,
+  opts: { confirm: boolean; onProgress?: (loaded: number, total: number) => void },
+): Promise<ChangeView> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', '/api/objects/upload', true)
+    const query = opts.confirm ? '?confirm=1' : ''
+    xhr.open('PUT', `/api/changes/${encodeURIComponent(id)}/content${query}`, true)
     xhr.withCredentials = true
-    xhr.setRequestHeader('x-sagent-conn', params.conn)
-    xhr.setRequestHeader('x-sagent-bucket', encodeURIComponent(params.bucket))
-    xhr.setRequestHeader('x-sagent-key', encodeURIComponent(params.key))
-    xhr.setRequestHeader('content-type', params.file.type || 'application/octet-stream')
-    xhr.upload.onprogress = (ev) => {
-      const total = ev.lengthComputable && ev.total > 0 ? ev.total : params.file.size
-      params.onProgress?.(ev.loaded, total)
-    }
+    xhr.setRequestHeader('content-type', 'application/octet-stream')
+    xhr.upload.onprogress = (ev) => opts.onProgress?.(ev.loaded, body.size)
     xhr.onload = () => {
       let parsed: any = {}
       try {
@@ -226,40 +218,23 @@ export function uploadObjectStream(params: {
       } catch {
         parsed = { error: xhr.responseText }
       }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(parsed)
-      } else {
-        reject(new Error(parsed?.error || `Upload failed (${xhr.status})`))
+      if (xhr.status >= 200 && xhr.status < 300) resolve(parsed)
+      else {
+        const message = parsed?.error || `Upload failed (${xhr.status})`
+        reject(new ApiError(message, xhr.status, parsed?.code))
       }
     }
     xhr.onerror = () => reject(new Error('Network error during upload'))
     xhr.onabort = () => reject(new Error('Upload aborted'))
-    xhr.send(params.file)
+    xhr.send(body)
   })
 }
 
-export async function assistObjectSql(params: {
-  conn: string
-  bucket: string
-  key: string
+export function assistObjectSql(params: {
   instruction: string
   currentSql?: string
   lastError?: string
   columns?: string[]
-}): Promise<{
-  sql: string
-  explanation: string
-  mode: 'ai' | 'heuristic'
-  configured: boolean
-}> {
-  return apiJson('/api/objects/sql-assist', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  })
-}
-
-export async function fetchOpsSnapshot(
-  id: string,
-): Promise<{ snapshot: import('./types').OpsSnapshot }> {
-  return apiJson(`/api/ops/snapshots/${encodeURIComponent(id)}`)
+}): Promise<{ sql: string }> {
+  return post('/api/objects/sql-assist', params)
 }

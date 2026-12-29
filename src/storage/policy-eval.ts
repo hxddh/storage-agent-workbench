@@ -1,102 +1,195 @@
 /**
- * Single-source Bucket Policy Statement & IAM Condition semantic evaluator.
- * Shared across `src/storage/audit.ts`, `src/engine/ops.ts`, and `src/storage/mutate.ts`
- * so CLI audit, Workbench driver audit, and Safe Mutation guardrails never drift.
+ * Reads AWS, Aliyun OSS and Tencent COS bucket policies. The dialects do not overlap, so statements
+ * are recognised by shape:
+ * - AWS: `Principal: "*" | {"AWS": ...}`, `StringEquals`, `aws:*` keys
+ * - OSS: `Principal: ["<uid>" | "*"]` (an empty list means everyone), `acs:*` keys
+ * - COS: lower-case element names, `principal: {"qcs": ["qcs::cam::anyone:anyone"]}`, `string_equal`
+ *
+ * Anything not understood counts as public.
  */
+import { isIPv4, isIPv6 } from 'node:net'
 
-export function normalizePolicyStatements(policy: unknown): Array<Record<string, unknown>> {
-  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return []
-  const raw = (policy as { Statement?: unknown }).Statement
-  const list = Array.isArray(raw) ? raw : raw ? [raw] : []
-  return list.filter(
-    (item): item is Record<string, unknown> =>
-      Boolean(item) && typeof item === 'object' && !Array.isArray(item),
-  )
+type Json = Record<string, unknown>
+
+const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
+const asList = (v: unknown): unknown[] => (Array.isArray(v) ? v : v === undefined ? [] : [v])
+
+/** Case-insensitive element read: COS uses `effect`, AWS and OSS use `Effect`. */
+function element(obj: Json, name: string): unknown {
+  for (const [k, v] of Object.entries(obj)) if (k.toLowerCase() === name) return v
+  return undefined
 }
+
+export function normalizePolicyStatements(policy: unknown): Json[] {
+  return isObject(policy) ? asList(element(policy, 'statement')).filter(isObject) : []
+}
+
+const COS_ANYONE = /^qcs::cam::(anyone:anyone|anonymous:anonymous|uin\/\*:uin\/\*)$/i
 
 export function isWildcardPrincipal(principal: unknown): boolean {
-  if (principal === '*') return true
-  if (typeof principal === 'object' && principal !== null && !Array.isArray(principal)) {
-    for (const val of Object.values(principal as Record<string, unknown>)) {
-      if (val === '*') return true
-      if (Array.isArray(val) && val.includes('*')) return true
-    }
-  }
-  return false
+  const values = isObject(principal) ? Object.values(principal).flatMap(asList) : asList(principal)
+  // OSS documents [] as equal to ["*"].
+  if (values.length === 0) return true
+  return values.some((v) => typeof v !== 'string' || v.trim() === '*' || COS_ANYONE.test(v.trim()))
 }
 
-const POSITIVE_RESTRICTIVE_OPERATORS = new Set([
+// Operators that need the key to be present and equal to one of the values. Everything else
+// (negations, *IfExists, ForAllValues, Null, numbers, dates) is true for some anonymous request.
+const MATCHING_OPERATORS = new Set([
   'stringequals',
   'stringequalsignorecase',
   'stringlike',
   'arnequals',
   'arnlike',
   'ipaddress',
+  'ipaddressincludeborder',
+  // COS
+  'stringequal',
+  'stringequalignorecase',
+  'ipequal',
 ])
 
-const RESTRICTIVE_CONDITION_KEYS = new Set([
+const IP_KEYS = new Set(['aws:sourceip', 'acs:sourceip', 'qcs:ip'])
+
+// Keys AWS and OSS list as making a policy non-public, plus keys that name one principal or network.
+const IDENTITY_KEYS = new Set([
+  'aws:principalarn',
+  'aws:principalaccount',
+  'aws:principalorgid',
+  'aws:principalorgpaths',
   'aws:sourcearn',
   'aws:sourcevpc',
   'aws:sourcevpce',
-  'aws:principalorgid',
-  'aws:principalorgpaths',
+  'aws:sourceowner',
   'aws:sourceaccount',
-  'aws:principalaccount',
-  'aws:principalarn',
-  'aws:sourceip',
-  'aws:vpcsourceip',
   'aws:vpceaccount',
+  'aws:vpceorgid',
+  'aws:userid',
+  's3:dataaccesspointarn',
+  's3:dataaccesspointaccount',
+  'acs:sourcevpc',
+  'acs:sourcevpcid',
+  'acs:accessid',
+  'vpc:requester_vpc',
 ])
 
-const IP_CONDITION_KEYS = new Set(['aws:sourceip', 'aws:vpcsourceip'])
+/** AWS and OSS both treat ranges wider than /8 (IPv4) or /32 (IPv6) as public. */
+function isNarrowIpRange(value: string): boolean {
+  const [ip = '', mask, ...rest] = value.split('/')
+  if (rest.length > 0 || (mask !== undefined && !/^\d{1,3}$/.test(mask))) return false
+  if (isIPv4(ip)) return mask === undefined || (Number(mask) >= 8 && Number(mask) <= 32)
+  if (isIPv6(ip)) return mask === undefined || (Number(mask) >= 32 && Number(mask) <= 128)
+  return false
+}
 
-function isConcreteRestrictiveValue(keyLower: string, value: unknown): boolean {
+function isFixedValue(key: string, value: unknown): boolean {
   if (typeof value !== 'string') return false
   const v = value.trim()
   if (!v) return false
-  // Pure wildcards never restrict public access
-  if (/^[*?]+$/.test(v)) return false
-  if (IP_CONDITION_KEYS.has(keyLower)) {
-    const low = v.toLowerCase()
-    // Any /0 CIDR (0.0.0.0/0, 1.2.3.4/0, ::/0, ::1/0) or wildcard allows the entire internet
-    if (/\/0+$/.test(low) || low.includes('*')) {
-      return false
-    }
-    return true
-  }
-  // For ARN / Org / Account / VPC keys, reject patterns whose non-prefix identity is only wildcards
-  const stripped = v.replace(/^arn:[^:]*:[^:]*:[^:]*:/i, '')
-  if (!stripped || /^[*?:/]+$/.test(stripped)) return false
-  return true
+  if (IP_KEYS.has(key)) return isNarrowIpRange(v)
+  if (v.includes('${')) return false
+  // Wildcards are allowed below a fixed organization or a fixed access point account.
+  if (key === 'aws:principalorgpaths' && /^o-[a-z0-9]+\//i.test(v)) return true
+  if (key === 's3:dataaccesspointarn' && /^arn:[^:*?]+:s3:[^:]+:\d{12}:/i.test(v)) return true
+  return !/[*?]/.test(v)
 }
 
 /**
- * Evaluates whether an IAM/S3 Condition block genuinely restricts a wildcard Principal.
- *
- * Explicitly REJECTS:
- * - Negative operators (`StringNotEquals`, `StringNotLike`, `ArnNotEquals`, `NotIpAddress`, `Null`)
- * - `*IfExists` modifiers (which pass when the context key is absent for anonymous public callers)
- * - Unbounded / wildcard values (`*`, `0.0.0.0/0`, `::/0`, empty strings/arrays)
+ * True only if the Condition surely limits who can use an Allow to a fixed identity, network or IP
+ * range. Clauses are ANDed, so one such clause is enough; the values of a clause are ORed, so every
+ * one of them must be fixed.
  */
-export function hasRestrictiveCondition(cond: unknown): boolean {
-  if (!cond || typeof cond !== 'object' || Array.isArray(cond)) return false
-  for (const [rawOp, rawClauses] of Object.entries(cond as Record<string, unknown>)) {
-    if (!rawClauses || typeof rawClauses !== 'object' || Array.isArray(rawClauses)) continue
-    let op = rawOp.trim().toLowerCase()
-    // Reject *IfExists and ForAllValues: — both evaluate to true when the context key is absent
-    if (op.endsWith('ifexists') || op.startsWith('forallvalues:')) continue
-    if (op.startsWith('foranyvalue:')) op = op.slice('foranyvalue:'.length)
-    if (!POSITIVE_RESTRICTIVE_OPERATORS.has(op)) continue
+export function hasRestrictiveCondition(condition: unknown): boolean {
+  if (!isObject(condition)) return false
+  return Object.entries(condition).some(([rawOp, clauses]) => {
+    // COS writes `for_any_value:string_equal`, AWS `ForAnyValue:StringEquals`.
+    const op = rawOp
+      .trim()
+      .toLowerCase()
+      .replaceAll('_', '')
+      .replace(/^foranyvalues?:/, '')
+    if (!MATCHING_OPERATORS.has(op) || !isObject(clauses)) return false
+    return Object.entries(clauses).some(([rawKey, rawValues]) => {
+      const key = rawKey.trim().toLowerCase()
+      if (!IP_KEYS.has(key) && !IDENTITY_KEYS.has(key)) return false
+      const values = asList(rawValues)
+      return values.length > 0 && values.every((v) => isFixedValue(key, v))
+    })
+  })
+}
 
-    for (const [rawKey, rawVal] of Object.entries(rawClauses as Record<string, unknown>)) {
-      const keyLower = rawKey.trim().toLowerCase()
-      if (!RESTRICTIVE_CONDITION_KEYS.has(keyLower)) continue
-      const values = Array.isArray(rawVal) ? rawVal : [rawVal]
-      if (values.length === 0) continue
-      if (values.every((v) => isConcreteRestrictiveValue(keyLower, v))) {
-        return true
-      }
+const effectOf = (st: Json) => String(element(st, 'effect') ?? '').toLowerCase()
+
+/** Allow statements that let anyone in. Returns the original statement objects. */
+export function publicStatements(policy: unknown): Json[] {
+  return normalizePolicyStatements(policy).filter((st) => {
+    if (effectOf(st) !== 'allow') return false
+    // Allow + NotPrincipal grants everyone except the ones named.
+    const everyone =
+      element(st, 'notprincipal') !== undefined || isWildcardPrincipal(element(st, 'principal'))
+    return everyone && !hasRestrictiveCondition(element(st, 'condition'))
+  })
+}
+
+function matchesAction(pattern: unknown, action: string): boolean {
+  if (typeof pattern !== 'string') return true
+  // COS actions are `name/cos:PutObject`; the other two are `s3:PutObject` and `oss:PutObject`.
+  const p = pattern.trim().toLowerCase()
+  const name = p === '*' ? '*' : p.replace(/^(name\/)?[a-z0-9*?-]+:/, '')
+  const regex = name.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*')
+  return new RegExp(`^${regex.replaceAll('?', '.')}$`).test(action)
+}
+
+/** The bucket policy is a bucket-level resource, so `arn:aws:s3:::name/*` alone does not reach it. */
+function reachesBucket(st: Json): boolean {
+  const resources = asList(element(st, 'resource'))
+  return (
+    resources.length === 0 ||
+    !resources.every((r) => typeof r === 'string' && /^arn:[^:]*:s3:::[^/]+\//i.test(r))
+  )
+}
+
+/** Deny statements that only hit plain HTTP or old TLS never lock out a normal client. */
+function onlyHitsInsecureTransport(condition: unknown): boolean {
+  if (!isObject(condition)) return false
+  return Object.entries(condition).some(([rawOp, clauses]) => {
+    if (!isObject(clauses)) return false
+    const op = rawOp.trim().toLowerCase().replaceAll('_', '')
+    return Object.entries(clauses).some(([rawKey, value]) => {
+      const key = rawKey.trim().toLowerCase()
+      if (
+        /^bool(equal)?$/.test(op) &&
+        /^(aws|acs):securetransport$|^cos:secure-transport$/.test(key)
+      )
+        return asList(value).every((v) => String(v).toLowerCase() === 'false')
+      return (
+        op === 'numericlessthan' &&
+        /^(s3:tlsversion|cos:tls-version)$/.test(key) &&
+        // Requiring more than TLS 1.2 shuts out normal clients too.
+        asList(value).every((v) => Number(v) <= 1.2)
+      )
+    })
+  })
+}
+
+/**
+ * Deny statements that may stop the caller from changing the bucket policy again. We do not know who
+ * the caller is, so a Deny for one named user or role counts, and so does a Condition.
+ */
+export function lockoutStatements(policy: unknown): Json[] {
+  return normalizePolicyStatements(policy).filter((st) => {
+    if (effectOf(st) !== 'deny') return false
+    const principal = element(st, 'principal')
+    const onlyServices =
+      isObject(principal) && Object.keys(principal).every((k) => k.toLowerCase() === 'service')
+    if (onlyServices || !reachesBucket(st) || onlyHitsInsecureTransport(element(st, 'condition'))) {
+      return false
     }
-  }
-  return false
+    const notAction = element(st, 'notaction')
+    if (notAction !== undefined) {
+      return !asList(notAction).some((a) => matchesAction(a, 'putbucketpolicy'))
+    }
+    const actions = asList(element(st, 'action'))
+    return actions.length === 0 || actions.some((a) => matchesAction(a, 'putbucketpolicy'))
+  })
 }

@@ -1,26 +1,14 @@
 #!/usr/bin/env node
-/**
- * `sagent` — Storage Agent: Frontier Code-as-Action Object Storage Agent.
- *
- * Verbs:
- *   sagent                         Flagship Ink TUI (/audit, /explain-url, /storage, /connect)
- *   sagent "<question>"            One-shot streaming investigation (CI/pipe friendly)
- *   sagent audit [--report file]   5-second zero-key deterministic security & cost audit
- *   sagent explain-url "<url>"     Offline Presigned URL X-Ray (expiry, STS token, headers)
- *   sagent cost --objects ...      Deterministic storage tier & 128 KiB trap calculator
- *   sagent web [--port 7420]       Local Web Chat UI (incremental DOM, zero-key Audit, cookie auth)
- *   sagent s3 <action>             Zero-CLI S3-compatible reader (AWS/R2/OSS/COS/MinIO)
- *   sagent snapshots / rollback    List pre-flight mutation snapshots & 1-command rollback
- *   sagent setup / connect-storage Interactive AI & Object Storage setup with live verification
- *   sagent doctor / update / uninstall
- *   sagent mcp                     Domain Object Storage MCP server (deterministic engines)
- *   sagent eval-access / inspect-table
- */
+/** `sagent`: the command line. Run `sagent --help` for the commands. */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { runAgentTurn } from './agent/loop.js'
-import { formatFriendlyError, hasConfiguredModel, parseModelSpec } from './agent/model.js'
+import { describeModelError } from './agent/model.js'
+import { readBucket } from './change/config.js'
+import { applyChange, changeView, proposeUndo, rejectChange } from './change/kernel.js'
+import { getChange, listChanges } from './change/store.js'
+import type { Change } from './change/types.js'
 import {
   openBrowserUrl,
   printMcpConfig,
@@ -30,13 +18,16 @@ import {
   runStorageSetupWizard,
   runUninstall,
 } from './cli/manage.js'
-import { getDriver } from './drivers/registry.js'
+import { getDriver, listConnections } from './drivers/registry.js'
 import {
-  listUnifiedSnapshots,
-  loadUnifiedSnapshot,
-  previewRollbackSafeFix,
-  rollbackUnifiedSnapshot,
-} from './engine/ops.js'
+  auditExitCode,
+  formatAuditTerminal,
+  parseFailOn,
+  renderAuditHtml,
+  runAudit,
+  runDemoAudit,
+} from './engine/audit.js'
+import { previewObject } from './engine/preview.js'
 import { APP_VERSION } from './generated/assets.js'
 import { evaluateAccess } from './generated/eval-access.mjs'
 import { inspectLocalTable } from './generated/inspect-table.mjs'
@@ -45,588 +36,588 @@ import {
   type ApprovalDecision,
   type ApprovalRequest,
   PermissionGate,
+  SAFETY_MODES,
   type SafetyMode,
 } from './safety/policy.js'
-import { createSession, listSessions, loadSession, probeEnvironment } from './state/files.js'
+import { redactSecrets } from './safety/redact.js'
+import { createSession, loadSession } from './state/files.js'
 import { listSkillSummaries } from './state/skills.js'
-import {
-  formatAuditTerminal,
-  renderAuditHtml,
-  runDemoStorageAudit,
-  runStorageAudit,
-} from './storage/audit.js'
 import { formatCostTerminal, type StorageTier, simulateStorageTransition } from './storage/cost.js'
 import {
   explainPresignedUrl,
   formatPresignedReport,
   isLikelyPresignedUrl,
 } from './storage/presigned.js'
-import {
-  formatS3BucketInspectTerminal,
-  formatS3ListTerminal,
-  formatS3ProfilesTerminal,
-  formatS3StatTerminal,
-  listSafeStorageProfiles,
-  resolveStorageProfile,
-  s3HeadBytes,
-  s3InspectBucket,
-  s3List,
-  s3Stat,
-  testStorageProfile,
-} from './storage/s3.js'
 import { connectMcpServers } from './tools/mcp.js'
 import { startWebServer } from './web/server.js'
 
-function printHelp(): void {
-  console.log(`Storage Agent v${APP_VERSION} (sagent) — Cursor / TablePlus for Object Storage
+const HELP = `Storage Agent v${APP_VERSION} (sagent): a workbench and agent for object storage
 
-Daily Essentials:
-  sagent [--port 7420] [--no-open]          Launch Modern Storage Workbench (auto-opens browser)
-  sagent audit [--demo] [--bucket b] [--report out.html] [--fail-on critical|high]
-                                            Zero-key multi-cloud security & cost audit
-  sagent explain-url "<presigned-url>"      Offline Presigned URL 403 X-Ray
-  sagent "<question>"                       One-shot AI investigation (with interactive TTY approval)
+  sagent                                Open the workbench in your browser
+  sagent "<question>"                   Ask the agent once, in this terminal
+  sagent audit [bucket] [--demo] [--report file.html] [--fail-on critical|high|medium]
+                                        Check buckets. With --fail-on: exit 2 on findings, 3 if incomplete
 
-Storage & Safe Mutation Tools:
+Read:
+  sagent s3 connections | test | ls [bucket[/prefix]] | stat <bucket/key> | head <bucket/key> | config <bucket>
+  sagent explain-url "<presigned-url>"  Why a presigned URL fails (offline)
   sagent cost --objects N --avg-kb K --to STANDARD_IA [--from STANDARD] [--days 30]
-                                            Deterministic tier transition & 128 KiB trap calculator
-  sagent s3 <profiles|test|ls|stat|head|inspect-bucket> [uri] [--profile p]
-                                            Zero-CLI S3-compatible reader (AWS/R2/OSS/COS/MinIO)
-  sagent snapshots / rollback <id> [--yes]  List pre-flight mutation snapshots or revert in 1 command
+  sagent eval-access [--input file]     Why AWS returns 403, from a JSON description
+  sagent inspect-table --format delta|iceberg|hudi --dir <local table>
 
-Setup & Maintenance:
-  sagent setup | storage | doctor [--live]  Connect AI model, connect S3/R2/OSS/COS/MinIO, or run live diagnostics
-  sagent update | uninstall | mcp [config]  Self-update (SHA256 verified), remove binary, or start/configure MCP server
+Changes (proposed by the agent, an MCP client or the workbench):
+  sagent changes [id]                   List changes, or show one in full
+  sagent apply <id> | reject <id> | undo <id>
+                                        Decide on one. Applying needs a person at a terminal
 
-Common Flags:
-  --model <provider/model>   Override LLM (e.g. anthropic/claude-sonnet-4-5, openai/gpt-4.1)
-  --mode <mode>              Safety mode: default | plan | auto-edit | yolo (shorthands: --plan, --yolo)
-  --resume <session-id>      Resume a previous JSONL session
-  --json                     Emit machine-readable JSON output
-  -v, --version | -h, --help Show version or help`)
+Set up:
+  sagent setup | storage | doctor [--live] | skills | update | uninstall
+  sagent mcp [config]                   Run as an MCP server, or print how to configure one
+
+Options:
+  --connection <name>   Storage connection (default: the default one; "sandbox" is demo data)
+  --model <provider/model>   --mode default|plan   --resume <session-id>   --json
+  --port <n>  --host <address>  --no-open      Workbench. Set its token with SAGENT_TOKEN
+  -v, --version   -h, --help`
+
+class UsageError extends Error {}
+
+const OPTIONS = {
+  help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' },
+  json: { type: 'boolean' },
+  demo: { type: 'boolean' },
+  live: { type: 'boolean' },
+  'no-open': { type: 'boolean' },
+  mode: { type: 'string' },
+  model: { type: 'string' },
+  resume: { type: 'string' },
+  host: { type: 'string' },
+  port: { type: 'string' },
+  input: { type: 'string' },
+  format: { type: 'string' },
+  dir: { type: 'string' },
+  'retention-days': { type: 'string' },
+  connection: { type: 'string' },
+  report: { type: 'string' },
+  'fail-on': { type: 'string' },
+  limit: { type: 'string' },
+  objects: { type: 'string' },
+  'avg-kb': { type: 'string' },
+  from: { type: 'string' },
+  to: { type: 'string' },
+  days: { type: 'string' },
+} as const
+type Flag = keyof typeof OPTIONS
+
+/** Which options each command takes, and how many arguments. Anything else is an error, not ignored. */
+const COMMANDS: Record<string, { flags: Flag[]; args: number }> = {
+  '': { flags: ['port', 'host', 'no-open', 'mode', 'model'], args: 0 },
+  ask: { flags: ['model', 'mode', 'resume', 'json'], args: 1 },
+  audit: { flags: ['connection', 'demo', 'report', 'fail-on', 'json'], args: 1 },
+  s3: { flags: ['connection', 'limit', 'json'], args: 2 },
+  'explain-url': { flags: ['json'], args: 1 },
+  cost: { flags: ['objects', 'avg-kb', 'from', 'to', 'days', 'json'], args: 0 },
+  'eval-access': { flags: ['input'], args: 0 },
+  'inspect-table': { flags: ['format', 'dir', 'retention-days'], args: 0 },
+  changes: { flags: ['json', 'limit'], args: 1 },
+  apply: { flags: ['json'], args: 1 },
+  reject: { flags: ['json'], args: 1 },
+  undo: { flags: ['json'], args: 1 },
+  setup: { flags: [], args: 0 },
+  storage: { flags: [], args: 0 },
+  doctor: { flags: ['live', 'model'], args: 0 },
+  skills: { flags: [], args: 0 },
+  update: { flags: [], args: 0 },
+  uninstall: { flags: [], args: 0 },
+  mcp: { flags: [], args: 1 },
 }
 
-function createTerminalApprovalPrompter() {
-  return async (req: ApprovalRequest): Promise<ApprovalDecision> => {
-    const red = (s: string) => `\x1b[31m${s}\x1b[0m`
-    const yel = (s: string) => `\x1b[33m${s}\x1b[0m`
-    const grn = (s: string) => `\x1b[32m${s}\x1b[0m`
-    const dim = (s: string) => `\x1b[2m${s}\x1b[0m`
-    const header =
-      req.risk === 'destructive'
-        ? red(`\n⚠ DESTRUCTIVE APPROVAL REQUIRED [${req.category}]`)
-        : yel(`\n? APPROVAL REQUIRED [${req.risk.toUpperCase()} · ${req.category}]`)
-    process.stderr.write(`${header}\n  ${req.reason}\n`)
-    for (const ln of req.preview.split('\n').slice(0, 32)) {
-      if (ln.startsWith('+ ')) process.stderr.write(`  ${grn(ln)}\n`)
-      else if (ln.startsWith('- ')) process.stderr.write(`  ${red(ln)}\n`)
-      else process.stderr.write(`  ${dim(ln)}\n`)
+function parseCommandLine(argv: string[]) {
+  let parsed: ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>
+  try {
+    parsed = parseArgs({ args: argv, allowPositionals: true, strict: true, options: OPTIONS })
+  } catch (err) {
+    throw new UsageError(err instanceof Error ? err.message : String(err))
+  }
+  const { positionals, values } = parsed
+  const first = positionals[0]
+  const named = first !== undefined && first in COMMANDS && first !== '' && first !== 'ask'
+  const command = first === undefined ? '' : named ? first : 'ask'
+  const args = named ? positionals.slice(1) : positionals
+  const spec = COMMANDS[command]!
+  if (!values.help && !values.version) {
+    for (const flag of Object.keys(values) as Flag[]) {
+      if (!spec.flags.includes(flag)) {
+        throw new UsageError(
+          `--${flag} does not apply to "sagent ${command}".`.replace(' "sagent "', ' "sagent"'),
+        )
+      }
     }
-    const choices =
-      req.risk === 'destructive'
-        ? '[y] Allow once / [n] Deny (default n): '
-        : '[y] Allow once / [s] Allow category this session / [n] Deny (default n): '
-    const rl = createInterface({ input: process.stdin, output: process.stderr })
-    try {
-      const ans = (await rl.question(choices)).trim().toLowerCase()
-      if (ans === 'y' || ans === 'yes') return 'allow-once'
-      if ((ans === 's' || ans === 'session') && req.risk !== 'destructive') return 'allow-session'
-      return 'deny'
-    } finally {
-      rl.close()
+    // A single unquoted word is far more likely a mistyped command than a question.
+    if (command === 'ask' && positionals.length === 1 && !/[\s:?？\u0080-\uffff]/.test(first!)) {
+      throw new UsageError(`Unknown command "${first}". Put a question in quotes.`)
     }
+    if (command !== 'ask' && args.length > spec.args) {
+      throw new UsageError(`Unexpected argument "${args[spec.args]}".`)
+    }
+  }
+  return { command, args, values }
+}
+
+function number(raw: string | undefined, flag: string, min: number): number | undefined {
+  if (raw === undefined) return undefined
+  const n = Number(raw)
+  if (raw.trim() === '' || !Number.isFinite(n) || n < min) {
+    throw new UsageError(`--${flag} must be a number of at least ${min}, not "${raw}".`)
+  }
+  return n
+}
+
+const print = (value: unknown) => console.log(JSON.stringify(value, null, 2))
+const color = (code: number) => (s: string) =>
+  process.stderr.isTTY ? `\x1b[${code}m${s}\x1b[0m` : s
+const [red, green, yellow, dim] = [color(31), color(32), color(33), color(2)]
+
+/** Object keys and policies come from the cloud, so they must not be able to drive the terminal. */
+function plain(s: string): string {
+  let out = ''
+  for (const ch of s) {
+    const code = ch.codePointAt(0)!
+    const control = (code < 32 && ch !== '\n' && ch !== '\t') || (code >= 127 && code < 160)
+    const bidi = (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)
+    out += control || bidi ? `\\u{${code.toString(16)}}` : ch
+  }
+  return out
+}
+
+function printChange(change: Change, full: boolean): void {
+  const out = (s: string) => process.stderr.write(`${s}\n`)
+  out('')
+  out(yellow(plain(change.title)))
+  out(
+    `  ${change.id}  ${change.connectionId}/${plain(change.bucket)}  by ${change.actor}  [${change.status}]`,
+  )
+  for (const risk of change.risks) out(red(`  ! ${plain(risk.message)}`))
+  for (const note of change.notes) out(dim(`  ${plain(note)}`))
+  const lines = plain(change.diff).split('\n')
+  const shown = full ? lines : lines.slice(0, 60)
+  for (const line of shown) {
+    out(`  ${line.startsWith('+') ? green(line) : line.startsWith('-') ? red(line) : dim(line)}`)
+  }
+  if (shown.length < lines.length) {
+    out(yellow(`  … ${lines.length - shown.length} more lines: sagent changes ${change.id}`))
   }
 }
 
-async function handleS3Subcommand(
-  args: string[],
-  values: Record<string, string | boolean | undefined>,
-): Promise<void> {
-  const action = (args[0] || 'ls').toLowerCase()
-  const target = args[1]
-  const profileName = typeof values.profile === 'string' ? values.profile : undefined
-  const asJson = Boolean(values.json)
+async function ask(question: string): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr })
+  try {
+    return (await rl.question(question)).trim().toLowerCase()
+  } finally {
+    rl.close()
+  }
+}
 
-  if (action === 'profiles') {
-    const profiles = listSafeStorageProfiles()
-    console.log(asJson ? JSON.stringify(profiles, null, 2) : formatS3ProfilesTerminal(profiles))
+function report(change: Change): void {
+  const { receipt: r } = change
+  if (change.status === 'applied') {
+    const checked = r?.verified === 'verified' ? ', read back and confirmed' : ''
+    console.log(`✓ Applied${checked}: ${plain(change.title)} (${change.id})`)
+  } else {
+    console.error(`✗ ${change.status}: ${plain(r?.error ?? change.title)}`)
+    process.exitCode = 1
+  }
+  if (r && r.itemsTotal > 1) console.log(`  ${r.itemsDone} of ${r.itemsTotal} items`)
+  for (const w of r?.warnings ?? []) console.log(`  ! ${plain(w)}`)
+  for (const p of r?.problems.slice(0, 20) ?? []) {
+    console.log(`  ${p.reason}: ${plain(p.key)}: ${plain(p.message)}`)
+  }
+  if (r?.shareUrl) console.log(`  ${r.shareUrl}`)
+}
+
+/** Shows the change and asks. There is no flag to skip this: scripts and agents must not approve. */
+async function confirmAndApply(change: Change, json: boolean): Promise<void> {
+  if (change.op.kind === 'put') {
+    throw new UsageError(
+      'An upload can only be finished in the workbench window that has the file.',
+    )
+  }
+  printChange(change, true)
+  if (!process.stdin.isTTY || !process.stderr.isTTY) {
+    throw new UsageError('Applying a change needs a person at an interactive terminal.')
+  }
+  const strong = change.risks.some((r) => r.code !== 'overwrite')
+  const word = strong ? change.bucket.toLowerCase() : 'y'
+  const answer = await ask(
+    strong ? `\nType the bucket name to apply this: ` : '\nApply this change? [y/N]: ',
+  )
+  if (answer !== word && !(word === 'y' && answer === 'yes')) {
+    console.error('Not applied. It stays pending; "sagent reject" removes it.')
+    process.exitCode = 1
     return
   }
+  const done = await applyChange(change.id, { confirmed: true })
+  if (json) print(changeView(done, true))
+  else report(done)
+  if (done.status !== 'applied') process.exitCode = 1
+}
 
-  const profile = resolveStorageProfile(profileName)
-  if (action === 'test') {
-    const res = await testStorageProfile(profile)
-    if (asJson) {
+let prompts: Promise<unknown> = Promise.resolve()
+
+/** One question at a time: tool calls run in parallel, and one "y" must never answer two of them. */
+function terminalPrompter(req: ApprovalRequest): Promise<ApprovalDecision> {
+  const next = prompts.then(() => askApproval(req))
+  prompts = next.catch(() => {})
+  return next
+}
+
+async function askApproval(req: ApprovalRequest): Promise<ApprovalDecision> {
+  if (req.change) printChange(getChange(req.change.id)!, true)
+  else process.stderr.write(`\n${yellow(plain(req.reason))}\n${dim(plain(req.preview))}\n`)
+  const answer = await ask(
+    req.sessionGrant ? 'Allow? [y] once / [s] for this session / [N] no: ' : 'Apply this? [y/N]: ',
+  )
+  if (answer === 'y' || answer === 'yes') return 'allow-once'
+  return answer === 's' && req.sessionGrant ? 'allow-session' : 'deny'
+}
+
+function splitTarget(target = ''): { bucket: string; key: string } {
+  const clean = target.replace(/^(s3|oss|cos):\/\//i, '')
+  const slash = clean.indexOf('/')
+  return slash < 0
+    ? { bucket: clean, key: '' }
+    : { bucket: clean.slice(0, slash), key: clean.slice(slash + 1) }
+}
+
+async function runS3(
+  args: string[],
+  values: { connection?: string; limit?: string; json?: boolean },
+) {
+  const [action, target] = args
+  if (action === 'connections') {
+    const all = listConnections()
+    if (values.json) return print(all)
+    for (const c of all) {
       console.log(
-        JSON.stringify({ profile: profile.name, provider: profile.provider, ...res }, null, 2),
+        `${c.isDefault ? '*' : ' '} ${c.name}  ${c.provider}  ${c.region}  ${c.endpoint ?? ''}`,
       )
-    } else if (res.ok) {
-      const detail = res.buckets
-        ? `${res.buckets.length} bucket(s) visible`
-        : `bucket "${res.checkedBucket}" reachable`
-      console.log(
-        `✓ Connected to ${profile.name} (${profile.provider}) in ${res.latencyMs}ms — ${detail}`,
-      )
-    } else {
-      console.error(`✗ ${profile.name} (${profile.provider}) failed: ${res.error}`)
-      if (res.hint) console.error(`  Hint: ${res.hint}`)
     }
+    return
+  }
+  const driver = getDriver(values.connection)
+  const { bucket, key } = splitTarget(target)
+  const need = (value: string, what: string) => {
+    if (!value) throw new UsageError(`Usage: sagent s3 ${action} <${what}>`)
+    return value
+  }
+  if (action === 'test') {
+    const res = await driver.testConnection()
     if (!res.ok) process.exitCode = 1
+    if (values.json) return print({ connectionId: driver.id, ...res })
+    console.log(
+      res.ok ? `✓ ${driver.id} works (${res.latencyMs} ms)` : `✗ ${driver.id}: ${res.error}`,
+    )
+    if (res.hint) console.log(`  ${res.hint}`)
     return
   }
   if (action === 'ls') {
-    const limit = typeof values.limit === 'string' ? Number(values.limit) : 1000
-    const res = await s3List(profile, target, limit)
-    console.log(asJson ? JSON.stringify(res, null, 2) : formatS3ListTerminal(res))
+    if (!bucket) {
+      const buckets = await driver.listBuckets()
+      if (values.json) return print({ connectionId: driver.id, buckets })
+      for (const b of buckets) console.log(plain(b.name))
+      return
+    }
+    const page = await driver.listObjects(bucket, {
+      prefix: key,
+      delimiter: '/',
+      maxKeys: Math.min(1000, number(values.limit, 'limit', 1) ?? 1000),
+    })
+    if (values.json) return print(page)
+    for (const f of page.folders)
+      console.log(`${'-'.padStart(14)}  ${' '.repeat(24)}  ${plain(f.key)}`)
+    for (const o of page.objects) {
+      console.log(
+        `${String(o.size).padStart(14)}  ${(o.lastModified ?? '').padEnd(24)}  ${plain(o.key)}`,
+      )
+    }
+    if (page.truncated) console.log('… more objects exist; list a longer prefix to see them.')
     return
   }
-  if (action === 'stat') {
-    if (!target) throw new Error('Usage: sagent s3 stat s3://<bucket>/<key> [--profile <name>]')
-    const res = await s3Stat(profile, target)
-    console.log(asJson ? JSON.stringify(res, null, 2) : formatS3StatTerminal(res))
-    return
-  }
+  if (action === 'stat')
+    return print(await driver.statObject(need(bucket, 'bucket/key'), need(key, 'bucket/key')))
   if (action === 'head') {
-    if (!target) throw new Error('Usage: sagent s3 head s3://<bucket>/<key> [--bytes 4096]')
-    const bytes = typeof values.bytes === 'string' ? Number(values.bytes) : 4096
-    const res = await s3HeadBytes(profile, target, bytes)
-    console.log(asJson ? JSON.stringify(res, null, 2) : res.preview)
-    return
+    const maxRows = Math.min(1000, number(values.limit, 'limit', 1) ?? 20)
+    return print(
+      await previewObject(driver, need(bucket, 'bucket/key'), need(key, 'bucket/key'), { maxRows }),
+    )
   }
-  if (action === 'inspect-bucket') {
-    const bucket = target || profile.defaultBucket
-    if (!bucket) throw new Error('Usage: sagent s3 inspect-bucket <bucket> [--profile <name>]')
-    const res = await s3InspectBucket(profile, bucket)
-    console.log(asJson ? JSON.stringify(res, null, 2) : formatS3BucketInspectTerminal(res))
-    return
-  }
-  throw new Error(
-    `Unknown sagent s3 action "${action}". Expected: profiles | test | ls | stat | head | inspect-bucket`,
-  )
+  if (action === 'config') return print(await readBucket(driver, need(bucket, 'bucket')))
+  throw new UsageError('Usage: sagent s3 connections | test | ls | stat | head | config')
 }
 
-async function main(): Promise<void> {
-  const { positionals, values } = parseArgs({
-    args: process.argv.slice(2),
-    allowPositionals: true,
-    strict: false,
-    options: {
-      help: { type: 'boolean', short: 'h' },
-      version: { type: 'boolean', short: 'v' },
-      json: { type: 'boolean' },
-      demo: { type: 'boolean' },
-      live: { type: 'boolean' },
-      yolo: { type: 'boolean' },
-      plan: { type: 'boolean' },
-      yes: { type: 'boolean', short: 'y' },
-      'no-open': { type: 'boolean' },
-      mode: { type: 'string' },
-      model: { type: 'string' },
-      resume: { type: 'string' },
-      host: { type: 'string' },
-      port: { type: 'string' },
-      token: { type: 'string' },
-      input: { type: 'string' },
-      format: { type: 'string' },
-      dir: { type: 'string' },
-      'retention-days': { type: 'string' },
-      profile: { type: 'string' },
-      bucket: { type: 'string' },
-      report: { type: 'string' },
-      'fail-on': { type: 'string' },
-      'max-objects': { type: 'string' },
-      limit: { type: 'string' },
-      bytes: { type: 'string' },
-      objects: { type: 'string' },
-      'avg-kb': { type: 'string' },
-      from: { type: 'string' },
-      to: { type: 'string' },
-      days: { type: 'string' },
-    },
-  })
-
-  if (values.version || positionals[0] === 'version') {
-    console.log(`sagent ${APP_VERSION}`)
-    return
+async function runWorkbench(
+  cwd: string,
+  mode: SafetyMode,
+  values: { host?: string; port?: string; model?: string; 'no-open'?: boolean },
+): Promise<void> {
+  const wanted = values.port === undefined ? 7420 : Number(values.port)
+  if (!Number.isInteger(wanted) || wanted < 0 || wanted > 65535 || values.port?.trim() === '') {
+    throw new UsageError(`--port must be a whole number from 0 to 65535, not "${values.port}".`)
   }
-
-  if (values.help || positionals[0] === 'help') {
-    printHelp()
-    return
-  }
-
-  const cwd = process.cwd()
-  const rawMode = values.yolo
-    ? 'yolo'
-    : values.plan
-      ? 'plan'
-      : typeof values.mode === 'string'
-        ? values.mode
-        : 'default'
-  if (!['default', 'plan', 'auto-edit', 'yolo'].includes(rawMode)) {
-    throw new Error(`Invalid --mode "${rawMode}". Expected: default | plan | auto-edit | yolo`)
-  }
-  const mode = rawMode as SafetyMode
-  const modelSpec = typeof values.model === 'string' ? values.model : undefined
-  const resumeId = typeof values.resume === 'string' ? values.resume : undefined
-  const cmd = positionals[0]
-
-  if (cmd === 'audit') {
-    const profileName = typeof values.profile === 'string' ? values.profile : undefined
-    const bucket = typeof values.bucket === 'string' ? values.bucket : positionals[1] || undefined
-    const maxObjects =
-      typeof values['max-objects'] === 'string' ? Number(values['max-objects']) : 2000
-
-    let report: Awaited<ReturnType<typeof runStorageAudit>>
-    if (values.demo) {
-      report = runDemoStorageAudit()
-    } else {
-      try {
-        report = await runStorageAudit({ profileName, bucket, maxObjects })
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        if (
-          !values.json &&
-          process.stdin.isTTY &&
-          /No storage profile or AWS credentials found/i.test(msg)
-        ) {
-          console.log('\nNo storage profile or AWS credentials detected yet.')
-          console.log('Tip: Run "sagent audit --demo" to preview with zero credentials.\n')
-          const rl = createInterface({ input: process.stdin, output: process.stdout })
-          let choice = ''
-          try {
-            choice = (
-              await rl.question(
-                'Connect S3/R2/OSS/COS/MinIO now (c) or run offline Demo (d)? [c/d/N]: ',
-              )
-            )
-              .trim()
-              .toLowerCase()
-          } finally {
-            rl.close()
-          }
-          if (choice === 'd' || choice === 'demo') {
-            report = runDemoStorageAudit()
-          } else if (choice === 'c' || choice === 'y' || choice === 'yes') {
-            const ok = await runStorageSetupWizard()
-            if (!ok) return
-            report = await runStorageAudit({ profileName, bucket, maxObjects })
-          } else {
-            return
-          }
-        } else {
-          throw err
-        }
-      }
+  let server: Awaited<ReturnType<typeof startWebServer>> | undefined
+  const attempts = values.port === undefined ? 10 : 1
+  for (let i = 0; !server; i++) {
+    try {
+      server = await startWebServer({
+        cwd,
+        mode,
+        modelSpec: values.model,
+        host: values.host,
+        port: wanted + i,
+        token: process.env.SAGENT_TOKEN?.trim() || undefined,
+      })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE' || i + 1 >= attempts) throw err
     }
-
-    if (typeof values.report === 'string' && values.report.trim()) {
-      const outPath = values.report.trim()
-      writeFileSync(outPath, renderAuditHtml(report), 'utf8')
-      if (!values.json) console.log(`✓ Saved interactive HTML audit report -> ${outPath}`)
-    }
-    if (values.json) {
-      console.log(JSON.stringify(report, null, 2))
-    } else {
-      console.log(formatAuditTerminal(report))
-    }
-
-    const failOn = typeof values['fail-on'] === 'string' ? values['fail-on'].toLowerCase() : ''
-    if (failOn === 'critical' && report.summary.critical > 0) process.exitCode = 2
-    if (failOn === 'high' && (report.summary.critical > 0 || report.summary.high > 0))
-      process.exitCode = 2
-    return
   }
-
-  if (cmd === 'explain-url') {
-    const rawUrl = positionals[1]
-    if (!rawUrl) throw new Error('Usage: sagent explain-url "<presigned-url>" [--json]')
-    const diag = explainPresignedUrl(rawUrl)
-    if (values.json) console.log(JSON.stringify(diag, null, 2))
-    else console.log(formatPresignedReport(diag))
-    if (!diag.valid) process.exitCode = 1
-    return
+  const running = server
+  let stopping = false
+  const stop = () => {
+    if (stopping) return
+    stopping = true
+    void running.close().finally(() => process.exit(0))
   }
-
-  if (cmd === 'cost') {
-    const count = Number(values.objects || 0)
-    const avgKb = Number(values['avg-kb'] || 0)
-    const toTier = String(values.to || 'STANDARD_IA').toUpperCase() as StorageTier
-    const fromTier = String(values.from || 'STANDARD').toUpperCase() as StorageTier
-    const days = typeof values.days === 'string' ? Number(values.days) : undefined
-    if (!count || !avgKb) {
-      throw new Error(
-        'Usage: sagent cost --objects 1000000 --avg-kb 20 --to STANDARD_IA [--from STANDARD] [--days 30] [--json]',
-      )
-    }
-    const sim = simulateStorageTransition({
-      objectCount: count,
-      avgObjectBytes: avgKb * 1024,
-      fromTier,
-      toTier,
-      expectedRetentionDays: days,
-    })
-    console.log(values.json ? JSON.stringify(sim, null, 2) : formatCostTerminal(sim))
-    return
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
+  const desktop = process.env.SAGENT_DESKTOP_PARENT === '1'
+  if (desktop) {
+    // The desktop app holds our stdin open; when it dies, so do we.
+    process.stdin.resume()
+    process.stdin.once('end', stop)
+    process.stdin.once('close', stop)
   }
-
-  if (cmd === 'snapshots') {
-    const snaps = listUnifiedSnapshots(40)
-    if (values.json) {
-      console.log(JSON.stringify(snaps, null, 2))
-      return
-    }
-    if (snaps.length === 0) {
-      console.log('No pre-flight bucket snapshots saved yet.')
-      return
-    }
-    for (const s of snaps) {
-      console.log(
-        `${s.id}  s3://${s.bucket} [${s.actionId}]  ${s.applied ? 'applied' : 'proposed'}${s.rolledBackAt ? ' (rolled back)' : ''}  ${s.createdAt.slice(0, 19)}`,
-      )
-    }
-    return
+  console.log(`Storage Agent v${APP_VERSION} listening on ${running.url}`)
+  if (!desktop) {
+    const url = `${running.url}/?token=${running.token}`
+    console.log(`Open: ${url}`)
+    if (!values['no-open'] && process.stdout.isTTY && !process.env.CI) openBrowserUrl(url)
   }
+  await new Promise(() => {})
+}
 
-  if (cmd === 'rollback') {
-    const snapId = positionals[1]
-    if (!snapId) throw new Error('Usage: sagent rollback <snapshot-id> [--yes]')
-    const loaded = loadUnifiedSnapshot(snapId)
-    if (!loaded) throw new Error(`Snapshot "${snapId}" not found. Run "sagent snapshots" to list.`)
-    const snap = loaded.snapshot
-    const preview = previewRollbackSafeFix(snap)
-    console.log(`Rollback s3://${snap.bucket} (${snap.actionId}) -> pre-flight snapshot ${snap.id}`)
-    console.log(preview.diff)
-    if (!values.yes) {
-      if (!process.stdin.isTTY) {
-        throw new Error('Non-interactive terminal: pass --yes to confirm rollback.')
-      }
-      const rl = createInterface({ input: process.stdin, output: process.stdout })
-      try {
-        const ans = (await rl.question('\nConfirm rollback? [y/N]: ')).trim()
-        if (!/^y(es)?$/i.test(ans)) {
-          console.log('Cancelled.')
-          return
-        }
-      } finally {
-        rl.close()
-      }
-    }
-    const driver = loaded.source === 'ops' ? getDriver(snap.connectionId) : undefined
-    const rolled = await rollbackUnifiedSnapshot(snapId, driver)
-    console.log(`✓ Rollback complete for s3://${rolled.bucket} (${rolled.id})`)
-    return
-  }
-
-  if (cmd === 'setup' || cmd === 'login' || cmd === 'init' || cmd === 'connect') {
-    await runSetupWizard(false)
-    return
-  }
-
-  if (cmd === 'connect-storage' || cmd === 'storage') {
-    await runStorageSetupWizard()
-    return
-  }
-
-  if (cmd === 's3') {
-    await handleS3Subcommand(positionals.slice(1), values)
-    return
-  }
-
-  if (cmd === 'doctor') {
-    await runDoctor(cwd, modelSpec, Boolean(values.live))
-    return
-  }
-
-  if (cmd === 'update' || cmd === 'upgrade') {
-    await runSelfUpdate()
-    return
-  }
-
-  if (cmd === 'uninstall') {
-    runUninstall()
-    return
-  }
-
-  if (cmd === 'eval-access') {
-    const inputPath = typeof values.input === 'string' ? values.input : undefined
-    const raw = inputPath ? readFileSync(inputPath, 'utf8') : readFileSync(0, 'utf8')
-    const parsed = JSON.parse(raw) as {
-      request: Record<string, unknown>
-      state: Record<string, unknown>
-    }
-    console.log(JSON.stringify(evaluateAccess(parsed.request, parsed.state), null, 2))
-    return
-  }
-
-  if (cmd === 'inspect-table') {
-    const format = typeof values.format === 'string' ? values.format : ''
-    const dir = typeof values.dir === 'string' ? values.dir : ''
-    if (!format || !dir) {
-      throw new Error(
-        'Usage: sagent inspect-table --format <delta|iceberg|hudi> --dir <local-table-dir> [--retention-days 7]',
-      )
-    }
-    const retDays =
-      typeof values['retention-days'] === 'string' ? Number(values['retention-days']) : 7
-    const retentionMs = Number.isFinite(retDays) && retDays > 0 ? retDays * 864e5 : 7 * 864e5
-    console.log(JSON.stringify(inspectLocalTable(format, dir, { retentionMs }), null, 2))
-    return
-  }
-
-  if (cmd === 'env') {
-    const env = probeEnvironment(cwd)
-    const model = parseModelSpec(modelSpec)
-    console.log(
-      JSON.stringify(
-        {
-          ok: true,
-          version: APP_VERSION,
-          nodeVersion: process.version,
-          model: model ? `${model.provider}/${model.modelId}` : null,
-          configured: hasConfiguredModel(modelSpec),
-          skillsCount: listSkillSummaries(cwd).length,
-          sessionsCount: listSessions(100).length,
-          ...env,
-        },
-        null,
-        2,
-      ),
-    )
-    return
-  }
-
-  if (cmd === 'skills') {
-    console.log(JSON.stringify(listSkillSummaries(cwd), null, 2))
-    return
-  }
-
-  if (cmd === 'mcp') {
-    if (positionals[1] === 'config') {
-      printMcpConfig()
-      return
-    }
-    await startMcpServer(cwd)
-    return
-  }
-
-  if (!cmd || cmd === 'web' || cmd === 'ui') {
-    const explicitPort = values.port !== undefined
-    const requestedPort = Number(values.port ?? '7420')
-    if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
-      throw new Error(`Invalid --port "${String(values.port)}": expected integer 0-65535`)
-    }
-    const host =
-      typeof values.host === 'string' && values.host.trim() ? values.host.trim() : '127.0.0.1'
-    const token =
-      (typeof values.token === 'string' && values.token.trim() ? values.token.trim() : undefined) ||
-      process.env.SAGENT_TOKEN?.trim() ||
-      undefined
-
-    let srv: Awaited<ReturnType<typeof startWebServer>> | null = null
-    const maxAttempts = explicitPort ? 1 : 10
-    for (let i = 0; i < maxAttempts; i++) {
-      const candidatePort = requestedPort === 0 ? 0 : requestedPort + i
-      try {
-        srv = await startWebServer({ cwd, mode, modelSpec, host, port: candidatePort, token })
-        if (i > 0) {
-          console.log(`Note: Port ${requestedPort} was busy; using ${candidatePort} instead.`)
-        }
-        break
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code
-        if (code === 'EADDRINUSE' && i + 1 < maxAttempts) continue
-        throw err
-      }
-    }
-    if (!srv) throw new Error('Failed to bind local Workbench port.')
-
-    let shuttingDown = false
-    const shutdown = async () => {
-      if (shuttingDown) return
-      shuttingDown = true
-      await srv.close().catch(() => {})
-      process.exit(0)
-    }
-    process.once('SIGINT', () => void shutdown())
-    process.once('SIGTERM', () => void shutdown())
-    // When spawned by the native desktop app, exit gracefully if parent dies (stdin EOF)
-    if (process.env.SAGENT_DESKTOP_PARENT === '1') {
-      process.stdin.resume()
-      process.stdin.once('end', () => void shutdown())
-      process.stdin.once('close', () => void shutdown())
-    }
-    const openUrl = `${srv.url}/?token=${srv.token}`
-    console.log(`Storage Agent v${APP_VERSION} Workbench listening on ${srv.url}`)
-    if (process.env.SAGENT_DESKTOP_PARENT !== '1') {
-      console.log(`Open (auto-authenticates browser): ${openUrl}`)
-    }
-    if (!values['no-open'] && process.stdout.isTTY && !process.env.CI) {
-      openBrowserUrl(openUrl)
-    }
-    await new Promise(() => {})
-  }
-
-  // Zero-friction auto-detect: pasting a Presigned URL directly runs instant offline X-Ray (zero AI key!)
-  const prompt = positionals.join(' ').trim()
-  if (isLikelyPresignedUrl(prompt)) {
-    const diag = explainPresignedUrl(prompt)
-    if (values.json) console.log(JSON.stringify(diag, null, 2))
-    else console.log(formatPresignedReport(diag))
-    if (!diag.valid) process.exitCode = 1
-    return
-  }
-
-  // One-shot streaming investigation (`sagent "audit bucket X"`) with real interactive TTY approval!
-  const session =
-    (resumeId ? loadSession(resumeId) : null) ?? createSession(cwd, prompt.slice(0, 60), modelSpec)
-  const ttyPrompter =
-    process.stdin.isTTY && !values.json ? createTerminalApprovalPrompter() : undefined
-  const mcp = await connectMcpServers(cwd, new PermissionGate(mode, cwd, ttyPrompter))
-  const ac = new AbortController()
-  process.once('SIGINT', () => ac.abort('sigint'))
-
+async function runQuestion(
+  cwd: string,
+  mode: SafetyMode,
+  prompt: string,
+  values: { model?: string; resume?: string; json?: boolean },
+): Promise<void> {
+  const resumed = values.resume ? loadSession(values.resume) : null
+  if (values.resume && !resumed) throw new UsageError(`Session "${values.resume}" not found.`)
+  const session = resumed ?? createSession(cwd, prompt.slice(0, 60), values.model)
+  const interactive = process.stdin.isTTY && process.stderr.isTTY && !values.json
+  const gate = new PermissionGate(mode, interactive ? terminalPrompter : undefined)
+  const mcp = await connectMcpServers(cwd, () => gate)
+  for (const p of mcp.problems) process.stderr.write(`${yellow('!')} ${p}\n`)
+  const abort = new AbortController()
+  process.once('SIGINT', () => abort.abort(new Error('Interrupted')))
+  let wrote = false
   try {
-    let streamed = false
     const res = await runAgentTurn({
       session,
       prompt,
       cwd,
       mode,
-      modelSpec,
-      prompter: ttyPrompter,
-      signal: ac.signal,
+      modelSpec: values.model,
+      gate,
+      signal: abort.signal,
       extraTools: mcp.tools,
-      onEvent: values.json
-        ? undefined
-        : (ev) => {
-            if (ev.type === 'tool_start') {
-              const c =
-                typeof ev.input === 'object' && ev.input && 'command' in ev.input
-                  ? String((ev.input as { command: unknown }).command)
-                  : ''
-              process.stderr.write(`▸ ${ev.name}${c ? `: ${c.slice(0, 100)}` : ''}\n`)
-            } else if (ev.type === 'tool_end') {
-              process.stderr.write(`${ev.ok ? '✓' : '✗'} ${ev.name}: ${ev.summary}\n`)
-            } else if (ev.type === 'text') {
-              streamed = true
-              process.stdout.write(ev.delta)
-            }
-          },
+      onEvent: (ev) => {
+        if (ev.type === 'change' && ev.change.receipt?.shareUrl) {
+          process.stderr.write(`Share link: ${ev.change.receipt.shareUrl}\n`)
+        }
+        if (values.json) return
+        // Also reaches the terminal when a long copy ends after the agent stopped waiting for it.
+        if (ev.type === 'change' && ev.change.receipt) {
+          const { status, title, receipt } = ev.change
+          process.stderr.write(`${plain(`${status}: ${receipt.error ?? title}`)}\n`)
+        }
+        if (ev.type === 'tool_start') process.stderr.write(`▸ ${ev.name}\n`)
+        else if (ev.type === 'tool_end') {
+          process.stderr.write(`${ev.ok ? '✓' : '✗'} ${ev.name}: ${plain(ev.summary)}\n`)
+        } else if (ev.type === 'notice') process.stderr.write(`${yellow('!')} ${ev.message}\n`)
+        else if (ev.type === 'text') {
+          wrote = true
+          process.stdout.write(plain(ev.delta))
+        }
+      },
     })
-    if (values.json) {
-      console.log(JSON.stringify({ sessionId: session.meta.id, ...res }, null, 2))
-    } else if (streamed) {
-      process.stdout.write('\n')
-    } else if (res.answer) {
-      console.log(res.answer)
+    if (values.json) print({ sessionId: session.meta.id, ...res })
+    else if (wrote) process.stdout.write('\n')
+    if (res.stopReason !== 'complete') {
+      const why = {
+        step_limit: 'it reached the step limit',
+        length: 'the reply hit the length limit',
+        blocked: 'the provider stopped the reply',
+        interrupted: 'the provider ended the reply abnormally',
+        cancelled: 'it was cancelled',
+      }[res.stopReason]
+      process.stderr.write(
+        `${yellow('!')} Unfinished: ${why}. Continue with: sagent --resume ${session.meta.id} "continue"\n`,
+      )
+      process.exitCode = 4
     }
+  } catch (err) {
+    throw new Error(describeModelError(err))
   } finally {
     await mcp.close()
   }
 }
 
+async function main(): Promise<void> {
+  const { command, args, values } = parseCommandLine(process.argv.slice(2))
+  if (values.version) return console.log(`sagent ${APP_VERSION}`)
+  if (values.help) return console.log(HELP)
+  const cwd = process.cwd()
+  const mode = SAFETY_MODES.find((m) => m === (values.mode ?? 'default'))
+  if (!mode) throw new UsageError(`--mode must be one of: ${SAFETY_MODES.join(', ')}`)
+  const json = Boolean(values.json)
+
+  switch (command) {
+    case '':
+      return runWorkbench(cwd, mode, values)
+    case 'audit': {
+      const failOn = values['fail-on'] === undefined ? undefined : parseFailOn(values['fail-on'])
+      if (values.report !== undefined && !values.report.trim()) {
+        throw new UsageError('--report needs a file name.')
+      }
+      const result = values.demo
+        ? await runDemoAudit()
+        : await runAudit(getDriver(values.connection), { bucket: args[0] })
+      if (values.report) {
+        writeFileSync(values.report, renderAuditHtml(result), 'utf8')
+        process.stderr.write(`✓ Report written to ${values.report}\n`)
+      }
+      if (json) print(result)
+      else console.log(formatAuditTerminal(result))
+      if (failOn) process.exitCode = auditExitCode(result, failOn)
+      return
+    }
+    case 's3':
+      return runS3(args, values)
+    case 'explain-url': {
+      if (!args[0]) throw new UsageError('Usage: sagent explain-url "<presigned-url>"')
+      const diagnosis = explainPresignedUrl(args[0])
+      if (json) print(diagnosis)
+      else console.log(formatPresignedReport(diagnosis))
+      if (!diagnosis.valid) process.exitCode = 1
+      return
+    }
+    case 'cost': {
+      const objects = number(values.objects, 'objects', 1)
+      const avgKb = number(values['avg-kb'], 'avg-kb', 0)
+      if (!objects || avgKb === undefined || !values.to) {
+        throw new UsageError(
+          'Usage: sagent cost --objects N --avg-kb K --to STANDARD_IA [--from STANDARD] [--days 30]',
+        )
+      }
+      const result = simulateStorageTransition({
+        objectCount: objects,
+        avgObjectBytes: avgKb * 1024,
+        fromTier: (values.from ?? 'STANDARD').toUpperCase() as StorageTier,
+        toTier: values.to.toUpperCase() as StorageTier,
+        expectedRetentionDays: number(values.days, 'days', 0),
+      })
+      if (json) print(result)
+      else console.log(formatCostTerminal(result))
+      return
+    }
+    case 'eval-access': {
+      const input = JSON.parse(readFileSync(values.input ?? 0, 'utf8')) as {
+        request: Record<string, unknown>
+        state: Record<string, unknown>
+      }
+      return print(evaluateAccess(input.request, input.state))
+    }
+    case 'inspect-table': {
+      if (!values.format || !values.dir) {
+        throw new UsageError(
+          'Usage: sagent inspect-table --format delta|iceberg|hudi --dir <folder>',
+        )
+      }
+      const days = number(values['retention-days'], 'retention-days', 0) ?? 7
+      return print(inspectLocalTable(values.format, values.dir, { retentionMs: days * 864e5 }))
+    }
+    case 'changes': {
+      if (args[0]) {
+        const change = getChange(args[0])
+        if (!change) throw new UsageError(`Change "${args[0]}" not found.`)
+        if (json) print(changeView(change, true))
+        else printChange(change, true)
+        return
+      }
+      const found = listChanges({ limit: number(values.limit, 'limit', 1) ?? 40 })
+      if (json) return print(found.map((x) => changeView(x)))
+      if (found.length === 0) console.log('No changes yet.')
+      for (const x of found) {
+        console.log(
+          `${x.id}  ${x.createdAt.slice(0, 16)}  ${x.status.padEnd(11)} ${x.connectionId}/${plain(x.bucket)}  ${plain(x.title)}`,
+        )
+      }
+      return
+    }
+    case 'apply':
+    case 'reject':
+    case 'undo': {
+      if (!args[0]) throw new UsageError(`Usage: sagent ${command} <change-id>`)
+      if (command === 'reject') {
+        const rejected = rejectChange(args[0])
+        if (json) print(changeView(rejected, true))
+        else console.log(`Rejected ${rejected.id}.`)
+        return
+      }
+      const change = command === 'undo' ? await proposeUndo(args[0], 'human') : getChange(args[0])
+      if (!change) throw new UsageError(`Change "${args[0]}" not found.`)
+      if (change.status !== 'pending') {
+        throw new UsageError(`This change is already ${change.status}.`)
+      }
+      return confirmAndApply(change, json)
+    }
+    case 'setup':
+      if (!(await runSetupWizard(false))) process.exitCode = 1
+      return
+    case 'storage':
+      if (!(await runStorageSetupWizard())) process.exitCode = 1
+      return
+    case 'doctor':
+      return runDoctor(cwd, values.model, Boolean(values.live))
+    case 'skills':
+      return print(listSkillSummaries(cwd))
+    case 'update':
+      return runSelfUpdate()
+    case 'uninstall':
+      runUninstall()
+      return
+    case 'mcp':
+      if (args[0] === 'config') return printMcpConfig()
+      if (args[0]) throw new UsageError(`Unknown argument "${args[0]}". Did you mean "mcp config"?`)
+      return startMcpServer(cwd)
+  }
+
+  const prompt = args.join(' ').trim()
+  // Pasting a presigned URL needs no model.
+  if (isLikelyPresignedUrl(prompt)) {
+    const diagnosis = explainPresignedUrl(prompt)
+    if (json) print(diagnosis)
+    else console.log(formatPresignedReport(diagnosis))
+    if (!diagnosis.valid) process.exitCode = 1
+    return
+  }
+  return runQuestion(cwd, mode, prompt, values)
+}
+
 main().catch((err) => {
-  console.error(formatFriendlyError(err))
-  process.exitCode = 1
+  console.error(redactSecrets(err instanceof Error ? err.message : String(err)))
+  if (err instanceof UsageError) console.error('Run "sagent --help" for the commands.')
+  process.exitCode = err instanceof UsageError ? 64 : 1
 })

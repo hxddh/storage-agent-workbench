@@ -1,11 +1,5 @@
 /**
- * Productized CLI lifecycle, onboarding & update utilities:
- *   - `sagent setup`           Interactive AI provider wizard WITH live connectivity verification
- *   - `sagent connect-storage` Interactive S3/R2/OSS/COS/MinIO wizard WITH live SigV4 test
- *   - `sagent doctor`          Human-readable AI, storage profile, cloud CLI & update report
- *   - `sagent update`          One-command self-update with SHA256 verify + mirror support
- *   - `sagent uninstall`       Cleanly removes standalone binary
- *   - `checkLatestVersionCached` Non-blocking 12h cached update check for TUI & doctor
+ * CLI setup and upkeep: `sagent setup`, `storage`, `doctor`, `mcp config`, `update`, `uninstall`.
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -13,7 +7,6 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   renameSync,
   rmSync,
@@ -30,19 +23,17 @@ import {
   parseModelSpec,
   verifyModelConnection,
 } from '../agent/model.js'
+import { createDriverFromProfile, listConnections, PROVIDER_CATALOG } from '../drivers/registry.js'
 import { APP_VERSION } from '../generated/assets.js'
+import { findLegacyHome } from '../state/db.js'
 import {
-  getConfigPath,
   getHomeDir,
-  getSecretsPath,
-  probeEnvironment,
   readUserConfig,
   type StorageProfile,
   updateUserConfig,
   upsertStorageProfile,
 } from '../state/files.js'
 import { listSkillSummaries } from '../state/skills.js'
-import { listSafeStorageProfiles, STORAGE_PRESETS, testStorageProfile } from '../storage/s3.js'
 
 const REPO = 'hxddh/storage-agent-workbench'
 
@@ -122,9 +113,7 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
         : `Storage Agent — Connect AI Model (v${APP_VERSION})`,
     ),
   )
-  console.log(
-    c.dim(`Settings -> ${getConfigPath()} · Secrets -> ${getSecretsPath()} (chmod 600, isolated).`),
-  )
+  console.log(c.dim(`Settings and keys are stored on this computer in ${getHomeDir()}.`))
   console.log('')
   console.log('Choose your AI provider:')
   console.log(`  ${c.cyan('1)')} Anthropic Claude   ${c.dim('(recommended — claude-sonnet-4-5)')}`)
@@ -196,7 +185,7 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
     apiKey = await askMasked(`API key for ${provider}${hint}: `)
     if (!apiKey && existing) apiKey = existing
     if (!apiKey && provider !== 'compatible') {
-      console.log(c.yellow('No API key entered. You can run "sagent setup" or /connect anytime.'))
+      console.log(c.yellow('No API key entered. You can run "sagent setup" anytime.'))
       return false
     }
   }
@@ -226,29 +215,27 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
     ...(apiKey ? { apiKeys: { [provider]: apiKey } } : {}),
   })
 
-  console.log(`${c.green('✓')} Saved ${c.bold(spec)} -> ${c.dim(getConfigPath())}`)
+  console.log(`${c.green('✓')} Saved ${c.bold(spec)} -> ${c.dim(getHomeDir())}`)
   console.log('')
   return true
 }
 
 export async function runStorageSetupWizard(): Promise<boolean> {
   if (!process.stdin.isTTY) {
-    console.error('Run "sagent connect-storage" in an interactive terminal or via "sagent web".')
+    console.error('Run "sagent storage" in an interactive terminal or via "sagent web".')
     return false
   }
   console.log('')
-  console.log(c.bold('Connect Object Storage (Zero-CLI Built-In SigV4 Connector)'))
-  console.log(
-    c.dim(`Secrets are isolated in ${getSecretsPath()} (chmod 600, blocked from Agent tools).`),
-  )
+  console.log(c.bold('Connect object storage'))
+  console.log(c.dim(`Keys are stored on this computer in ${getHomeDir()}.`))
   console.log('')
-  STORAGE_PRESETS.forEach((p, idx) => {
-    console.log(`  ${c.cyan(`${idx + 1})`)} ${p.label}  ${c.dim(p.endpointHint)}`)
+  PROVIDER_CATALOG.forEach((p, idx) => {
+    console.log(`  ${c.cyan(`${idx + 1})`)} ${p.label}`)
   })
   console.log('')
 
   const rl = createInterface({ input: process.stdin, output: process.stdout })
-  let preset = STORAGE_PRESETS[0]!
+  let preset: (typeof PROVIDER_CATALOG)[number] = PROVIDER_CATALOG[0]
   let name = ''
   let endpoint = ''
   let region = ''
@@ -256,13 +243,17 @@ export async function runStorageSetupWizard(): Promise<boolean> {
   let accessKeyId = ''
   try {
     const idxRaw = (
-      (await rl.question(`Select [1-${STORAGE_PRESETS.length}] (default 1): `)) || '1'
+      (await rl.question(`Select [1-${PROVIDER_CATALOG.length}] (default 1): `)) || '1'
     ).trim()
-    const idx = Math.max(0, Math.min(STORAGE_PRESETS.length - 1, Number(idxRaw) - 1 || 0))
-    preset = STORAGE_PRESETS[idx]!
+    const idx = Math.max(0, Math.min(PROVIDER_CATALOG.length - 1, Number(idxRaw) - 1 || 0))
+    preset = PROVIDER_CATALOG[idx]!
     name = (await rl.question(`Profile name (default ${preset.id}): `)).trim() || preset.id
     if (preset.id !== 'aws') {
-      endpoint = (await rl.question(`Endpoint URL (${preset.endpointHint}): `)).trim()
+      endpoint = (
+        await rl.question(
+          `Endpoint URL${preset.requiresEndpoint ? ` (e.g. ${preset.endpointPlaceholder})` : ' (Enter for the standard one)'}: `,
+        )
+      ).trim()
     } else {
       endpoint = (await rl.question('Custom Endpoint URL (Enter for standard AWS S3): ')).trim()
     }
@@ -292,12 +283,12 @@ export async function runStorageSetupWizard(): Promise<boolean> {
     ...(endpoint ? { endpoint } : {}),
     accessKeyId,
     secretAccessKey,
-    forcePathStyle: preset.forcePathStyle,
+    forcePathStyle: ['r2', 'minio', 's3-compatible'].includes(preset.id),
     ...(defaultBucket ? { defaultBucket } : {}),
   }
 
-  process.stdout.write(c.dim('Testing live SigV4 connection... '))
-  const check = await testStorageProfile(profile)
+  process.stdout.write(c.dim('Testing the connection... '))
+  const check = await createDriverFromProfile(profile).testConnection()
   if (check.ok) {
     const detail = check.buckets
       ? `${check.buckets.length} bucket(s) visible`
@@ -317,7 +308,7 @@ export async function runStorageSetupWizard(): Promise<boolean> {
 
   upsertStorageProfile(profile, true)
   console.log(`${c.green('✓')} Saved storage profile ${c.bold(profile.name)} (${profile.provider})`)
-  console.log(c.dim(`  Try: sagent s3 ls --profile ${profile.name}`))
+  console.log(c.dim(`  Try: sagent s3 ls --connection ${JSON.stringify(profile.name)}`))
   console.log('')
   return true
 }
@@ -328,15 +319,18 @@ export function isStandaloneBinary(): boolean {
 }
 
 export async function runDoctor(cwd: string, modelSpec?: string, live = false): Promise<void> {
-  const env = probeEnvironment(cwd)
   const parsed = parseModelSpec(modelSpec)
   const configured = hasConfiguredModel(modelSpec)
   const skills = listSkillSummaries(cwd)
-  const safeProfiles = listSafeStorageProfiles()
+  const safeProfiles = listConnections().filter((x) => !x.builtIn)
   const userCfg = readUserConfig()
 
   const ok = (msg: string) => console.log(`  ${c.green('✓')} ${msg}`)
   const warn = (msg: string) => console.log(`  ${c.yellow('!')} ${msg}`)
+  const failed = (msg: string) => {
+    warn(msg)
+    process.exitCode = 1
+  }
   const dim = (msg: string) => console.log(`  ${c.dim('○')} ${c.dim(msg)}`)
 
   console.log('')
@@ -346,7 +340,7 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
       `  Binary : ${process.execPath} (${isStandaloneBinary() ? 'standalone native' : 'Node.js runtime'})`,
     ),
   )
-  console.log(c.dim(`  Shell  : ${env.shell}   Home: ${getHomeDir()}`))
+  console.log(c.dim(`  Home   : ${getHomeDir()}`))
   console.log('')
 
   console.log(c.bold('AI Model'))
@@ -370,7 +364,7 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
           `${parsed.provider}/${parsed.modelId} reachable (${res.latencyMs}ms · ${res.models.length} models)`,
         )
       } else {
-        warn(
+        failed(
           `${parsed.provider}/${parsed.modelId} check failed: ${res.error}${res.hint ? ` (${res.hint})` : ''}`,
         )
       }
@@ -382,23 +376,20 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
   }
   console.log('')
 
-  console.log(c.bold('Built-In S3-Compatible Profiles (Zero-CLI)'))
+  console.log(c.bold('Storage Connections'))
   if (safeProfiles.length > 0) {
     for (const p of safeProfiles) {
       if (live) {
-        const full =
-          p.source === 'sagent-config'
-            ? userCfg.storageProfiles?.find((x) => x.name === p.name)
-            : undefined
+        const full = userCfg.storageProfiles?.find((x) => x.name === p.name)
         if (full) {
-          const r = await testStorageProfile(full)
+          const r = await createDriverFromProfile(full).testConnection()
           if (r.ok) {
             const detail = r.buckets
               ? `${r.buckets.length} bucket(s)`
               : `bucket "${r.checkedBucket}"`
             ok(`${p.name} [${p.provider}/${p.region}] reachable (${r.latencyMs}ms · ${detail})`)
           } else {
-            warn(`${p.name} [${p.provider}] failed: ${r.error}${r.hint ? ` (${r.hint})` : ''}`)
+            failed(`${p.name} [${p.provider}] failed: ${r.error}${r.hint ? ` (${r.hint})` : ''}`)
           }
           continue
         }
@@ -408,32 +399,11 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
       )
     }
   } else {
-    dim(
-      'None saved yet -> run "sagent storage" (or /storage in TUI/Web) to connect S3/R2/OSS/COS/MinIO',
-    )
-  }
-  console.log('')
-
-  console.log(c.bold('Ambient Cloud Credentials & CLIs'))
-  if (env.awsProfiles.length || env.awsEnvActive) {
-    ok(
-      `AWS S3: ${env.awsProfiles.length ? `profiles [${env.awsProfiles.join(', ')}]` : 'env credentials active'}`,
-    )
-  } else {
-    dim('AWS S3: no ambient ~/.aws credentials')
-  }
-  if (env.gcpAdc) {
-    ok(`Google Cloud Storage: ADC active${env.gcpProject ? ` (project: ${env.gcpProject})` : ''}`)
-  } else {
-    dim('Google Cloud Storage: no ADC detected')
-  }
-  if (env.azureCli) ok('Azure Blob Storage: Azure CLI logged in')
-  if (env.rcloneRemotes.length) ok(`rclone remotes: ${env.rcloneRemotes.join(', ')}`)
-  if (env.minioAliases.length) ok(`MinIO mc aliases: ${env.minioAliases.join(', ')}`)
-  if (env.tools.length) {
-    ok(`CLIs on PATH: ${env.tools.join(', ')}`)
-  } else {
-    dim('No external cloud CLIs on PATH — built-in "sagent s3" & "sagent audit" work without them!')
+    const legacy = findLegacyHome()
+    if (legacy) {
+      warn(`Data from an older version is in ${legacy}. It is not read or changed; connect again.`)
+    }
+    dim('None saved yet -> run "sagent storage" to connect S3/R2/OSS/COS/MinIO')
   }
   console.log('')
 
@@ -465,11 +435,6 @@ export function printMcpConfig(): void {
   )
   console.log('')
   console.log(c.bold(`Storage Agent Domain MCP Setup  (v${APP_VERSION})`))
-  console.log(
-    c.dim(
-      'Exposes 9 deterministic Object Storage tools (audit, 9-layer 403, URL X-Ray, cost math, Lakehouse, S3 read).',
-    ),
-  )
   console.log('')
   console.log(c.cyan('1. Claude Code (1-line CLI):'))
   console.log(`   claude mcp add storage-agent -- "${cmd}" mcp`)
@@ -487,6 +452,51 @@ function getPlatformAsset(): { asset: string; isZip: boolean } {
   if (p === 'linux' && a === 'arm64') return { asset: 'sagent-linux-arm64.tar.gz', isZip: false }
   if (p === 'win32' && a === 'x64') return { asset: 'sagent-windows-x64.zip', isZip: true }
   throw new Error(`No prebuilt standalone binary for ${p}/${a}.`)
+}
+
+/**
+ * Replaces `target` with `source`, but only after the new binary has run `--version` from the
+ * target's own directory. Any failure leaves the old binary in place. Returns the version printed.
+ */
+export function replaceBinary(
+  source: string,
+  target: string,
+  isWindows = process.platform === 'win32',
+): string {
+  const staged = join(dirname(target), `.sagent.new.${process.pid}${isWindows ? '.exe' : ''}`)
+  try {
+    copyFileSync(source, staged)
+    if (!isWindows) chmodSync(staged, 0o755)
+    let version = ''
+    let reason = 'it printed no version'
+    try {
+      version = execFileSync(staged, ['--version'], { encoding: 'utf8', timeout: 60_000 }).trim()
+    } catch (err) {
+      reason = err instanceof Error ? err.message : String(err)
+    }
+    if (!version) {
+      throw new Error(
+        `The new sagent does not run on this system: ${reason}. Nothing was replaced.`,
+      )
+    }
+    if (!isWindows) {
+      renameSync(staged, target)
+      return version
+    }
+    // Windows cannot overwrite a running .exe but can rename it, so move the old one aside first.
+    const old = `${target}.old`
+    rmSync(old, { force: true })
+    renameSync(target, old)
+    try {
+      renameSync(staged, target)
+    } catch (err) {
+      renameSync(old, target)
+      throw err
+    }
+    return version
+  } finally {
+    rmSync(staged, { force: true })
+  }
 }
 
 export async function runSelfUpdate(): Promise<void> {
@@ -559,15 +569,17 @@ export async function runSelfUpdate(): Promise<void> {
     throw new Error(`SHA256 mismatch for ${asset} (expected ${expectedSha}, got ${actualSha})`)
   }
 
+  const psQuote = (p: string) => `'${p.replaceAll("'", "''")}'`
   const workDir = mkdtempSync(join(tmpdir(), 'sagent-update-'))
   try {
     const archivePath = join(workDir, asset)
     writeFileSync(archivePath, archiveBuf)
     if (isZip) {
+      // .NET, because Expand-Archive does not load when we were started from PowerShell 7.
       execFileSync('powershell', [
         '-NoProfile',
         '-Command',
-        `Expand-Archive -Path '${archivePath}' -DestinationPath '${workDir}' -Force`,
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${psQuote(archivePath)}, ${psQuote(workDir)})`,
       ])
     } else {
       execFileSync('tar', ['-xzf', archivePath, '-C', workDir])
@@ -576,21 +588,7 @@ export async function runSelfUpdate(): Promise<void> {
     const extracted = join(workDir, binName)
     if (!existsSync(extracted)) throw new Error(`Archive did not contain ${binName}`)
 
-    const target = process.execPath
-    const staged = join(dirname(target), `.${binName}.new.${process.pid}`)
-    mkdirSync(dirname(target), { recursive: true })
-    copyFileSync(extracted, staged)
-    if (!isZip) chmodSync(staged, 0o755)
-    if (isZip) {
-      const old = `${target}.old`
-      try {
-        unlinkSync(old)
-      } catch {
-        // ignore
-      }
-      renameSync(target, old)
-    }
-    renameSync(staged, target)
+    replaceBinary(extracted, process.execPath)
     console.log(`${c.green('✓')} Updated sagent: v${APP_VERSION} -> ${latestTag}`)
   } finally {
     rmSync(workDir, { recursive: true, force: true })

@@ -14,22 +14,29 @@ import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import { parquetWriteBuffer } from 'hyparquet-writer'
 import { encodeSampleLanceManifest, formatLanceV2ManifestName } from '../engine/lance.js'
-import { parseStrictBpaConfig, validateBucketName } from '../safety/url.js'
+import { validateBucketName } from '../safety/url.js'
+import { bodyStream, clamp, cleanEtag, decodeMarkers, encodeMarkers } from './shared.js'
 import type {
   BucketGovernance,
   BucketInfo,
   CloudProvider,
   ConnectionTestResult,
+  CopyObjectOptions,
   CorsRule,
+  DeleteObjectItem,
+  DeleteObjectsResult,
+  EncryptionConfig,
   LifecycleRuleView,
   ListPage,
-  MultipartUploadInfo,
+  MultipartUploadPage,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
+  ObjectVersionPage,
   PublicAccessBlockConfig,
   PutObjectOptions,
   StorageDriver,
+  WritePrecondition,
 } from './types.js'
 
 interface StoredVersion {
@@ -43,6 +50,8 @@ interface StoredVersion {
   storageClass: string
   cacheControl?: string
   contentEncoding?: string
+  contentDisposition?: string
+  contentLanguage?: string
   metadata: Record<string, string>
   tags: Record<string, string>
 }
@@ -52,6 +61,46 @@ interface SandboxBucket {
   objects: Map<string, StoredVersion[]> // newest first
   governance: BucketGovernance
 }
+
+const ALL_BLOCKED: PublicAccessBlockConfig = {
+  blockPublicAcls: true,
+  ignorePublicAcls: true,
+  blockPublicPolicy: true,
+  restrictPublicBuckets: true,
+}
+
+const ABORT_STALE_UPLOADS: LifecycleRuleView = {
+  id: 'abort-mpu-7d',
+  status: 'Enabled',
+  prefix: '',
+  abortIncompleteMultipartDays: 7,
+}
+
+/** The same codes and statuses S3 answers with, so callers classify sandbox errors the same way. */
+function s3Error(code: string, statusCode: number, message: string): Error {
+  return Object.assign(new Error(message), { code, statusCode })
+}
+
+function newVersionId(b: SandboxBucket): string {
+  return b.governance.versioning === 'Enabled' ? `v_${randomUUID().slice(0, 8)}` : 'null'
+}
+
+function deleteMarker(versionId: string, lastModified: string): StoredVersion {
+  return {
+    versionId,
+    isDeleteMarker: true,
+    data: new Uint8Array(0),
+    size: 0,
+    lastModified,
+    contentType: 'application/octet-stream',
+    storageClass: 'STANDARD',
+    metadata: {},
+    tags: {},
+  }
+}
+
+const byKey = <T extends { key: string }>(a: T, b: T) =>
+  a.key < b.key ? -1 : a.key > b.key ? 1 : 0
 
 function md5Hex(buf: Uint8Array): string {
   return createHash('md5').update(buf).digest('hex')
@@ -176,7 +225,7 @@ export class SandboxStorageDriver implements StorageDriver {
     const lastModified = opts?.lastModified || '2026-12-25T10:12:00.000Z'
     const versions: StoredVersion[] = [
       {
-        versionId: `v_${randomUUID().slice(0, 8)}`,
+        versionId: newVersionId(bucket),
         isDeleteMarker: false,
         data: bytes,
         size: opts?.virtualSize ?? bytes.byteLength,
@@ -190,18 +239,18 @@ export class SandboxStorageDriver implements StorageDriver {
       },
     ]
     for (const old of opts?.extraOldVersions || []) {
-      versions.push({
-        versionId: `v_${randomUUID().slice(0, 8)}`,
-        isDeleteMarker: Boolean(old.isDeleteMarker),
-        data: old.isDeleteMarker ? new Uint8Array(0) : bytes,
-        size: old.isDeleteMarker ? 0 : old.size,
-        lastModified: old.lastModified,
-        etag: old.isDeleteMarker ? undefined : md5Hex(bytes),
-        contentType,
-        storageClass,
-        metadata: {},
-        tags: {},
-      })
+      versions.push(
+        old.isDeleteMarker
+          ? deleteMarker(newVersionId(bucket), old.lastModified)
+          : {
+              ...versions[0]!,
+              versionId: newVersionId(bucket),
+              size: old.size,
+              lastModified: old.lastModified,
+              metadata: {},
+              tags: {},
+            },
+      )
     }
     versions.sort((a, b) => b.lastModified.localeCompare(a.lastModified))
     bucket.objects.set(key, versions)
@@ -554,44 +603,16 @@ export class SandboxStorageDriver implements StorageDriver {
       'warehouse/embeddings.lance/_versions/latest_version_hint.json',
       JSON.stringify({ version: 2 }),
     )
-    this.putSeed(
-      lake,
-      'warehouse/embeddings.lance/data/frag-0000.lance',
-      Buffer.from('LANC_DATA_0'),
-      {
-        virtualSize: 48_000_000,
-      },
-    )
-    this.putSeed(
-      lake,
-      'warehouse/embeddings.lance/data/frag-0001.lance',
-      Buffer.from('LANC_DATA_1'),
-      {
-        virtualSize: 46_500_000,
-      },
-    )
-    this.putSeed(
-      lake,
-      'warehouse/embeddings.lance/data/frag-0002.lance',
-      Buffer.from('LANC_DATA_2'),
-      {
-        virtualSize: 9_200_000,
-      },
-    )
-    this.putSeed(
-      lake,
-      'warehouse/embeddings.lance/data/frag-0003.lance',
-      Buffer.from('LANC_DATA_3'),
-      {
-        virtualSize: 6_800_000,
-      },
-    )
-    this.putSeed(
-      lake,
-      'warehouse/embeddings.lance/data/orphan-aborted-write.lance',
-      Buffer.from('LANC_ORPHAN'),
-      { virtualSize: 4_100_000 },
-    )
+    const lanceFiles: Array<[name: string, content: string, virtualSize: number]> = [
+      ['frag-0000', 'LANC_DATA_0', 48_000_000],
+      ['frag-0001', 'LANC_DATA_1', 46_500_000],
+      ['frag-0002', 'LANC_DATA_2', 9_200_000],
+      ['frag-0003', 'LANC_DATA_3', 6_800_000],
+      ['orphan-aborted-write', 'LANC_ORPHAN', 4_100_000],
+    ]
+    for (const [name, content, virtualSize] of lanceFiles) {
+      this.putSeed(lake, `warehouse/embeddings.lance/data/${name}.lance`, content, { virtualSize })
+    }
 
     // Real S3/OSS-compatible Offline Bucket Inventory (`_inventory/prod-datalake/manifest.json` + `.csv.gz`)
     // Demonstrates 0-LIST billion-object offline space & cost analytics!
@@ -673,12 +694,7 @@ export class SandboxStorageDriver implements StorageDriver {
         region: 'us-east-1',
         versioning: 'Disabled',
         encryption: 'AES256',
-        publicAccessBlock: {
-          blockPublicAcls: true,
-          ignorePublicAcls: true,
-          blockPublicPolicy: true,
-          restrictPublicBuckets: true,
-        },
+        publicAccessBlock: { ...ALL_BLOCKED },
         policy: null,
         lifecycleRules: [
           {
@@ -725,20 +741,10 @@ export class SandboxStorageDriver implements StorageDriver {
         versioning: 'Enabled',
         encryption: 'aws:kms',
         ownership: 'BucketOwnerEnforced',
-        publicAccessBlock: {
-          blockPublicAcls: true,
-          ignorePublicAcls: true,
-          blockPublicPolicy: true,
-          restrictPublicBuckets: true,
-        },
+        publicAccessBlock: { ...ALL_BLOCKED },
         policy: null,
         lifecycleRules: [
-          {
-            id: 'abort-mpu-7d',
-            status: 'Enabled',
-            prefix: '',
-            abortIncompleteMultipartDays: 7,
-          },
+          { ...ABORT_STALE_UPLOADS },
           {
             id: 'expire-noncurrent-90d',
             status: 'Enabled',
@@ -767,8 +773,52 @@ export class SandboxStorageDriver implements StorageDriver {
 
   private getBucket(name: string): SandboxBucket {
     const b = this.buckets.get(name)
-    if (!b) throw new Error(`Sandbox bucket "${name}" not found.`)
+    if (!b) throw s3Error('NoSuchBucket', 404, `Sandbox bucket "${name}" not found.`)
     return b
+  }
+
+  private current(b: SandboxBucket, key: string): StoredVersion | undefined {
+    const latest = b.objects.get(key)?.[0]
+    return latest?.isDeleteMarker ? undefined : latest
+  }
+
+  private getCurrent(bucket: string, key: string): StoredVersion {
+    const latest = this.current(this.getBucket(bucket), key)
+    if (!latest) throw s3Error('NoSuchKey', 404, `Object not found: ${bucket}/${key}`)
+    return latest
+  }
+
+  private checkMatch(object: StoredVersion | undefined, etag: string, key: string): void {
+    if (!object) throw s3Error('NoSuchKey', 404, `Object not found: ${key}`)
+    if (object.etag !== cleanEtag(etag)) {
+      throw s3Error('PreconditionFailed', 412, `The object has changed: ${key}`)
+    }
+  }
+
+  /** Makes `version` current. Without versioning, and while suspended, it replaces the "null" one. */
+  private write(
+    bucket: string,
+    key: string,
+    version: Omit<StoredVersion, 'versionId' | 'lastModified'>,
+    opts?: WritePrecondition,
+  ): { etag?: string } {
+    const b = this.getBucket(bucket)
+    const existing = this.current(b, key)
+    if (opts?.ifMatch) this.checkMatch(existing, opts.ifMatch, key)
+    if (opts?.ifNoneMatch && existing) {
+      throw s3Error('PreconditionFailed', 412, `The object already exists: ${key}`)
+    }
+    this.push(b, key, {
+      ...version,
+      versionId: newVersionId(b),
+      lastModified: new Date().toISOString(),
+    })
+    return { etag: version.etag }
+  }
+
+  private push(b: SandboxBucket, key: string, version: StoredVersion): void {
+    const kept = (b.objects.get(key) || []).filter((v) => v.versionId !== version.versionId)
+    b.objects.set(key, [version, ...kept])
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
@@ -787,7 +837,9 @@ export class SandboxStorageDriver implements StorageDriver {
     const checked = validateBucketName(name)
     if (!checked.ok) throw new Error(checked.error)
     const clean = checked.name
-    if (this.buckets.has(clean)) throw new Error(`Bucket "${clean}" already exists.`)
+    if (this.buckets.has(clean)) {
+      throw s3Error('BucketAlreadyOwnedByYou', 409, `Bucket "${clean}" already exists.`)
+    }
     this.buckets.set(clean, {
       info: {
         name: clean,
@@ -803,21 +855,9 @@ export class SandboxStorageDriver implements StorageDriver {
         versioning: 'Enabled',
         encryption: 'AES256',
         ownership: 'BucketOwnerEnforced',
-        publicAccessBlock: {
-          blockPublicAcls: true,
-          ignorePublicAcls: true,
-          blockPublicPolicy: true,
-          restrictPublicBuckets: true,
-        },
+        publicAccessBlock: { ...ALL_BLOCKED },
         policy: null,
-        lifecycleRules: [
-          {
-            id: 'abort-mpu-7d',
-            status: 'Enabled',
-            prefix: '',
-            abortIncompleteMultipartDays: 7,
-          },
-        ],
+        lifecycleRules: [{ ...ABORT_STALE_UPLOADS }],
         corsRules: [],
         loggingEnabled: false,
         incompleteMultiparts: [],
@@ -832,26 +872,23 @@ export class SandboxStorageDriver implements StorageDriver {
     const b = this.getBucket(bucketName)
     const prefix = opts?.prefix ?? ''
     const delimiter = opts?.delimiter === undefined ? '/' : opts.delimiter
-    const maxKeys = Math.min(1000, Math.max(1, opts?.maxKeys ?? 500))
+    const maxKeys = clamp(opts?.maxKeys, 500, 1000)
 
-    const folderSet = new Set<string>()
-    const objects: ObjectEntry[] = []
-
-    for (const [key, versions] of b.objects.entries()) {
-      const latest = versions[0]
-      if (!latest || latest.isDeleteMarker) continue
-      if (prefix && !key.startsWith(prefix)) continue
-      if (key === prefix) continue
-
+    const entries = new Map<string, ObjectEntry>()
+    for (const key of b.objects.keys()) {
+      const latest = this.current(b, key)
+      if (!latest || !key.startsWith(prefix) || key === prefix) continue
       const rest = key.slice(prefix.length)
-      if (delimiter && rest.includes(delimiter)) {
-        const idx = rest.indexOf(delimiter)
-        folderSet.add(prefix + rest.slice(0, idx + delimiter.length))
+      const cut = delimiter ? rest.indexOf(delimiter) : -1
+      if (cut >= 0) {
+        const name = rest.slice(0, cut)
+        const folder = prefix + name + delimiter
+        entries.set(folder, { key: folder, name, isFolder: true, size: 0 })
         continue
       }
-      objects.push({
+      entries.set(key, {
         key,
-        name: rest || key,
+        name: rest,
         isFolder: key.endsWith('/') && latest.size === 0,
         size: latest.size,
         lastModified: latest.lastModified,
@@ -861,47 +898,28 @@ export class SandboxStorageDriver implements StorageDriver {
       })
     }
 
-    const folders: ObjectEntry[] = [...folderSet].sort().map((fk) => ({
-      key: fk,
-      name: fk.slice(prefix.length).replace(/\/$/, ''),
-      isFolder: true,
-      size: 0,
-    }))
-    objects.sort((a, b2) => a.key.localeCompare(b2.key))
-
-    const rawOffset = opts?.cursor ? Number(opts.cursor) : 0
-    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0
-    const slice = objects.slice(offset, offset + maxKeys)
-    const truncated = offset + maxKeys < objects.length
+    // Folders and objects share one ordering and one page, as in S3.
+    const after = opts?.cursor || ''
+    const rest = [...entries.values()].filter((e) => e.key > after).sort(byKey)
+    const page = rest.slice(0, maxKeys)
+    const truncated = rest.length > page.length
+    const isPrefix = (e: ObjectEntry) => e.lastModified === undefined
     return {
       bucket: bucketName,
       prefix,
-      folders: offset === 0 ? folders : [],
-      objects: slice,
-      nextCursor: truncated ? String(offset + maxKeys) : undefined,
+      folders: page.filter(isPrefix),
+      objects: page.filter((e) => !isPrefix(e)),
+      nextCursor: truncated ? page.at(-1)?.key : undefined,
       truncated,
     }
   }
 
   async statObject(bucketName: string, key: string): Promise<ObjectStat> {
-    const b = this.getBucket(bucketName)
-    const versions = b.objects.get(key)
-    const latest = versions?.[0]
-    if (!latest || latest.isDeleteMarker) {
-      throw new Error(`Object not found: ${bucketName}/${key}`)
-    }
+    const { data: _data, isDeleteMarker: _marker, ...stat } = this.getCurrent(bucketName, key)
     return {
+      ...structuredClone(stat),
       key,
-      size: latest.size,
-      etag: latest.etag,
-      contentType: latest.contentType,
-      lastModified: latest.lastModified,
-      storageClass: latest.storageClass,
-      cacheControl: latest.cacheControl,
-      contentEncoding: latest.contentEncoding,
-      versionId: latest.versionId,
-      metadata: { ...latest.metadata },
-      tags: { ...latest.tags },
+      versionId: stat.versionId === 'null' ? undefined : stat.versionId,
     }
   }
 
@@ -911,11 +929,7 @@ export class SandboxStorageDriver implements StorageDriver {
     start: number,
     endInclusive: number,
   ): Promise<Uint8Array> {
-    const b = this.getBucket(bucketName)
-    const latest = b.objects.get(key)?.[0]
-    if (!latest || latest.isDeleteMarker) {
-      throw new Error(`Object not found: ${bucketName}/${key}`)
-    }
+    const latest = this.getCurrent(bucketName, key)
     const s = Math.max(0, start)
     const e = Math.min(latest.data.byteLength - 1, endInclusive)
     if (s > e || latest.data.byteLength === 0) return new Uint8Array(0)
@@ -926,11 +940,7 @@ export class SandboxStorageDriver implements StorageDriver {
     bucketName: string,
     key: string,
   ): Promise<{ stream: Readable; size: number; contentType?: string }> {
-    const b = this.getBucket(bucketName)
-    const latest = b.objects.get(key)?.[0]
-    if (!latest || latest.isDeleteMarker) {
-      throw new Error(`Object not found: ${bucketName}/${key}`)
-    }
+    const latest = this.getCurrent(bucketName, key)
     return {
       stream: Readable.from([Buffer.from(latest.data)]),
       size: latest.data.byteLength,
@@ -942,34 +952,39 @@ export class SandboxStorageDriver implements StorageDriver {
     bucketName: string,
     key: string,
     body: Buffer | Uint8Array | Readable,
-    opts?: PutObjectOptions,
+    opts?: PutObjectOptions & WritePrecondition,
   ): Promise<{ etag?: string }> {
-    const b = this.getBucket(bucketName)
+    this.getBucket(bucketName)
+    opts?.signal?.throwIfAborted()
     let bytes: Uint8Array
     if (body instanceof Readable) {
       const chunks: Buffer[] = []
-      for await (const c of body) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array))
+      for await (const c of bodyStream(body, opts)) chunks.push(Buffer.from(c))
       bytes = new Uint8Array(Buffer.concat(chunks))
     } else {
       bytes = new Uint8Array(body)
     }
-    const ver: StoredVersion = {
-      versionId: `v_${randomUUID().slice(0, 8)}`,
-      isDeleteMarker: false,
-      data: bytes,
-      size: bytes.byteLength,
-      lastModified: new Date().toISOString(),
-      etag: md5Hex(bytes),
-      contentType: opts?.contentType || inferMime(key),
-      storageClass: opts?.storageClass || 'STANDARD',
-      cacheControl: opts?.cacheControl,
-      metadata: { ...(opts?.metadata || {}) },
-      tags: {},
-    }
-    const prev = b.objects.get(key) || []
-    b.objects.set(key, b.governance.versioning === 'Enabled' ? [ver, ...prev] : [ver])
+    const res = this.write(
+      bucketName,
+      key,
+      {
+        isDeleteMarker: false,
+        data: bytes,
+        size: bytes.byteLength,
+        etag: md5Hex(bytes),
+        contentType: opts?.contentType || inferMime(key),
+        storageClass: opts?.storageClass || 'STANDARD',
+        cacheControl: opts?.cacheControl,
+        contentEncoding: opts?.contentEncoding,
+        contentDisposition: opts?.contentDisposition,
+        contentLanguage: opts?.contentLanguage,
+        metadata: { ...opts?.metadata },
+        tags: { ...opts?.tags },
+      },
+      opts,
+    )
     opts?.onProgress?.(bytes.byteLength, bytes.byteLength)
-    return { etag: ver.etag }
+    return res
   }
 
   async copyObject(
@@ -977,53 +992,52 @@ export class SandboxStorageDriver implements StorageDriver {
     sourceKey: string,
     destBucket: string,
     destKey: string,
-    opts?: { storageClass?: string; metadata?: Record<string, string>; contentType?: string },
+    opts?: CopyObjectOptions,
   ): Promise<{ etag?: string }> {
-    const sb = this.getBucket(sourceBucket)
-    const latest = sb.objects.get(sourceKey)?.[0]
-    if (!latest || latest.isDeleteMarker) {
-      throw new Error(`Source object not found: ${sourceBucket}/${sourceKey}`)
-    }
-    return this.putObject(destBucket, destKey, latest.data, {
-      storageClass: opts?.storageClass || latest.storageClass,
-      metadata: opts?.metadata || latest.metadata,
-      contentType: opts?.contentType || latest.contentType,
-    })
+    const source = this.getCurrent(sourceBucket, sourceKey)
+    if (opts?.sourceIfMatch) this.checkMatch(source, opts.sourceIfMatch, sourceKey)
+    return this.write(
+      destBucket,
+      destKey,
+      {
+        ...source,
+        storageClass: opts?.storageClass || 'STANDARD', // S3 does not keep the source's class either
+        contentType: opts?.contentType ?? source.contentType,
+        metadata: { ...(opts?.metadata ?? source.metadata) },
+        tags: { ...source.tags },
+      },
+      opts,
+    )
   }
 
-  async deleteObjects(
-    bucketName: string,
-    items: Array<{ key: string; versionId?: string }>,
-  ): Promise<{ deleted: number; errors: Array<{ key: string; message: string }> }> {
+  async deleteObjects(bucketName: string, items: DeleteObjectItem[]): Promise<DeleteObjectsResult> {
     const b = this.getBucket(bucketName)
-    let deleted = 0
-    for (const item of items) {
-      const versions = b.objects.get(item.key)
-      if (!versions || versions.length === 0) continue
-      if (item.versionId) {
-        const next = versions.filter((v) => v.versionId !== item.versionId)
-        if (next.length !== versions.length) deleted++
-        if (next.length === 0) b.objects.delete(item.key)
-        else b.objects.set(item.key, next)
-      } else if (b.governance.versioning === 'Enabled') {
-        versions.unshift({
-          versionId: `v_${randomUUID().slice(0, 8)}`,
-          isDeleteMarker: true,
-          data: new Uint8Array(0),
-          size: 0,
-          lastModified: new Date().toISOString(),
-          contentType: 'application/octet-stream',
-          storageClass: 'STANDARD',
-          metadata: {},
-          tags: {},
-        })
-        deleted++
-      } else {
-        b.objects.delete(item.key)
-        deleted++
+    const out: DeleteObjectsResult = { deleted: 0, items: [], errors: [] }
+    for (const { key, versionId, ifMatch } of items) {
+      try {
+        if (versionId) {
+          const kept = (b.objects.get(key) || []).filter((v) => v.versionId !== versionId)
+          if (kept.length > 0) b.objects.set(key, kept)
+          else b.objects.delete(key)
+          out.items.push({ key, versionId })
+          continue
+        }
+        if (ifMatch) this.checkMatch(this.current(b, key), ifMatch, key)
+        if (b.governance.versioning === 'Disabled') {
+          b.objects.delete(key)
+          out.items.push({ key })
+          continue
+        }
+        const marker = deleteMarker(newVersionId(b), new Date().toISOString())
+        this.push(b, key, marker)
+        out.items.push({ key, deleteMarkerVersionId: marker.versionId })
+      } catch (err) {
+        const e = err as Error & { code?: string }
+        out.errors.push({ key, message: `${e.code}: ${e.message}` })
       }
     }
-    return { deleted, errors: [] }
+    out.deleted = out.items.length
+    return out
   }
 
   async getPresignedUrl(bucket: string, key: string, expiresInSec = 3600): Promise<string> {
@@ -1033,15 +1047,14 @@ export class SandboxStorageDriver implements StorageDriver {
 
   async listObjectVersions(
     bucketName: string,
-    opts?: { prefix?: string; maxKeys?: number },
-  ): Promise<ObjectVersion[]> {
-    const b = this.getBucket(bucketName)
-    const prefix = opts?.prefix ?? ''
-    const out: ObjectVersion[] = []
-    for (const [key, versions] of b.objects.entries()) {
-      if (prefix && !key.startsWith(prefix)) continue
-      versions.forEach((v, idx) => {
-        out.push({
+    opts?: { prefix?: string; cursor?: string; maxKeys?: number },
+  ): Promise<ObjectVersionPage> {
+    const all: ObjectVersion[] = [...this.getBucket(bucketName).objects.entries()]
+      .map(([key, versions]) => ({ key, versions }))
+      .filter((o) => o.key.startsWith(opts?.prefix ?? ''))
+      .sort(byKey)
+      .flatMap(({ key, versions }) =>
+        versions.map((v, idx) => ({
           key,
           versionId: v.versionId,
           isLatest: idx === 0,
@@ -1049,23 +1062,48 @@ export class SandboxStorageDriver implements StorageDriver {
           size: v.size,
           lastModified: v.lastModified,
           etag: v.etag,
-          storageClass: v.storageClass,
-        })
-      })
+          storageClass: v.isDeleteMarker ? undefined : v.storageClass,
+        })),
+      )
+    const { page, truncated } = pageAfter(all, (v) => v.versionId, opts?.cursor, opts?.maxKeys)
+    const last = page.at(-1)
+    return {
+      versions: page,
+      truncated,
+      nextCursor: truncated ? encodeMarkers(last?.key, last?.versionId) : undefined,
     }
-    out.sort((a, b2) => b2.lastModified.localeCompare(a.lastModified))
-    return out.slice(0, opts?.maxKeys ?? 500)
   }
 
-  async listMultipartUploads(bucketName: string): Promise<MultipartUploadInfo[]> {
-    return [...this.getBucket(bucketName).governance.incompleteMultiparts]
+  async listMultipartUploads(
+    bucketName: string,
+    opts?: { cursor?: string; maxUploads?: number },
+  ): Promise<MultipartUploadPage> {
+    const all = structuredClone(this.getBucket(bucketName).governance.incompleteMultiparts)
+    const { page, truncated } = pageAfter(
+      all.sort(byKey),
+      (u) => u.uploadId,
+      opts?.cursor,
+      opts?.maxUploads,
+    )
+    const last = page.at(-1)
+    return {
+      uploads: page,
+      truncated,
+      nextCursor: truncated ? encodeMarkers(last?.key, last?.uploadId) : undefined,
+    }
   }
 
   async abortMultipartUpload(bucketName: string, key: string, uploadId: string): Promise<void> {
-    const b = this.getBucket(bucketName)
-    b.governance.incompleteMultiparts = b.governance.incompleteMultiparts.filter(
-      (u) => !(u.key === key && u.uploadId === uploadId),
-    )
+    const gov = this.getBucket(bucketName).governance
+    const kept = gov.incompleteMultiparts.filter((u) => u.key !== key || u.uploadId !== uploadId)
+    if (kept.length === gov.incompleteMultiparts.length) {
+      throw s3Error('NoSuchUpload', 404, `No such multipart upload: ${key}`)
+    }
+    gov.incompleteMultiparts = kept
+  }
+
+  async getObjectAcl(): Promise<null> {
+    return null
   }
 
   async setObjectTags(
@@ -1073,9 +1111,7 @@ export class SandboxStorageDriver implements StorageDriver {
     key: string,
     tags: Record<string, string>,
   ): Promise<void> {
-    const latest = this.getBucket(bucketName).objects.get(key)?.[0]
-    if (!latest || latest.isDeleteMarker) throw new Error(`Object not found: ${bucketName}/${key}`)
-    latest.tags = { ...tags }
+    this.getCurrent(bucketName, key).tags = { ...tags }
   }
 
   async getBucketGovernance(bucketName: string): Promise<BucketGovernance> {
@@ -1084,9 +1120,9 @@ export class SandboxStorageDriver implements StorageDriver {
 
   async putBucketPublicAccessBlock(
     bucketName: string,
-    cfg: PublicAccessBlockConfig,
+    cfg: PublicAccessBlockConfig | null,
   ): Promise<void> {
-    this.getBucket(bucketName).governance.publicAccessBlock = parseStrictBpaConfig(cfg)
+    this.getBucket(bucketName).governance.publicAccessBlock = cfg && { ...cfg }
   }
 
   async putBucketPolicy(bucketName: string, policy: Record<string, unknown> | null): Promise<void> {
@@ -1097,23 +1133,37 @@ export class SandboxStorageDriver implements StorageDriver {
     this.getBucket(bucketName).governance.corsRules = structuredClone(rules)
   }
 
-  async putBucketLifecycle(bucketName: string, rules: LifecycleRuleView[]): Promise<void> {
-    this.getBucket(bucketName).governance.lifecycleRules = structuredClone(rules)
-  }
-
-  async putBucketEncryption(
+  async putBucketLifecycle(
     bucketName: string,
-    algorithm: 'AES256' | 'aws:kms',
-    kmsKeyId?: string,
+    rules: LifecycleRuleView[],
+    opts?: { transitionMinSize?: string },
   ): Promise<void> {
     const gov = this.getBucket(bucketName).governance
-    gov.encryption = algorithm
-    gov.encryptionKmsKeyId = algorithm === 'aws:kms' ? kmsKeyId : undefined
+    gov.lifecycleRules = structuredClone(rules)
+    // Omitting the value resets it, as in S3.
+    gov.lifecycleTransitionMinSize = opts?.transitionMinSize ?? 'all_storage_classes_128K'
   }
 
-  async deleteBucketEncryption(bucketName: string): Promise<void> {
+  async putBucketEncryption(bucketName: string, cfg: EncryptionConfig | null): Promise<void> {
     const gov = this.getBucket(bucketName).governance
-    gov.encryption = 'None'
-    gov.encryptionKmsKeyId = undefined
+    gov.encryption = cfg?.algorithm ?? 'None'
+    gov.encryptionKmsKeyId = cfg?.kmsKeyId
+    gov.encryptionBucketKey = cfg?.bucketKeyEnabled
   }
+}
+
+function pageAfter<T extends { key: string }>(
+  sorted: T[],
+  idOf: (item: T) => string,
+  cursor?: string,
+  max?: number,
+): { page: T[]; truncated: boolean } {
+  const { key, id } = decodeMarkers(cursor)
+  let rest = sorted
+  if (key !== undefined) {
+    const at = sorted.findIndex((x) => x.key === key && idOf(x) === id)
+    rest = at >= 0 ? sorted.slice(at + 1) : sorted.filter((x) => x.key >= key)
+  }
+  const page = rest.slice(0, clamp(max, 1000, 1000))
+  return { page, truncated: rest.length > page.length }
 }

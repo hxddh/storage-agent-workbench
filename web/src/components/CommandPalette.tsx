@@ -12,12 +12,13 @@ export function CommandPaletteModal(props: {
   onClose: () => void
   onSelectBucket: (conn: string, bucket: string) => void
   onSelectTab: (tab: ActiveTab) => void
-  onOpenInsightsMode?: (mode: 'space' | 'lakehouse') => void
-  onOpenGovTool?: (tool: 'undelete' | 'cors' | 'xray', xrayUrl?: string) => void
+  onOpenInsightsMode: (mode: 'space' | 'lakehouse') => void
+  onOpenGovTool: (tool: 'undelete' | 'cors' | 'xray', xrayUrl?: string) => void
   onJumpUri?: (uri: string) => void
   onAskCopilot?: (prompt: string) => void
   onOpenConnect: () => void
   onOpenModel: () => void
+  onOpenChanges: () => void
   onToggleTheme: () => void
   onToggleCopilot: () => void
   onToggleSidebar: () => void
@@ -59,8 +60,7 @@ export function CommandPaletteModal(props: {
       kbd: '⌘2',
       group: zh ? '视图' : 'Views',
       run: () => {
-        props.onSelectTab('insights')
-        props.onOpenInsightsMode?.('space')
+        props.onOpenInsightsMode('space')
       },
     },
     {
@@ -70,8 +70,7 @@ export function CommandPaletteModal(props: {
         : 'Insights: Cloud Lakehouse (Delta / Iceberg / Lance)',
       group: zh ? '视图' : 'Views',
       run: () => {
-        props.onSelectTab('insights')
-        props.onOpenInsightsMode?.('lakehouse')
+        props.onOpenInsightsMode('lakehouse')
       },
     },
     {
@@ -86,8 +85,7 @@ export function CommandPaletteModal(props: {
       label: zh ? '诊断工具：误删恢复 (Time-Travel Undelete)' : 'Diagnostics: Time-Travel Undelete',
       group: zh ? '诊断' : 'Tools',
       run: () => {
-        props.onSelectTab('governance')
-        props.onOpenGovTool?.('undelete')
+        props.onOpenGovTool('undelete')
       },
     },
     {
@@ -95,8 +93,7 @@ export function CommandPaletteModal(props: {
       label: zh ? '诊断工具：CORS 跨域预检探针' : 'Diagnostics: CORS Preflight Probe',
       group: zh ? '诊断' : 'Tools',
       run: () => {
-        props.onSelectTab('governance')
-        props.onOpenGovTool?.('cors')
+        props.onOpenGovTool('cors')
       },
     },
     {
@@ -104,8 +101,7 @@ export function CommandPaletteModal(props: {
       label: zh ? '诊断工具：预签名 URL 403 透视' : 'Diagnostics: Presigned URL X-Ray',
       group: zh ? '诊断' : 'Tools',
       run: () => {
-        props.onSelectTab('governance')
-        props.onOpenGovTool?.('xray')
+        props.onOpenGovTool('xray')
       },
     },
     {
@@ -125,6 +121,12 @@ export function CommandPaletteModal(props: {
       kbd: '⌘,',
       group: zh ? '操作' : 'Actions',
       run: props.onOpenModel,
+    },
+    {
+      id: 'act-changes',
+      label: zh ? '变更记录' : 'Changes',
+      group: zh ? '操作' : 'Actions',
+      run: props.onOpenChanges,
     },
     {
       id: 'act-agent',
@@ -171,8 +173,7 @@ export function CommandPaletteModal(props: {
   }
   if (
     /^https?:\/\/.+/i.test(raw) &&
-    /(x-amz-|signature=|ossaccesskeyid=|q-signature=|expires=)/i.test(raw) &&
-    props.onOpenGovTool
+    /(x-amz-|signature=|ossaccesskeyid=|q-signature=|expires=)/i.test(raw)
   ) {
     smartItems.push({
       id: 'smart-xray',
@@ -181,8 +182,7 @@ export function CommandPaletteModal(props: {
       group: 'X-Ray',
       accent: true,
       run: () => {
-        props.onSelectTab('governance')
-        props.onOpenGovTool?.('xray', raw)
+        props.onOpenGovTool('xray', raw)
       },
     })
   }
@@ -229,6 +229,10 @@ export function CommandPaletteModal(props: {
         className="surface-modal animate-modal w-full max-w-lg overflow-hidden rounded-2xl border"
         style={{ borderColor: 'var(--border-subtle)' }}
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          // The arrow keys move through the list, so focus stays in the input.
+          if (e.key === 'Tab') e.preventDefault()
+        }}
       >
         <div
           className="flex items-center gap-2.5 border-b px-4 py-3.5"

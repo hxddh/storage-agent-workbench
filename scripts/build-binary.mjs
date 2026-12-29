@@ -10,6 +10,13 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// node:sqlite does not resolve in older Bun releases, and the failure only shows at run time.
+const MIN_BUN = '1.4.5'
+if (!Bun.semver.satisfies(Bun.version, `>=${MIN_BUN}`)) {
+  console.error(`Bun >= ${MIN_BUN} is required to build sagent (found ${Bun.version}).`)
+  process.exit(1)
+}
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
 const getArg = (flag) => {
@@ -47,7 +54,7 @@ if (!existsSync(webEntry)) {
 // 1. Refresh embedded assets (version, ui.html, built-in skills)
 execFileSync('node', [join(root, 'scripts', 'embed-assets.mjs')], { stdio: 'inherit', cwd: root })
 
-// 2. Bundle TS/TSX with Ink optional react-devtools-core cleanly stubbed out
+// 2. Bundle, stubbing the optional proxy-agent peer of ali-oss that is not installed
 const stageDir = join(root, '.tmp-bun-stage')
 rmSync(stageDir, { recursive: true, force: true })
 const built = await Bun.build({
@@ -59,7 +66,7 @@ const built = await Bun.build({
     {
       name: 'stub-optional-deps',
       setup(build) {
-        build.onResolve({ filter: /^(react-devtools-core|proxy-agent)$/ }, (args) => ({
+        build.onResolve({ filter: /^proxy-agent$/ }, (args) => ({
           path: args.path,
           namespace: 'stub',
         }))
@@ -78,7 +85,16 @@ if (!built.success) {
 }
 
 // 3. Compile standalone single-file native executable
-const compileArgs = ['build', join(stageDir, 'index.js'), '--compile', '--outfile', outfile]
+const compileArgs = [
+  'build',
+  join(stageDir, 'index.js'),
+  '--compile',
+  // Otherwise the binary runs code from a bunfig.toml, and reads .env, in whatever folder it is used.
+  '--no-compile-autoload-bunfig',
+  '--no-compile-autoload-dotenv',
+  '--outfile',
+  outfile,
+]
 const bunTarget = TARGET_MAP[targetArg]
 if (bunTarget) compileArgs.push(`--target=${bunTarget}`)
 

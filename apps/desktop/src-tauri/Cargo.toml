@@ -1,6 +1,6 @@
 [package]
 name = "storage-agent-desktop"
-version = "60.0.0"
+version = "61.0.0"
 description = "Storage Agent — Cursor / TablePlus for Object Storage"
 edition = "2021"
 
@@ -11,3 +11,5 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+getrandom = "0.4"

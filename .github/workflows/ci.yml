@@ -23,7 +23,7 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.2.14
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:version
       - run: pnpm lint
@@ -43,23 +43,26 @@ jobs:
             test-results/
           if-no-files-found: ignore
       - run: sh -n scripts/install.sh
-      - name: Build & smoke-test standalone binary
-        env:
-          SAGENT_HOME: /tmp/sagent-ci
+      - name: Check that install.ps1 parses
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors; exit 1 }
+      - name: Build, install & smoke-test standalone binary
         run: |
           pnpm build:binary
-          ./dist-bin/sagent --version
-          ./dist-bin/sagent doctor
-          ./dist-bin/sagent skills | grep -q "s3-403-triage"
+          mkdir -p release-artifacts
+          tar -czf release-artifacts/sagent-linux-x64.tar.gz -C dist-bin sagent
+          node scripts/smoke-release.mjs release-artifacts/sagent-linux-x64.tar.gz
 
   desktop-check:
     name: Desktop Rust Check (macOS arm64)
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -69,7 +72,6 @@ jobs:
           mkdir -p dist-web apps/desktop/src-tauri/binaries
           touch dist-web/index.html
           touch apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
-          touch apps/desktop/src-tauri/binaries/sagent-x86_64-apple-darwin
           chmod +x apps/desktop/src-tauri/binaries/sagent-*
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin --all-targets -- -D warnings
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings

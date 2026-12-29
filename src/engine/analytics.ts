@@ -2,9 +2,15 @@
  * Tiered Space & Cost Lens Engine — Streaming O(1) Memory Aggregator,
  * Cloud-Native Bucket Stat (Aliyun OSS getBucketStat), Delimiter-First Stratified
  * Directory Sampling (eliminates lexicographical blind-spots on huge buckets),
- * Bounded Version Probes, AbortSignal Cancellation, and Exact API Cost Telemetry.
+ * Bounded Version & Multipart Reads (each says how far it got), AbortSignal Cancellation, and Exact API Cost Telemetry.
  */
 import type { CloudProvider, NativeBucketStat, StorageDriver } from '../drivers/types.js'
+import {
+  archiveOverhead,
+  minimumBillableBytes,
+  type StorageTier,
+  TIER_PRICING,
+} from '../storage/cost.js'
 
 export interface ProviderPricing {
   currency: 'USD' | 'CNY'
@@ -12,65 +18,54 @@ export interface ProviderPricing {
   standardPerGbMonth: number
   iaPerGbMonth: number
   archivePerGbMonth: number
-  iaMinBillableBytes: number
+  /** Only where we have a published price; other providers fall back to the archive price. */
+  deepArchivePerGbMonth?: number
 }
 
+const price = (tier: StorageTier) => TIER_PRICING[tier].gbMonthUsd
+const USD = { currency: 'USD', symbol: '$' } as const
+
+const AWS_PRICING: ProviderPricing = {
+  ...USD,
+  standardPerGbMonth: price('STANDARD'),
+  iaPerGbMonth: price('STANDARD_IA'),
+  archivePerGbMonth: price('GLACIER_IR'),
+  deepArchivePerGbMonth: price('DEEP_ARCHIVE'),
+}
+
+/** Prices come from the one table in cost.ts. Self-hosted storage has no list price: rough guesses. */
 const PRICING_TABLE: Record<CloudProvider, ProviderPricing> = {
-  aws: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.023,
-    iaPerGbMonth: 0.0125,
-    archivePerGbMonth: 0.004,
-    iaMinBillableBytes: 128 * 1024,
-  },
-  sandbox: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.023,
-    iaPerGbMonth: 0.0125,
-    archivePerGbMonth: 0.004,
-    iaMinBillableBytes: 128 * 1024,
-  },
+  aws: AWS_PRICING,
+  sandbox: AWS_PRICING,
   r2: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.015,
-    iaPerGbMonth: 0.01,
-    archivePerGbMonth: 0.01,
-    iaMinBillableBytes: 0,
+    ...USD,
+    standardPerGbMonth: price('R2_STANDARD'),
+    iaPerGbMonth: price('R2_IA'),
+    archivePerGbMonth: price('R2_IA'),
   },
   oss: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.017,
-    iaPerGbMonth: 0.011,
-    archivePerGbMonth: 0.0045,
-    iaMinBillableBytes: 64 * 1024,
+    ...USD,
+    standardPerGbMonth: price('OSS_STANDARD'),
+    iaPerGbMonth: price('OSS_IA'),
+    archivePerGbMonth: price('OSS_ARCHIVE'),
   },
   cos: {
-    currency: 'USD',
-    symbol: '$',
-    standardPerGbMonth: 0.0165,
-    iaPerGbMonth: 0.011,
-    archivePerGbMonth: 0.0045,
-    iaMinBillableBytes: 64 * 1024,
+    ...USD,
+    standardPerGbMonth: price('COS_STANDARD'),
+    iaPerGbMonth: price('COS_IA'),
+    archivePerGbMonth: price('COS_ARCHIVE'),
   },
   minio: {
-    currency: 'USD',
-    symbol: '$',
+    ...USD,
     standardPerGbMonth: 0.01,
     iaPerGbMonth: 0.01,
     archivePerGbMonth: 0.01,
-    iaMinBillableBytes: 0,
   },
   's3-compatible': {
-    currency: 'USD',
-    symbol: '$',
+    ...USD,
     standardPerGbMonth: 0.015,
     iaPerGbMonth: 0.01,
     archivePerGbMonth: 0.004,
-    iaMinBillableBytes: 128 * 1024,
   },
 }
 
@@ -80,6 +75,9 @@ export function getProviderPricing(provider: CloudProvider): ProviderPricing {
 
 export function unitPriceForClass(storageClass: string, pricing: ProviderPricing): number {
   const sc = (storageClass || 'STANDARD').toUpperCase()
+  if (sc.includes('DEEP') && pricing.deepArchivePerGbMonth !== undefined) {
+    return pricing.deepArchivePerGbMonth
+  }
   if (sc.includes('GLACIER') || sc.includes('ARCHIVE') || sc.includes('DEEP')) {
     return pricing.archivePerGbMonth
   }
@@ -95,7 +93,28 @@ function isIaClass(storageClass: string): boolean {
 }
 
 export type SpaceScanMode = 'quick' | 'standard' | 'deep' | 'inventory'
-export type SpaceCoverage = 'exact' | 'provider-stat' | 'stratified-sample' | 'inventory'
+/**
+ * `exact`: objects, old versions and incomplete uploads were all read to the end.
+ * `objects-only`: every current object was read, but old versions or uploads were not.
+ */
+export type SpaceCoverage =
+  'exact' | 'objects-only' | 'provider-stat' | 'stratified-sample' | 'inventory'
+
+/** How far a listing got: to the end, only partly (counts are a lower bound), or not at all. */
+export type ReadState = 'full' | 'partial' | 'unreadable'
+
+export interface HiddenWaste {
+  versionsRead: ReadState
+  /** Version fields are absent when `versionsRead` is `unreadable`: unknown, not zero. */
+  noncurrentVersionCount?: number
+  noncurrentVersionBytes?: number
+  deleteMarkerCount?: number
+  multipartsRead: ReadState
+  /** Absent when `multipartsRead` is `unreadable`. Listing uploads does not reveal their size. */
+  incompleteMultipartCount?: number
+  /** Cost of old versions only. Incomplete uploads also cost money, but their size is unknown. */
+  noncurrentMonthlyUsd?: number
+}
 
 export interface SpaceApiCost {
   listCalls: number
@@ -160,7 +179,6 @@ export interface SpaceAnalyticsReport {
   truncated: boolean
   sampledFolders?: number
   totalTopLevelFolders?: number
-  versionsTimedOut?: boolean
   apiCost: SpaceApiCost
   nativeStat?: NativeBucketStat
   inventorySource?: InventorySourceMeta
@@ -174,13 +192,7 @@ export interface SpaceAnalyticsReport {
   treemap: TreemapNode[]
   sizeHistogram: SizeBucket[]
   storageClasses: StorageClassStat[]
-  hiddenWaste: {
-    noncurrentVersionCount: number
-    noncurrentVersionBytes: number
-    deleteMarkerCount: number
-    incompleteMultipartCount: number
-    estimatedMonthlyWasteUsd: number
-  }
+  hiddenWaste: HiddenWaste
   topLargestObjects: Array<{
     key: string
     size: number
@@ -199,6 +211,29 @@ const SIZE_RANGES: Array<{ label: string; min: number; max: number | null }> = [
 ]
 
 const GB = 1024 ** 3
+
+const OTHER_NODE = '(other)'
+const MAX_TREEMAP_PREFIXES = 10_000
+const TREEMAP_NODES_SHOWN = 24
+
+interface TreemapEntry {
+  prefix: string
+  name: string
+  isFolder: boolean
+  bytes: number
+  billableBytes: number
+  objectCount: number
+  smallUnder128KiB: number
+  usd: number
+}
+
+function mergeTreemapEntry(into: TreemapEntry, from: TreemapEntry): void {
+  into.bytes += from.bytes
+  into.billableBytes += from.billableBytes
+  into.objectCount += from.objectCount
+  into.smallUnder128KiB += from.smallUnder128KiB
+  into.usd += from.usd
+}
 
 export function estimateSpaceApiUsd(listCalls: number, getCalls: number): number {
   const usd = (listCalls * 0.005 + getCalls * 0.0004) / 1000
@@ -220,21 +255,10 @@ export class SpaceAggregator {
   noncurrentVersionCount = 0
   noncurrentVersionBytes = 0
   deleteMarkerCount = 0
-  incompleteMultipartCount = 0
+  noncurrentVersionUsd = 0
 
-  private readonly treemapMap = new Map<
-    string,
-    {
-      prefix: string
-      name: string
-      isFolder: boolean
-      bytes: number
-      billableBytes: number
-      objectCount: number
-      smallUnder128KiB: number
-      usd: number
-    }
-  >()
+  private readonly treemapMap = new Map<string, TreemapEntry>()
+  private readonly otherPrefixes: TreemapEntry
   private readonly histogram: SizeBucket[] = SIZE_RANGES.map((r) => ({
     label: r.label,
     minBytes: r.min,
@@ -259,24 +283,49 @@ export class SpaceAggregator {
     private readonly provider: CloudProvider,
   ) {
     this.pricing = getProviderPricing(provider)
+    this.otherPrefixes = this.newTreemapEntry(prefix, OTHER_NODE, false)
+  }
+
+  private newTreemapEntry(prefix: string, name: string, isFolder: boolean): TreemapEntry {
+    return {
+      prefix,
+      name,
+      isFolder,
+      bytes: 0,
+      billableBytes: 0,
+      objectCount: 0,
+      smallUnder128KiB: 0,
+      usd: 0,
+    }
+  }
+
+  /** Bounds memory on buckets with very many prefixes: the smallest half moves to "(other)". */
+  private evictSmallestPrefixes(): void {
+    const sorted = [...this.treemapMap.entries()].sort(
+      (a, b) => b[1].billableBytes - a[1].billableBytes,
+    )
+    for (const [key, entry] of sorted.slice(MAX_TREEMAP_PREFIXES)) {
+      mergeTreemapEntry(this.otherPrefixes, entry)
+      this.treemapMap.delete(key)
+    }
   }
 
   addObject(key: string, rawSize: number, storageClass?: string, lastModified?: string): void {
     const size = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0
     const sc = storageClass || 'STANDARD'
-    const minBillable =
-      isIaClass(sc) && this.pricing.iaMinBillableBytes > 0
-        ? Math.max(size, this.pricing.iaMinBillableBytes)
-        : size
-    const unit = unitPriceForClass(sc, this.pricing)
-    const usd = (minBillable / GB) * unit
+    const overhead = archiveOverhead(this.provider, sc)
+    const ownRate = Math.max(size, minimumBillableBytes(this.provider, sc)) + overhead.own
+    const minBillable = ownRate + overhead.standard
+    const usd =
+      (ownRate / GB) * unitPriceForClass(sc, this.pricing) +
+      (overhead.standard / GB) * this.pricing.standardPerGbMonth
 
     this.scannedObjects++
     this.totalBytes += size
     this.totalBillableBytes += minBillable
     this.totalUsd += usd
     if (size < 128 * 1024) this.smallObjectCount++
-    if (minBillable > size) this.smallFileIaPenaltyBytes += minBillable - size
+    if (isIaClass(sc) && minBillable > size) this.smallFileIaPenaltyBytes += minBillable - size
 
     for (const hb of this.histogram) {
       if (size >= hb.minBytes && (hb.maxBytes === null || size < hb.maxBytes)) {
@@ -302,28 +351,15 @@ export class SpaceAggregator {
 
     let node = this.treemapMap.get(nodeKey)
     if (!node) {
-      // Bound map cardinality on pathological million-prefix buckets
-      if (this.treemapMap.size < 2000) {
-        node = {
-          prefix: segPrefix,
-          name: segName,
-          isFolder,
-          bytes: 0,
-          billableBytes: 0,
-          objectCount: 0,
-          smallUnder128KiB: 0,
-          usd: 0,
-        }
-        this.treemapMap.set(nodeKey, node)
-      }
+      if (this.treemapMap.size >= 2 * MAX_TREEMAP_PREFIXES) this.evictSmallestPrefixes()
+      node = this.newTreemapEntry(segPrefix, segName, isFolder)
+      this.treemapMap.set(nodeKey, node)
     }
-    if (node) {
-      node.bytes += size
-      node.billableBytes += minBillable
-      node.objectCount++
-      if (size < 128 * 1024) node.smallUnder128KiB++
-      node.usd += usd
-    }
+    node.bytes += size
+    node.billableBytes += minBillable
+    node.objectCount++
+    if (size < 128 * 1024) node.smallUnder128KiB++
+    node.usd += usd
 
     // O(1) fixed-size top-10 largest tracker
     if (this.topLargest.length < 10 || size > this.topLargest[this.topLargest.length - 1]!.size) {
@@ -333,9 +369,12 @@ export class SpaceAggregator {
     }
   }
 
-  addNoncurrentVersion(size: number): void {
+  addNoncurrentVersion(size: number, storageClass?: string): void {
     this.noncurrentVersionCount++
-    if (Number.isFinite(size) && size > 0) this.noncurrentVersionBytes += size
+    if (!Number.isFinite(size) || size <= 0) return
+    this.noncurrentVersionBytes += size
+    this.noncurrentVersionUsd +=
+      (size / GB) * unitPriceForClass(storageClass || 'STANDARD', this.pricing)
   }
 
   addDeleteMarker(): void {
@@ -346,31 +385,29 @@ export class SpaceAggregator {
     coverage: SpaceCoverage
     scanMode: SpaceScanMode
     truncated: boolean
+    versionsRead: ReadState
+    multiparts: { read: ReadState; count: number }
     apiCost: SpaceApiCost
     sampledFolders?: number
     totalTopLevelFolders?: number
-    versionsTimedOut?: boolean
     nativeStat?: NativeBucketStat
     inventorySource?: InventorySourceMeta
     discoveredInventories?: DiscoveredInventoryRef[]
   }): SpaceAnalyticsReport {
-    const treemap: TreemapNode[] = [...this.treemapMap.values()]
-      .sort((a, b) => b.billableBytes - a.billableBytes)
-      .slice(0, 24)
-      .map((n) => ({
-        prefix: n.prefix,
-        name: n.name,
-        isFolder: n.isFolder,
-        bytes: n.bytes,
-        billableBytes: n.billableBytes,
-        objectCount: n.objectCount,
-        smallUnder128KiB: n.smallUnder128KiB,
-        estimatedMonthlyUsd: Math.round(n.usd * 10000) / 10000,
-        sharePct:
-          this.totalBillableBytes > 0
-            ? Math.round((n.billableBytes / this.totalBillableBytes) * 1000) / 10
-            : 0,
-      }))
+    // Whatever is not shown by name goes to "(other)", so the nodes always add up to the total.
+    const ranked = [...this.treemapMap.values()].sort((a, b) => b.billableBytes - a.billableBytes)
+    const other = { ...this.otherPrefixes }
+    for (const entry of ranked.slice(TREEMAP_NODES_SHOWN)) mergeTreemapEntry(other, entry)
+    const shown = ranked.slice(0, TREEMAP_NODES_SHOWN)
+    if (other.objectCount > 0) shown.push(other)
+    const treemap: TreemapNode[] = shown.map(({ usd, ...n }) => ({
+      ...n,
+      estimatedMonthlyUsd: Math.round(usd * 10000) / 10000,
+      sharePct:
+        this.totalBillableBytes > 0
+          ? Math.round((n.billableBytes / this.totalBillableBytes) * 1000) / 10
+          : 0,
+    }))
 
     let storageClasses: StorageClassStat[] = [...this.classMap.entries()]
       .map(([storageClass, s]) => ({
@@ -386,7 +423,7 @@ export class SpaceAggregator {
     let totalBillableBytes = this.totalBillableBytes
     let totalUsd = this.totalUsd
     let smallFileIaPenaltyBytes = this.smallFileIaPenaltyBytes
-    let incompleteMultipartCount = this.incompleteMultipartCount
+    let { read: multipartsRead, count: incompleteMultipartCount } = meta.multiparts
 
     // Overlay O(1) cloud-native bucket statistics (e.g. Aliyun OSS getBucketStat) when available at root
     if (meta.nativeStat && meta.coverage === 'provider-stat') {
@@ -394,6 +431,8 @@ export class SpaceAggregator {
       totalBillableBytes = meta.nativeStat.totalBillableBytes
       if (meta.nativeStat.multipartUploadCount > incompleteMultipartCount) {
         incompleteMultipartCount = meta.nativeStat.multipartUploadCount
+        // The provider's own count, but it is refreshed with a delay.
+        multipartsRead = 'partial'
       }
       if (meta.nativeStat.storageClasses.length > 0) {
         storageClasses = meta.nativeStat.storageClasses
@@ -421,8 +460,6 @@ export class SpaceAggregator {
     }
 
     const smallFileIaWasteUsd = (smallFileIaPenaltyBytes / GB) * this.pricing.iaPerGbMonth
-    const noncurrentWasteUsd = (this.noncurrentVersionBytes / GB) * this.pricing.standardPerGbMonth
-    const mpuWasteUsd = incompleteMultipartCount * 0.5 * this.pricing.standardPerGbMonth
 
     return {
       bucket: this.bucket,
@@ -440,7 +477,6 @@ export class SpaceAggregator {
       ...(meta.totalTopLevelFolders !== undefined
         ? { totalTopLevelFolders: meta.totalTopLevelFolders }
         : {}),
-      ...(meta.versionsTimedOut ? { versionsTimedOut: true } : {}),
       apiCost: meta.apiCost,
       ...(meta.nativeStat ? { nativeStat: meta.nativeStat } : {}),
       ...(meta.inventorySource ? { inventorySource: meta.inventorySource } : {}),
@@ -457,11 +493,17 @@ export class SpaceAggregator {
       sizeHistogram: this.histogram,
       storageClasses,
       hiddenWaste: {
-        noncurrentVersionCount: this.noncurrentVersionCount,
-        noncurrentVersionBytes: this.noncurrentVersionBytes,
-        deleteMarkerCount: this.deleteMarkerCount,
-        incompleteMultipartCount,
-        estimatedMonthlyWasteUsd: Math.round((noncurrentWasteUsd + mpuWasteUsd) * 10000) / 10000,
+        versionsRead: meta.versionsRead,
+        ...(meta.versionsRead === 'unreadable'
+          ? {}
+          : {
+              noncurrentVersionCount: this.noncurrentVersionCount,
+              noncurrentVersionBytes: this.noncurrentVersionBytes,
+              deleteMarkerCount: this.deleteMarkerCount,
+              noncurrentMonthlyUsd: Math.round(this.noncurrentVersionUsd * 10000) / 10000,
+            }),
+        multipartsRead,
+        ...(multipartsRead === 'unreadable' ? {} : { incompleteMultipartCount }),
       },
       topLargestObjects: this.topLargest,
     }
@@ -494,6 +536,38 @@ async function withTimeout<T>(
   }
 }
 
+/**
+ * Reads pages until the end, the page budget, the deadline or an error, and says which it was.
+ * Never throws for a failed read (only for an abort): the caller reports the state instead.
+ */
+async function readPages<T extends { truncated: boolean; nextCursor?: string }>(
+  fetchPage: (cursor?: string) => Promise<T>,
+  onPage: (page: T) => void,
+  limits: { maxPages: number; deadline: number },
+  signal?: AbortSignal,
+): Promise<ReadState> {
+  let cursor: string | undefined
+  for (let pages = 0; pages < limits.maxPages; pages++) {
+    const stoppedEarly: ReadState = pages === 0 ? 'unreadable' : 'partial'
+    try {
+      const res = await withTimeout(
+        fetchPage(cursor),
+        Math.max(1, limits.deadline - Date.now()),
+        signal,
+      )
+      if (res.timedOut) return stoppedEarly
+      onPage(res.value)
+      if (!res.value.truncated) return 'full'
+      if (!res.value.nextCursor) return 'partial'
+      cursor = res.value.nextCursor
+    } catch {
+      if (signal?.aborted) throw new Error('Scan aborted')
+      return stoppedEarly
+    }
+  }
+  return 'partial'
+}
+
 export interface AnalyzeSpaceOptions {
   prefix?: string
   maxObjects?: number
@@ -517,10 +591,28 @@ export async function analyzeBucketSpace(
 
   const tierBudget =
     mode === 'deep'
-      ? { maxFolders: 40, perFolderMax: 2000, defaultMaxObjects: 40_000 }
+      ? {
+          maxFolders: 40,
+          perFolderMax: 2000,
+          defaultMaxObjects: 40_000,
+          hiddenPages: 40,
+          hiddenMs: 30_000,
+        }
       : mode === 'standard'
-        ? { maxFolders: 24, perFolderMax: 1000, defaultMaxObjects: 15_000 }
-        : { maxFolders: 12, perFolderMax: 500, defaultMaxObjects: 5_000 }
+        ? {
+            maxFolders: 24,
+            perFolderMax: 1000,
+            defaultMaxObjects: 15_000,
+            hiddenPages: 15,
+            hiddenMs: 12_000,
+          }
+        : {
+            maxFolders: 12,
+            perFolderMax: 500,
+            defaultMaxObjects: 5_000,
+            hiddenPages: 5,
+            hiddenMs: 4_000,
+          }
 
   const rawMaxObjects = opts?.maxObjects
   const parsedMaxObjects =
@@ -535,7 +627,7 @@ export async function analyzeBucketSpace(
   const counter = { listCalls: 0, getCalls: 0 }
   let truncated = false
 
-  // Phase 1: Parallel top-level delimiter discovery + O(1) native bucket stat + bounded versions/MPU probes
+  // Phase 1: Parallel top-level delimiter discovery + O(1) native bucket stat + bounded version/MPU reads
   checkAbort()
   const rawVersionsTimeoutMs = opts?.versionsTimeoutMs
   const versionsTimeoutMs =
@@ -543,11 +635,9 @@ export async function analyzeBucketSpace(
     Number.isFinite(rawVersionsTimeoutMs) &&
     rawVersionsTimeoutMs > 0
       ? Math.min(60_000, Math.trunc(rawVersionsTimeoutMs))
-      : 4_000
+      : tierBudget.hiddenMs
 
   counter.listCalls++ // top-level list
-  counter.listCalls++ // versions probe
-  counter.listCalls++ // mpu probe
   let nativeStatPromise: Promise<import('../drivers/types.js').NativeBucketStat | null> =
     Promise.resolve(null)
   if (!prefix && typeof driver.getBucketStat === 'function') {
@@ -555,29 +645,41 @@ export async function analyzeBucketSpace(
     nativeStatPromise = driver.getBucketStat(bucket).catch(() => null)
   }
 
-  const [firstPage, nativeStat, versionsRes, rawMpus] = await Promise.all([
+  const limits = {
+    maxPages: tierBudget.hiddenPages,
+    deadline: Date.now() + versionsTimeoutMs,
+  }
+  let incompleteMultipartCount = 0
+  const [firstPage, nativeStat, versionsRead, multipartsRead] = await Promise.all([
     driver.listObjects(bucket, { prefix, delimiter: '/', maxKeys: Math.min(1000, maxObjects) }),
     nativeStatPromise,
-    withTimeout(
-      driver.listObjectVersions(bucket, { prefix, maxKeys: 1000 }).catch(() => []),
-      versionsTimeoutMs,
+    readPages(
+      (cursor) => {
+        counter.listCalls++
+        return driver.listObjectVersions(bucket, { prefix, cursor, maxKeys: 1000 })
+      },
+      (page) => {
+        for (const v of page.versions) {
+          if (v.isDeleteMarker) agg.addDeleteMarker()
+          else if (!v.isLatest) agg.addNoncurrentVersion(v.size, v.storageClass)
+        }
+      },
+      limits,
       signal,
     ),
-    driver.listMultipartUploads(bucket, 200).catch(() => []),
+    readPages(
+      (cursor) => {
+        counter.listCalls++
+        return driver.listMultipartUploads(bucket, { cursor, maxUploads: 1000 })
+      },
+      (page) => {
+        incompleteMultipartCount += page.uploads.filter((u) => u.key.startsWith(prefix)).length
+      },
+      limits,
+      signal,
+    ),
   ])
-
   checkAbort()
-  let versionsTimedOut = false
-  if (versionsRes.timedOut) {
-    versionsTimedOut = true
-  } else {
-    for (const v of versionsRes.value) {
-      if (v.isDeleteMarker) agg.addDeleteMarker()
-      else if (!v.isLatest) agg.addNoncurrentVersion(v.size)
-    }
-  }
-  const mpus = prefix ? rawMpus.filter((u) => u.key.startsWith(prefix)) : rawMpus
-  agg.incompleteMultipartCount = mpus.length
 
   // Feed direct root-level objects from page 1 (bounded by maxObjects)
   let hitObjectCap = false
@@ -744,7 +846,9 @@ export async function analyzeBucketSpace(
     ? 'provider-stat'
     : truncated
       ? 'stratified-sample'
-      : 'exact'
+      : versionsRead === 'full' && multipartsRead === 'full'
+        ? 'exact'
+        : 'objects-only'
 
   return agg.finalize({
     coverage,
@@ -752,7 +856,8 @@ export async function analyzeBucketSpace(
     truncated,
     sampledFolders: totalTopLevelFolders > 0 ? sampledFolders : undefined,
     totalTopLevelFolders: totalTopLevelFolders > 0 ? totalTopLevelFolders : undefined,
-    versionsTimedOut,
+    versionsRead,
+    multiparts: { read: multipartsRead, count: incompleteMultipartCount },
     nativeStat: nativeStat || undefined,
     apiCost: {
       listCalls: counter.listCalls,

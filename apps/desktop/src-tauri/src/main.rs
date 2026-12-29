@@ -2,6 +2,7 @@
 
 mod bounds;
 mod downloads;
+mod engine;
 mod routing;
 
 use bounds::{
@@ -9,15 +10,15 @@ use bounds::{
   WindowState,
 };
 use downloads::DownloadTracker;
+use engine::{push_tail, random_hex, sha256_hex, RestartBudget};
 use routing::{is_allowed_external_url, is_audit_report_url, is_local_app_url, probe_health};
-use std::fs;
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tauri::{
   menu::{Menu, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID},
   webview::{DownloadEvent, NewWindowResponse},
@@ -37,7 +38,10 @@ struct AppState {
   sidecar: Mutex<Option<Child>>,
   sidecar_port: Arc<AtomicU16>,
   boot_error: Mutex<Option<String>>,
-  restarting: Mutex<bool>,
+  /// True while an engine is being started; cleared once it is running or has failed.
+  starting: AtomicBool,
+  /// Address of the bundled boot page, to return to when the engine cannot be recovered.
+  boot_url: Mutex<Option<tauri::Url>>,
   downloads: Arc<Mutex<DownloadTracker>>,
 }
 
@@ -48,7 +52,7 @@ fn get_boot_error(state: tauri::State<'_, AppState>) -> Option<String> {
 
 #[tauri::command]
 fn retry_sidecar(app: tauri::AppHandle) {
-  spawn_sidecar_async(app);
+  run_engine_async(app);
 }
 
 #[tauri::command]
@@ -248,30 +252,6 @@ fn pick_preferred_port() -> u16 {
     .unwrap_or(PREFERRED_PORT)
 }
 
-fn generate_token() -> String {
-  #[cfg(unix)]
-  {
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-      let mut bytes = [0u8; 24];
-      if f.read_exact(&mut bytes).is_ok() {
-        let mut hex = String::with_capacity(3 + bytes.len() * 2);
-        hex.push_str("sa_");
-        for b in bytes {
-          hex.push_str(&format!("{:02x}", b));
-        }
-        return hex;
-      }
-    }
-  }
-  let nanos = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map(|d| d.as_nanos())
-    .unwrap_or(42);
-  let pid = std::process::id() as u128;
-  let addr = (&nanos as *const u128) as u128;
-  format!("sa_{:x}_{:x}_{:x}", nanos, pid ^ 0x5a5a_cafe, addr)
-}
-
 fn desktop_platform_tag() -> &'static str {
   if cfg!(target_os = "macos") {
     "macos"
@@ -291,19 +271,7 @@ fn resolve_sidecar_path(handle: &tauri::AppHandle) -> PathBuf {
   let candidates: &[&str] = if cfg!(target_os = "windows") {
     &["sagent.exe", "sagent-x86_64-pc-windows-msvc.exe"]
   } else if cfg!(target_os = "macos") {
-    if cfg!(target_arch = "aarch64") {
-      &[
-        "sagent",
-        "sagent-aarch64-apple-darwin",
-        "sagent-x86_64-apple-darwin",
-      ]
-    } else {
-      &[
-        "sagent",
-        "sagent-x86_64-apple-darwin",
-        "sagent-aarch64-apple-darwin",
-      ]
-    }
+    &["sagent", "sagent-aarch64-apple-darwin"]
   } else if cfg!(target_arch = "aarch64") {
     &[
       "sagent",
@@ -513,142 +481,217 @@ fn kill_existing_sidecar(handle: &tauri::AppHandle) {
   }
 }
 
-fn spawn_sidecar_async(handle: tauri::AppHandle) {
-  {
-    let state = handle.state::<AppState>();
-    let Ok(mut restarting) = state.restarting.lock() else {
-      return;
-    };
-    if *restarting {
-      return;
+/// Starts one engine and waits until it answers its health check with our nonce.
+/// On success returns its process id, start time, stderr tail and the URL to open.
+fn start_engine(handle: &tauri::AppHandle) -> Result<RunningEngine, String> {
+  kill_existing_sidecar(handle);
+
+  let port = pick_preferred_port();
+  handle
+    .state::<AppState>()
+    .sidecar_port
+    .store(port, Ordering::SeqCst);
+  let token = format!("sa_{}", random_hex()?);
+  let nonce = random_hex()?;
+  let instance = sha256_hex(&nonce);
+  let sidecar = resolve_sidecar_path(handle);
+
+  let mut proc = Command::new(&sidecar)
+    .args(["--port", &port.to_string(), "--no-open"])
+    .env("SAGENT_TOKEN", &token)
+    .env("SAGENT_INSTANCE_NONCE", &nonce)
+    .env("SAGENT_DESKTOP_PARENT", "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .map_err(|err| format!("Failed to launch local engine ({}): {}", sidecar.display(), err))?;
+
+  let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+  if let Some(mut stderr) = proc.stderr.take() {
+    let tail_ref = Arc::clone(&stderr_tail);
+    std::thread::spawn(move || {
+      let mut buf = [0u8; 1024];
+      while let Ok(n @ 1..) = stderr.read(&mut buf) {
+        if let Ok(mut tail) = tail_ref.lock() {
+          push_tail(&mut tail, &buf[..n], 2048);
+        }
+      }
+    });
+  }
+
+  let engine = RunningEngine {
+    pid: proc.id(),
+    started: Instant::now(),
+    stderr_tail,
+    url: format!(
+      "http://127.0.0.1:{}/?token={}&desktop={}",
+      port,
+      token,
+      desktop_platform_tag()
+    ),
+  };
+  if let Ok(mut guard) = handle.state::<AppState>().sidecar.lock() {
+    *guard = Some(proc);
+  }
+
+  while engine.started.elapsed() < Duration::from_secs(15) {
+    match engine.exit_status(handle) {
+      EngineStatus::Running => {}
+      EngineStatus::Exited(status) => return Err(engine.exit_message(&status)),
+      EngineStatus::Replaced => return Err("Local Storage Agent engine was stopped.".to_string()),
     }
-    *restarting = true;
-    if let Ok(mut err_guard) = state.boot_error.lock() {
-      *err_guard = None;
+    if probe_health(port, &instance) {
+      return Ok(engine);
+    }
+    std::thread::sleep(Duration::from_millis(45));
+  }
+  let msg = engine.with_stderr("Local Storage Agent engine did not become ready within 15 seconds");
+  kill_existing_sidecar(handle);
+  Err(msg)
+}
+
+struct RunningEngine {
+  pid: u32,
+  started: Instant,
+  stderr_tail: Arc<Mutex<Vec<u8>>>,
+  url: String,
+}
+
+enum EngineStatus {
+  Running,
+  Exited(String),
+  /// Stopped on purpose: the app is quitting or another engine took its place.
+  Replaced,
+}
+
+impl RunningEngine {
+  fn exit_status(&self, handle: &tauri::AppHandle) -> EngineStatus {
+    let state = handle.state::<AppState>();
+    let Ok(mut guard) = state.sidecar.lock() else {
+      return EngineStatus::Replaced;
     };
+    match guard.as_mut().filter(|child| child.id() == self.pid) {
+      None => EngineStatus::Replaced,
+      Some(child) => match child.try_wait() {
+        Ok(None) => EngineStatus::Running,
+        Ok(Some(status)) => EngineStatus::Exited(status.to_string()),
+        Err(err) => EngineStatus::Exited(err.to_string()),
+      },
+    }
+  }
+
+  fn exit_message(&self, status: &str) -> String {
+    // Give the reader thread a moment to collect the last lines.
+    std::thread::sleep(Duration::from_millis(50));
+    self.with_stderr(&format!("Local Storage Agent engine exited ({status})"))
+  }
+
+  fn with_stderr(&self, msg: &str) -> String {
+    let detail = self
+      .stderr_tail
+      .lock()
+      .map(|tail| String::from_utf8_lossy(&tail).trim().to_string())
+      .unwrap_or_default();
+    if detail.is_empty() {
+      format!("{msg}.")
+    } else {
+      format!("{msg}: {detail}")
+    }
+  }
+}
+
+/// Claims the right to start an engine. Released on drop.
+struct StartGuard(tauri::AppHandle);
+
+impl StartGuard {
+  fn claim(handle: &tauri::AppHandle) -> Option<Self> {
+    let was_starting = handle
+      .state::<AppState>()
+      .starting
+      .swap(true, Ordering::SeqCst);
+    (!was_starting).then(|| Self(handle.clone()))
+  }
+}
+
+impl Drop for StartGuard {
+  fn drop(&mut self) {
+    self
+      .0
+      .state::<AppState>()
+      .starting
+      .store(false, Ordering::SeqCst);
+  }
+}
+
+/// Starts the engine and watches it for as long as it is the current one. If it dies it is
+/// restarted a bounded number of times, then the boot-error screen is shown.
+fn run_engine_async(handle: tauri::AppHandle) {
+  let Some(first_claim) = StartGuard::claim(&handle) else {
+    return;
+  };
+  if let Ok(mut err) = handle.state::<AppState>().boot_error.lock() {
+    *err = None;
   }
 
   std::thread::spawn(move || {
-    struct ResetGuard(tauri::AppHandle);
-    impl Drop for ResetGuard {
-      fn drop(&mut self) {
-        if let Ok(mut g) = self.0.state::<AppState>().restarting.lock() {
-          *g = false;
+    let mut claim = Some(first_claim);
+    let mut budget = RestartBudget::default();
+    let mut has_run = false;
+    loop {
+      let (error, uptime) = match start_engine(&handle) {
+        Ok(engine) => {
+          has_run = true;
+          if let (Some(win), Ok(url)) = (handle.get_webview_window("main"), engine.url.parse()) {
+            let _ = win.navigate(url);
+          }
+          drop(claim.take());
+          let status = loop {
+            std::thread::sleep(Duration::from_millis(500));
+            match engine.exit_status(&handle) {
+              EngineStatus::Running => {}
+              EngineStatus::Exited(status) => break status,
+              EngineStatus::Replaced => return,
+            }
+          };
+          let uptime = engine.started.elapsed();
+          // Someone asked for a new engine at the same moment: leave it to them.
+          claim = StartGuard::claim(&handle);
+          if claim.is_none() {
+            return;
+          }
+          (engine.exit_message(&status), uptime)
         }
-      }
-    }
-    let _reset = ResetGuard(handle.clone());
-
-    kill_existing_sidecar(&handle);
-
-    let port = pick_preferred_port();
-    handle
-      .state::<AppState>()
-      .sidecar_port
-      .store(port, Ordering::SeqCst);
-    let token = generate_token();
-    let sidecar = resolve_sidecar_path(&handle);
-
-    let spawned = Command::new(&sidecar)
-      .args(["--port", &port.to_string(), "--no-open"])
-      .env("SAGENT_TOKEN", &token)
-      .env("SAGENT_DESKTOP_PARENT", "1")
-      .stdin(Stdio::piped())
-      .stdout(Stdio::null())
-      .stderr(Stdio::piped())
-      .spawn();
-
-    let mut proc = match spawned {
-      Ok(p) => p,
-      Err(err) => {
-        report_boot_error(
-          &handle,
-          &format!("Failed to launch local engine ({}): {}", sidecar.display(), err),
-        );
+        Err(error) => (error, Duration::ZERO),
+      };
+      // A failed first start goes straight to the error screen, which has a retry button.
+      if !has_run || !budget.allow(uptime) {
+        show_boot_error_page(&handle, &error);
         return;
       }
-    };
-
-    let stderr_tail = Arc::new(Mutex::new(String::new()));
-    if let Some(mut stderr) = proc.stderr.take() {
-      let tail_ref = Arc::clone(&stderr_tail);
-      std::thread::spawn(move || {
-        let mut buf = [0u8; 1024];
-        loop {
-          match stderr.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-              let chunk = String::from_utf8_lossy(&buf[..n]);
-              if let Some(mut s) = tail_ref.lock().ok().filter(|s| s.len() < 2048) {
-                s.push_str(&chunk);
-              }
-            }
-          }
-        }
-      });
-    }
-
-    if let Ok(mut guard) = handle.state::<AppState>().sidecar.lock() {
-      *guard = Some(proc);
-    }
-
-    let start = Instant::now();
-    let timeout = Duration::from_secs(15);
-    let mut ready = false;
-    let mut early_exit: Option<String> = None;
-
-    while start.elapsed() < timeout {
-      if let Ok(mut guard) = handle.state::<AppState>().sidecar.lock() {
-        if let Some(child) = guard.as_mut() {
-          if let Ok(Some(status)) = child.try_wait() {
-            early_exit = Some(status.to_string());
-            break;
-          }
-        } else {
-          break;
-        }
-      }
-      if probe_health(port) {
-        ready = true;
-        break;
-      }
-      std::thread::sleep(Duration::from_millis(45));
-    }
-
-    if ready {
-      if let Some(win) = handle.get_webview_window("main") {
-        let url = format!(
-          "http://127.0.0.1:{}/?token={}&desktop={}",
-          port,
-          token,
-          desktop_platform_tag()
-        );
-        if let Ok(parsed) = url.parse() {
-          let _ = win.navigate(parsed);
-        }
-      }
-    } else {
-      let detail = stderr_tail
-        .lock()
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-      let msg = match (early_exit, detail) {
-        (Some(code), Some(err)) => {
-          format!("Local Storage Agent engine exited ({}): {}", code, err)
-        }
-        (Some(code), None) => {
-          format!("Local Storage Agent engine exited unexpectedly ({}).", code)
-        }
-        (None, Some(err)) => format!(
-          "Local Storage Agent engine did not become ready within 15s: {}",
-          err
-        ),
-        (None, None) => "Local Storage Agent engine failed to start within 15 seconds.".to_string(),
-      };
-      report_boot_error(&handle, &msg);
+      std::thread::sleep(Duration::from_secs(1));
     }
   });
+}
+
+/// Records the error and shows it on the bundled boot page. The workbench page itself was served
+/// by the dead engine, so go back to the bundled page when the window has left it.
+fn show_boot_error_page(handle: &tauri::AppHandle, msg: &str) {
+  report_boot_error(handle, msg);
+  let boot_url = handle
+    .state::<AppState>()
+    .boot_url
+    .lock()
+    .ok()
+    .and_then(|url| url.clone());
+  if let (Some(win), Some(boot_url)) = (handle.get_webview_window("main"), boot_url) {
+    let left = win.url().is_ok_and(|current| {
+      current.scheme() != boot_url.scheme() || current.host_str() != boot_url.host_str()
+    });
+    if left {
+      let _ = win.navigate(boot_url);
+    }
+  }
 }
 
 fn open_managed_audit_report(app_handle: tauri::AppHandle, url: tauri::Url) {
@@ -784,7 +827,8 @@ fn main() {
       sidecar: Mutex::new(None),
       sidecar_port,
       boot_error: Mutex::new(None),
-      restarting: Mutex::new(false),
+      starting: AtomicBool::new(false),
+      boot_url: Mutex::new(None),
       downloads,
     })
     .invoke_handler(tauri::generate_handler![
@@ -837,7 +881,10 @@ fn main() {
       let _ = win.show();
       let _ = win.set_focus();
 
-      spawn_sidecar_async(app.handle().clone());
+      if let Ok(mut boot_url) = app.state::<AppState>().boot_url.lock() {
+        *boot_url = win.url().ok();
+      }
+      run_engine_async(app.handle().clone());
 
       Ok(())
     })
