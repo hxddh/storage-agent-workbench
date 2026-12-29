@@ -56,6 +56,7 @@ export function SpaceAnalyticsView(props: {
   const loadedScopeRef = useRef('')
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const handledInventoryNonceRef = useRef(0)
+  const pendingInventorySyncRef = useRef(false)
   const bucketScopeKey = `${props.conn}\0${props.bucket}`
   const bucketScopeKeyRef = useRef(bucketScopeKey)
   bucketScopeKeyRef.current = bucketScopeKey
@@ -72,19 +73,6 @@ export function SpaceAnalyticsView(props: {
   useEffect(() => {
     if (props.initialMode) setMode(props.initialMode.mode)
   }, [props.initialMode])
-
-  useEffect(() => {
-    const req = props.initialInventory
-    if (!req || req.nonce === handledInventoryNonceRef.current) return
-    handledInventoryNonceRef.current = req.nonce
-    setMode('space')
-    setActiveInventory({
-      bucket: req.bucket,
-      manifestKey: req.manifestKey,
-      sourceBucketScope: bucketScopeKeyRef.current,
-    })
-    onConsumeInventoryRef.current?.()
-  }, [props.initialInventory])
 
   const load = useCallback(
     async (force = false) => {
@@ -143,7 +131,7 @@ export function SpaceAnalyticsView(props: {
     [props.conn, props.bucket, props.prefix, scanDepth, effectiveInventory, scopeKey],
   )
 
-  // Reset inventory selection when switching connection/bucket
+  // Reset inventory selection when switching connection/bucket (MUST run before applying external initialInventory)
   const prevBucketScopeRef = useRef(bucketScopeKey)
   useEffect(() => {
     if (prevBucketScopeRef.current === bucketScopeKey) return
@@ -153,6 +141,28 @@ export function SpaceAnalyticsView(props: {
     setCustomInvKey('')
     setLakehouseCount(null)
   }, [bucketScopeKey])
+
+  // Apply external 0-LIST inventory selection after any bucket-scope reset so cross-bucket card clicks stick
+  useEffect(() => {
+    const req = props.initialInventory
+    if (!req || req.nonce === handledInventoryNonceRef.current) return
+    handledInventoryNonceRef.current = req.nonce
+    const nextInv = {
+      bucket: req.bucket,
+      manifestKey: req.manifestKey,
+      sourceBucketScope: bucketScopeKeyRef.current,
+    }
+    const alreadySame =
+      effectiveInventory?.bucket === nextInv.bucket &&
+      effectiveInventory?.manifestKey === nextInv.manifestKey &&
+      effectiveInventory?.sourceBucketScope === nextInv.sourceBucketScope
+    if (!alreadySame) {
+      pendingInventorySyncRef.current = true
+    }
+    setMode('space')
+    setActiveInventory(nextInv)
+    onConsumeInventoryRef.current?.()
+  }, [props.initialInventory, effectiveInventory])
 
   // Clear stale analytics data immediately when location or mode changes
   const prevScopeRef = useRef(scopeKey)
@@ -171,8 +181,13 @@ export function SpaceAnalyticsView(props: {
   // Load space analytics lazily only when space mode is active; abort immediately when switching to Lakehouse
   useEffect(() => {
     if (mode !== 'space') {
+      pendingInventorySyncRef.current = false
       abortRef.current?.abort()
       setLoading(false)
+      return
+    }
+    if (pendingInventorySyncRef.current) {
+      pendingInventorySyncRef.current = false
       return
     }
     if (loadedScopeRef.current !== scopeKey) {

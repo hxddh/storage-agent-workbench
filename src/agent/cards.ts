@@ -189,6 +189,22 @@ export function extractActionCardsFromToolResult(
         ? (out.discoveredInventories as Array<Record<string, unknown>>)
         : []
       const firstInv = invs[0]
+      const invSrc =
+        out.inventorySource && typeof out.inventorySource === 'object'
+          ? (out.inventorySource as Record<string, unknown>)
+          : undefined
+      const analyzedManifestKey =
+        (typeof invSrc?.manifestKey === 'string' && invSrc.manifestKey) ||
+        (op === 'inventory_analyze' && typeof p.manifestKey === 'string' && p.manifestKey) ||
+        (op === 'inventory_analyze' && typeof p.key === 'string' && p.key) ||
+        undefined
+      const analyzedInvBucket =
+        (typeof p.inventoryBucket === 'string' && p.inventoryBucket.trim()) ||
+        (analyzedManifestKey ? bkt : undefined)
+      const manifestKey =
+        analyzedManifestKey ||
+        (firstInv && typeof firstInv.manifestKey === 'string' ? firstInv.manifestKey : undefined)
+      const invBucket = analyzedInvBucket || (firstInv ? String(firstInv.bucket || bkt) : undefined)
       return [
         {
           kind: 'insight_summary',
@@ -210,9 +226,9 @@ export function extractActionCardsFromToolResult(
               ? [{ label: 'Small <128K', value: smallCnt.toLocaleString(), tone: 'warn' as const }]
               : []),
           ],
-          hasInventoryOption: Boolean(firstInv && typeof firstInv.manifestKey === 'string'),
-          inventoryManifestKey: firstInv ? String(firstInv.manifestKey || '') : undefined,
-          inventoryBucket: firstInv ? String(firstInv.bucket || bkt) : undefined,
+          hasInventoryOption: Boolean(manifestKey),
+          inventoryManifestKey: manifestKey,
+          inventoryBucket: invBucket,
         },
       ]
     }

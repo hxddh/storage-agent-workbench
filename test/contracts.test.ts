@@ -177,12 +177,20 @@ describe('Layer 1: Cross-Boundary API & Action Card Contracts', () => {
       {
         operation: 'inventory_analyze',
         target: 's3://prod-datalake',
-        params: { key: 'inventory/manifest.json' },
+        params: { key: 'inventory/manifest.json', inventoryBucket: 'central-inv-bucket' },
       },
       {
         connectionId: 'prod-aws',
         bucket: 'prod-datalake',
         prefix: '',
+        inventorySource: {
+          manifestKey: 'inventory/manifest.json',
+          format: 'CSV',
+          filesProcessed: 1,
+          totalFiles: 1,
+          rowsProcessed: 12,
+          truncated: false,
+        },
         totalBytes: 4096,
         scannedObjects: 12,
         truncated: false,
@@ -195,6 +203,9 @@ describe('Layer 1: Cross-Boundary API & Action Card Contracts', () => {
     if (parsedInv.kind === 'insight_summary') {
       expect(parsedInv.prefix).toBe('')
       expect(parsedInv.title).toBe('prod-datalake')
+      expect(parsedInv.hasInventoryOption).toBe(true)
+      expect(parsedInv.inventoryManifestKey).toBe('inventory/manifest.json')
+      expect(parsedInv.inventoryBucket).toBe('central-inv-bucket')
     }
 
     // SQL query card uses resolved out.connectionId when profile omitted

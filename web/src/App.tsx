@@ -821,7 +821,7 @@ export function App() {
       setInsightsMode({ mode: 'lakehouse', nonce: Date.now() })
     } else {
       setInsightsMode({ mode: 'space', nonce: Date.now() })
-      if (useInventory && card.inventoryManifestKey) {
+      if ((useInventory || card.subtype === 'inventory') && card.inventoryManifestKey) {
         setInsightsInventory({
           bucket: card.inventoryBucket || card.bucket,
           manifestKey: card.inventoryManifestKey,
