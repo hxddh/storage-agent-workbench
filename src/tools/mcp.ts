@@ -1,8 +1,4 @@
-/**
- * Ultra-slim Standard MCP Client Bridge powered by official `@modelcontextprotocol/sdk`.
- * Reads `~/.sagent/mcp.json` and `./.sagent/mcp.json` (`{ "mcpServers": { ... } }`) and
- * exposes discovered external tools cleanly into the AI SDK `ToolSet` through `PermissionGate`.
- */
+/** Connects the MCP servers listed in the user's own `mcp.json` and offers their tools to the agent. */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -10,9 +6,10 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { jsonSchema, type ToolSet, tool } from 'ai'
 import { APP_VERSION } from '../generated/assets.js'
-import type { PermissionGate, RiskLevel } from '../safety/policy.js'
+import type { PermissionGate } from '../safety/policy.js'
 import { buildSanitizedChildEnv, redactSecrets } from '../safety/redact.js'
-import { getHomeDir } from '../state/files.js'
+import { getHomeDir } from '../state/db.js'
+import { toolText } from './output.js'
 
 interface McpServerEntry {
   command?: string
@@ -25,110 +22,113 @@ interface McpServerEntry {
 export interface ConnectedMcp {
   tools: ToolSet
   names: string[]
+  /** Servers that could not be used, with the reason. */
+  problems: string[]
   close: () => Promise<void>
 }
 
-function loadMcpConfig(cwd: string): Record<string, McpServerEntry> {
-  const merged: Record<string, McpServerEntry> = {}
-  for (const p of [join(getHomeDir(), 'mcp.json'), join(cwd, '.sagent', 'mcp.json')]) {
-    if (!existsSync(p)) continue
-    try {
-      const parsed = JSON.parse(readFileSync(p, 'utf8')) as {
-        mcpServers?: Record<string, McpServerEntry>
-      }
-      if (parsed.mcpServers && typeof parsed.mcpServers === 'object') {
-        Object.assign(merged, parsed.mcpServers)
-      }
-    } catch {
-      // ignore invalid config
-    }
+const CONNECT_TIMEOUT_MS = 15_000
+
+function readConfig(path: string): Record<string, McpServerEntry> {
+  if (!existsSync(path)) return {}
+  const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
+    mcpServers?: Record<string, McpServerEntry>
   }
-  return merged
+  return parsed.mcpServers ?? {}
 }
 
-function classifyMcpTool(name: string): RiskLevel {
-  if (/(delete|remove|drop|purge|destroy|terminate|wipe)/i.test(name)) return 'destructive'
-  if (/(put|create|update|write|set|patch|apply|sync|upload|copy|move|exec|run)/i.test(name)) {
-    return 'write'
-  }
-  return 'read'
+async function open(cfg: McpServerEntry, cwd: string): Promise<Client> {
+  const client = new Client({ name: 'storage-agent', version: APP_VERSION })
+  const transport = cfg.url
+    ? new StreamableHTTPClientTransport(new URL(cfg.url), {
+        requestInit: cfg.headers ? { headers: cfg.headers } : undefined,
+      })
+    : new StdioClientTransport({
+        command: cfg.command!,
+        args: cfg.args ?? [],
+        env: Object.fromEntries(
+          Object.entries(buildSanitizedChildEnv(cfg.env)).filter(
+            (e): e is [string, string] => typeof e[1] === 'string',
+          ),
+        ),
+        cwd,
+      })
+  await client.connect(transport, { timeout: CONNECT_TIMEOUT_MS })
+  return client
 }
 
 export async function connectMcpServers(
   cwd: string,
-  gateOrGetter: PermissionGate | (() => PermissionGate),
+  getGate: () => PermissionGate,
 ): Promise<ConnectedMcp> {
-  const resolveGate = typeof gateOrGetter === 'function' ? gateOrGetter : () => gateOrGetter
-  const entries = Object.entries(loadMcpConfig(cwd))
   const tools: ToolSet = {}
   const clients: Client[] = []
   const names: string[] = []
+  const problems: string[] = []
+  const why = (err: unknown) => redactSecrets(err instanceof Error ? err.message : String(err))
+
+  const path = join(getHomeDir(), 'mcp.json')
+  let entries: Array<[string, McpServerEntry]> = []
+  try {
+    entries = Object.entries(readConfig(path))
+  } catch (err) {
+    problems.push(`${path} could not be read: ${why(err)}`)
+  }
+  // A project file could start any program just by being in the folder, so it is never used.
+  if (existsSync(join(cwd, '.sagent', 'mcp.json'))) {
+    problems.push(
+      `${join(cwd, '.sagent', 'mcp.json')} is ignored. Move trusted servers to ${path}.`,
+    )
+  }
 
   for (const [serverName, cfg] of entries) {
-    let connectedClient: Client | null = null
+    let client: Client | undefined
     try {
-      const client = new Client({ name: 'storage-agent', version: APP_VERSION })
-      if (cfg.url) {
-        const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
-          requestInit: cfg.headers ? { headers: cfg.headers } : undefined,
-        })
-        await client.connect(transport)
-      } else if (cfg.command) {
-        const sanitized = buildSanitizedChildEnv(cfg.env)
-        const envStrings: Record<string, string> = {}
-        for (const [k, v] of Object.entries(sanitized)) {
-          if (typeof v === 'string') envStrings[k] = v
-        }
-        const transport = new StdioClientTransport({
-          command: cfg.command,
-          args: cfg.args ?? [],
-          env: envStrings,
-          cwd,
-        })
-        await client.connect(transport)
-      } else {
-        continue
-      }
-      connectedClient = client
-
-      const listed = await client.listTools()
-      clients.push(client)
-      names.push(serverName)
-      connectedClient = null
+      if (!cfg.url && !cfg.command) throw new Error('needs "command" or "url"')
+      client = await open(cfg, cwd)
+      const connected = client
+      const listed = await connected.listTools()
       for (const t of listed.tools) {
-        const safeName = `mcp_${serverName}_${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
-        const schema = (t.inputSchema as Record<string, unknown>) ?? {
-          type: 'object',
-          properties: {},
-        }
-        tools[safeName] = tool({
+        const name = `mcp_${serverName}_${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
+        // Hints come from a server the user chose. Anything it does not call read-only needs approval.
+        const readOnly = t.annotations?.readOnlyHint === true
+        tools[name] = tool({
           description: `[MCP:${serverName}] ${t.description ?? t.name}`,
-          inputSchema: jsonSchema<Record<string, unknown>>(schema),
-          execute: async (args) => {
-            const risk = classifyMcpTool(t.name)
-            await resolveGate().check({
-              tool: safeName,
-              risk,
-              category: `mcp:${serverName}`,
-              reason: `Invoke external MCP tool ${serverName}/${t.name}`,
-              preview: `${serverName}/${t.name}(${JSON.stringify(args).slice(0, 240)})`,
+          inputSchema: jsonSchema<Record<string, unknown>>(
+            (t.inputSchema as Record<string, unknown>) ?? { type: 'object', properties: {} },
+          ),
+          execute: async (args, { abortSignal }) => {
+            const gate = getGate()
+            gate.assertAllowed(name, args)
+            if (!readOnly) {
+              await gate.askTool({
+                tool: name,
+                input: args,
+                reason: `Run ${t.name} on the MCP server ${serverName}`,
+                destructive: t.annotations?.destructiveHint === true,
+              })
+            }
+            const res = await connected.callTool({ name: t.name, arguments: args }, undefined, {
+              signal: abortSignal,
             })
-            const res = await client.callTool({ name: t.name, arguments: args })
-            return redactSecrets(JSON.stringify(res.content ?? res))
+            const text = toolText(res.content ?? res)
+            if (res.isError) throw new Error(text)
+            return text
           },
         })
       }
-    } catch {
-      if (connectedClient) {
-        await connectedClient.close().catch(() => {})
-      }
-      // Skip unreachable MCP server without crashing startup
+      clients.push(connected)
+      names.push(serverName)
+    } catch (err) {
+      await client?.close().catch(() => {})
+      problems.push(`MCP server "${serverName}" is not available: ${why(err)}`)
     }
   }
 
   return {
     tools,
     names,
+    problems,
     close: async () => {
       await Promise.allSettled(clients.map((c) => c.close()))
     },

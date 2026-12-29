@@ -37,7 +37,10 @@ export interface SessionMeta {
 
 export interface SessionData {
   meta: SessionMeta
+  /** The full transcript. Summarising never removes anything from it. */
   messages: ModelMessage[]
+  /** What the model gets in place of `messages[0..upTo)`. */
+  summary?: { text: string; upTo: number }
 }
 
 export interface AmbientEnv {
@@ -78,14 +81,19 @@ export function createSession(cwd: string, title = 'New Session', model?: string
   return { meta, messages: [] }
 }
 
-export function appendSessionMessage(id: string, message: ModelMessage): void {
+function appendLine(id: string, line: object): void {
   const file = sessionPath(id)
   if (!existsSync(file)) return
-  appendFileSync(
-    file,
-    `${JSON.stringify({ type: 'msg', ts: new Date().toISOString(), message })}\n`,
-    'utf8',
-  )
+  appendFileSync(file, `${JSON.stringify(line)}\n`, 'utf8')
+}
+
+export function appendSessionMessage(id: string, message: ModelMessage): void {
+  appendLine(id, { type: 'msg', ts: new Date().toISOString(), message })
+}
+
+export function setSessionSummary(data: SessionData, summary: { text: string; upTo: number }) {
+  data.summary = summary
+  appendLine(data.meta.id, { type: 'summary', ...summary })
 }
 
 /** Replace the whole transcript atomically: a crash leaves either the old file or the new one. */
@@ -96,6 +104,7 @@ export function rewriteSession(data: SessionData): void {
     ...data.messages.map((message) =>
       JSON.stringify({ type: 'msg', ts: data.meta.updatedAt, message }),
     ),
+    ...(data.summary ? [JSON.stringify({ type: 'summary', ...data.summary })] : []),
   ]
   const file = sessionPath(data.meta.id)
   const tmp = `${file}.${process.pid}.tmp`
@@ -111,11 +120,14 @@ export function loadSession(id: string): SessionData | null {
     .filter((l) => l.trim())
   let meta: SessionMeta | null = null
   const messages: ModelMessage[] = []
+  let summary: SessionData['summary']
   for (const line of lines) {
     try {
       const parsed = JSON.parse(line) as {
         type?: string
         message?: ModelMessage
+        text?: string
+        upTo?: number
       } & Partial<SessionMeta>
       if (parsed.type === 'meta' && parsed.id) {
         meta = {
@@ -128,6 +140,8 @@ export function loadSession(id: string): SessionData | null {
         }
       } else if (parsed.type === 'msg' && parsed.message) {
         messages.push(parsed.message)
+      } else if (parsed.type === 'summary' && parsed.text && parsed.upTo) {
+        summary = { text: parsed.text, upTo: parsed.upTo }
       }
     } catch {
       // skip corrupt tail line gracefully
@@ -139,7 +153,7 @@ export function loadSession(id: string): SessionData | null {
   } catch {
     // ignore
   }
-  return { meta, messages }
+  return { meta, messages, ...(summary ? { summary } : {}) }
 }
 
 function readSessionMetaFast(file: string): SessionMeta | null {
@@ -209,15 +223,6 @@ export function loadMemory(cwd: string): { globalMemory: string; projectContext:
     globalMemory: existsSync(globalPath) ? readFileSync(globalPath, 'utf8').slice(0, 6000) : '',
     projectContext: existsSync(projectPath) ? readFileSync(projectPath, 'utf8').slice(0, 8000) : '',
   }
-}
-
-export function appendMemory(note: string): string {
-  const dir = getHomeDir()
-  mkdirSync(dir, { recursive: true })
-  const file = join(dir, 'MEMORY.md')
-  const line = `- [${new Date().toISOString().slice(0, 10)}] ${note.trim()}\n`
-  appendFileSync(file, line, 'utf8')
-  return file
 }
 
 export interface StorageProfile {
@@ -407,4 +412,18 @@ export function probeEnvironment(cwd: string): AmbientEnv {
     rcloneRemotes,
     minioAliases,
   }
+}
+
+const MIB = 1024 * 1024
+
+/** The sandbox keeps objects in memory, so its limit is much lower. */
+export function getMaxUploadBytes(connectionId?: string): number {
+  const positive = (raw: unknown) => {
+    const n = Number(raw)
+    return Number.isSafeInteger(n) && n > 0 ? n : undefined
+  }
+  const general =
+    positive(process.env.SAGENT_MAX_UPLOAD_BYTES) ?? readUserConfig().maxUploadBytes ?? 512 * MIB
+  if (connectionId !== 'sandbox') return general
+  return Math.min(general, positive(process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES) ?? 64 * MIB)
 }

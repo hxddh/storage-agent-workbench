@@ -1,24 +1,18 @@
 /**
- * Progressive-Disclosure Skill Loader (`SKILL.md` + bundled executable scripts)
- * and `/learn` self-evolving skill persistence.
- *
- * Discovery priority (highest wins):
- *   1. Project `./.sagent/skills/<name>/SKILL.md`
- *   2. User    `~/.sagent/skills/<name>/SKILL.md`
- *   3. Built-in `<pkg>/skills/<name>/SKILL.md`
+ * Loads `SKILL.md` files on demand. A project's `./.sagent/skills` wins over the user's
+ * `<home>/skills`, which wins over the built-in ones. Skills are text; nothing in them is executed.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EMBEDDED_SKILLS } from '../generated/assets.js'
-import { getHomeDir } from './files.js'
+import { getHomeDir } from './db.js'
 
 export interface SkillSummary {
   name: string
   description: string
   source: 'builtin' | 'user' | 'project'
   dir: string
-  scripts: string[]
 }
 
 export interface LoadedSkill extends SkillSummary {
@@ -57,12 +51,6 @@ function loadEmbeddedSkills(out: Map<string, LoadedSkill>): void {
       description: parsed.description || 'Domain skill',
       source: 'builtin',
       dir: `<builtin>/${item.dirName}`,
-      scripts:
-        name === 's3-403-triage'
-          ? ['sagent eval-access']
-          : name === 'lakehouse-tables'
-            ? ['sagent inspect-table']
-            : [],
       body: parsed.body,
     })
   }
@@ -82,18 +70,11 @@ function scanSkillDir(
     try {
       const parsed = parseFrontmatter(readFileSync(skillMd, 'utf8'))
       const name = parsed.name || entry.name
-      const scriptsDir = join(dir, 'scripts')
-      const scripts = existsSync(scriptsDir)
-        ? readdirSync(scriptsDir)
-            .filter((f) => !f.startsWith('.'))
-            .map((f) => join(scriptsDir, f))
-        : []
       out.set(name, {
         name,
         description: parsed.description || 'Domain skill',
         source,
         dir,
-        scripts,
         body: parsed.body,
       })
     } catch {
@@ -122,24 +103,4 @@ export function loadSkill(cwd: string, name: string): LoadedSkill | null {
     [...all.values()].find((s) => s.name.toLowerCase() === name.toLowerCase()) ??
     null
   )
-}
-
-export function saveUserSkill(
-  name: string,
-  description: string,
-  body: string,
-): { path: string; evolved: boolean } {
-  const slug = name
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48)
-  if (!slug) throw new Error('Skill name must contain letters or numbers.')
-  const dir = join(getHomeDir(), 'skills', slug)
-  mkdirSync(dir, { recursive: true })
-  const filePath = join(dir, 'SKILL.md')
-  const evolved = existsSync(filePath)
-  const content = `---\nname: ${slug}\ndescription: ${JSON.stringify(description.trim())}\n---\n\n${body.trim()}\n`
-  writeFileSync(filePath, content, 'utf8')
-  return { path: filePath, evolved }
 }

@@ -1,11 +1,11 @@
 /**
- * Streaming secret redactor + dynamic literal secret scrubber + protected credential path guard.
- * Preserves AWS Account IDs, ARNs, bucket names, and diagnostic identifiers while
- * guaranteeing zero credential exfiltration (including custom DeepSeek/MinIO/OSS/COS secrets).
+ * Keeps credentials out of model input and saved sessions: scrubs known secrets and secret-looking
+ * text, and blocks reading credential files. A guard against accidents, not a sandbox.
  */
 import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, resolve } from 'node:path'
+import { getHomeDir } from '../state/db.js'
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [
@@ -22,7 +22,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
     '[REDACTED_API_KEY]',
   ],
   [
-    /((?:aws_secret_access_key|secretAccessKey|secret_access_key|accessKeySecret|access_key_secret|secretkey|secret_key|aws_session_token|sessionToken|session_token|x-amz-security-token)\s*[:=]\s*["']?)[^\s"',}\r\n]{12,}/gi,
+    /((?:aws_secret_access_key|secretAccessKey|secret_access_key|accessKeySecret|access_key_secret|secretkey|secret_key|aws_session_token|sessionToken|session_token|x-amz-security-token)["']?\s*[:=]\s*["']?)[^\s"',}\r\n]{12,}/gi,
     '$1[REDACTED_SECRET]',
   ],
   [/\b((?:AKIA|ASIA)[0-9A-Z]{16}\s*[,:=]\s*)([A-Za-z0-9/+=]{40})\b/g, '$1[REDACTED_AWS_SECRET]'],
@@ -37,8 +37,8 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(AccountKey=)[^;\s"']+/gi, '$1[REDACTED_KEY]'],
 ]
 
-/** Environment variables stripped from agent child shells (never needed by aws/rclone/duckdb CLIs). */
-export const CHILD_STRIPPED_ENV_KEYS: ReadonlySet<string> = new Set([
+/** Never passed to external MCP servers. */
+const CHILD_STRIPPED_ENV_KEYS: ReadonlySet<string> = new Set([
   'ANTHROPIC_API_KEY',
   'OPENAI_API_KEY',
   'GOOGLE_GENERATIVE_AI_API_KEY',
@@ -116,16 +116,16 @@ export function redactSecrets(input: string): string {
 }
 
 const PROTECTED_PATH_REGEXES: RegExp[] = [
-  /(^|[\\/])\.sagent[\\/](secrets\.json|web\.secret|config\.json)$/i,
-  /(^|[\\/])\.aws[\\/]credentials$/i,
+  /(^|[\\/])\.sagent[\\/](secrets\.json|web\.secret|config\.json|mcp\.json)$/i,
+  /(^|[\\/])\.aws[\\/](credentials$|config$|(sso|cli|login)[\\/])/i,
   /(^|[\\/])\.ossutilconfig$/i,
-  /(^|[\\/])\.cos\.yaml$/i,
-  /(^|[\\/])\.ssh[\\/](id_|config|authorized_keys|known_hosts|.*\.pem$)/i,
+  /(^|[\\/])\.cos\.(yaml|conf)$/i,
+  /(^|[\\/])\.ssh[\\/]/i,
   /(^|[\\/])\.netrc$/i,
-  /(^|[\\/])\.config[\\/]rclone[\\/]rclone\.conf$/i,
-  /(^|[\\/])\.mc[\\/]config\.json$/i,
-  /(^|[\\/])\.azure[\\/]msal_token_cache/i,
-  /(^|[\\/])\.config[\\/]gcloud[\\/](credentials\.db|access_tokens\.db|application_default_credentials\.json)$/i,
+  /(^|[\\/])rclone\.conf$/i,
+  /(^|[\\/])\.mc[\\/]config\.json/i,
+  /(^|[\\/])\.azure[\\/]/i,
+  /(^|[\\/])gcloud[\\/](credentials|access_tokens|legacy_credentials|application_default_credentials)/i,
 ]
 
 function expandUserPath(rawPath: string, cwd: string): string {
@@ -136,21 +136,24 @@ function expandUserPath(rawPath: string, cwd: string): string {
   return resolve(cwd, rawPath)
 }
 
-function isProtectedNormalized(normalized: string): boolean {
-  if (process.env.SAGENT_HOME) {
-    const sagentHome = resolve(process.env.SAGENT_HOME).replace(/\\/g, '/')
-    if (
-      normalized === `${sagentHome}/secrets.json` ||
-      normalized === `${sagentHome}/web.secret` ||
-      normalized === `${sagentHome}/config.json`
-    ) {
-      return true
+function isProtectedNormalized(path: string): boolean {
+  // Our own directory holds the state database and MCP credentials; only skills and notes are readable.
+  let homes = [getHomeDir()]
+  try {
+    homes = [...homes, realpathSync(getHomeDir())]
+  } catch {
+    // The directory does not exist yet.
+  }
+  for (const raw of homes) {
+    const home = resolve(raw).replace(/\\/g, '/')
+    if (path === home || path.startsWith(`${home}/`)) {
+      return !path.startsWith(`${home}/skills/`) && path !== `${home}/MEMORY.md`
     }
   }
-  return PROTECTED_PATH_REGEXES.some((re) => re.test(normalized))
+  return PROTECTED_PATH_REGEXES.some((re) => re.test(path))
 }
 
-/** Hard security boundary: resolves symlinks (`realpathSync`) so symlink escapes cannot read/write credentials. */
+/** Resolves symlinks (`realpathSync`) so symlink escapes cannot read/write credentials. */
 export function isProtectedCredentialPath(rawPath: string, cwd = process.cwd()): boolean {
   const expanded = expandUserPath(rawPath, cwd)
   const candidates = new Set<string>([expanded.replace(/\\/g, '/')])
@@ -174,27 +177,4 @@ export function isProtectedCredentialPath(rawPath: string, cwd = process.cwd()):
     if (isProtectedNormalized(c)) return true
   }
   return false
-}
-
-/** Detect shell commands attempting to inspect or exfiltrate protected credential files or secret env vars. */
-export function referencesProtectedCredentialPath(command: string): boolean {
-  const patterns = [
-    /\.sagent[\\/](?!tmp[\\/]|skills[\\/]|snapshots[\\/]|MEMORY\.md\b)(?:sec|web|conf|\*|[^\s"'`]*secret|[^\s"'`]*config)/i,
-    /\$SAGENT_HOME[\\/](?!tmp[\\/]|skills[\\/]|snapshots[\\/]|MEMORY\.md\b)/i,
-    /\$\{SAGENT_HOME\}[\\/](?!tmp[\\/]|skills[\\/]|snapshots[\\/]|MEMORY\.md\b)/i,
-    /\.aws[\\/]cred/i,
-    /\.ossutilconfig\b/i,
-    /\.cos\.yaml\b/i,
-    /\.ssh[\\/]/i,
-    /\.netrc\b/i,
-    /\.config[\\/]rclone\b/i,
-    /rclone\.conf\b/i,
-    /\.mc[\\/]config/i,
-    /application_default_credentials\.json/i,
-    /credentials\.db\b/i,
-    /msal_token_cache/i,
-    /\$\{?(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|GEMINI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OSS_ACCESS_KEY_SECRET|ALIBABA_CLOUD_ACCESS_KEY_SECRET|COS_SECRET_KEY|TENCENTCLOUD_SECRET_KEY|AZURE_STORAGE_KEY|AZURE_STORAGE_SAS_TOKEN|SAGENT_WEB_TOKEN|SAGENT_TOKEN|SAGENT_API_KEY)\b/i,
-    /\$env:(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|GEMINI_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|OSS_ACCESS_KEY_SECRET|COS_SECRET_KEY|SAGENT_WEB_TOKEN|SAGENT_TOKEN|SAGENT_API_KEY)\b/i,
-  ]
-  return patterns.some((re) => re.test(command))
 }
