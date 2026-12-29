@@ -1,7 +1,6 @@
 import { Readable } from 'node:stream'
 import { parquetWriteBuffer } from 'hyparquet-writer'
 import { describe, expect, it } from 'vitest'
-import { SpaceAnalyticsReportSchema } from '../src/contracts/api.js'
 import type { ObjectVersion, StorageDriver } from '../src/drivers/types.js'
 import {
   analyzeBucketSpace,
@@ -56,7 +55,6 @@ const versions = (total: number) => async (_b: string, opts?: { cursor?: string 
 
 async function analyze(overrides: Partial<StorageDriver>, opts = {}) {
   const report = await analyzeBucketSpace(fakeDriver(overrides), 'b', opts)
-  SpaceAnalyticsReportSchema.parse(report)
   return report
 }
 

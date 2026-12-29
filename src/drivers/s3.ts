@@ -953,12 +953,12 @@ export function serializeS3LifecycleRule(r: LifecycleRuleView): Record<string, u
   }
 
   const filter: Record<string, unknown> = {}
-  if (r.prefix && r.minObjectSizeBytes) {
+  if (r.prefix && r.minObjectSizeBytes !== undefined) {
     filter.And = {
       Prefix: r.prefix,
       ObjectSizeGreaterThan: r.minObjectSizeBytes,
     }
-  } else if (r.minObjectSizeBytes) {
+  } else if (r.minObjectSizeBytes !== undefined) {
     filter.ObjectSizeGreaterThan = r.minObjectSizeBytes
   } else {
     filter.Prefix = r.prefix ?? ''
