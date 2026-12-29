@@ -30,6 +30,13 @@ import {
   runStorageSetupWizard,
   runUninstall,
 } from './cli/manage.js'
+import { getDriver } from './drivers/registry.js'
+import {
+  listUnifiedSnapshots,
+  loadUnifiedSnapshot,
+  previewRollbackSafeFix,
+  rollbackUnifiedSnapshot,
+} from './engine/ops.js'
 import { APP_VERSION } from './generated/assets.js'
 import { evaluateAccess } from './generated/eval-access.mjs'
 import { inspectLocalTable } from './generated/inspect-table.mjs'
@@ -49,12 +56,6 @@ import {
   runStorageAudit,
 } from './storage/audit.js'
 import { formatCostTerminal, type StorageTier, simulateStorageTransition } from './storage/cost.js'
-import {
-  computeUnifiedDiff,
-  listSnapshots,
-  loadSnapshot,
-  rollbackBucketSnapshot,
-} from './storage/mutate.js'
 import {
   explainPresignedUrl,
   formatPresignedReport,
@@ -370,7 +371,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'snapshots') {
-    const snaps = listSnapshots(25)
+    const snaps = listUnifiedSnapshots(40)
     if (values.json) {
       console.log(JSON.stringify(snaps, null, 2))
       return
@@ -381,7 +382,7 @@ async function main(): Promise<void> {
     }
     for (const s of snaps) {
       console.log(
-        `${s.id}  s3://${s.bucket} [${s.kind}]  ${s.applied ? 'applied' : 'proposed'}${s.rolledBackAt ? ' (rolled back)' : ''}  ${s.createdAt.slice(0, 19)}`,
+        `${s.id}  s3://${s.bucket} [${s.actionId}]  ${s.applied ? 'applied' : 'proposed'}${s.rolledBackAt ? ' (rolled back)' : ''}  ${s.createdAt.slice(0, 19)}`,
       )
     }
     return
@@ -390,10 +391,12 @@ async function main(): Promise<void> {
   if (cmd === 'rollback') {
     const snapId = positionals[1]
     if (!snapId) throw new Error('Usage: sagent rollback <snapshot-id> [--yes]')
-    const snap = loadSnapshot(snapId)
-    if (!snap) throw new Error(`Snapshot "${snapId}" not found. Run "sagent snapshots" to list.`)
-    console.log(`Rollback s3://${snap.bucket} (${snap.kind}) -> pre-flight snapshot ${snap.id}`)
-    console.log(computeUnifiedDiff(snap.proposedParsed, snap.previousParsed))
+    const loaded = loadUnifiedSnapshot(snapId)
+    if (!loaded) throw new Error(`Snapshot "${snapId}" not found. Run "sagent snapshots" to list.`)
+    const snap = loaded.snapshot
+    const preview = previewRollbackSafeFix(snap)
+    console.log(`Rollback s3://${snap.bucket} (${snap.actionId}) -> pre-flight snapshot ${snap.id}`)
+    console.log(preview.diff)
     if (!values.yes) {
       if (!process.stdin.isTTY) {
         throw new Error('Non-interactive terminal: pass --yes to confirm rollback.')
@@ -409,8 +412,9 @@ async function main(): Promise<void> {
         rl.close()
       }
     }
-    const res = await rollbackBucketSnapshot(snapId)
-    console.log(`✓ Rollback complete (${res.action}) for s3://${res.bucket}`)
+    const driver = loaded.source === 'ops' ? getDriver(snap.connectionId) : undefined
+    const rolled = await rollbackUnifiedSnapshot(snapId, driver)
+    console.log(`✓ Rollback complete for s3://${rolled.bucket} (${rolled.id})`)
     return
   }
 

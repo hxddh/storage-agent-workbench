@@ -178,7 +178,11 @@ function tryExportAwsCliCredentials(
 }
 
 function readAmbientAwsProfile(profileName?: string): StorageProfile | null {
-  if (!profileName && process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
+  if (
+    (!profileName || profileName === 'aws-env') &&
+    process.env.AWS_ACCESS_KEY_ID &&
+    process.env.AWS_SECRET_ACCESS_KEY
+  ) {
     registerRuntimeSecret(process.env.AWS_SECRET_ACCESS_KEY)
     registerRuntimeSecret(process.env.AWS_SESSION_TOKEN)
     return {
@@ -192,7 +196,8 @@ function readAmbientAwsProfile(profileName?: string): StorageProfile | null {
     }
   }
 
-  const target = profileName || process.env.AWS_PROFILE || 'default'
+  const rawTarget = profileName || process.env.AWS_PROFILE || 'default'
+  const target = rawTarget.startsWith('aws:') ? rawTarget.slice(4) || 'default' : rawTarget
   const parseIni = (filePath: string): Record<string, Record<string, string>> => {
     if (!existsSync(filePath)) return {}
     const sections: Record<string, Record<string, string>> = {}
@@ -214,8 +219,11 @@ function readAmbientAwsProfile(profileName?: string): StorageProfile | null {
     return sections
   }
 
-  const creds = parseIni(join(homedir(), '.aws', 'credentials'))[target]
-  const cfg = parseIni(join(homedir(), '.aws', 'config'))[target]
+  const credsFile =
+    process.env.AWS_SHARED_CREDENTIALS_FILE || join(homedir(), '.aws', 'credentials')
+  const configFile = process.env.AWS_CONFIG_FILE || join(homedir(), '.aws', 'config')
+  const creds = parseIni(credsFile)[target]
+  const cfg = parseIni(configFile)[target]
   if (creds?.aws_access_key_id && creds?.aws_secret_access_key) {
     registerRuntimeSecret(creds.aws_secret_access_key)
     registerRuntimeSecret(creds.aws_session_token)

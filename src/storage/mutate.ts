@@ -15,6 +15,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { renderLegacyMutationHcl } from '../engine/hcl.js'
 import type { RiskLevel } from '../safety/policy.js'
 import { parseStrictPascalBpaSpec } from '../safety/url.js'
 import { getHomeDir, type StorageProfile } from '../state/files.js'
@@ -100,9 +101,14 @@ export function saveSnapshot(snap: BucketSnapshot): void {
 }
 
 export function loadSnapshot(id: string): BucketSnapshot | null {
+  if (!/^[a-zA-Z0-9_-]{6,80}$/.test(id)) return null
   const p = snapshotPath(id)
   if (!existsSync(p)) return null
-  return JSON.parse(readFileSync(p, 'utf8')) as BucketSnapshot
+  try {
+    return JSON.parse(readFileSync(p, 'utf8')) as BucketSnapshot
+  } catch {
+    return null
+  }
 }
 
 export function listSnapshots(limit = 20): BucketSnapshot[] {
@@ -356,74 +362,9 @@ export function renderTerraformResource(
   bucket: string,
   kind: BucketConfigKind,
   parsed: unknown,
+  rawXml?: string | null,
 ): string {
-  const resName = bucket.replace(/[^a-zA-Z0-9_]/g, '_')
-  if (kind === 'public-access-block') {
-    const p = parsed as PublicAccessBlockSpec
-    return `resource "aws_s3_bucket_public_access_block" "${resName}" {
-  bucket                  = "${bucket}"
-  block_public_acls       = ${p.BlockPublicAcls}
-  ignore_public_acls      = ${p.IgnorePublicAcls}
-  block_public_policy     = ${p.BlockPublicPolicy}
-  restrict_public_buckets = ${p.RestrictPublicBuckets}
-}`
-  }
-  if (kind === 'policy') {
-    return `resource "aws_s3_bucket_policy" "${resName}" {
-  bucket = "${bucket}"
-  policy = <<-JSON
-${JSON.stringify(parsed, null, 2)}
-  JSON
-}`
-  }
-  if (kind === 'encryption') {
-    const e = parsed as EncryptionSpec
-    return `resource "aws_s3_bucket_server_side_encryption_configuration" "${resName}" {
-  bucket = "${bucket}"
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm     = "${e.SSEAlgorithm}"${e.KMSMasterKeyID ? `\n      kms_master_key_id = "${e.KMSMasterKeyID}"` : ''}
-    }${e.BucketKeyEnabled !== undefined ? `\n    bucket_key_enabled = ${e.BucketKeyEnabled}` : ''}
-  }
-}`
-  }
-  const rules = (parsed as LifecycleRuleSpec[]) || []
-  const blocks = rules
-    .map((r) => {
-      const parts: string[] = [
-        `  rule {`,
-        `    id     = "${r.id}"`,
-        `    status = "${r.status || 'Enabled'}"`,
-        `    filter {`,
-        ...(r.prefix ? [`      prefix = "${r.prefix}"`] : []),
-        ...(r.objectSizeGreaterThan
-          ? [`      object_size_greater_than = ${r.objectSizeGreaterThan}`]
-          : []),
-        `    }`,
-      ]
-      for (const t of r.transitions || []) {
-        parts.push(
-          `    transition {\n      days          = ${t.days}\n      storage_class = "${t.storageClass}"\n    }`,
-        )
-      }
-      if (r.abortIncompleteMultipartDays) {
-        parts.push(
-          `    abort_incomplete_multipart_upload {\n      days_after_initiation = ${r.abortIncompleteMultipartDays}\n    }`,
-        )
-      }
-      if (r.expirationDays) {
-        parts.push(`    expiration {\n      days = ${r.expirationDays}\n    }`)
-      }
-      if (r.noncurrentVersionExpirationDays) {
-        parts.push(
-          `    noncurrent_version_expiration {\n      noncurrent_days = ${r.noncurrentVersionExpirationDays}\n    }`,
-        )
-      }
-      parts.push(`  }`)
-      return parts.join('\n')
-    })
-    .join('\n\n')
-  return `resource "aws_s3_bucket_lifecycle_configuration" "${resName}" {\n  bucket = "${bucket}"\n\n${blocks}\n}`
+  return renderLegacyMutationHcl(bucket, kind, parsed, 'apply', rawXml)
 }
 
 async function fetchLiveBucketConfig(
@@ -645,7 +586,7 @@ export async function proposeBucketMutation(opts: {
     summary,
     diff: computeUnifiedDiff(live.parsed, proposedParsed),
     warnings,
-    terraformHcl: renderTerraformResource(bucket, opts.kind, proposedParsed),
+    terraformHcl: renderTerraformResource(bucket, opts.kind, proposedParsed, proposedRaw),
     rollbackCommand: `sagent rollback ${snapId}`,
   }
 }
@@ -686,6 +627,14 @@ export async function applyBucketMutation(
 ): Promise<{ ok: boolean; snapshotId: string; verified: boolean; rollbackCommand: string }> {
   const snap = loadSnapshot(snapshotId)
   if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (snap.rolledBackAt) {
+    throw new Error(
+      `Snapshot "${snapshotId}" was already rolled back at ${snap.rolledBackAt}; create a fresh preview before re-applying.`,
+    )
+  }
+  if (snap.applied) {
+    throw new Error(`Snapshot "${snapshotId}" has already been applied.`)
+  }
   const profile = profileOverride ?? resolveStorageProfile(snap.profileName)
 
   // Optimistic concurrency guard: abort if live bucket config drifted since proposal!
@@ -736,6 +685,12 @@ export async function rollbackBucketSnapshot(
 ): Promise<{ ok: boolean; snapshotId: string; action: 'restored' | 'deleted'; bucket: string }> {
   const snap = loadSnapshot(snapshotId)
   if (!snap) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (!snap.applied) {
+    throw new Error(`Snapshot "${snapshotId}" was never applied; nothing to roll back.`)
+  }
+  if (snap.rolledBackAt) {
+    throw new Error(`Snapshot "${snapshotId}" was already rolled back at ${snap.rolledBackAt}.`)
+  }
   const profile = profileOverride ?? resolveStorageProfile(snap.profileName)
 
   if (!snap.existed || snap.previousRaw === null) {

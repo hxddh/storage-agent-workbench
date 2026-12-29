@@ -156,12 +156,13 @@ export function createMcpServer(cwd: string): McpServer {
       const driver = getDriver(profile)
       if (sql?.trim()) {
         return textResult(
-          await queryCloudObjectSql(driver, bucket, key, sql.trim(), maxRows ?? 200),
+          await queryCloudObjectSql(driver, bucket, key, sql.trim(), {
+            maxScanRows: 5000,
+            ...(maxRows !== undefined ? { maxResultRows: maxRows } : {}),
+          }),
         )
       }
-      return textResult(
-        await previewObject(driver, bucket, key, { maxRows: Math.min(50, maxRows ?? 50) }),
-      )
+      return textResult(await previewObject(driver, bucket, key, { maxRows: maxRows ?? 50 }))
     },
   )
 
@@ -277,7 +278,11 @@ export function createMcpServer(cwd: string): McpServer {
       }
       if (action === 'stat') return textResult(await driver.statObject(bucket, keyOrPrefix))
       if (action === 'head') {
-        return textResult(await previewObject(driver, bucket, keyOrPrefix, { maxRows: 50 }))
+        return textResult(
+          await previewObject(driver, bucket, keyOrPrefix, {
+            maxRows: Math.min(5000, limit ?? 50),
+          }),
+        )
       }
       return textResult(await driver.getBucketGovernance(bucket || driver.defaultBucket || ''))
     },

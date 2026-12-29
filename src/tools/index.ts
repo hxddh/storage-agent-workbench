@@ -20,17 +20,19 @@ import { inspectCloudLakehouseDetailed } from '../engine/lakehouse.js'
 import {
   applySafeFix,
   listOpsSnapshots,
-  loadOpsSnapshot,
+  listUnifiedSnapshots,
+  loadUnifiedSnapshot,
   previewRollbackSafeFix,
   previewSafeFix,
   probeCors,
   restoreDeletedObjects,
-  rollbackSafeFix,
+  rollbackUnifiedSnapshot,
   runDriverAudit,
   type SafeFixActionId,
   scanDeletedObjects,
 } from '../engine/ops.js'
 import { previewObject } from '../engine/preview.js'
+import { searchBucketObjects } from '../engine/search.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { transferManager } from '../engine/transfers.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
@@ -140,57 +142,30 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         } else if (operation === 'search') {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
-          const q = String(p.query || p.q || '')
-            .trim()
-            .toLowerCase()
+          const q = String(p.query || p.q || '').trim()
           if (!bucket) throw new Error('bucket is required for search')
           if (!q) throw new Error('params.query is required for search')
-          const maxMatches = Math.min(200, Math.max(1, limit ?? 100))
-          const matches: Array<{
-            key: string
-            size: number
-            lastModified?: string
-            storageClass?: string
-          }> = []
-          let cursor: string | undefined
-          let scanned = 0
-          let truncated = false
-          for (let page = 0; page < 20; page++) {
-            if (ctx.signal?.aborted) throw new Error('Search aborted')
-            const res = await driver.listObjects(bucket, {
-              prefix: keyOrPrefix,
-              delimiter: '',
-              maxKeys: 1000,
-              cursor,
-            })
-            for (const obj of res.objects) {
-              scanned++
-              if (obj.key.toLowerCase().includes(q)) {
-                matches.push({
-                  key: obj.key,
-                  size: obj.size,
-                  lastModified: obj.lastModified,
-                  storageClass: obj.storageClass,
-                })
-                if (matches.length >= maxMatches) {
-                  truncated = true
-                  break
-                }
-              }
-            }
-            if (matches.length >= maxMatches) break
-            if (!res.truncated || !res.nextCursor) break
-            cursor = res.nextCursor
-            if (page === 19) truncated = true
-          }
-          out = {
-            bucket,
+          const res = await searchBucketObjects(driver, bucket, {
             prefix: keyOrPrefix,
             query: q,
-            matchesCount: matches.length,
-            scannedObjects: scanned,
-            truncated,
-            objects: matches,
+            limit: Math.min(200, Math.max(1, limit ?? 100)),
+            maxPages: 20,
+            maxScan: 20_000,
+            signal: ctx.signal,
+          })
+          out = {
+            bucket: res.bucket,
+            prefix: res.prefix,
+            query: res.query.toLowerCase(),
+            matchesCount: res.objects.length,
+            scannedObjects: res.scanned,
+            truncated: res.truncated,
+            objects: res.objects.map((obj) => ({
+              key: obj.key,
+              size: obj.size,
+              lastModified: obj.lastModified,
+              storageClass: obj.storageClass,
+            })),
           }
         } else if (operation === 'stat') {
           const driver = getDriver(profile)
@@ -200,13 +175,16 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
           out = await previewObject(driver, bucket, keyOrPrefix, {
-            maxRows: Math.min(50, limit ?? 50),
+            maxRows: Math.min(5000, limit ?? 50),
           })
         } else if (operation === 'sql_query') {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
           const sql = String(p.sql || 'SELECT * FROM data LIMIT 50')
-          const res = await queryCloudObjectSql(driver, bucket, keyOrPrefix, sql, limit ?? 5000)
+          const res = await queryCloudObjectSql(driver, bucket, keyOrPrefix, sql, {
+            maxScanRows: 5000,
+            ...(limit !== undefined ? { maxResultRows: limit } : {}),
+          })
           out = { ...res, connectionId: driver.id }
         } else if (operation === 'inspect_bucket') {
           const driver = getDriver(profile)
@@ -329,6 +307,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         } else {
           const cap = Math.min(100, limit ?? 20)
           out = {
+            snapshots: listUnifiedSnapshots(cap),
             opsSnapshots: listOpsSnapshots(cap),
             legacySnapshots: listSnapshots(cap),
           }
@@ -365,7 +344,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
 
     propose_bucket_change: tool({
       description:
-        'Unified Safe Mutation Protocol for bucket governance & security/cost remediation across Sandbox, AWS S3, Aliyun OSS, Tencent COS, R2, and MinIO. Supports: (1) `safe_fix_action` (one of 8 multi-cloud Safe Fixes: enable_bpa, add_abort_mpu_7d, fix_128kib_lifecycle, enable_encryption_aes256, remove_public_policy_wildcard, add_noncurrent_expire_90d, abort_stale_multiparts, apply_cors_rule), (2) `rollback_snapshot_id` (1-click rollback of an applied OpsSnapshot), or (3) raw `kind` + `proposed` (policy, lifecycle, public-access-block, encryption). Always snapshots live state, generates Diff + Terraform HCL, and asks human approval unless `export_terraform_only: true`.',
+        'Unified Safe Mutation Protocol for bucket governance & security/cost remediation across Sandbox, AWS S3, Aliyun OSS, Tencent COS, R2, and MinIO. Supports: (1) `safe_fix_action` (one of 8 multi-cloud Safe Fixes: enable_bpa, add_abort_mpu_7d, fix_128kib_lifecycle, enable_encryption_aes256, remove_public_policy_wildcard, add_noncurrent_expire_90d, abort_stale_multiparts, apply_cors_rule), (2) `rollback_snapshot_id` (1-click rollback of any applied ops_* or snap_* snapshot), or (3) raw `kind` + `proposed` (policy, lifecycle, public-access-block, encryption). Always snapshots live state, generates Diff + Terraform HCL, and asks human approval unless `export_terraform_only: true`.',
       inputSchema: z.object({
         bucket: z.string().optional().describe('Target bucket name (e.g. prod-datalake)'),
         safe_fix_action: z
@@ -385,7 +364,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         rollback_snapshot_id: z
           .string()
           .optional()
-          .describe('Existing OpsSnapshot ID to roll back'),
+          .describe('Existing snapshot ID (ops_* or snap_*) to roll back'),
         kind: z
           .enum(['policy', 'lifecycle', 'public-access-block', 'encryption'])
           .optional()
@@ -419,19 +398,59 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         merge,
         export_terraform_only,
       }) => {
-        // Mode 1: Rollback an OpsSnapshot
+        // Mode 1: Rollback any unified snapshot (`ops_*` or legacy `snap_*`)
         if (rollback_snapshot_id?.trim()) {
           const snapId = rollback_snapshot_id.trim()
-          const snap = loadOpsSnapshot(snapId)
-          if (!snap) throw new Error(`Snapshot "${snapId}" not found`)
-          const driver = getDriver(profile || snap.connectionId)
+          const loaded = loadUnifiedSnapshot(snapId)
+          if (!loaded) throw new Error(`Snapshot "${snapId}" not found`)
+          const snap = loaded.snapshot
+          const resolveCanonicalConn = (name: string): string => {
+            try {
+              return getDriver(name).id
+            } catch {
+              return name
+            }
+          }
+          const snapCanonical = snap.connectionId ? resolveCanonicalConn(snap.connectionId) : ''
+          let driver: ReturnType<typeof getDriver> | undefined
+          if (loaded.source === 'ops') {
+            driver = getDriver(profile || snap.connectionId)
+            if (
+              snap.connectionId &&
+              driver.id.toLowerCase() !== snap.connectionId.toLowerCase() &&
+              driver.id.toLowerCase() !== snapCanonical.toLowerCase()
+            ) {
+              throw new Error(
+                `Snapshot "${snapId}" belongs to connection "${snap.connectionId}", not "${driver.id}".`,
+              )
+            }
+          } else if (profile?.trim()) {
+            let resolvedId = profile.trim()
+            try {
+              driver = getDriver(profile.trim())
+              resolvedId = driver.id
+            } catch {
+              // Fall back to raw profile string for legacy-only profiles
+            }
+            if (
+              snap.connectionId &&
+              resolvedId.toLowerCase() !== snap.connectionId.toLowerCase() &&
+              resolvedId.toLowerCase() !== snapCanonical.toLowerCase() &&
+              profile.trim().toLowerCase() !== snap.connectionId.toLowerCase()
+            ) {
+              throw new Error(
+                `Snapshot "${snapId}" belongs to connection "${snap.connectionId}", not "${resolvedId}".`,
+              )
+            }
+          }
+          const targetConn = driver?.id || snap.connectionId
+          const rbPreview = previewRollbackSafeFix(snap)
           if (export_terraform_only) {
-            const rbPreview = previewRollbackSafeFix(snap)
             return redactSecrets(
               JSON.stringify(
                 {
                   snapshotId: snap.id,
-                  connectionId: driver.id,
+                  connectionId: targetConn,
                   bucket: snap.bucket,
                   actionId: snap.actionId,
                   title: `Rollback: ${snap.title}`,
@@ -454,11 +473,11 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
             risk: 'destructive',
             category: 'safe-fix-rollback',
             reason: `Roll back "${snap.title}" on ${snap.bucket} (snapshot: ${snap.id})`,
-            preview: `Target connection: ${driver.id}\nBucket: ${snap.bucket}\nAction: ${snap.actionId}\nRestores previous state captured at ${snap.createdAt}.`,
+            preview: `Target connection: ${targetConn}\nBucket: ${snap.bucket}\nAction: ${snap.actionId}\nRestores previous state captured at ${snap.createdAt}.\n\n--- STRUCTURAL DIFF ---\n${rbPreview.diff.slice(0, 1200)}\n\n--- TERRAFORM EQUIVALENT ---\n${rbPreview.terraformHcl.slice(0, 800)}`,
           })
-          const rolled = await rollbackSafeFix(driver, snap.id)
+          const rolled = await rollbackUnifiedSnapshot(snap.id, driver)
           ctx.onMutationApplied?.({
-            connectionId: driver.id,
+            connectionId: rolled.connectionId,
             bucket: snap.bucket,
             kind: 'safe-fix-rollback',
           })
@@ -476,6 +495,8 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
                     ? 'applied'
                     : 'preview',
                 rolledBackAt: rolled.rolledBackAt,
+                diff: rbPreview.diff,
+                terraformHcl: rbPreview.terraformHcl,
               },
               null,
               2,
@@ -510,6 +531,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
                   applied: false,
                   previousState: snap.previousState,
                   proposedState: snap.proposedState,
+                  diff: snap.diff,
                   terraformHcl: snap.terraformHcl,
                 },
                 null,
@@ -524,7 +546,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
             risk: isDestructiveFix ? 'destructive' : 'write',
             category: `safe-fix-${safe_fix_action}`,
             reason: `${snap.title} (connection: ${driver.id}, snapshot: ${snap.id})`,
-            preview: `--- PREVIOUS ---\n${JSON.stringify(snap.previousState, null, 2).slice(0, 800)}\n\n--- PROPOSED ---\n${JSON.stringify(snap.proposedState, null, 2).slice(0, 800)}\n\n--- TERRAFORM EQUIVALENT ---\n${snap.terraformHcl.slice(0, 700)}`,
+            preview: `--- STRUCTURAL DIFF ---\n${snap.diff.slice(0, 1400)}\n\n--- TERRAFORM EQUIVALENT ---\n${snap.terraformHcl.slice(0, 900)}`,
           })
           const applied = await applySafeFix(driver, snap.id)
           ctx.onMutationApplied?.({
@@ -543,6 +565,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
                 summary: applied.title,
                 status: applied.applied ? 'applied' : 'preview',
                 applied: applied.applied,
+                diff: applied.diff,
                 terraformHcl: applied.terraformHcl,
               },
               null,
@@ -564,13 +587,16 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           profileName: profile,
           merge,
         })
+        const resolvedConn = plan.snapshot.profileName || profile || 'default'
         if (export_terraform_only) {
           return redactSecrets(
             JSON.stringify(
               {
                 mode: 'terraform-only',
                 snapshotId: plan.snapshot.id,
+                connectionId: resolvedConn,
                 bucket: bucket.trim(),
+                title: plan.summary,
                 summary: plan.summary,
                 warnings: plan.warnings,
                 diff: plan.diff,
@@ -594,7 +620,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         })
         const applied = await applyBucketMutation(plan.snapshot.id)
         ctx.onMutationApplied?.({
-          connectionId: profile,
+          connectionId: resolvedConn,
           bucket: bucket.trim(),
           kind: `s3-${kind}`,
         })
@@ -602,11 +628,14 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           JSON.stringify(
             {
               ...applied,
+              connectionId: resolvedConn,
               applied: true,
               status: 'applied',
               bucket: bucket.trim(),
+              title: plan.summary,
               summary: plan.summary,
               warnings: plan.warnings,
+              diff: plan.diff,
               terraformHcl: plan.terraformHcl,
             },
             null,

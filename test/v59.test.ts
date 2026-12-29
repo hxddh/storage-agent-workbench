@@ -582,7 +582,7 @@ describe('v59.0.0 bug fixes & Agent-Native platform', () => {
         expect(sqlCards[0].sourceTruncated).toBe(true)
       }
 
-      // Mode-3 legacy snap_ IDs must never populate ops_ snapshotId
+      // Mode-3 raw snap_* IDs are now first-class unified snapshots on Action Cards
       const legacyCard = extractActionCardsFromToolResult(
         'c_m3',
         'propose_bucket_change',
@@ -591,7 +591,7 @@ describe('v59.0.0 bug fixes & Agent-Native platform', () => {
       )
       expect(legacyCard[0]?.kind).toBe('safe_fix')
       if (legacyCard[0]?.kind === 'safe_fix') {
-        expect(legacyCard[0].snapshotId).toBeUndefined()
+        expect(legacyCard[0].snapshotId).toBe('snap_prod-datalake_123')
         expect(legacyCard[0].applied).toBe(true)
       }
 

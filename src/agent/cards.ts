@@ -279,7 +279,6 @@ export function extractActionCardsFromToolResult(
     const bkt = typeof out.bucket === 'string' ? out.bucket : String(inp.bucket || '')
     const actionId =
       typeof inp.safe_fix_action === 'string' ? (inp.safe_fix_action as SafeFixActionId) : undefined
-    const isOpsSnap = Boolean(snapId?.startsWith('ops_'))
     const isRollback = Boolean(
       out.status === 'rollback-preview' ||
         out.status === 'rolled-back' ||
@@ -291,7 +290,7 @@ export function extractActionCardsFromToolResult(
         out.status === 'rolled-back' ||
         (out.ok === true && out.verified !== undefined),
     )
-    if (snapId && bkt && (isOpsSnap || actionId || isApplied)) {
+    if (snapId && bkt) {
       return [
         {
           kind: 'safe_fix',
@@ -300,13 +299,13 @@ export function extractActionCardsFromToolResult(
             typeof out.connectionId === 'string' && out.connectionId ? out.connectionId : conn,
           bucket: bkt,
           actionId,
-          snapshotId: isOpsSnap ? snapId : undefined,
+          snapshotId: snapId,
           title: String(out.title || out.summary || `Safe Change on ${bkt}`),
           summary: String(out.summary || out.title || '').slice(0, 160),
           applied: isApplied,
           ...(isRollback ? { rollback: true } : {}),
-          ...(isRollback && typeof out.diff === 'string' ? { diff: out.diff } : {}),
-          ...(isRollback && typeof out.terraformHcl === 'string'
+          ...(typeof out.diff === 'string' && out.diff ? { diff: out.diff } : {}),
+          ...(typeof out.terraformHcl === 'string' && out.terraformHcl
             ? { terraformHcl: out.terraformHcl }
             : {}),
         },

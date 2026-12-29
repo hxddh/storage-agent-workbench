@@ -61,6 +61,37 @@ function uniqueId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
 }
 
+function parseApprovalPreview(raw: string): {
+  summary: string
+  diff: string
+  hcl: string
+} {
+  const text = String(raw || '')
+  const diffMarker = '--- STRUCTURAL DIFF ---'
+  const hclMarker = '--- TERRAFORM EQUIVALENT ---'
+  const diffIdx = text.indexOf(diffMarker)
+  const hclIdx = text.indexOf(hclMarker)
+  if (diffIdx === -1 && hclIdx === -1) {
+    return { summary: text.trim(), diff: '', hcl: '' }
+  }
+  const firstIdx =
+    diffIdx !== -1 && hclIdx !== -1 ? Math.min(diffIdx, hclIdx) : Math.max(diffIdx, hclIdx)
+  const summary = text.slice(0, firstIdx).trim()
+  let diff = ''
+  let hcl = ''
+  if (diffIdx !== -1) {
+    const start = diffIdx + diffMarker.length
+    const end = hclIdx > diffIdx ? hclIdx : text.length
+    diff = text.slice(start, end).trim()
+  }
+  if (hclIdx !== -1) {
+    const start = hclIdx + hclMarker.length
+    const end = diffIdx > hclIdx ? diffIdx : text.length
+    hcl = text.slice(start, end).trim()
+  }
+  return { summary, diff, hcl }
+}
+
 export function CopilotSidebar(props: {
   lang: Lang
   open: boolean
@@ -94,9 +125,13 @@ export function CopilotSidebar(props: {
   const [wide, setWide] = useState(false)
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({})
   const [approval, setApproval] = useState<PendingApproval | null>(null)
+  const [approvalTab, setApprovalTab] = useState<'diff' | 'hcl' | 'summary'>('diff')
   const [tokenUsage, setTokenUsage] = useState<{ inTok: number; outTok: number } | null>(null)
   const [resuming, setResuming] = useState(false)
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null)
+  const approvalCardRef = useRef<HTMLDivElement | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
+  const stickToBottomRef = useRef(true)
   const streamingRef = useRef(false)
   const resumingRef = useRef(false)
   const sessionIdRef = useRef('')
@@ -116,8 +151,19 @@ export function CopilotSidebar(props: {
     }
   }, [])
 
-  const scrollToBottom = useCallback(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  const scrollToBottom = useCallback((instant = false, force = false) => {
+    if (!force && !stickToBottomRef.current) return
+    if (force) stickToBottomRef.current = true
+    const el = messagesScrollRef.current
+    if (el) {
+      if (instant) {
+        el.scrollTop = el.scrollHeight
+      } else {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+      }
+      return
+    }
+    bottomRef.current?.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'end' })
   }, [])
 
   const abortRef = useRef<AbortController | null>(null)
@@ -128,6 +174,89 @@ export function CopilotSidebar(props: {
     ((text: string, opts?: { skipUserBubble?: boolean }) => Promise<void>) | null
   >(null)
   const [approving, setApproving] = useState(false)
+
+  const submitApproval = useCallback(
+    async (decision: 'allow-once' | 'allow-session' | 'deny') => {
+      if (!approval || approving) return
+      setApproving(true)
+      try {
+        await apiJson('/api/approve', {
+          method: 'POST',
+          body: JSON.stringify({ id: approval.id, decision }),
+        })
+        setApproval(null)
+      } catch (err) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: uniqueId('e'),
+            role: 'error',
+            text: err instanceof Error ? err.message : String(err),
+          },
+        ])
+      } finally {
+        setApproving(false)
+      }
+    },
+    [approval, approving],
+  )
+
+  // Always bring newly mounted approval card + action buttons into the visible viewport post-commit
+  useEffect(() => {
+    if (!approval) return
+    const parsed = parseApprovalPreview(approval.preview)
+    setApprovalTab(parsed.diff ? 'diff' : parsed.hcl ? 'hcl' : 'summary')
+    let raf2 = 0
+    const raf1 = window.requestAnimationFrame(() => {
+      scrollToBottom(true, true)
+      approvalCardRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+      raf2 = window.requestAnimationFrame(() => {
+        scrollToBottom(true, true)
+        approvalCardRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+      })
+    })
+    return () => {
+      window.cancelAnimationFrame(raf1)
+      if (raf2) window.cancelAnimationFrame(raf2)
+    }
+  }, [approval, scrollToBottom])
+
+  // Keep newly committed messages scrolled into view only while pinned to bottom
+  useEffect(() => {
+    if (messages.length === 0) return
+    const raf = window.requestAnimationFrame(() => {
+      scrollToBottom(true, false)
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [messages.length, scrollToBottom])
+
+  // Keyboard shortcuts while an approval card is active: Cmd/Ctrl+Enter -> Approve Once, Esc -> Deny
+  // Never hijack open modals ([role="dialog"]) or editable inputs (e.g. SQL Studio textarea)
+  useEffect(() => {
+    if (!props.open || !approval || approving) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented) return
+      if (document.querySelector('[role="dialog"]')) return
+      const target = e.target as HTMLElement | null
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        Boolean(target?.isContentEditable)
+      if (isEditable) return
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault()
+        e.stopPropagation()
+        void submitApproval('allow-once')
+      } else if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        void submitApproval('deny')
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [props.open, approval, approving, submitApproval])
 
   useEffect(() => {
     return () => {
@@ -871,7 +1000,15 @@ export function CopilotSidebar(props: {
         </div>
 
         {/* Messages Feed */}
-        <div className="flex-1 space-y-3.5 overflow-y-auto p-4">
+        <div
+          ref={messagesScrollRef}
+          data-testid="agent-messages-scroll"
+          onScroll={(e) => {
+            const el = e.currentTarget
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72
+          }}
+          className="flex-1 space-y-3.5 overflow-y-auto p-4"
+        >
           {messages.length === 0 && (
             <div className="flex flex-col items-center pt-5 pb-2 text-center">
               <div
@@ -1047,70 +1184,175 @@ export function CopilotSidebar(props: {
           )}
 
           {/* Inline Approval Card */}
-          {approval && (
-            <div className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-[12px]">
-              <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
-                <ShieldAlert className="h-4 w-4" />
-                {t(props.lang, 'approvalRequired')} ({approval.risk})
-              </div>
-              <div className="text-[11.5px] leading-relaxed">{approval.reason}</div>
-              <pre
-                className="max-h-36 overflow-auto rounded-xl border p-2.5 font-mono-num text-[10.5px]"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-              >
-                {approval.preview}
-              </pre>
-              <div className="flex flex-wrap gap-1.5">
-                {(
-                  [
-                    { id: 'allow-once', label: t(props.lang, 'allowOnce') },
-                    { id: 'allow-session', label: t(props.lang, 'allowSession') },
-                    { id: 'deny', label: t(props.lang, 'deny') },
-                  ] as const
-                ).map((dec) => (
-                  <button
-                    key={dec.id}
-                    type="button"
-                    disabled={approving}
-                    onClick={async () => {
-                      if (approving) return
-                      setApproving(true)
-                      try {
-                        await apiJson('/api/approve', {
-                          method: 'POST',
-                          body: JSON.stringify({ id: approval.id, decision: dec.id }),
-                        })
-                        setApproval(null)
-                      } catch (err) {
-                        setMessages((prev) => [
-                          ...prev,
-                          {
-                            id: uniqueId('e'),
-                            role: 'error',
-                            text: err instanceof Error ? err.message : String(err),
-                          },
-                        ])
-                      } finally {
-                        setApproving(false)
-                      }
-                    }}
-                    className={`rounded-lg px-3 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                      dec.id === 'deny'
-                        ? 'border border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
-                        : 'btn-primary'
-                    }`}
-                  >
-                    {dec.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+          {approval &&
+            (() => {
+              const parsed = parseApprovalPreview(approval.preview)
+              const hasStructured = Boolean(parsed.diff || parsed.hcl)
+              const activeTab =
+                approvalTab === 'diff' && parsed.diff
+                  ? 'diff'
+                  : approvalTab === 'hcl' && parsed.hcl
+                    ? 'hcl'
+                    : parsed.summary
+                      ? 'summary'
+                      : parsed.diff
+                        ? 'diff'
+                        : 'hcl'
+              return (
+                <div
+                  ref={approvalCardRef}
+                  data-testid="agent-approval-card"
+                  className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-[12px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                      <ShieldAlert className="h-4 w-4 shrink-0" />
+                      {t(props.lang, 'approvalRequired')} ({approval.risk})
+                    </div>
+                    <span className="font-mono-num text-[10px] opacity-65">⌘↵ / Esc</span>
+                  </div>
+                  <div className="text-[11.5px] leading-relaxed">{approval.reason}</div>
+                  {hasStructured ? (
+                    <div
+                      className="overflow-hidden rounded-xl border"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: 'var(--bg-canvas)',
+                      }}
+                    >
+                      <div
+                        className="flex items-center gap-1 border-b px-2 py-1 text-[10px] font-medium"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: 'var(--bg-elevated)',
+                        }}
+                      >
+                        {parsed.diff && (
+                          <button
+                            type="button"
+                            onClick={() => setApprovalTab('diff')}
+                            className={`rounded px-2 py-0.5 transition ${
+                              activeTab === 'diff'
+                                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                : 'opacity-65 hover:opacity-100'
+                            }`}
+                          >
+                            Diff
+                          </button>
+                        )}
+                        {parsed.hcl && (
+                          <button
+                            type="button"
+                            onClick={() => setApprovalTab('hcl')}
+                            className={`rounded px-2 py-0.5 transition ${
+                              activeTab === 'hcl'
+                                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                : 'opacity-65 hover:opacity-100'
+                            }`}
+                          >
+                            Terraform HCL
+                          </button>
+                        )}
+                        {parsed.summary && (
+                          <button
+                            type="button"
+                            onClick={() => setApprovalTab('summary')}
+                            className={`rounded px-2 py-0.5 transition ${
+                              activeTab === 'summary'
+                                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                : 'opacity-65 hover:opacity-100'
+                            }`}
+                          >
+                            {zh ? '摘要' : 'Summary'}
+                          </button>
+                        )}
+                      </div>
+                      <pre className="max-h-40 overflow-auto p-2.5 font-mono-num text-[10.5px] leading-relaxed">
+                        {activeTab === 'diff'
+                          ? parsed.diff.split('\n').map((ln, idx) => (
+                              <div
+                                key={idx}
+                                className={
+                                  ln.startsWith('+ ')
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : ln.startsWith('- ')
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'opacity-75'
+                                }
+                              >
+                                {ln}
+                              </div>
+                            ))
+                          : activeTab === 'hcl'
+                            ? parsed.hcl
+                            : parsed.summary}
+                      </pre>
+                    </div>
+                  ) : (
+                    <pre
+                      className="max-h-36 overflow-auto rounded-xl border p-2.5 font-mono-num text-[10.5px]"
+                      style={{
+                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: 'var(--bg-canvas)',
+                      }}
+                    >
+                      {approval.preview}
+                    </pre>
+                  )}
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'allow-once', label: t(props.lang, 'allowOnce') },
+                        { id: 'allow-session', label: t(props.lang, 'allowSession') },
+                        { id: 'deny', label: t(props.lang, 'deny') },
+                      ] as const
+                    ).map((dec) => (
+                      <button
+                        key={dec.id}
+                        type="button"
+                        data-approval-action={dec.id}
+                        disabled={approving}
+                        onClick={() => void submitApproval(dec.id)}
+                        className={`rounded-lg px-3 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                          dec.id === 'deny'
+                            ? 'border border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                            : 'btn-primary'
+                        }`}
+                      >
+                        {dec.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )
+            })()}
           <div ref={bottomRef} />
         </div>
 
         {/* Floating Input Composer (stays active during streaming for live Mid-Turn Steer) */}
-        <div className="p-3">
+        <div className="space-y-1.5 p-3">
+          {props.selectedKeys.length > 0 && (
+            <div
+              className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1 text-[10.5px]"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <span className="truncate font-mono-num">
+                {zh
+                  ? `已关联选中 ${props.selectedKeys.length} 个对象`
+                  : `Grounded on ${props.selectedKeys.length} selected object(s)`}
+                {props.selectedKeys.length === 1
+                  ? `: ${props.selectedKeys[0]!.split('/').pop()}`
+                  : ''}
+              </span>
+              <span className="shrink-0 text-[10px] opacity-65">
+                {zh ? '直接对话即可操作' : 'Ready'}
+              </span>
+            </div>
+          )}
           <div className="surface-card flex items-end gap-1.5 rounded-2xl p-2.5 transition focus-within:border-indigo-500/60 focus-within:ring-2 focus-within:ring-indigo-500/15">
             <textarea
               rows={2}

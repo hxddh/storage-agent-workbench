@@ -320,6 +320,7 @@ export interface OpsSnapshot {
   terraformHcl: string
   applied: boolean
   rolledBackAt?: string
+  source?: 'ops' | 'legacy'
 }
 
 export interface DeletedObjectCandidate {

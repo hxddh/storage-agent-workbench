@@ -211,4 +211,198 @@ test.describe('Layer 5: Slow-Network Async Races, Error Chaos, Steer Follow-Up &
     expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 2)
     expect(pageErrors).toEqual([])
   })
+
+  test('Agent approval_request auto-scrolls approval card & buttons into viewport even on tall overflowing chat feed', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = []
+    page.on('pageerror', (e) => pageErrors.push(e.message))
+
+    await page.route('**/api/state', async (route) => {
+      const resp = await route.fetch()
+      const data = (await resp.json()) as Record<string, unknown>
+      data.configured = true
+      data.model = 'openai/gpt-4o'
+      await route.fulfill({ response: resp, json: data })
+    })
+
+    // Simulate a true open SSE stream that emits 42 paragraphs + tool_start + approval_request
+    // and stays open (just like real /api/chat) until /api/approve is called.
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window)
+      let releaseStream: ((decision: string) => void) | null = null
+      ;(window as unknown as { __approvedDecision?: string }).__approvedDecision = ''
+      window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url.includes('/api/approve') && init?.method === 'POST') {
+          const parsed = JSON.parse(String(init.body || '{}')) as { decision?: string }
+          ;(window as unknown as { __approvedDecision?: string }).__approvedDecision =
+            parsed.decision || ''
+          releaseStream?.(parsed.decision || 'allow-once')
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url.includes('/api/chat') && init?.method === 'POST') {
+          const enc = new TextEncoder()
+          const filler = Array.from(
+            { length: 42 },
+            (_, idx) =>
+              `Line ${idx + 1}: Inspecting bucket governance, lifecycle transitions, and IAM statements.`,
+          ).join('\n\n')
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (ev: string, data: unknown) => {
+                controller.enqueue(enc.encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`))
+              }
+              send('session', { sessionId: 'sess_approval_scroll' })
+              send('text', { delta: filler })
+              send('tool_start', {
+                callId: 'call_fix_1',
+                name: 'propose_bucket_change',
+                input: { bucket: 'prod-datalake' },
+              })
+              setTimeout(() => {
+                send('approval_request', {
+                  id: 'apr_e2e_1',
+                  tool: 'propose_bucket_change',
+                  risk: 'write',
+                  category: 'safe-fix-enable_bpa',
+                  reason: 'Enable all 4 Block Public Access flags on prod-datalake',
+                  preview:
+                    '--- STRUCTURAL DIFF ---\n- blockPublicAcls: false\n+ blockPublicAcls: true\n\n--- TERRAFORM EQUIVALENT ---\nresource "aws_s3_bucket_public_access_block" "prod_datalake" {\n  bucket = "prod-datalake"\n  block_public_acls = true\n}',
+                })
+              }, 80)
+              releaseStream = () => {
+                send('tool_end', {
+                  callId: 'call_fix_1',
+                  name: 'propose_bucket_change',
+                  ok: true,
+                  summary: 'Applied BPA on prod-datalake',
+                })
+                send('done', {
+                  sessionId: 'sess_approval_scroll',
+                  answer: 'BPA enabled.',
+                  inputTokens: 10,
+                  outputTokens: 5,
+                  aborted: false,
+                })
+                controller.close()
+              }
+            },
+          })
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          })
+        }
+        return origFetch(input, init)
+      }
+    })
+
+    await openWorkbench(page)
+    const agentInput = page.locator('textarea').last()
+    if (!(await agentInput.isVisible().catch(() => false))) {
+      await page.locator('main').getByRole('button', { name: /^Agent/i }).first().click()
+    }
+    await expect(agentInput).toBeVisible()
+    await agentInput.fill('Enable BPA on prod-datalake')
+    await agentInput.press('Enter')
+
+    const approvalCard = page.getByTestId('agent-approval-card')
+    await expect(approvalCard).toBeVisible({ timeout: 5000 })
+    const allowBtn = approvalCard.locator('[data-approval-action="allow-once"]')
+    await expect(allowBtn).toBeVisible()
+
+    // Wait for post-commit auto-scroll and assert approval card + button sit strictly inside scroll viewport
+    await page.waitForTimeout(200)
+    const geom = await page.evaluate(() => {
+      const scroller = document.querySelector('[data-testid="agent-messages-scroll"]')
+      const card = document.querySelector('[data-testid="agent-approval-card"]')
+      const btn = document.querySelector('[data-approval-action="allow-once"]')
+      if (!scroller || !card || !btn) return null
+      const sr = scroller.getBoundingClientRect()
+      const cr = card.getBoundingClientRect()
+      const br = btn.getBoundingClientRect()
+      return {
+        scrollHeight: scroller.scrollHeight,
+        clientHeight: scroller.clientHeight,
+        scrollTop: scroller.scrollTop,
+        scrollerBottom: sr.bottom,
+        scrollerTop: sr.top,
+        cardBottom: cr.bottom,
+        btnBottom: br.bottom,
+        btnTop: br.top,
+      }
+    })
+    expect(geom).not.toBeNull()
+    expect(geom!.scrollHeight).toBeGreaterThan(geom!.clientHeight)
+    expect(geom!.scrollTop).toBeGreaterThan(0)
+    expect(geom!.btnTop).toBeGreaterThanOrEqual(geom!.scrollerTop - 2)
+    expect(geom!.btnBottom).toBeLessThanOrEqual(geom!.scrollerBottom + 4)
+
+    // Verify inline Terraform HCL tab works directly inside approval card
+    await approvalCard.getByRole('button', { name: 'Terraform HCL' }).click()
+    await expect(approvalCard).toContainText('aws_s3_bucket_public_access_block')
+
+    await allowBtn.click()
+    await expect(approvalCard).toHaveCount(0)
+    const decision = await page.evaluate(
+      () => (window as unknown as { __approvedDecision?: string }).__approvedDecision,
+    )
+    expect(decision).toBe('allow-once')
+    expect(pageErrors).toEqual([])
+  })
+
+  test('SnapshotsModal displays unified snapshots (ops_* and legacy snap_*) matching /api/state count', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = []
+    page.on('pageerror', (e) => pageErrors.push(e.message))
+
+    await page.route('**/api/ops/snapshots', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          opsSnapshots: [
+            {
+              id: 'ops_e2e_1',
+              createdAt: '2026-12-29T05:00:00.000Z',
+              connectionId: 'sandbox',
+              bucket: 'prod-datalake',
+              actionId: 'enable_bpa',
+              title: 'Enable all 4 Block Public Access flags on prod-datalake',
+              diff: '+ blockPublicAcls: true',
+              terraformHcl: 'resource "aws_s3_bucket_public_access_block" "prod_datalake" {}',
+              applied: true,
+              source: 'ops',
+            },
+            {
+              id: 'snap_raw_e2e_2',
+              createdAt: '2026-12-29T04:55:00.000Z',
+              connectionId: 'local-raw',
+              bucket: 'raw-bkt',
+              actionId: 'raw_policy',
+              title: 'Raw policy change on raw-bkt',
+              diff: '+ policy',
+              terraformHcl: 'resource "aws_s3_bucket_policy" "raw_bkt" {}',
+              applied: true,
+              source: 'legacy',
+            },
+          ],
+          snapshots: [],
+        }),
+      })
+    })
+
+    await openWorkbench(page)
+    await page.getByRole('button', { name: /快照|Snapshots/i }).first().click()
+    const items = page.getByTestId('snapshots-modal-item')
+    await expect(items).toHaveCount(2)
+    await expect(page.getByText('snap_raw_e2e_2')).toBeVisible()
+    await expect(page.getByText('RAW', { exact: true })).toBeVisible()
+    expect(pageErrors).toEqual([])
+  })
 })

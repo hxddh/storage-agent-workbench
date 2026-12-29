@@ -173,7 +173,9 @@ function clampFiniteInt(
   max: number,
 ): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
-  return Math.min(max, Math.max(min, Math.trunc(value)))
+  const n = Math.trunc(value)
+  if (n < 1) return fallback
+  return Math.min(max, Math.max(min, n))
 }
 
 export async function previewObject(
@@ -182,7 +184,7 @@ export async function previewObject(
   key: string,
   opts?: { maxRows?: number; maxBytes?: number },
 ): Promise<ObjectPreviewResult> {
-  const maxRows = clampFiniteInt(opts?.maxRows, 100, 10, 10_000)
+  const maxRows = clampFiniteInt(opts?.maxRows, 100, 1, 10_000)
   const maxBytes = clampFiniteInt(opts?.maxBytes, 256 * 1024, 16 * 1024, 4 * 1024 * 1024)
   const stat = await driver.statObject(bucket, key)
   const lower = key.toLowerCase()
