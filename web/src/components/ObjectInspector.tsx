@@ -22,12 +22,14 @@ import {
   apiJson,
   assistObjectSql,
   copyToClipboard,
+  messageOf,
   qs,
   queryObjectSql,
-  restoreDeletedItems,
   type SqlQueryResponse,
   triggerSafeDownload,
 } from '../api'
+import { useChanges } from '../changes'
+import { guard, useDirty } from '../dirty'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { ObjectPreviewResult, ObjectStat, ObjectVersion } from '../types'
 import { BrandMark } from './BrandMark'
@@ -153,6 +155,60 @@ function JsonSyntaxView(props: { text: string }) {
   )
 }
 
+const VERSIONS_CUT = {
+  zh: '版本太多，只显示了最近的一部分。',
+  en: 'There are too many versions. Only the newest are shown.',
+}
+
+const READ_ONLY: Record<string, { zh: string; en: string }> = {
+  truncated: { zh: '只读：文件太大，只载入了一部分', en: 'Read-only: only part of it is loaded' },
+  too_large: { zh: '只读：文件太大，不能在这里编辑', en: 'Read-only: too large to edit here' },
+  gzip: { zh: '只读：gzip 压缩文件', en: 'Read-only: gzip' },
+  not_utf8: { zh: '只读：不是 UTF-8 文本', en: 'Read-only: not UTF-8 text' },
+  mixed_eol: { zh: '只读：换行符不统一，保存会改动原文', en: 'Read-only: mixed line endings' },
+}
+
+/** What the preview leaves out, so that part of a file is never taken for all of it. */
+function PreviewNotes(props: { lang: Lang; preview: ObjectPreviewResult }) {
+  const { preview: p } = props
+  const zh = props.lang === 'zh'
+  const notes = [...p.warnings]
+  if (p.kind === 'table' || p.kind === 'parquet') {
+    if (p.truncated && p.rows.length > 0) {
+      notes.push(
+        zh
+          ? `只载入了前 ${p.rows.length} 行。筛选和导出也只针对这些行。`
+          : `Only the first ${p.rows.length} rows are loaded. Filter and export cover only these.`,
+      )
+    }
+    if (p.kind === 'table' && p.badRows > 0) {
+      notes.push(
+        zh ? `有 ${p.badRows} 行无法解析，没有显示。` : `${p.badRows} rows could not be parsed.`,
+      )
+    }
+    if (p.kind === 'parquet' && p.schemaOnly) {
+      notes.push(
+        zh ? '数据行太大，没有载入，只显示结构。' : 'The rows are too large to load. Schema only.',
+      )
+    }
+  } else if (p.kind === 'image' && p.truncated) {
+    notes.push(zh ? '图片太大，没有完整载入。' : 'The image is too large to load in full.')
+  }
+  if (notes.length === 0) return null
+  return (
+    <div
+      data-testid="preview-notes"
+      className="mb-3 space-y-0.5 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300"
+    >
+      {notes.map((n) => (
+        <div key={n} className="break-words">
+          {n}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export function ObjectInspector(props: {
   lang: Lang
   conn: string
@@ -167,7 +223,6 @@ export function ObjectInspector(props: {
   onToggleExpanded: () => void
   onClose: () => void
   onAskCopilot: (prompt: string) => void
-  onMutated: () => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [inspectorTab, setInspectorTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
@@ -178,6 +233,8 @@ export function ObjectInspector(props: {
   const [preview, setPreview] = useState<ObjectPreviewResult | null>(null)
   const [stat, setStat] = useState<ObjectStat | null>(null)
   const [versions, setVersions] = useState<ObjectVersion[]>([])
+  /** Why the version list is missing or not complete. */
+  const [versionsNote, setVersionsNote] = useState('')
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
 
@@ -188,6 +245,9 @@ export function ObjectInspector(props: {
   const [editing, setEditing] = useState(false)
   const [editDraft, setEditDraft] = useState('')
   const [editSaving, setEditSaving] = useState(false)
+  const [editStart, setEditStart] = useState('')
+  useDirty('object-edit', editing && editDraft !== editStart)
+  const changes = useChanges()
 
   const [tagDraftKey, setTagDraftKey] = useState('')
   const [tagDraftVal, setTagDraftVal] = useState('')
@@ -200,7 +260,6 @@ export function ObjectInspector(props: {
   const [sqlError, setSqlError] = useState('')
   const [sqlAssistInput, setSqlAssistInput] = useState('')
   const [sqlAssisting, setSqlAssisting] = useState(false)
-  const [sqlAssistNote, setSqlAssistNote] = useState('')
 
   const sqlTextRef = useRef(sqlText)
   sqlTextRef.current = sqlText
@@ -215,15 +274,14 @@ export function ObjectInspector(props: {
   const loadedIdentityRef = useRef('')
   const activeObjRef = useRef({ conn: props.conn, bucket: props.bucket, key: props.objectKey })
   activeObjRef.current = { conn: props.conn, bucket: props.bucket, key: props.objectKey }
+  const langRef = useRef(props.lang)
+  langRef.current = props.lang
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
 
   const zh = props.lang === 'zh'
   const uriScheme = props.provider === 'oss' ? 'oss' : props.provider === 'cos' ? 'cos' : 's3'
   const fileName = props.objectKey.split('/').pop() || props.objectKey
-  const isGzipped =
-    /\.gz$/i.test(props.objectKey) || stat?.contentEncoding?.toLowerCase() === 'gzip'
-
   const copySafe = useCallback(
     async (text: string, okMsg?: string) => {
       const ok = await copyToClipboard(text)
@@ -256,7 +314,7 @@ export function ObjectInspector(props: {
         setSqlResult(res)
       } catch (err) {
         if (seq !== sqlSeqRef.current) return
-        setSqlError(err instanceof Error ? err.message : String(err))
+        setSqlError(messageOf(err))
       } finally {
         if (seq === sqlSeqRef.current) setSqlRunning(false)
       }
@@ -273,16 +331,12 @@ export function ObjectInspector(props: {
       const targetKey = props.objectKey
       const seq = ++sqlAssistSeqRef.current
       setSqlAssisting(true)
-      setSqlAssistNote('')
       try {
         const cols =
           preview && (preview.kind === 'parquet' || preview.kind === 'table')
             ? preview.columns
             : sqlResult?.columns || []
         const res = await assistObjectSql({
-          conn: targetConn,
-          bucket: targetBucket,
-          key: targetKey,
           instruction: inst || (zh ? '修复当前 SQL 报错' : 'Fix the current SQL error'),
           currentSql: sqlTextRef.current,
           lastError: errToFix,
@@ -299,13 +353,12 @@ export function ObjectInspector(props: {
         if (res.sql) {
           setSqlText(res.sql)
           sqlTextRef.current = res.sql
-          setSqlAssistNote(res.explanation)
           if (!errToFix) setSqlAssistInput('')
           void runSql(targetKey, res.sql)
         }
       } catch (err) {
         if (seq !== sqlAssistSeqRef.current) return
-        onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
+        onNotifyRef.current(messageOf(err), 'err')
       } finally {
         if (seq === sqlAssistSeqRef.current) setSqlAssisting(false)
       }
@@ -341,6 +394,7 @@ export function ObjectInspector(props: {
       setPreview(null)
       setStat(null)
       setVersions([])
+      setVersionsNote('')
       setLoadError('')
       setEditing(false)
       setEditDraft('')
@@ -351,7 +405,6 @@ export function ObjectInspector(props: {
       setCopiedUrl(false)
       setSqlResult(null)
       setSqlError('')
-      setSqlAssistNote('')
       const incomingSql =
         initialSqlRef.current &&
         initialSqlRef.current.key === key &&
@@ -365,23 +418,30 @@ export function ObjectInspector(props: {
       setLoading(true)
       try {
         const [statRes, prevRes] = await Promise.all([
-          apiJson<{ stat: ObjectStat; versions: ObjectVersion[] }>(
-            `/api/objects/stat${qs({ conn: props.conn, bucket: props.bucket, key })}`,
-          ),
+          apiJson<{
+            stat: ObjectStat
+            versions: ObjectVersion[]
+            versionsTruncated?: boolean
+            versionsUnreadable?: string
+          }>(`/api/objects/stat${qs({ conn: props.conn, bucket: props.bucket, key })}`),
           apiJson<ObjectPreviewResult>(
             `/api/objects/preview${qs({ conn: props.conn, bucket: props.bucket, key, maxRows: 100 })}`,
           ),
         ])
         if (seq !== loadSeqRef.current) return
         setStat(statRes.stat)
-        setVersions(statRes.versions || [])
+        setVersions(statRes.versions)
+        setVersionsNote(
+          statRes.versionsUnreadable ??
+            (statRes.versionsTruncated ? VERSIONS_CUT[langRef.current] : ''),
+        )
         setPreview(prevRes)
         if (tab === 'sql' && (prevRes.kind === 'parquet' || prevRes.kind === 'table')) {
           void runSql(key, defaultSql)
         }
       } catch (err) {
         if (seq !== loadSeqRef.current) return
-        const msg = err instanceof Error ? err.message : String(err)
+        const msg = messageOf(err)
         setLoadError(msg)
         onNotifyRef.current(msg, 'err')
       } finally {
@@ -445,34 +505,29 @@ export function ObjectInspector(props: {
     async (ttl?: number) => {
       const expiresInSec = ttl ?? presignTtlRef.current
       const seq = ++presignSeqRef.current
-      try {
-        const res = await apiJson<{ url: string }>('/api/objects/presign', {
-          method: 'POST',
-          body: JSON.stringify({
-            conn: props.conn,
-            bucket: props.bucket,
-            key: props.objectKey,
-            expiresInSec,
-          }),
-        })
-        if (seq !== presignSeqRef.current) return
-        setPresignedUrl(res.url)
-        const copied = await copyToClipboard(res.url)
-        onNotifyRef.current(
-          copied
-            ? zh
-              ? '已生成并复制临时分享链接'
-              : 'Generated and copied presigned share URL'
-            : zh
-              ? '已生成临时分享链接（请手动复制）'
-              : 'Generated presigned share URL',
-        )
-      } catch (err) {
-        if (seq !== presignSeqRef.current) return
-        onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
-      }
+      const done = await changes.run(
+        {
+          conn: props.conn,
+          bucket: props.bucket,
+          intent: { type: 'share', key: props.objectKey, expiresInSec },
+        },
+        { quiet: true },
+      )
+      const url = done?.receipt?.shareUrl
+      if (seq !== presignSeqRef.current || !url) return
+      setPresignedUrl(url)
+      const copied = await copyToClipboard(url)
+      onNotifyRef.current(
+        copied
+          ? zh
+            ? '已生成并复制临时分享链接'
+            : 'Generated and copied presigned share URL'
+          : zh
+            ? '已生成临时分享链接（请手动复制）'
+            : 'Generated presigned share URL',
+      )
     },
-    [props.conn, props.bucket, props.objectKey, zh],
+    [props.conn, props.bucket, props.objectKey, zh, changes],
   )
 
   useEffect(() => {
@@ -483,84 +538,61 @@ export function ObjectInspector(props: {
     }
   }, [props.presignRequest, props.objectKey, handlePresign])
 
+  const isOpen = (target: { conn: string; bucket: string; key: string }) =>
+    activeObjRef.current.conn === target.conn &&
+    activeObjRef.current.bucket === target.bucket &&
+    activeObjRef.current.key === target.key
+
   const handleSaveInlineEdit = async () => {
-    if (editSaving || isGzipped || loadError) return
-    if (!preview || (preview.kind !== 'json' && preview.kind !== 'text') || preview.truncated)
-      return
+    if (editSaving || !preview || (preview.kind !== 'json' && preview.kind !== 'text')) return
+    if (!preview.editable) return
     const target = { ...activeObjRef.current }
-    const isJson = preview.kind === 'json' || target.key.toLowerCase().endsWith('.json')
-    if (isJson) {
+    if (preview.kind === 'json' || target.key.toLowerCase().endsWith('.json')) {
       try {
         JSON.parse(editDraft)
       } catch (err) {
-        onNotifyRef.current(
-          zh
-            ? `JSON 格式错误：${err instanceof Error ? err.message : String(err)}`
-            : `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
-          'err',
-        )
+        onNotifyRef.current(`${zh ? 'JSON 格式错误' : 'Invalid JSON'}: ${messageOf(err)}`, 'err')
         return
       }
     }
+    // Text boxes only know "\n", so put back what the file had.
+    const lines = preview.eol === 'crlf' ? editDraft.replace(/\n/g, '\r\n') : editDraft
     setEditSaving(true)
     try {
-      const contentType =
-        stat?.contentType ||
-        (isJson ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8')
-      await apiJson('/api/objects/upload', {
-        method: 'POST',
-        headers: {
-          'x-sagent-conn': target.conn,
-          'x-sagent-bucket': encodeURIComponent(target.bucket),
-          'x-sagent-key': encodeURIComponent(target.key),
-          'content-type': contentType,
+      const [done] = await changes.upload([
+        {
+          ...target,
+          body: new Blob([preview.hasBom ? '\uFEFF' : '', lines]),
+          contentType: stat?.contentType,
+          baseEtag: preview.etag,
         },
-        body: new Blob([editDraft], { type: contentType }),
-      })
-      onNotifyRef.current(zh ? `已保存 ${fileName} 到云端` : `Saved ${fileName} to cloud`)
-      if (
-        activeObjRef.current.conn === target.conn &&
-        activeObjRef.current.bucket === target.bucket &&
-        activeObjRef.current.key === target.key
-      ) {
+      ])
+      if (done?.status !== 'applied') return
+      onNotifyRef.current(zh ? `已保存 ${fileName}` : `Saved ${fileName}`)
+      if (isOpen(target)) {
         setEditing(false)
         await loadObject(target.key, 'preview')
-        props.onMutated()
       }
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
     } finally {
       setEditSaving(false)
     }
   }
 
   const handleAddTag = async () => {
-    if (!stat || !tagDraftKey.trim() || tagSaving || loadError) return
+    if (!stat || !tagDraftKey.trim() || tagSaving || stat.tagsUnreadable) return
     const target = { ...activeObjRef.current }
-    const nextTags = { ...stat.tags, [tagDraftKey.trim()]: tagDraftVal.trim() }
+    const tags = { ...stat.tags, [tagDraftKey.trim()]: tagDraftVal.trim() }
     setTagSaving(true)
     try {
-      await apiJson('/api/objects/tags', {
-        method: 'POST',
-        body: JSON.stringify({
-          conn: target.conn,
-          bucket: target.bucket,
-          key: target.key,
-          tags: nextTags,
-        }),
+      const done = await changes.run({
+        conn: target.conn,
+        bucket: target.bucket,
+        intent: { type: 'tags', key: target.key, tags, baseTags: stat.tags },
       })
-      if (
-        activeObjRef.current.conn === target.conn &&
-        activeObjRef.current.bucket === target.bucket &&
-        activeObjRef.current.key === target.key
-      ) {
-        setStat((cur) => (cur ? { ...cur, tags: nextTags } : cur))
-        setTagDraftKey('')
-        setTagDraftVal('')
-      }
-      onNotifyRef.current(zh ? '已保存对象标签' : 'Saved object tag')
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
+      if (done?.status !== 'applied' || !isOpen(target)) return
+      setStat((cur) => (cur ? { ...cur, tags } : cur))
+      setTagDraftKey('')
+      setTagDraftVal('')
     } finally {
       setTagSaving(false)
     }
@@ -571,31 +603,22 @@ export function ObjectInspector(props: {
     const target = { ...activeObjRef.current }
     setRestoringVersionId(v.versionId)
     try {
-      await restoreDeletedItems({
+      const done = await changes.run({
         conn: target.conn,
         bucket: target.bucket,
-        items: [{ key: v.key, deleteMarkerVersionId: v.versionId }],
+        intent: { type: 'undelete', keys: [v.key] },
       })
-      onNotifyRef.current(zh ? `已恢复 ${v.key}` : `Restored ${v.key}`)
-      if (
-        activeObjRef.current.conn === target.conn &&
-        activeObjRef.current.bucket === target.bucket &&
-        activeObjRef.current.key === target.key
-      ) {
-        void loadObject(target.key, 'versions')
-        props.onMutated()
-      }
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
+      if (done?.status === 'applied' && isOpen(target)) void loadObject(target.key, 'versions')
     } finally {
-      if (
-        activeObjRef.current.conn === target.conn &&
-        activeObjRef.current.bucket === target.bucket &&
-        activeObjRef.current.key === target.key
-      ) {
-        setRestoringVersionId(null)
-      }
+      if (isOpen(target)) setRestoringVersionId(null)
     }
+  }
+
+  const stopEditing = () => {
+    guard(() => {
+      setEditing(false)
+      setEditDraft('')
+    })
   }
 
   const copyCell = (val: unknown) => {
@@ -616,20 +639,21 @@ export function ObjectInspector(props: {
   const sqlPresets = useMemo(() => {
     if (!preview || (preview.kind !== 'parquet' && preview.kind !== 'table')) return []
     const cols = preview.columns
-    const firstStr = cols[1] || cols[0] || '*'
+    const firstStr = cols[1] ?? cols[0] ?? ''
+    const quoted = `"${firstStr.replaceAll('"', '""')}"`
     const out = [
       { label: 'Top 50', sql: 'SELECT * FROM data LIMIT 50' },
       {
         label: zh ? `按 ${firstStr} 分组` : `Group by ${firstStr}`,
-        sql: `SELECT ${firstStr}, COUNT(*) AS cnt FROM data GROUP BY ${firstStr} ORDER BY cnt DESC LIMIT 25`,
+        sql: `SELECT ${quoted}, COUNT(*) AS cnt FROM data GROUP BY ${quoted} ORDER BY cnt DESC LIMIT 25`,
       },
     ]
-    if (cols.includes('http_status')) {
+    if (['http_status', 'bucket', 'operation', 'latency_ms'].every((c) => cols.includes(c))) {
       out.push({
         label: zh ? '4xx/5xx 异常' : '4xx/5xx Errors',
         sql: 'SELECT bucket, operation, http_status, COUNT(*) AS errs, AVG(latency_ms) AS avg_ms FROM data WHERE http_status >= 400 GROUP BY bucket, operation, http_status ORDER BY errs DESC',
       })
-    } else if (cols.includes('amount_usd')) {
+    } else if (cols.includes('amount_usd') && cols.includes('region')) {
       out.push({
         label: zh ? '按区域汇总金额' : 'Revenue by Region',
         sql: 'SELECT region, COUNT(*) AS orders, SUM(amount_usd) AS total_usd, AVG(amount_usd) AS avg_usd FROM data GROUP BY region ORDER BY total_usd DESC',
@@ -742,10 +766,7 @@ export function ObjectInspector(props: {
           </button>
           <button
             type="button"
-            onClick={() => {
-              setEditing(false)
-              props.onClose()
-            }}
+            onClick={props.onClose}
             className="btn-ghost rounded-lg p-1.5"
             aria-label="Close"
           >
@@ -921,11 +942,6 @@ export function ObjectInspector(props: {
                     : 'Write SQL'}
               </button>
             </div>
-            {sqlAssistNote && (
-              <div className="px-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                {sqlAssistNote}
-              </div>
-            )}
 
             <div className="flex flex-wrap items-center gap-1.5">
               {sqlPresets.map((pr) => (
@@ -982,12 +998,12 @@ export function ObjectInspector(props: {
                     <>
                       <span>
                         {zh
-                          ? `返回 ${sqlResult.rows.length}/${sqlResult.totalMatched} 行 · 扫描 ${sqlResult.scannedRows.toLocaleString()} 行 · ${sqlResult.elapsedMs}ms`
-                          : `${sqlResult.rows.length}/${sqlResult.totalMatched} rows · scanned ${sqlResult.scannedRows.toLocaleString()} · ${sqlResult.elapsedMs}ms`}
+                          ? `返回 ${sqlResult.rows.length}/${sqlResult.totalMatched ?? '?'} 行 · 扫描 ${sqlResult.scannedRows.toLocaleString()} 行 · ${sqlResult.elapsedMs}ms`
+                          : `${sqlResult.rows.length}/${sqlResult.totalMatched ?? '?'} rows · scanned ${sqlResult.scannedRows.toLocaleString()} · ${sqlResult.elapsedMs}ms`}
                       </span>
                       {sqlResult.truncatedSource && (
                         <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                          {zh ? '源数据已截断' : 'Source truncated'}
+                          {zh ? '只查询了文件的一部分' : 'Only part of the file was queried'}
                         </span>
                       )}
                     </>
@@ -1057,6 +1073,14 @@ export function ObjectInspector(props: {
               </div>
             )}
 
+            {sqlResult && sqlResult.notes.length > 0 && (
+              <div className="space-y-0.5 text-[11.5px] text-amber-700 dark:text-amber-300">
+                {sqlResult.notes.map((n) => (
+                  <div key={n}>{n}</div>
+                ))}
+              </div>
+            )}
+
             {sqlResult && (
               <div
                 className="max-h-[500px] overflow-auto rounded-xl border"
@@ -1104,30 +1128,203 @@ export function ObjectInspector(props: {
             )}
           </div>
         ) : inspectorTab === 'preview' && preview ? (
-          preview.kind === 'parquet' ? (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap gap-1.5 font-mono-num text-[11px]">
-                  <span className="rounded-md bg-violet-500/12 px-2 py-0.5 font-semibold text-violet-700 dark:text-violet-300">
-                    PARQUET
-                  </span>
-                  <span
-                    className="rounded-md px-2 py-0.5"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    {preview.rowCount.toLocaleString()} {zh ? '行' : 'rows'} ·{' '}
-                    {preview.schema.length} {zh ? '列' : 'cols'}
-                  </span>
-                  <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
-                    {zh ? '按需读取' : 'Range'} {formatBytes(preview.rangeBytesFetched)} /{' '}
-                    {formatBytes(preview.size)}
-                  </span>
+          <>
+            <PreviewNotes lang={props.lang} preview={preview} />
+            {preview.kind === 'parquet' ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-1.5 font-mono-num text-[11px]">
+                    <span className="rounded-md bg-violet-500/12 px-2 py-0.5 font-semibold text-violet-700 dark:text-violet-300">
+                      PARQUET
+                    </span>
+                    <span
+                      className="rounded-md px-2 py-0.5"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      {preview.rowCount.toLocaleString()} {zh ? '行' : 'rows'} ·{' '}
+                      {preview.schema.length} {zh ? '列' : 'cols'}
+                    </span>
+                    <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
+                      {zh ? '按需读取' : 'Range'} {formatBytes(preview.rangeBytesFetched)} /{' '}
+                      {formatBytes(preview.size)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {parquetSubTab === 'data' && (
+                      <div
+                        className="flex items-center rounded-lg border px-2 py-0.5 transition focus-within:border-indigo-500/60"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: 'var(--bg-canvas)',
+                        }}
+                      >
+                        <Search className="h-3 w-3 opacity-45" />
+                        <input
+                          value={previewFilter}
+                          onChange={(e) => setPreviewFilter(e.target.value)}
+                          placeholder={zh ? '筛选预览行...' : 'Filter rows...'}
+                          className="w-24 bg-transparent pl-1.5 text-[11px] outline-none"
+                        />
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportRowsFile(fileName, preview.columns, filteredPreviewRows, 'csv')
+                      }
+                      className="btn-ghost rounded-md border px-2 py-0.5 text-[11px] font-medium"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      {t(props.lang, 'exportCsv')}
+                    </button>
+                    <div
+                      className="flex rounded-lg p-0.5 text-[11px]"
+                      style={{ backgroundColor: 'var(--bg-elevated)' }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setParquetSubTab('data')}
+                        className={`rounded-md px-2.5 py-0.5 font-medium transition ${
+                          parquetSubTab === 'data' ? 'shadow-xs' : 'opacity-65'
+                        }`}
+                        style={{
+                          backgroundColor:
+                            parquetSubTab === 'data' ? 'var(--bg-panel)' : 'transparent',
+                        }}
+                      >
+                        {zh ? '数据' : 'Data'} ({filteredPreviewRows.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setParquetSubTab('schema')}
+                        className={`rounded-md px-2.5 py-0.5 font-medium transition ${
+                          parquetSubTab === 'schema' ? 'shadow-xs' : 'opacity-65'
+                        }`}
+                        style={{
+                          backgroundColor:
+                            parquetSubTab === 'schema' ? 'var(--bg-panel)' : 'transparent',
+                        }}
+                      >
+                        {zh ? '结构' : 'Schema'} ({preview.schema.length})
+                      </button>
+                    </div>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  {parquetSubTab === 'data' && (
+
+                {parquetSubTab === 'schema' ? (
+                  <div
+                    className="overflow-hidden rounded-xl border"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
+                      <thead>
+                        <tr
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            color: 'var(--text-muted)',
+                          }}
+                        >
+                          <th
+                            className="border-b px-3 py-2"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            {zh ? '列名' : 'Column'}
+                          </th>
+                          <th
+                            className="border-b px-3 py-2"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            {zh ? '物理类型' : 'Physical Type'}
+                          </th>
+                          <th
+                            className="border-b px-3 py-2"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            {zh ? '逻辑 / 约束' : 'Logical / Repetition'}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {preview.schema.map((col) => (
+                          <tr
+                            key={col.name}
+                            className="border-b last:border-b-0"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            <td className="px-3 py-2 font-semibold text-indigo-600 dark:text-indigo-300">
+                              {col.name}
+                            </td>
+                            <td className="px-3 py-2 text-violet-600 dark:text-violet-300">
+                              {col.type}
+                            </td>
+                            <td className="px-3 py-2 opacity-65">
+                              {col.convertedType || col.repetition || '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div
+                    className="max-h-[580px] overflow-auto rounded-xl border"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
+                      <thead className="sticky top-0 z-10">
+                        <tr style={{ backgroundColor: 'var(--bg-elevated)' }}>
+                          {preview.columns.map((c) => (
+                            <th
+                              key={c}
+                              className="whitespace-nowrap border-b px-2.5 py-2 font-semibold"
+                              style={{
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              {c}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredPreviewRows.map((row, idx) => (
+                          <tr
+                            key={idx}
+                            className="border-b transition-colors last:border-b-0 hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            {preview.columns.map((c) => (
+                              <td
+                                key={c}
+                                onClick={() => copyCell(row[c])}
+                                title={zh ? '点击复制单元格值' : 'Click to copy cell'}
+                                className="max-w-[200px] cursor-copy truncate whitespace-nowrap px-2.5 py-1.5"
+                              >
+                                {renderCellValue(c, row[c])}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ) : preview.kind === 'table' ? (
+              <div className="space-y-2.5">
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 font-mono-num text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <span>
+                    {preview.format.toUpperCase()} · {filteredPreviewRows.length}{' '}
+                    {zh ? '行' : 'rows'} · {preview.columns.length} {zh ? '列' : 'cols'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
                     <div
                       className="flex items-center rounded-lg border px-2 py-0.5 transition focus-within:border-indigo-500/60"
                       style={{
@@ -1143,106 +1340,18 @@ export function ObjectInspector(props: {
                         className="w-24 bg-transparent pl-1.5 text-[11px] outline-none"
                       />
                     </div>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      exportRowsFile(fileName, preview.columns, filteredPreviewRows, 'csv')
-                    }
-                    className="btn-ghost rounded-md border px-2 py-0.5 text-[11px] font-medium"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    {t(props.lang, 'exportCsv')}
-                  </button>
-                  <div
-                    className="flex rounded-lg p-0.5 text-[11px]"
-                    style={{ backgroundColor: 'var(--bg-elevated)' }}
-                  >
                     <button
                       type="button"
-                      onClick={() => setParquetSubTab('data')}
-                      className={`rounded-md px-2.5 py-0.5 font-medium transition ${
-                        parquetSubTab === 'data' ? 'shadow-xs' : 'opacity-65'
-                      }`}
-                      style={{
-                        backgroundColor:
-                          parquetSubTab === 'data' ? 'var(--bg-panel)' : 'transparent',
-                      }}
+                      onClick={() =>
+                        exportRowsFile(fileName, preview.columns, filteredPreviewRows, 'csv')
+                      }
+                      className="btn-ghost rounded-md border px-2 py-0.5 font-medium"
+                      style={{ borderColor: 'var(--border-subtle)' }}
                     >
-                      {zh ? '数据' : 'Data'} ({filteredPreviewRows.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setParquetSubTab('schema')}
-                      className={`rounded-md px-2.5 py-0.5 font-medium transition ${
-                        parquetSubTab === 'schema' ? 'shadow-xs' : 'opacity-65'
-                      }`}
-                      style={{
-                        backgroundColor:
-                          parquetSubTab === 'schema' ? 'var(--bg-panel)' : 'transparent',
-                      }}
-                    >
-                      {zh ? '结构' : 'Schema'} ({preview.schema.length})
+                      {t(props.lang, 'exportCsv')}
                     </button>
                   </div>
                 </div>
-              </div>
-
-              {parquetSubTab === 'schema' ? (
-                <div
-                  className="overflow-hidden rounded-xl border"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
-                    <thead>
-                      <tr
-                        style={{
-                          backgroundColor: 'var(--bg-elevated)',
-                          color: 'var(--text-muted)',
-                        }}
-                      >
-                        <th
-                          className="border-b px-3 py-2"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        >
-                          {zh ? '列名' : 'Column'}
-                        </th>
-                        <th
-                          className="border-b px-3 py-2"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        >
-                          {zh ? '物理类型' : 'Physical Type'}
-                        </th>
-                        <th
-                          className="border-b px-3 py-2"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        >
-                          {zh ? '逻辑 / 约束' : 'Logical / Repetition'}
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {preview.schema.map((col) => (
-                        <tr
-                          key={col.name}
-                          className="border-b last:border-b-0"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        >
-                          <td className="px-3 py-2 font-semibold text-indigo-600 dark:text-indigo-300">
-                            {col.name}
-                          </td>
-                          <td className="px-3 py-2 text-violet-600 dark:text-violet-300">
-                            {col.type}
-                          </td>
-                          <td className="px-3 py-2 opacity-65">
-                            {col.convertedType || col.repetition || '—'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
                 <div
                   className="max-h-[580px] overflow-auto rounded-xl border"
                   style={{ borderColor: 'var(--border-subtle)' }}
@@ -1253,11 +1362,8 @@ export function ObjectInspector(props: {
                         {preview.columns.map((c) => (
                           <th
                             key={c}
-                            className="whitespace-nowrap border-b px-2.5 py-2 font-semibold"
-                            style={{
-                              borderColor: 'var(--border-subtle)',
-                              color: 'var(--text-secondary)',
-                            }}
+                            className="whitespace-nowrap border-b px-2.5 py-2"
+                            style={{ borderColor: 'var(--border-subtle)' }}
                           >
                             {c}
                           </th>
@@ -1265,20 +1371,20 @@ export function ObjectInspector(props: {
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredPreviewRows.map((row, idx) => (
+                      {filteredPreviewRows.map((r, i) => (
                         <tr
-                          key={idx}
-                          className="border-b transition-colors last:border-b-0 hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
+                          key={i}
+                          className="border-b last:border-b-0 hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
                           style={{ borderColor: 'var(--border-subtle)' }}
                         >
                           {preview.columns.map((c) => (
                             <td
                               key={c}
-                              onClick={() => copyCell(row[c])}
+                              onClick={() => copyCell(r[c])}
                               title={zh ? '点击复制单元格值' : 'Click to copy cell'}
-                              className="max-w-[200px] cursor-copy truncate whitespace-nowrap px-2.5 py-1.5"
+                              className="max-w-[220px] cursor-copy truncate whitespace-nowrap px-2.5 py-1.5"
                             >
-                              {renderCellValue(c, row[c])}
+                              {renderCellValue(c, r[c])}
                             </td>
                           ))}
                         </tr>
@@ -1286,227 +1392,142 @@ export function ObjectInspector(props: {
                     </tbody>
                   </table>
                 </div>
-              )}
-            </div>
-          ) : preview.kind === 'table' ? (
-            <div className="space-y-2.5">
-              <div
-                className="flex flex-wrap items-center justify-between gap-2 font-mono-num text-[11px]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                <span>
-                  {preview.format.toUpperCase()} · {filteredPreviewRows.length} {zh ? '行' : 'rows'}{' '}
-                  · {preview.columns.length} {zh ? '列' : 'cols'}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <div
-                    className="flex items-center rounded-lg border px-2 py-0.5 transition focus-within:border-indigo-500/60"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                      backgroundColor: 'var(--bg-canvas)',
-                    }}
-                  >
-                    <Search className="h-3 w-3 opacity-45" />
-                    <input
-                      value={previewFilter}
-                      onChange={(e) => setPreviewFilter(e.target.value)}
-                      placeholder={zh ? '筛选预览行...' : 'Filter rows...'}
-                      className="w-24 bg-transparent pl-1.5 text-[11px] outline-none"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      exportRowsFile(fileName, preview.columns, filteredPreviewRows, 'csv')
-                    }
-                    className="btn-ghost rounded-md border px-2 py-0.5 font-medium"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    {t(props.lang, 'exportCsv')}
-                  </button>
-                </div>
               </div>
-              <div
-                className="max-h-[580px] overflow-auto rounded-xl border"
-                style={{ borderColor: 'var(--border-subtle)' }}
-              >
-                <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
-                  <thead className="sticky top-0 z-10">
-                    <tr style={{ backgroundColor: 'var(--bg-elevated)' }}>
-                      {preview.columns.map((c) => (
-                        <th
-                          key={c}
-                          className="whitespace-nowrap border-b px-2.5 py-2"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        >
-                          {c}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredPreviewRows.map((r, i) => (
-                      <tr
-                        key={i}
-                        className="border-b last:border-b-0 hover:bg-black/[0.02] dark:hover:bg-white/[0.025]"
-                        style={{ borderColor: 'var(--border-subtle)' }}
-                      >
-                        {preview.columns.map((c) => (
-                          <td
-                            key={c}
-                            onClick={() => copyCell(r[c])}
-                            title={zh ? '点击复制单元格值' : 'Click to copy cell'}
-                            className="max-w-[220px] cursor-copy truncate whitespace-nowrap px-2.5 py-1.5"
-                          >
-                            {renderCellValue(c, r[c])}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          ) : preview.kind === 'image' ? (
-            <div className="flex flex-col items-center gap-3">
-              <div
-                className="flex max-h-[420px] w-full items-center justify-center overflow-hidden rounded-xl border p-4"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  backgroundColor: 'var(--bg-canvas)',
-                }}
-              >
-                <img
-                  src={preview.dataUrl}
-                  alt={preview.key}
-                  className="max-h-[380px] max-w-full object-contain"
-                />
-              </div>
-              <div className="font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                {preview.contentType} · {formatBytes(preview.size)}
-              </div>
-            </div>
-          ) : preview.kind === 'json' || preview.kind === 'text' ? (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  {preview.kind === 'json' ? 'JSON' : preview.language.toUpperCase()} ·{' '}
-                  {formatBytes(preview.size)}
-                  {isGzipped
-                    ? zh
-                      ? ' (gzip, 只读)'
-                      : ' (gzip, read-only)'
-                    : preview.truncated
-                      ? zh
-                        ? ' (已截断，只读)'
-                        : ' (truncated, read-only)'
-                      : ''}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  {editing ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditing(false)
-                          setEditDraft('')
-                        }}
-                        className="btn-ghost rounded-lg border px-2.5 py-1 text-[11px] font-medium"
-                        style={{ borderColor: 'var(--border-subtle)' }}
-                      >
-                        {t(props.lang, 'cancel')}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={editSaving}
-                        onClick={() => void handleSaveInlineEdit()}
-                        className="btn-accent flex items-center gap-1 rounded-lg px-3 py-1 text-[11px] font-medium"
-                      >
-                        <Save className="h-3 w-3" />
-                        {editSaving
-                          ? t(props.lang, 'saving')
-                          : zh
-                            ? '保存到云端 (⌘S)'
-                            : 'Save to Cloud (⌘S)'}
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      {!preview.truncated && !isGzipped && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditDraft(preview.text)
-                            setEditing(true)
-                          }}
-                          className="btn-ghost flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        >
-                          <Pencil className="h-3 w-3" />
-                          {zh ? '编辑' : 'Edit'}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => void copySafe(preview.text, t(props.lang, 'copied'))}
-                        className="btn-ghost flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px]"
-                        style={{ borderColor: 'var(--border-subtle)' }}
-                      >
-                        <Copy className="h-3 w-3" /> {t(props.lang, 'copyContent')}
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {editing ? (
-                <textarea
-                  autoFocus
-                  rows={22}
-                  value={editDraft}
-                  onChange={(e) => setEditDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                      e.preventDefault()
-                      void handleSaveInlineEdit()
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      setEditing(false)
-                      setEditDraft('')
-                    }
-                  }}
-                  className="w-full rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+            ) : preview.kind === 'image' ? (
+              <div className="flex flex-col items-center gap-3">
+                <div
+                  className="flex max-h-[420px] w-full items-center justify-center overflow-hidden rounded-xl border p-4"
                   style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    borderColor: 'var(--border-strong)',
-                  }}
-                />
-              ) : preview.kind === 'json' ? (
-                <JsonSyntaxView text={preview.text} />
-              ) : (
-                <pre
-                  className="max-h-[600px] overflow-auto rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-canvas)',
                   }}
                 >
-                  {preview.text}
-                </pre>
-              )}
-            </div>
-          ) : (
-            <pre
-              className="overflow-auto rounded-xl border p-4 font-mono-num text-[11px]"
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                borderColor: 'var(--border-subtle)',
-              }}
-            >
-              {preview.hexPreview}
-            </pre>
-          )
+                  <img
+                    src={preview.dataUrl}
+                    alt={preview.key}
+                    className="max-h-[380px] max-w-full object-contain"
+                  />
+                </div>
+                <div className="font-mono-num text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {preview.contentType} · {formatBytes(preview.size)}
+                </div>
+              </div>
+            ) : preview.kind === 'json' || preview.kind === 'text' ? (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className="font-mono-num text-[11px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {preview.kind === 'json' ? 'JSON' : preview.language.toUpperCase()} ·{' '}
+                    {formatBytes(preview.size)}
+                    {preview.readOnlyReason &&
+                      ` · ${READ_ONLY[preview.readOnlyReason]?.[props.lang] ?? preview.readOnlyReason}`}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {editing ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={stopEditing}
+                          className="btn-ghost rounded-lg border px-2.5 py-1 text-[11px] font-medium"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          {t(props.lang, 'cancel')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={editSaving}
+                          onClick={() => void handleSaveInlineEdit()}
+                          className="btn-accent flex items-center gap-1 rounded-lg px-3 py-1 text-[11px] font-medium"
+                        >
+                          <Save className="h-3 w-3" />
+                          {editSaving
+                            ? t(props.lang, 'saving')
+                            : zh
+                              ? '保存到云端 (⌘S)'
+                              : 'Save to Cloud (⌘S)'}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {preview.editable && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const start = preview.text.replace(/\r\n/g, '\n')
+                              setEditStart(start)
+                              setEditDraft(start)
+                              setEditing(true)
+                            }}
+                            className="btn-ghost flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium"
+                            style={{ borderColor: 'var(--border-subtle)' }}
+                          >
+                            <Pencil className="h-3 w-3" />
+                            {zh ? '编辑' : 'Edit'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void copySafe(preview.text, t(props.lang, 'copied'))}
+                          className="btn-ghost flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px]"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          <Copy className="h-3 w-3" /> {t(props.lang, 'copyContent')}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {editing ? (
+                  <textarea
+                    autoFocus
+                    rows={22}
+                    value={editDraft}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                        e.preventDefault()
+                        void handleSaveInlineEdit()
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        stopEditing()
+                      }
+                    }}
+                    className="w-full rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-strong)',
+                    }}
+                  />
+                ) : preview.kind === 'json' ? (
+                  <JsonSyntaxView text={preview.pretty} />
+                ) : (
+                  <pre
+                    className="max-h-[600px] overflow-auto rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    {preview.text}
+                  </pre>
+                )}
+              </div>
+            ) : (
+              <pre
+                className="overflow-auto rounded-xl border p-4 font-mono-num text-[11px]"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                {preview.hexPreview}
+              </pre>
+            )}
+          </>
         ) : inspectorTab === 'meta' && stat ? (
           <div className="space-y-4 text-[12px]">
             <div className="grid grid-cols-2 gap-2.5">
@@ -1537,7 +1558,13 @@ export function ObjectInspector(props: {
             <div>
               <div className="mb-2 font-semibold">{t(props.lang, 'objectTags')}</div>
               <div className="mb-2.5 flex flex-wrap gap-1.5">
-                {Object.entries(stat.tags).length === 0 ? (
+                {stat.tagsUnreadable ? (
+                  <span className="text-amber-700 dark:text-amber-300">
+                    {zh
+                      ? '标签无法读取，不能编辑'
+                      : 'Tags could not be read, so they cannot be edited'}
+                  </span>
+                ) : Object.entries(stat.tags).length === 0 ? (
                   <span className="text-xs opacity-50">{t(props.lang, 'noTags')}</span>
                 ) : (
                   Object.entries(stat.tags).map(([k, v]) => (
@@ -1577,7 +1604,7 @@ export function ObjectInspector(props: {
                 />
                 <button
                   type="button"
-                  disabled={tagSaving || !tagDraftKey.trim()}
+                  disabled={tagSaving || stat.tagsUnreadable || !tagDraftKey.trim()}
                   onClick={() => void handleAddTag()}
                   className="btn-primary shrink-0 rounded-lg px-3 py-1 text-xs font-medium disabled:opacity-50"
                 >
@@ -1588,7 +1615,10 @@ export function ObjectInspector(props: {
           </div>
         ) : inspectorTab === 'versions' ? (
           <div className="space-y-2">
-            {versions.length === 0 ? (
+            {versionsNote && (
+              <div className="text-xs text-amber-700 dark:text-amber-300">{versionsNote}</div>
+            )}
+            {versions.length === 0 && !versionsNote ? (
               <div className="text-xs opacity-55">{t(props.lang, 'noVersions')}</div>
             ) : (
               versions.map((v) => (
@@ -1621,7 +1651,7 @@ export function ObjectInspector(props: {
                       {formatBytes(v.size)} · {v.lastModified}
                     </div>
                   </div>
-                  {v.isDeleteMarker && (
+                  {v.isLatest && v.isDeleteMarker && (
                     <button
                       type="button"
                       disabled={Boolean(restoringVersionId)}

@@ -18,16 +18,16 @@ import {
   XCircle,
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson } from '../api'
+import { apiJson, messageOf } from '../api'
+import { ChangeBody, changeTitle } from '../changes'
 import { type Lang, t } from '../i18n'
 import type {
   ActiveTab,
   AgentActionCard,
-  AgentUiEffect,
-  InsightSummaryActionCard,
-  SafeFixActionCard,
-  SqlResultActionCard,
-  TransferJobActionCard,
+  ChangeView,
+  FixCard,
+  InsightCard,
+  SqlCard,
 } from '../types'
 import { AgentActionCardView } from './AgentActionCard'
 import { BrandMark } from './BrandMark'
@@ -35,7 +35,7 @@ import { MarkdownView } from './MarkdownView'
 
 interface ChatMessage {
   id: string
-  role: 'user' | 'steer' | 'assistant' | 'tool' | 'card' | 'error'
+  role: 'user' | 'steer' | 'assistant' | 'tool' | 'card' | 'notice' | 'error'
   text: string
   thinking?: string
   toolName?: string
@@ -45,10 +45,42 @@ interface ChatMessage {
 
 interface PendingApproval {
   id: string
-  risk: string
-  category: string
+  tool: string
   reason: string
   preview: string
+  sessionGrant: boolean
+  change?: ChangeView
+}
+
+/** Where the person was when they typed something. It travels with the message. */
+interface WorkbenchContext {
+  conn: string
+  bucket: string
+  prefix: string
+  inspectedKey?: string
+  selectedKeys: string[]
+  activeTab: ActiveTab
+}
+
+interface Typed {
+  text: string
+  context: WorkbenchContext
+}
+
+const STOPPED: Record<string, { zh: string; en: string }> = {
+  step_limit: {
+    zh: '已达到单次步数上限，任务还没做完。回复「继续」可以接着做。',
+    en: 'Stopped at the step limit, so this is unfinished. Reply "continue" to go on.',
+  },
+  length: {
+    zh: '回答超出了模型的长度上限，内容不完整。回复「继续」可以接着写。',
+    en: 'The answer hit the model\'s length limit and is cut off. Reply "continue" to go on.',
+  },
+  blocked: {
+    zh: '模型服务商拦截了这次回答，内容不完整。',
+    en: 'The model provider blocked this answer, so it is incomplete.',
+  },
+  cancelled: { zh: '已停止，任务没有做完。', en: 'Stopped before it was finished.' },
 }
 
 interface SessionSummary {
@@ -59,37 +91,6 @@ interface SessionSummary {
 
 function uniqueId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-}
-
-function parseApprovalPreview(raw: string): {
-  summary: string
-  diff: string
-  hcl: string
-} {
-  const text = String(raw || '')
-  const diffMarker = '--- STRUCTURAL DIFF ---'
-  const hclMarker = '--- TERRAFORM EQUIVALENT ---'
-  const diffIdx = text.indexOf(diffMarker)
-  const hclIdx = text.indexOf(hclMarker)
-  if (diffIdx === -1 && hclIdx === -1) {
-    return { summary: text.trim(), diff: '', hcl: '' }
-  }
-  const firstIdx =
-    diffIdx !== -1 && hclIdx !== -1 ? Math.min(diffIdx, hclIdx) : Math.max(diffIdx, hclIdx)
-  const summary = text.slice(0, firstIdx).trim()
-  let diff = ''
-  let hcl = ''
-  if (diffIdx !== -1) {
-    const start = diffIdx + diffMarker.length
-    const end = hclIdx > diffIdx ? hclIdx : text.length
-    diff = text.slice(start, end).trim()
-  }
-  if (hclIdx !== -1) {
-    const start = hclIdx + hclMarker.length
-    const end = diffIdx > hclIdx ? diffIdx : text.length
-    hcl = text.slice(start, end).trim()
-  }
-  return { summary, diff, hcl }
 }
 
 export function CopilotSidebar(props: {
@@ -107,12 +108,9 @@ export function CopilotSidebar(props: {
   onConsumeQueuedPrompt: () => void
   onOpenModelSetup: () => void
   onJumpUri?: (uri: string) => void
-  onUiEffect?: (effect: AgentUiEffect) => void
-  onPreviewSafeFix?: (card: SafeFixActionCard) => void
-  onOpenSnapshots?: () => void
-  onOpenSqlStudio?: (card: SqlResultActionCard) => void
-  onOpenInsight?: (card: InsightSummaryActionCard, useInventory?: boolean) => void
-  onOpenTransfers?: (card: TransferJobActionCard) => void
+  onFix: (card: FixCard) => void
+  onOpenSqlStudio: (card: SqlCard) => void
+  onOpenInsight: (card: InsightCard) => void
   onClose: () => void
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -125,7 +123,6 @@ export function CopilotSidebar(props: {
   const [wide, setWide] = useState(false)
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({})
   const [approval, setApproval] = useState<PendingApproval | null>(null)
-  const [approvalTab, setApprovalTab] = useState<'diff' | 'hcl' | 'summary'>('diff')
   const [tokenUsage, setTokenUsage] = useState<{ inTok: number; outTok: number } | null>(null)
   const [resuming, setResuming] = useState(false)
   const messagesScrollRef = useRef<HTMLDivElement | null>(null)
@@ -135,8 +132,15 @@ export function CopilotSidebar(props: {
   const streamingRef = useRef(false)
   const resumingRef = useRef(false)
   const sessionIdRef = useRef('')
-  const onUiEffectRef = useRef(props.onUiEffect)
-  onUiEffectRef.current = props.onUiEffect
+  const contextRef = useRef<WorkbenchContext>(null!)
+  contextRef.current = {
+    conn: props.conn,
+    bucket: props.bucket,
+    prefix: props.prefix,
+    inspectedKey: props.inspectedKey || undefined,
+    selectedKeys: props.selectedKeys,
+    activeTab: props.activeTab,
+  }
 
   useEffect(() => {
     sessionIdRef.current = sessionId
@@ -167,11 +171,15 @@ export function CopilotSidebar(props: {
   }, [])
 
   const abortRef = useRef<AbortController | null>(null)
-  const pendingSteersRef = useRef<string[]>([])
-  const pendingFollowUpRef = useRef<string | null>(null)
+  /** Typed before the server named the session. */
+  const pendingSteersRef = useRef<Typed[]>([])
+  /** Delivered into the running turn, in order. */
+  const sentSteersRef = useRef<Typed[]>([])
+  /** Not seen by the finished turn, so they become the next one. */
+  const followUpsRef = useRef<Typed[]>([])
   const lastTurnAbortedRef = useRef(false)
   const sendPromptRef = useRef<
-    ((text: string, opts?: { skipUserBubble?: boolean }) => Promise<void>) | null
+    ((text: string, opts?: { followUp?: WorkbenchContext }) => Promise<void>) | null
   >(null)
   const [approving, setApproving] = useState(false)
 
@@ -191,7 +199,7 @@ export function CopilotSidebar(props: {
           {
             id: uniqueId('e'),
             role: 'error',
-            text: err instanceof Error ? err.message : String(err),
+            text: messageOf(err),
           },
         ])
       } finally {
@@ -204,8 +212,6 @@ export function CopilotSidebar(props: {
   // Always bring newly mounted approval card + action buttons into the visible viewport post-commit
   useEffect(() => {
     if (!approval) return
-    const parsed = parseApprovalPreview(approval.preview)
-    setApprovalTab(parsed.diff ? 'diff' : parsed.hcl ? 'hcl' : 'summary')
     let raf2 = 0
     const raf1 = window.requestAnimationFrame(() => {
       scrollToBottom(true, true)
@@ -264,34 +270,48 @@ export function CopilotSidebar(props: {
     }
   }, [])
 
-  const dispatchSteer = useCallback(async (sid: string, clean: string) => {
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt: clean, sessionId: sid, steerOnly: true }),
-    })
-    if (res.status === 409) {
-      // Turn already finished on the server. If our SSE stream already closed & drained
-      // pendingFollowUpRef, dispatch immediately so the steering instruction is never dropped.
-      if (!streamingRef.current) {
-        if (!lastTurnAbortedRef.current) {
-          setTimeout(() => {
-            void sendPromptRef.current?.(clean, { skipUserBubble: true })
-          }, 0)
-        }
+  const startFollowUp = useCallback(() => {
+    const first = followUpsRef.current[0]
+    if (!first) return
+    // Messages typed in the same place go together; the rest wait for their own turn.
+    const here = JSON.stringify(first.context)
+    const end = followUpsRef.current.findIndex((f) => JSON.stringify(f.context) !== here)
+    const batch = followUpsRef.current.splice(0, end < 0 ? followUpsRef.current.length : end)
+    setTimeout(() => {
+      void sendPromptRef.current?.(batch.map((f) => f.text).join('\n'), {
+        followUp: first.context,
+      })
+    }, 0)
+  }, [])
+
+  const dispatchSteer = useCallback(
+    async (sid: string, typed: Typed) => {
+      sentSteersRef.current.push(typed)
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          prompt: typed.text,
+          sessionId: sid,
+          steerOnly: true,
+          workbenchContext: typed.context,
+        }),
+      })
+      if (res.ok) return
+      sentSteersRef.current = sentSteersRef.current.filter((s) => s !== typed)
+      if (res.status === 409) {
+        // The turn had just finished on the server, so this becomes the next one.
+        if (!streamingRef.current && lastTurnAbortedRef.current) return
+        followUpsRef.current.push(typed)
+        if (!streamingRef.current) startFollowUp()
         return
       }
-      pendingFollowUpRef.current = pendingFollowUpRef.current
-        ? `${pendingFollowUpRef.current}\n${clean}`
-        : clean
-      return
-    }
-    if (!res.ok) {
       const data = (await res.json().catch(() => ({}))) as { error?: string }
-      throw new Error(data.error || `Steer failed (HTTP ${res.status})`)
-    }
-  }, [])
+      throw new Error(data.error || `HTTP ${res.status}`)
+    },
+    [startFollowUp],
+  )
 
   const sendSteer = useCallback(
     async (text: string) => {
@@ -302,21 +322,22 @@ export function CopilotSidebar(props: {
       setMessages((prev) => [...prev, { id: uniqueId('st'), role: 'steer', text: clean }])
       setTimeout(scrollToBottom, 20)
       const sid = sessionIdRef.current
+      const typed: Typed = { text: clean, context: contextRef.current }
       if (!sid) {
         // Queue until `event: session` arrives (or fall back to follow-up if turn finishes first)
-        pendingSteersRef.current.push(clean)
+        pendingSteersRef.current.push(typed)
         setSteering(false)
         return
       }
       try {
-        await dispatchSteer(sid, clean)
+        await dispatchSteer(sid, typed)
       } catch (err) {
         setMessages((prev) => [
           ...prev,
           {
             id: uniqueId('e'),
             role: 'error',
-            text: err instanceof Error ? err.message : String(err),
+            text: messageOf(err),
           },
         ])
       } finally {
@@ -327,7 +348,7 @@ export function CopilotSidebar(props: {
   )
 
   const sendPrompt = useCallback(
-    async (text: string, opts?: { skipUserBubble?: boolean }) => {
+    async (text: string, opts?: { followUp?: WorkbenchContext }) => {
       const clean = text.trim()
       if (!clean || resumingRef.current) return
       if (streamingRef.current) {
@@ -342,10 +363,11 @@ export function CopilotSidebar(props: {
       streamingRef.current = true
       lastTurnAbortedRef.current = false
       pendingSteersRef.current = []
-      pendingFollowUpRef.current = null
+      sentSteersRef.current = []
+      const context = opts?.followUp ?? contextRef.current
       setSessionsOpen(false)
       setInput('')
-      if (!opts?.skipUserBubble) {
+      if (!opts?.followUp) {
         setMessages((m) => [...m, { id: uniqueId('u'), role: 'user', text: clean }])
       }
       setStreaming(true)
@@ -392,7 +414,9 @@ export function CopilotSidebar(props: {
           setSessionId(sid)
           if (pendingSteersRef.current.length > 0) {
             const early = pendingSteersRef.current.splice(0, pendingSteersRef.current.length)
-            void dispatchSteer(sid, early.join('\n')).catch(() => {})
+            for (const typed of early) {
+              void dispatchSteer(sid, typed).catch(() => followUpsRef.current.push(typed))
+            }
           }
         } else if (curEvent === 'thinking' && payload.delta) {
           const aid = ensureAssistantSegment()
@@ -451,15 +475,19 @@ export function CopilotSidebar(props: {
           setMessages((prev) => [
             ...prev,
             {
-              id: card.id || uniqueId('card'),
+              id: `card_${payload.callId}_${uniqueId('c')}`,
               role: 'card',
               text: '',
               card,
             },
           ])
           scrollToBottom()
-        } else if (curEvent === 'ui_effect' && payload.effect) {
-          onUiEffectRef.current?.(payload.effect as AgentUiEffect)
+        } else if (curEvent === 'notice' && payload.message) {
+          const text = String(payload.message)
+          setMessages((prev) => [...prev, { id: uniqueId('n'), role: 'notice', text }])
+        } else if (curEvent === 'change' && payload.change?.status !== 'pending') {
+          // Decided in another window: the question is gone.
+          setApproval((cur) => (cur?.change?.id === payload.change.id ? null : cur))
         } else if (curEvent === 'usage') {
           setTokenUsage({
             inTok: Number(payload.inputTokens || 0),
@@ -468,14 +496,13 @@ export function CopilotSidebar(props: {
         } else if (curEvent === 'approval_request') {
           setApproval(payload as PendingApproval)
           scrollToBottom()
-        } else if (curEvent === 'done' && Array.isArray(payload.unconsumedSteers)) {
-          const remaining = (payload.unconsumedSteers as unknown[])
-            .map((s) => String(s || '').trim())
-            .filter(Boolean)
-          if (remaining.length > 0) {
-            pendingFollowUpRef.current = pendingFollowUpRef.current
-              ? `${pendingFollowUpRef.current}\n${remaining.join('\n')}`
-              : remaining.join('\n')
+        } else if (curEvent === 'done') {
+          const unseen = Number(payload.unconsumedSteers) || 0
+          if (unseen > 0) followUpsRef.current.push(...sentSteersRef.current.splice(-unseen))
+          const stopped = STOPPED[String(payload.stopReason)]
+          if (stopped) {
+            const text = stopped[props.lang]
+            setMessages((prev) => [...prev, { id: uniqueId('n'), role: 'notice', text }])
           }
         } else if (curEvent === 'error') {
           setMessages((prev) => [
@@ -498,18 +525,12 @@ export function CopilotSidebar(props: {
           body: JSON.stringify({
             prompt: clean,
             sessionId: sessionIdRef.current || sessionId || undefined,
-            workbenchContext: {
-              conn: props.conn,
-              bucket: props.bucket,
-              prefix: props.prefix,
-              inspectedKey: props.inspectedKey || undefined,
-              selectedKeys: props.selectedKeys,
-              activeTab: props.activeTab,
-            },
+            workbenchContext: context,
           }),
         })
         if (!res.ok || !res.body) {
-          throw new Error(`Chat failed (HTTP ${res.status})`)
+          const data = (await res.json().catch(() => ({}))) as { error?: string }
+          throw new Error(data.error || `Chat failed (HTTP ${res.status})`)
         }
         const reader = res.body.getReader()
         const dec = new TextDecoder()
@@ -536,7 +557,7 @@ export function CopilotSidebar(props: {
             {
               id: uniqueId('e'),
               role: 'error',
-              text: err instanceof Error ? err.message : String(err),
+              text: messageOf(err),
             },
           ])
         }
@@ -563,33 +584,21 @@ export function CopilotSidebar(props: {
                 : msg,
             ),
         )
-        const leftoverEarly = pendingSteersRef.current.splice(0, pendingSteersRef.current.length)
-        const queuedFollowUp = [pendingFollowUpRef.current, ...leftoverEarly]
-          .filter((s): s is string => Boolean(s?.trim()))
-          .join('\n')
-        pendingFollowUpRef.current = null
-        if (!wasAborted && queuedFollowUp) {
-          setTimeout(() => {
-            void sendPrompt(queuedFollowUp, { skipUserBubble: true })
-          }, 0)
-        }
+        followUpsRef.current.push(...pendingSteersRef.current.splice(0))
+        if (wasAborted) followUpsRef.current = []
+        else startFollowUp()
       }
     },
     [
       props.lang,
       props.configured,
       props.onOpenModelSetup,
-      props.conn,
-      props.bucket,
-      props.prefix,
-      props.inspectedKey,
-      props.selectedKeys,
-      props.activeTab,
       sessionId,
       scrollToBottom,
       loadSessions,
       sendSteer,
       dispatchSteer,
+      startFollowUp,
     ],
   )
   sendPromptRef.current = sendPrompt
@@ -638,7 +647,11 @@ export function CopilotSidebar(props: {
             parsed.push({
               id: `hist_u_${i}`,
               role: isSteer ? 'steer' : 'user',
-              text: isSteer ? cleaned.replace(/^\[Live user steering note\]\n/, '') : cleaned,
+              text: isSteer
+                ? cleaned
+                    .replace(/^\[Live user steering note\]\n/, '')
+                    .replace(/\[The workbench now shows\]\n[\s\S]*?\n\n/g, '')
+                : cleaned,
             })
           }
           return
@@ -716,7 +729,7 @@ export function CopilotSidebar(props: {
             const cards = ok ? cardsByCallId[callId] : undefined
             if (cards && cards.length > 0) {
               for (const card of cards) {
-                parsed.push({ id: card.id, role: 'card', text: '', card })
+                parsed.push({ id: `card_${callId}_${parsed.length}`, role: 'card', text: '', card })
               }
             }
           }
@@ -734,7 +747,7 @@ export function CopilotSidebar(props: {
         {
           id: uniqueId('e'),
           role: 'error',
-          text: err instanceof Error ? err.message : String(err),
+          text: messageOf(err),
         },
       ])
     } finally {
@@ -797,12 +810,12 @@ export function CopilotSidebar(props: {
         ? [
             `基于 ${bucketLabel} 的容量与小文件分布，给出 Top 3 可直接落地的降本方案`,
             `对比 ${bucketLabel} 转为低频/归档存储的收益与 128 KiB 计费陷阱`,
-            `诊断 ${bucketLabel} 中的 Delta/Iceberg/Lance 表健康度、小文件与孤儿文件风险`,
+            `诊断 ${bucketLabel} 中的 Delta/Iceberg/Lance 表健康度与小文件问题`,
           ]
         : [
             `Give the top 3 concrete cost-saving actions for ${bucketLabel} based on size distribution`,
             `Compare IA/Archive savings vs 128 KiB minimum-billing traps in ${bucketLabel}`,
-            `Inspect Delta/Iceberg/Lance health, small files, and orphan file risks in ${bucketLabel}`,
+            `Inspect Delta/Iceberg/Lance health and small files in ${bucketLabel}`,
           ]
     }
     if (props.activeTab === 'governance') {
@@ -822,12 +835,12 @@ export function CopilotSidebar(props: {
       ? [
           `分析 ${bucketLabel} 费用热点和小文件浪费，给出可落地的省钱方案`,
           `全面检查 ${bucketLabel} 的安全暴露风险与最小权限整改方案`,
-          `诊断 ${bucketLabel} 中的 Delta/Iceberg/Lance 表结构、快照和孤儿文件风险`,
+          `诊断 ${bucketLabel} 中的 Delta/Iceberg/Lance 表结构、快照和小文件问题`,
         ]
       : [
           `Analyze ${bucketLabel} storage hotspots & small-file IA traps`,
           `Audit ${bucketLabel} for public exposure and least-privilege fixes`,
-          `Inspect Delta/Iceberg/Lance tables and orphan file risk in ${bucketLabel}`,
+          `Inspect Delta/Iceberg/Lance tables, snapshots and small files in ${bucketLabel}`,
         ]
   })()
 
@@ -1092,11 +1105,9 @@ export function CopilotSidebar(props: {
                 key={m.id}
                 lang={props.lang}
                 card={m.card}
-                onPreviewSafeFix={props.onPreviewSafeFix}
-                onOpenSnapshots={props.onOpenSnapshots}
+                onFix={props.onFix}
                 onOpenSqlStudio={props.onOpenSqlStudio}
                 onOpenInsight={props.onOpenInsight}
-                onOpenTransfers={props.onOpenTransfers}
               />
             ) : m.role === 'tool' ? (
               <div
@@ -1118,6 +1129,14 @@ export function CopilotSidebar(props: {
                   {m.toolName}
                 </span>
                 <span className="truncate opacity-80">{m.text}</span>
+              </div>
+            ) : m.role === 'notice' ? (
+              <div
+                key={m.id}
+                data-testid="agent-notice"
+                className="break-words rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11.5px] text-amber-800 dark:text-amber-300"
+              >
+                {m.text}
               </div>
             ) : m.role === 'error' ? (
               <div
@@ -1184,148 +1203,75 @@ export function CopilotSidebar(props: {
           )}
 
           {/* Inline Approval Card */}
-          {approval &&
-            (() => {
-              const parsed = parseApprovalPreview(approval.preview)
-              const hasStructured = Boolean(parsed.diff || parsed.hcl)
-              const activeTab =
-                approvalTab === 'diff' && parsed.diff
-                  ? 'diff'
-                  : approvalTab === 'hcl' && parsed.hcl
-                    ? 'hcl'
-                    : parsed.summary
-                      ? 'summary'
-                      : parsed.diff
-                        ? 'diff'
-                        : 'hcl'
-              return (
-                <div
-                  ref={approvalCardRef}
-                  data-testid="agent-approval-card"
-                  className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-[12px]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
-                      <ShieldAlert className="h-4 w-4 shrink-0" />
-                      {t(props.lang, 'approvalRequired')} ({approval.risk})
-                    </div>
-                    <span className="font-mono-num text-[10px] opacity-65">⌘↵ / Esc</span>
-                  </div>
-                  <div className="text-[11.5px] leading-relaxed">{approval.reason}</div>
-                  {hasStructured ? (
-                    <div
-                      className="overflow-hidden rounded-xl border"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        backgroundColor: 'var(--bg-canvas)',
-                      }}
-                    >
-                      <div
-                        className="flex items-center gap-1 border-b px-2 py-1 text-[10px] font-medium"
-                        style={{
-                          borderColor: 'var(--border-subtle)',
-                          backgroundColor: 'var(--bg-elevated)',
-                        }}
-                      >
-                        {parsed.diff && (
-                          <button
-                            type="button"
-                            onClick={() => setApprovalTab('diff')}
-                            className={`rounded px-2 py-0.5 transition ${
-                              activeTab === 'diff'
-                                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                : 'opacity-65 hover:opacity-100'
-                            }`}
-                          >
-                            Diff
-                          </button>
-                        )}
-                        {parsed.hcl && (
-                          <button
-                            type="button"
-                            onClick={() => setApprovalTab('hcl')}
-                            className={`rounded px-2 py-0.5 transition ${
-                              activeTab === 'hcl'
-                                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                : 'opacity-65 hover:opacity-100'
-                            }`}
-                          >
-                            Terraform HCL
-                          </button>
-                        )}
-                        {parsed.summary && (
-                          <button
-                            type="button"
-                            onClick={() => setApprovalTab('summary')}
-                            className={`rounded px-2 py-0.5 transition ${
-                              activeTab === 'summary'
-                                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                : 'opacity-65 hover:opacity-100'
-                            }`}
-                          >
-                            {zh ? '摘要' : 'Summary'}
-                          </button>
-                        )}
-                      </div>
-                      <pre className="max-h-40 overflow-auto p-2.5 font-mono-num text-[10.5px] leading-relaxed">
-                        {activeTab === 'diff'
-                          ? parsed.diff.split('\n').map((ln, idx) => (
-                              <div
-                                key={idx}
-                                className={
-                                  ln.startsWith('+ ')
-                                    ? 'text-emerald-700 dark:text-emerald-400'
-                                    : ln.startsWith('- ')
-                                      ? 'text-rose-600 dark:text-rose-400'
-                                      : 'opacity-75'
-                                }
-                              >
-                                {ln}
-                              </div>
-                            ))
-                          : activeTab === 'hcl'
-                            ? parsed.hcl
-                            : parsed.summary}
-                      </pre>
-                    </div>
-                  ) : (
-                    <pre
-                      className="max-h-36 overflow-auto rounded-xl border p-2.5 font-mono-num text-[10.5px]"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        backgroundColor: 'var(--bg-canvas)',
-                      }}
-                    >
-                      {approval.preview}
-                    </pre>
-                  )}
-                  <div className="flex flex-wrap gap-1.5">
-                    {(
-                      [
-                        { id: 'allow-once', label: t(props.lang, 'allowOnce') },
-                        { id: 'allow-session', label: t(props.lang, 'allowSession') },
-                        { id: 'deny', label: t(props.lang, 'deny') },
-                      ] as const
-                    ).map((dec) => (
-                      <button
-                        key={dec.id}
-                        type="button"
-                        data-approval-action={dec.id}
-                        disabled={approving}
-                        onClick={() => void submitApproval(dec.id)}
-                        className={`rounded-lg px-3 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                          dec.id === 'deny'
-                            ? 'border border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
-                            : 'btn-primary'
-                        }`}
-                      >
-                        {dec.label}
-                      </button>
-                    ))}
-                  </div>
+          {approval && (
+            <div
+              ref={approvalCardRef}
+              data-testid="agent-approval-card"
+              className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-[12px]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  {t(props.lang, 'approvalRequired')}
                 </div>
-              )
-            })()}
+                <span className="font-mono-num text-[10px] opacity-65">⌘↵ / Esc</span>
+              </div>
+              {approval.change ? (
+                <>
+                  <div>
+                    <div className="break-all font-semibold">
+                      {changeTitle(props.lang, approval.change)}
+                    </div>
+                    <div className="font-mono-num text-[10.5px] opacity-70">
+                      {approval.change.connectionId} / {approval.change.bucket}
+                    </div>
+                  </div>
+                  <ChangeBody lang={props.lang} change={approval.change} />
+                </>
+              ) : (
+                <>
+                  <div className="text-[11.5px] leading-relaxed">{approval.reason}</div>
+                  <pre
+                    className="max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-xl border p-2.5 font-mono-num text-[10.5px]"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-canvas)',
+                    }}
+                  >
+                    {approval.preview}
+                  </pre>
+                </>
+              )}
+              <div className="flex flex-wrap gap-1.5">
+                {(['allow-once', 'allow-session', 'deny'] as const)
+                  .filter((id) => id !== 'allow-session' || approval.sessionGrant)
+                  .map((id) => (
+                    <button
+                      key={id}
+                      type="button"
+                      data-approval-action={id}
+                      disabled={approving}
+                      onClick={() => void submitApproval(id)}
+                      className={`rounded-lg px-3 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                        id === 'deny'
+                          ? 'border border-rose-500/30 bg-rose-500/12 text-rose-700 hover:bg-rose-500/20 dark:text-rose-300'
+                          : 'btn-primary'
+                      }`}
+                    >
+                      {id === 'deny'
+                        ? t(props.lang, 'deny')
+                        : id === 'allow-session'
+                          ? t(props.lang, 'allowSession')
+                          : approval.change
+                            ? zh
+                              ? '确认执行'
+                              : 'Apply'
+                            : t(props.lang, 'allowOnce')}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
           <div ref={bottomRef} />
         </div>
 

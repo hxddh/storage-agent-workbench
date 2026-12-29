@@ -87,8 +87,15 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         ctx.onChange?.(now)
         return toolText({
           ...changeForModel(now),
-          next: 'The person declined. Do not propose it again unless they ask.',
+          next:
+            now.status === 'rejected'
+              ? 'The person declined. Do not propose it again unless they ask.'
+              : 'Decided elsewhere.',
         })
+      }
+      const current = getChange(proposed.id)!
+      if (current.status !== 'pending') {
+        return toolText({ ...changeForModel(changeView(current)), next: 'Decided elsewhere.' })
       }
       const work = applyChange(proposed.id, { confirmed: true })
       let timer: NodeJS.Timeout | undefined

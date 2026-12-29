@@ -69,7 +69,8 @@ export function cardsFromToolResult(
         sql: str(inp.sql),
         columns: (out.columns as string[]).slice(0, 12),
         rows: (out.rows as Record<string, unknown>[]).slice(0, 5),
-        partial: Boolean(out.truncatedSource) || out.rows.length > 5,
+        partial:
+          Boolean(out.truncatedSource) || Boolean(out.resultTruncated) || out.rows.length > 5,
       },
     ]
   }
@@ -88,8 +89,9 @@ export function cardsFromToolResult(
       },
     ]
   }
-  if (inp.operation === 'audit' && Array.isArray(out.findings)) {
-    return (out.findings as Array<Record<string, unknown>>)
+  if (inp.operation === 'audit' && Array.isArray(out.buckets)) {
+    return (out.buckets as Array<{ findings?: Array<Record<string, unknown>> }>)
+      .flatMap((b) => b.findings ?? [])
       .filter((f) => typeof f.fix === 'string' && typeof f.bucket === 'string')
       .sort((a, b) => SEVERITIES.indexOf(str(a.severity)) - SEVERITIES.indexOf(str(b.severity)))
       .slice(0, 3)

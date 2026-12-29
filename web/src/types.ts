@@ -72,6 +72,8 @@ export interface ObjectStat {
   versionId?: string
   metadata: Record<string, string>
   tags: Record<string, string>
+  /** The tags could not be read, so an empty `tags` means unknown. */
+  tagsUnreadable?: boolean
 }
 
 export interface ObjectVersion {
@@ -85,11 +87,25 @@ export interface ObjectVersion {
   storageClass?: string
 }
 
+interface PreviewBase {
+  key: string
+  size: number
+  warnings: string[]
+}
+
+interface EditableText {
+  /** The exact source, without the byte order mark. */
+  text: string
+  editable: boolean
+  readOnlyReason?: 'truncated' | 'too_large' | 'gzip' | 'not_utf8' | 'mixed_eol'
+  etag?: string
+  hasBom: boolean
+  eol: 'lf' | 'crlf' | 'mixed' | 'none'
+}
+
 export type ObjectPreviewResult =
-  | {
+  | (PreviewBase & {
       kind: 'parquet'
-      key: string
-      size: number
       rangeBytesFetched: number
       rowCount: number
       rowGroupCount: number
@@ -97,20 +113,21 @@ export type ObjectPreviewResult =
       columns: string[]
       rows: Array<Record<string, unknown>>
       truncated: boolean
-    }
-  | {
+      /** The rows were too large to read, so `rows` is empty. */
+      schemaOnly: boolean
+    })
+  | (PreviewBase & {
       kind: 'table'
       format: 'csv' | 'tsv' | 'jsonl'
-      key: string
-      size: number
       columns: string[]
       rows: Array<Record<string, unknown>>
       truncated: boolean
-    }
-  | { kind: 'json'; key: string; size: number; text: string; truncated: boolean }
-  | { kind: 'image'; key: string; size: number; contentType: string; dataUrl: string }
-  | { kind: 'text'; key: string; size: number; language: string; text: string; truncated: boolean }
-  | { kind: 'binary'; key: string; size: number; contentType: string; hexPreview: string }
+      badRows: number
+    })
+  | (PreviewBase & EditableText & { kind: 'json'; pretty: string; truncated: boolean })
+  | (PreviewBase & { kind: 'image'; contentType: string; dataUrl: string; truncated: boolean })
+  | (PreviewBase & EditableText & { kind: 'text'; language: string; truncated: boolean })
+  | (PreviewBase & { kind: 'binary'; contentType: string; hexPreview: string })
 
 export type SpaceScanMode = 'quick' | 'standard' | 'deep' | 'inventory'
 export type SpaceCoverage =
@@ -271,77 +288,89 @@ export interface LakehouseTableReport {
   lanceStats?: LanceTableStats
 }
 
-export interface ActionableAuditFinding {
+export type FixId =
+  | 'enable_bpa'
+  | 'remove_public_policy'
+  | 'enable_encryption'
+  | 'add_abort_multipart_rule'
+  | 'add_noncurrent_expiration_rule'
+  | 'add_cors_rule'
+
+export interface AuditFinding {
   bucket: string
   severity: 'critical' | 'high' | 'medium' | 'info'
   category: 'security' | 'cost' | 'lakehouse' | 'reliability'
   code: string
   title: string
   detail: string
-  estimatedMonthlyWasteUsd?: number
   remediation: string
-  fixActionId?: string
-  fixLabel?: string
+  fix?: FixId
 }
 
-export interface DriverAuditReport {
+export interface AuditReport {
+  reportId: string
   generatedAt: string
-  version: string
-  profile: string
-  provider: string
-  region: string
   bucketsScanned: number
-  summary: {
-    critical: number
-    high: number
-    medium: number
-    info: number
-    estimatedMonthlyWasteUsd: number
-  }
+  complete: boolean
+  incompleteReasons: string[]
+  summary: Record<AuditFinding['severity'], number>
+  /** Null scores mean the audit was incomplete. */
   healthScore: {
-    score: number
+    score: number | null
     grade: 'A' | 'B' | 'C' | 'D' | 'F' | '?'
-    projectedScore: number
-    incomplete?: boolean
+    projectedScore: number | null
   }
-  incompleteAudit?: boolean
-  unreadableSectionsByBucket?: Record<string, string[]>
-  actionableFindings?: ActionableAuditFinding[]
   buckets: Array<{
     bucket: string
-    sampledObjects: number
-    truncated: boolean
-    sampledBytes: number
-    smallUnder128KiB: number
-    versioning: string
-    encryption: string
-    ownership: string
-    incompleteMultiparts: number
-    lifecycleRulesCount: number
-    findings: ActionableAuditFinding[]
+    status: 'scanned' | 'partial' | 'failed'
+    error?: string
+    unreadable: string[]
+    findings: AuditFinding[]
   }>
 }
 
-export interface OpsSnapshot {
-  id: string
-  createdAt: string
-  connectionId: string
-  bucket: string
-  actionId: string
-  title: string
-  diff: string
-  terraformHcl: string
-  applied: boolean
-  rolledBackAt?: string
-  source?: 'ops' | 'legacy'
+export interface CorsRule {
+  id?: string
+  allowedOrigins: string[]
+  allowedMethods: string[]
+  allowedHeaders?: string[]
+  exposeHeaders?: string[]
+  maxAgeSeconds?: number
 }
 
-export interface DeletedObjectCandidate {
+export interface PublicAccessBlock {
+  blockPublicAcls: boolean
+  ignorePublicAcls: boolean
+  blockPublicPolicy: boolean
+  restrictPublicBuckets: boolean
+}
+
+export type ConfigSection =
+  'policy' | 'cors' | 'lifecycle' | 'publicAccessBlock' | 'encryption' | 'referer'
+
+export interface BucketView {
+  bucket: string
+  provider: CloudProvider
+  versioning: string
+  encryption: string
+  ownership?: string
+  acl?: string
+  publicAccessBlock?: PublicAccessBlock | null
+  policy?: Record<string, unknown> | null
+  lifecycleRules: unknown[]
+  corsRules: CorsRule[]
+  /** Sections that could not be read. Their value above is a placeholder. */
+  unreadableSections?: string[]
+  /** Only sections that were read and can be changed have a version. */
+  versions: Partial<Record<ConfigSection, string>>
+}
+
+export interface DeletedObject {
   key: string
-  deleteMarkerVersionId: string
   deletedAt: string
+  /** Absent when no real version is left, so nothing can be restored. */
   previousVersionId?: string
-  previousSize: number
+  previousSize?: number
 }
 
 export interface CorsProbeResult {
@@ -353,23 +382,111 @@ export interface CorsProbeResult {
   allowed: boolean
   responseHeaders: Record<string, string>
   diagnosis: string
-  suggestedRule: {
-    id?: string
-    allowedOrigins: string[]
-    allowedMethods: string[]
-    allowedHeaders?: string[]
-    exposeHeaders?: string[]
-    maxAgeSeconds?: number
+  suggestedRule: CorsRule
+}
+
+export type Intent =
+  | { type: 'config'; section: ConfigSection; value: unknown; baseVersion: string }
+  | { type: 'fix'; fix: FixId; corsRule?: CorsRule }
+  | { type: 'delete'; items: Array<{ key: string; versionId?: string }> }
+  | { type: 'undelete'; keys: string[] }
+  | {
+      type: 'copy'
+      keys: string[]
+      destConnectionId?: string
+      destBucket: string
+      destPrefix?: string
+      storageClass?: string
+    }
+  | {
+      type: 'sync'
+      prefix: string
+      destConnectionId?: string
+      destBucket: string
+      destPrefix?: string
+      storageClass?: string
+    }
+  | { type: 'storage_class'; keys: string[]; storageClass: string }
+  | { type: 'tags'; key: string; tags: Record<string, string>; baseTags?: Record<string, string> }
+  | { type: 'folder'; prefix: string }
+  | { type: 'create_bucket' }
+  | { type: 'share'; key: string; expiresInSec: number }
+  | { type: 'put'; key: string; size?: number; contentType?: string; baseEtag?: string }
+
+export type ChangeStatus =
+  | 'pending'
+  | 'applying'
+  | 'applied'
+  | 'partial'
+  | 'conflict'
+  | 'failed'
+  | 'rejected'
+  | 'expired'
+  | 'interrupted'
+
+export type ChangeOp = {
+  kind:
+    | 'config'
+    | 'delete'
+    | 'undelete'
+    | 'abort_multiparts'
+    | 'copy'
+    | 'storage_class'
+    | 'tags'
+    | 'folder'
+    | 'create_bucket'
+    | 'share'
+    | 'put'
+  section?: ConfigSection
+  key?: string
+  prefix?: string
+  storageClass?: string
+  destBucket?: string
+  destConnectionId?: string
+  expiresInSec?: number
+}
+
+export interface ChangeView {
+  id: string
+  createdAt: string
+  actor: 'human' | 'agent' | 'mcp'
+  connectionId: string
+  bucket: string
+  title: string
+  op: ChangeOp
+  itemsTotal?: number
+  notes: string[]
+  risks: Array<{ code: 'data_loss' | 'public_access' | 'lockout' | 'overwrite'; message: string }>
+  needsConfirm: boolean
+  status: ChangeStatus
+  diff: string
+  terraformHcl?: string
+  jobId?: string
+  undoOf?: string
+  undoneBy?: string
+  undoable: boolean
+  undoBlocker?: string
+  receipt?: {
+    finishedAt: string
+    itemsTotal: number
+    itemsDone: number
+    verified?: 'verified' | 'mismatch' | 'unreadable'
+    problems: Array<{ key: string; reason: 'conflict' | 'error'; message: string }>
+    problemsTotal: number
+    shareUrl?: string
+    warnings?: string[]
+    error?: string
   }
 }
 
 export interface TransferJob {
   id: string
-  kind: 'upload' | 'copy' | 'sync' | 'storage-class' | 'delete'
+  kind: 'upload' | 'copy' | 'storage-class'
+  changeId: string
   title: string
   source?: string
-  destination?: string
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  destination: string
+  status: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled'
   itemsTotal: number
   itemsDone: number
   bytesTotal: number
@@ -378,14 +495,13 @@ export interface TransferJob {
   createdAt: string
   updatedAt: string
   error?: string
-  errorCode?: string
   skipped?: number
 }
 
 export interface WorkbenchState {
   version: string
   cwd: string
-  mode: 'default' | 'plan' | 'auto-edit' | 'yolo'
+  mode: 'default' | 'plan'
   model: string | null
   configured: boolean
   autoUpdateCheck?: boolean
@@ -393,76 +509,46 @@ export interface WorkbenchState {
   maxUploadBytes?: number
   sandboxMaxUploadBytes?: number
   connections: ConnectionSummary[]
+  /** Folder of an older version's data, which is not read. */
+  legacyHome?: string
   providerCatalog: ProviderCatalogItem[]
   modelPresets: ModelPreset[]
-  snapshotsCount: number
+  pendingChanges: number
   transfers: TransferJob[]
+  mcpServers: string[]
+  mcpProblems: string[]
 }
 
 export type ActiveTab = 'objects' | 'insights' | 'governance'
 
-export interface SafeFixActionCard {
-  kind: 'safe_fix'
-  id: string
+export interface FixCard {
+  kind: 'fix'
   connectionId: string
   bucket: string
-  actionId?: string
-  snapshotId?: string
+  fix: FixId
   title: string
-  severity?: 'critical' | 'high' | 'medium' | 'info'
-  summary: string
-  applied?: boolean
-  rollback?: boolean
-  diff?: string
-  terraformHcl?: string
+  severity: string
 }
 
-export interface SqlResultActionCard {
-  kind: 'sql_result'
-  id: string
+export interface SqlCard {
+  kind: 'sql'
   connectionId: string
   bucket: string
   key: string
   sql: string
   columns: string[]
   rows: Record<string, unknown>[]
-  totalMatched: number
-  scannedRows: number
-  sourceTruncated?: boolean
+  partial: boolean
 }
 
-export interface InsightSummaryActionCard {
-  kind: 'insight_summary'
-  id: string
+export interface InsightCard {
+  kind: 'insight'
+  view: 'space' | 'lakehouse' | 'inventory'
   connectionId: string
   bucket: string
   prefix: string
-  subtype: 'space' | 'lakehouse' | 'inventory'
-  title: string
-  metrics: Array<{ label: string; value: string; tone?: 'default' | 'warn' | 'good' }>
-  hasInventoryOption?: boolean
-  inventoryManifestKey?: string
+  manifestKey?: string
   inventoryBucket?: string
 }
 
-export interface TransferJobActionCard {
-  kind: 'transfer_job'
-  id: string
-  jobId: string
-  jobKind: string
-  title: string
-  source?: string
-  destination: string
-  status: string
-  itemsTotal: number
-}
-
-export type AgentActionCard =
-  SafeFixActionCard | SqlResultActionCard | InsightSummaryActionCard | TransferJobActionCard
-
-export interface AgentUiEffect {
-  kind: 'refresh_views'
-  connectionId?: string
-  bucket?: string
-  reason: string
-}
+export type AgentActionCard = { kind: 'change'; changeId: string } | FixCard | SqlCard | InsightCard

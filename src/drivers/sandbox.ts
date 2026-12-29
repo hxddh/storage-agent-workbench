@@ -14,7 +14,7 @@ import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import { parquetWriteBuffer } from 'hyparquet-writer'
 import { encodeSampleLanceManifest, formatLanceV2ManifestName } from '../engine/lance.js'
-import { parseStrictBpaConfig, validateBucketName } from '../safety/url.js'
+import { validateBucketName } from '../safety/url.js'
 import { bodyStream, clamp, cleanEtag, decodeMarkers, encodeMarkers } from './shared.js'
 import type {
   BucketGovernance,
@@ -1119,7 +1119,7 @@ export class SandboxStorageDriver implements StorageDriver {
     bucketName: string,
     cfg: PublicAccessBlockConfig | null,
   ): Promise<void> {
-    this.getBucket(bucketName).governance.publicAccessBlock = cfg && parseStrictBpaConfig(cfg)
+    this.getBucket(bucketName).governance.publicAccessBlock = cfg && { ...cfg }
   }
 
   async putBucketPolicy(bucketName: string, policy: Record<string, unknown> | null): Promise<void> {

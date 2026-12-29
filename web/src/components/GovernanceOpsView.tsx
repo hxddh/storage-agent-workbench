@@ -14,13 +14,20 @@ import {
   XCircle,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, qs } from '../api'
+import { apiJson, messageOf, qs } from '../api'
+import { useChanges } from '../changes'
+import { guard, useDirty } from '../dirty'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
+  AuditFinding,
+  AuditReport,
+  BucketView,
+  ConfigSection,
   CorsProbeResult,
-  DeletedObjectCandidate,
-  DriverAuditReport,
-  OpsSnapshot,
+  CorsRule,
+  DeletedObject,
+  FixId,
+  PublicAccessBlock,
 } from '../types'
 
 const SEV_CLS: Record<string, string> = {
@@ -37,139 +44,153 @@ const SEV_BAR: Record<string, string> = {
   info: 'bg-slate-400',
 }
 
-const ZH_FINDINGS: Record<
-  string,
-  { title: string; detail: string; remediation: string; fixLabel?: string }
-> = {
+const ZH_FINDINGS: Record<string, { title: string; detail: string; remediation: string }> = {
   BPA_INCOMPLETE: {
     title: '公共访问阻止 (Block Public Access) 未全部开启',
-    detail: '当前存储桶存在未启用的公共访问阻止开关，可能因误配策略或 ACL 导致数据外泄。',
-    remediation: '立即开启全部 4 项 Block Public Access 保护。',
-    fixLabel: '开启全部 4 项 BPA 保护',
+    detail: '有保护开关没有打开，公开的 ACL 或策略可以生效。账号级别的设置不在检查范围内。',
+    remediation: '打开全部 4 项保护，除非这个桶本来就要公开。',
+  },
+  PUBLIC_ACCESS_NOT_VISIBLE: {
+    title: '看不到 R2 桶是否公开',
+    detail: 'R2 的 S3 接口不返回 r2.dev 访问和自定义域名的设置，所以这一项没有检查。',
+    remediation: '请到 Cloudflare 控制台查看这个桶的公开访问设置。',
   },
   PUBLIC_BUCKET_ACL: {
-    title: '存储桶 ACL 暴露公共读/写权限',
-    detail: '当前桶 ACL 允许匿名公网访问，存在高危数据泄露或篡改风险。',
-    remediation: '将存储桶 ACL 收敛为私有 (private)，通过预签名 URL 或 CDN 鉴权分发。',
-  },
-  OSS_NO_REFERER: {
-    title: '公开读 OSS 桶未配置防盗链 (Referer 白名单)',
-    detail: '公开读权限的 OSS 桶未开启 Referer 防盗链，可能产生恶意盗刷与高额下行流量费。',
-    remediation: '配置合法业务域名的 Referer 白名单并关闭空 Referer 访问。',
+    title: '存储桶 ACL 对账号外开放',
+    detail: '当前 ACL 允许本账号以外的人访问。',
+    remediation: '把桶 ACL 设为私有，通过 CDN 或签名链接分发文件。',
   },
   PUBLIC_BUCKET_POLICY: {
-    title: '存储桶策略包含无条件公共放行 (Principal: "*")',
-    detail: '策略中存在对任意匿名主体放行读取权限的规则，且未限制来源组织或 VPC 条件。',
-    remediation: '移除通配 Principal "*" 放行规则，或补充 aws:PrincipalOrgID / SourceVpc 限制。',
-    fixLabel: '移除公开通配策略',
+    title: '桶策略对所有人放行',
+    detail: '有一条策略语句允许任何人访问，而且没有能限定来源的条件。',
+    remediation: '写明需要访问的主体，或加上固定组织、账号、VPC、IP 段的条件。',
   },
   NO_DEFAULT_ENCRYPTION: {
-    title: '未开启默认服务端加密 (SSE)',
-    detail: '新写入对象未启用默认加密保护，不符合生产合规基线。',
-    remediation: '开启默认 AES256 (SSE-S3) 或 KMS 托管加密。',
-    fixLabel: '开启 AES256 默认加密',
+    title: '没有默认服务端加密',
+    detail: '桶上没有默认加密规则。',
+    remediation: '用服务商托管密钥或 KMS 开启默认加密。',
+  },
+  OBJECT_WRITER_OWNERSHIP: {
+    title: '对象归上传者所有 (ObjectWriter)',
+    detail: '其他账号上传的对象可能归对方所有，桶策略无法授权访问它们。',
+    remediation: '确认没有依赖 ACL 之后，改为 BucketOwnerEnforced。',
   },
   CORS_WILDCARD_WRITE: {
-    title: 'CORS 规则对任意来源 (*) 放行写操作',
-    detail: '跨域配置同时允许 AllowedOrigins "*" 与 PUT/POST/DELETE，存在跨站风险。',
-    remediation: '将 AllowedOrigins 收敛为明确受信任的前端域名。',
+    title: 'CORS 允许任意网站发起写请求',
+    detail: '请求仍然需要有效凭证或签名链接，但任何网站都可以发送。',
+    remediation: '把 "*" 换成你自己的网站地址。',
+  },
+  OSS_NO_REFERER: {
+    title: '没有配置防盗链 (Referer 白名单)',
+    detail: '只有当这个桶直接给网页提供文件时才有影响。',
+    remediation: '如果桶里放的是公开图片或视频，请设置 Referer 白名单。',
   },
   LIFECYCLE_128KIB_TRAP: {
-    title: '生命周期降冷规则缺少 128 KiB 小文件体积过滤',
-    detail:
-      '小于 128 KiB (AWS) / 64 KiB (OSS/COS) 的对象转入低频存储仍按最小计费容量计费，反而更贵。',
-    remediation: '为转储规则补充 ObjectSizeGreaterThan = 131072 字节过滤器以保护小文件。',
-    fixLabel: '补充 128 KiB 小文件过滤',
+    title: '生命周期规则可能把小文件转入低频类存储',
+    detail: '低频类存储有最小计费大小，小文件转过去可能更贵，还要付转换请求费。',
+    remediation:
+      '如果前缀下小文件很多，另建一条带最小体积的转换规则。不要把体积过滤加到同时负责过期删除的规则上，否则小文件会不再过期。',
   },
   INCOMPLETE_MULTIPARTS: {
-    title: '存在滞留的未完成分片上传 (Incomplete MPU)',
-    detail: '中断的分片上传在普通对象列表中不可见，但仍按标准存储全额持续计费。',
-    remediation: '立即清理过期分片并添加 7 天自动终止未完成分片的生命周期规则。',
-    fixLabel: '配置 7 天自动清理分片',
+    title: '有超过一天未完成的分片上传',
+    detail: '这些分片按存储计费，但普通列表里看不到。它们的大小没有测量。',
+    remediation: '添加自动清理规则，或手动清理规则还没处理到的部分。',
   },
   NO_ABORT_MPU_RULE: {
-    title: '未配置未完成分片自动清理生命周期规则',
-    detail: '大文件上传中断后产生的碎片将永久占用容量并持续扣费。',
-    remediation: '添加 7 天自动清理 AbortIncompleteMultipartUpload 规则。',
-    fixLabel: '添加 7 天分片清理规则',
+    title: '没有（或没有完全覆盖的）未完成分片清理规则',
+    detail: '上传失败留下的分片会一直计费，直到有人清理。',
+    remediation: '添加 7 天后清理未完成上传的生命周期规则。',
   },
   VERSIONING_NO_EXPIRE: {
-    title: '已开启版本控制但缺少历史旧版本过期清理策略',
-    detail: '每次覆盖写入都会保留历史版本，若无过期规则将持续按全额存储计费。',
-    remediation: '添加非当前版本过期规则（例如保留 90 天后自动清理）。',
-    fixLabel: '配置 90 天旧版本清理',
+    title: '旧版本没有（或没有完全覆盖的）过期规则',
+    detail: '被覆盖或删除的旧版本都会继续计费。',
+    remediation: '如果保留要求允许，让旧版本在一段时间（例如 90 天）后过期。过期后无法恢复。',
+  },
+  VERSIONING_NONCURRENT_BLOAT: {
+    title: '抽样中大部分是旧版本或删除标记',
+    detail: '它们不会出现在普通列表里。',
+    remediation: '检查旧版本的保留时间是否过长。',
+  },
+  ACTIVE_SMALL_FILES_IN_IA: {
+    title: '低频类存储里有按最小体积计费的小文件',
+    detail: '这些小文件的计费大小超过实际大小。',
+    remediation: '小文件留在标准存储，或合并成大文件。',
+  },
+  LAKEHOUSE_TABLE_DETECTED: {
+    title: '发现数据湖表',
+    detail: '表目录下的文件可能被表元数据引用，直接删除会损坏表。',
+    remediation: '用表引擎自带的合并与过期命令清理。',
+  },
+  AUDIT_COVERAGE_INCOMPLETE: {
+    title: '有内容没能检查',
+    detail: '部分配置无法读取，依赖它们的检查已跳过。',
+    remediation: '给当前凭证补充读取权限后重新体检。',
   },
 }
 
-function localizeFinding(
-  lang: Lang,
-  f: {
-    code: string
-    severity: string
-    category: string
-    title: string
-    detail: string
-    remediation: string
-    fixLabel?: string
-  },
-) {
-  if (lang !== 'zh') {
-    return {
-      sev: f.severity.toUpperCase(),
-      cat: f.category,
-      title: f.title,
-      detail: f.detail,
-      remediation: f.remediation,
-      fixLabel: f.fixLabel,
-    }
-  }
-  const hit = ZH_FINDINGS[f.code]
-  const sevMap: Record<string, string> = {
-    critical: '严重',
-    high: '高危',
-    medium: '中危',
-    info: '提示',
-  }
-  const catMap: Record<string, string> = {
-    security: '安全',
-    cost: '成本',
-    reliability: '可靠性',
-    governance: '治理',
-    lakehouse: '数据湖',
-  }
-  if (f.code === 'AUDIT_COVERAGE_INCOMPLETE') {
-    const sectionsMatch = /\(([^)]+)\)/.exec(f.title)
-    const sectionHint = sectionsMatch ? `（${sectionsMatch[1]}）` : ''
-    return {
-      sev: sevMap[f.severity] || f.severity,
-      cat: catMap[f.category] || f.category,
-      title: `治理审计覆盖不完整${sectionHint}`,
-      detail: `${f.detail}（已跳过无读权限分区的检测与写操作安全修复，避免盲目覆盖现有配置。）`,
-      remediation: '请为当前凭证补充只读治理权限后重新运行安全审计，以获取完整健康分。',
-      fixLabel: undefined,
-    }
-  }
+const ZH_FIX: Record<FixId, string> = {
+  enable_bpa: '打开全部 4 项保护',
+  remove_public_policy: '移除公开语句',
+  enable_encryption: '开启默认加密',
+  add_abort_multipart_rule: '添加 7 天清理规则',
+  add_noncurrent_expiration_rule: '添加 90 天过期规则',
+  add_cors_rule: '添加 CORS 规则',
+}
+
+const ZH_SEV: Record<string, string> = {
+  critical: '严重',
+  high: '高危',
+  medium: '中危',
+  info: '提示',
+}
+const ZH_CAT: Record<string, string> = {
+  security: '安全',
+  cost: '成本',
+  reliability: '可靠性',
+  lakehouse: '数据湖',
+}
+
+function localizeFinding(lang: Lang, f: AuditFinding) {
+  const zh = lang === 'zh' ? ZH_FINDINGS[f.code] : undefined
   return {
-    sev: sevMap[f.severity] || f.severity,
-    cat: catMap[f.category] || f.category,
-    title: hit?.title || f.title,
-    detail: hit?.detail || f.detail,
-    remediation: hit?.remediation || f.remediation,
-    fixLabel: hit?.fixLabel || f.fixLabel,
+    sev: (lang === 'zh' && ZH_SEV[f.severity]) || f.severity.toUpperCase(),
+    cat: (lang === 'zh' && ZH_CAT[f.category]) || f.category,
+    title: zh?.title ?? f.title,
+    detail: zh?.detail ?? f.detail,
+    /** The names and numbers, which only the server's text has. */
+    facts: zh ? `${f.title} ${f.detail}` : undefined,
+    remediation: zh?.remediation ?? f.remediation,
   }
+}
+
+type Editable = 'policy' | 'cors' | 'publicAccessBlock'
+
+/** An edit in progress, and the version of the setting it started from. */
+interface Drafts {
+  policy?: { value: string; base?: string }
+  cors?: { value: string; base?: string }
+  publicAccessBlock?: { value: PublicAccessBlock; base?: string }
+}
+
+const NO_BLOCK: PublicAccessBlock = {
+  blockPublicAcls: false,
+  ignorePublicAcls: false,
+  blockPublicPolicy: false,
+  restrictPublicBuckets: false,
 }
 
 function HealthScoreRing(props: {
-  score: number
+  /** Null when the audit was incomplete. */
+  score: number | null
   grade: string
-  incomplete?: boolean
   lang?: Lang
 }) {
-  const clamped = Math.max(0, Math.min(100, props.score))
+  const incomplete = props.score === null
+  const clamped = Math.max(0, Math.min(100, props.score ?? 0))
   const r = 32
   const circumference = 2 * Math.PI * r
   const offset = circumference * (1 - clamped / 100)
-  const tone = props.incomplete
+  const tone = incomplete
     ? { stroke: '#f59e0b', text: 'text-amber-600 dark:text-amber-400' }
     : clamped >= 85
       ? { stroke: '#10b981', text: 'text-emerald-600 dark:text-emerald-400' }
@@ -204,12 +225,59 @@ function HealthScoreRing(props: {
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center font-mono-num">
         <span className={`text-[21px] font-bold leading-none tracking-tight ${tone.text}`}>
-          {props.incomplete ? '?' : props.grade}
+          {incomplete ? '?' : props.grade}
         </span>
         <span className="mt-0.5 text-[10px] font-semibold" style={{ color: 'var(--text-muted)' }}>
-          {props.incomplete ? (props.lang === 'zh' ? '不完整' : 'Partial') : `${clamped}/100`}
+          {incomplete ? (props.lang === 'zh' ? '不完整' : 'Partial') : `${clamped}/100`}
         </span>
       </div>
+    </div>
+  )
+}
+
+/** Save and revert for one setting, or why it cannot be edited. */
+function SectionActions(props: {
+  lang: Lang
+  label: string
+  unreadable: boolean
+  writable: boolean
+  dirty: boolean
+  busy: boolean
+  saving: boolean
+  onRevert: () => void
+  onSave: () => void
+}) {
+  const zh = props.lang === 'zh'
+  return (
+    <div className="flex items-center gap-2 text-xs">
+      {props.unreadable ? (
+        <span className="font-medium text-amber-700 dark:text-amber-300">
+          {zh ? '无法读取，不能编辑' : 'Unreadable, so it cannot be edited'}
+        </span>
+      ) : !props.writable ? (
+        <span style={{ color: 'var(--text-muted)' }}>
+          {zh ? '此服务商不支持在这里修改' : 'Not editable for this provider'}
+        </span>
+      ) : props.dirty ? (
+        <button
+          type="button"
+          disabled={props.busy}
+          onClick={props.onRevert}
+          className="btn-ghost rounded-xl border px-3 py-1.5 font-medium"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          {zh ? '放弃修改' : 'Revert'}
+        </button>
+      ) : null}
+      <button
+        type="button"
+        disabled={props.busy || !props.writable || !props.dirty}
+        onClick={props.onSave}
+        className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 font-medium disabled:cursor-not-allowed disabled:opacity-45"
+      >
+        <Save className="h-3.5 w-3.5" />
+        {props.saving ? t(props.lang, 'saving') : props.label}
+      </button>
     </div>
   )
 }
@@ -223,33 +291,34 @@ export function GovernanceOpsView(props: {
   focusTool?: { tool: 'undelete' | 'cors' | 'xray'; xrayUrl?: string; nonce: number } | null
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
-  onOpenFixModal: (snap: OpsSnapshot, onApplied: () => void) => void
   onAskCopilot?: (prompt: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
+  const changes = useChanges()
   const [subTab, setSubTab] = useState<'audit' | 'config' | 'undelete' | 'cors' | 'xray'>('audit')
   const [lastTool, setLastTool] = useState<'undelete' | 'cors' | 'xray'>('undelete')
 
   // Audit state
-  const [audit, setAudit] = useState<DriverAuditReport | null>(null)
+  const [audit, setAudit] = useState<AuditReport | null>(null)
   const [auditLoading, setAuditLoading] = useState(false)
   const [auditError, setAuditError] = useState('')
   const [sevFilter, setSevFilter] = useState<'all' | 'critical' | 'high' | 'medium'>('all')
 
   // Bucket Config Editor state
-  const [gov, setGov] = useState<Record<string, any> | null>(null)
+  const [gov, setGov] = useState<BucketView | null>(null)
   const [govLoading, setGovLoading] = useState(false)
   const [govError, setGovError] = useState('')
-  const [policyDraft, setPolicyDraft] = useState('')
-  const [corsDraft, setCorsDraft] = useState('[]')
-  const [savingKind, setSavingKind] = useState<string | null>(null)
+  const [drafts, setDrafts] = useState<Drafts>({})
+  const [savingKind, setSavingKind] = useState<Editable | null>(null)
+  useDirty('governance', Object.keys(drafts).length > 0)
 
   // Undelete state
-  const [deleted, setDeleted] = useState<DeletedObjectCandidate[]>([])
+  const [deleted, setDeleted] = useState<DeletedObject[]>([])
+  const [delTruncated, setDelTruncated] = useState(false)
   const [delLoading, setDelLoading] = useState(false)
   const [delError, setDelError] = useState('')
   const [delSelected, setDelSelected] = useState<Set<string>>(new Set())
-  const [restoringIds, setRestoringIds] = useState<Set<string>>(new Set())
+  const [restoring, setRestoring] = useState(false)
 
   // CORS Probe state
   const [corsOrigin, setCorsOrigin] = useState('https://app.example.com')
@@ -277,7 +346,7 @@ export function GovernanceOpsView(props: {
     setAuditLoading(true)
     setAuditError('')
     try {
-      const data = await apiJson<DriverAuditReport>('/api/audit', {
+      const data = await apiJson<AuditReport>('/api/audit', {
         method: 'POST',
         body: JSON.stringify({ conn: props.conn, bucket: props.bucket }),
       })
@@ -285,9 +354,9 @@ export function GovernanceOpsView(props: {
       setAudit(data)
     } catch (err) {
       if (auditSeqRef.current !== seq) return
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = messageOf(err)
       setAuditError(msg)
-      onNotifyRef.current(msg, 'err')
+      setAudit(null)
     } finally {
       if (auditSeqRef.current === seq) setAuditLoading(false)
     }
@@ -299,18 +368,17 @@ export function GovernanceOpsView(props: {
     setGovLoading(true)
     setGovError('')
     try {
-      const data = await apiJson<Record<string, any>>(
+      const data = await apiJson<BucketView>(
         `/api/governance${qs({ conn: props.conn, bucket: props.bucket })}`,
       )
       if (govSeqRef.current !== seq) return
+      // Drafts stay, each with the version it started from.
       setGov(data)
-      setPolicyDraft(data.policy ? JSON.stringify(data.policy, null, 2) : '')
-      setCorsDraft(JSON.stringify(data.corsRules || [], null, 2))
     } catch (err) {
       if (govSeqRef.current !== seq) return
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = messageOf(err)
       setGovError(msg)
-      onNotifyRef.current(msg, 'err')
+      setGov(null)
     } finally {
       if (govSeqRef.current === seq) setGovLoading(false)
     }
@@ -322,17 +390,17 @@ export function GovernanceOpsView(props: {
     setDelLoading(true)
     setDelError('')
     try {
-      const res = await apiJson<{ deleted: DeletedObjectCandidate[] }>(
-        `/api/ops/deleted${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })}`,
+      const res = await apiJson<{ deleted: DeletedObject[]; truncated: boolean }>(
+        `/api/deleted${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })}`,
       )
       if (delSeqRef.current !== seq) return
-      setDeleted(res.deleted || [])
+      setDeleted(res.deleted)
+      setDelTruncated(res.truncated)
       setDelSelected(new Set())
     } catch (err) {
       if (delSeqRef.current !== seq) return
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = messageOf(err)
       setDelError(msg)
-      onNotifyRef.current(msg, 'err')
     } finally {
       if (delSeqRef.current === seq) setDelLoading(false)
     }
@@ -341,9 +409,6 @@ export function GovernanceOpsView(props: {
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const subTabRef = useRef(subTab)
   subTabRef.current = subTab
-
-  const activeScopeRef = useRef({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })
-  activeScopeRef.current = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
 
   // Clear stale cross-bucket governance & audit state immediately when conn/bucket changes
   useEffect(() => {
@@ -355,8 +420,7 @@ export function GovernanceOpsView(props: {
     setGov(null)
     setGovError('')
     setGovLoading(false)
-    setPolicyDraft('')
-    setCorsDraft('[]')
+    setDrafts({})
     setCorsResult(null)
     setCorsLoading(false)
     setSevFilter('all')
@@ -374,7 +438,6 @@ export function GovernanceOpsView(props: {
     setDelError('')
     setDelLoading(false)
     setDelSelected(new Set())
-    setRestoringIds(new Set())
   }, [delScopeKey])
 
   useEffect(() => {
@@ -397,8 +460,11 @@ export function GovernanceOpsView(props: {
 
   useEffect(() => {
     if (!props.focusTool) return
-    setLastTool(props.focusTool.tool)
-    setSubTab(props.focusTool.tool)
+    const { tool } = props.focusTool
+    guard(() => {
+      setLastTool(tool)
+      setSubTab(tool)
+    })
     if (props.focusTool.tool === 'xray' && props.focusTool.xrayUrl) {
       const targetUrl = props.focusTool.xrayUrl
       const seq = ++xraySeqRef.current
@@ -414,7 +480,7 @@ export function GovernanceOpsView(props: {
         })
         .catch((err) => {
           if (xraySeqRef.current === seq) {
-            onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
+            onNotifyRef.current(messageOf(err), 'err')
           }
         })
         .finally(() => {
@@ -423,110 +489,64 @@ export function GovernanceOpsView(props: {
     }
   }, [props.focusTool])
 
-  const saveGov = async (kind: string, payload: Record<string, unknown>) => {
-    if (savingKind) return
-    const targetConn = props.conn
-    const targetBucket = props.bucket
-    setSavingKind(kind)
-    try {
-      const res = await apiJson<{ governance: Record<string, any> }>('/api/governance/save', {
-        method: 'POST',
-        body: JSON.stringify({ conn: targetConn, bucket: targetBucket, kind, ...payload }),
-      })
-      onNotifyRef.current(
-        props.lang === 'zh'
-          ? `已保存 ${targetBucket} 的 ${kind} 配置`
-          : `Saved ${kind} on ${targetBucket}`,
-      )
-      if (
-        activeScopeRef.current.conn === targetConn &&
-        activeScopeRef.current.bucket === targetBucket
-      ) {
-        setGov(res.governance)
-        setPolicyDraft(res.governance.policy ? JSON.stringify(res.governance.policy, null, 2) : '')
-        setCorsDraft(JSON.stringify(res.governance.corsRules || [], null, 2))
-        void runAudit()
+  const dropDraft = (section: Editable) => setDrafts(({ [section]: _, ...rest }) => rest)
+
+  const policyText =
+    drafts.policy?.value ?? (gov?.policy ? JSON.stringify(gov.policy, null, 2) : '')
+  const corsText = drafts.cors?.value ?? JSON.stringify(gov?.corsRules ?? [], null, 2)
+  const accessBlock = drafts.publicAccessBlock?.value ?? gov?.publicAccessBlock ?? NO_BLOCK
+  const unreadable = (section: string) => Boolean(gov?.unreadableSections?.includes(section))
+  const writable = (section: ConfigSection) => gov?.versions[section] !== undefined
+
+  const save = async (section: Editable) => {
+    const draft = drafts[section]
+    if (savingKind || !draft) return
+    let value: unknown = draft.value
+    if (typeof value === 'string') {
+      try {
+        value = value.trim() ? JSON.parse(value) : section === 'cors' ? [] : null
+      } catch (err) {
+        props.onNotify(
+          `${props.lang === 'zh' ? 'JSON 格式无效' : 'Invalid JSON'}: ${messageOf(err)}`,
+          'err',
+        )
+        return
       }
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
+    }
+    setSavingKind(section)
+    try {
+      const done = await changes.run({
+        conn: props.conn,
+        bucket: props.bucket,
+        intent: { type: 'config', section, value, baseVersion: draft.base ?? '' },
+      })
+      // The app reloads the settings after every applied change.
+      if (done?.status === 'applied') dropDraft(section)
     } finally {
       setSavingKind(null)
     }
   }
 
-  const handlePreviewFix = async (bucket: string, actionId: string, corsRule?: unknown) => {
-    const targetConn = props.conn
-    try {
-      const snap = await apiJson<OpsSnapshot>('/api/ops/fix/preview', {
-        method: 'POST',
-        body: JSON.stringify({ conn: targetConn, bucket, actionId, corsRule }),
-      })
-      if (activeScopeRef.current.conn !== targetConn || activeScopeRef.current.bucket !== bucket) {
-        return
-      }
-      props.onOpenFixModal(snap, () => {
-        if (
-          activeScopeRef.current.conn !== targetConn ||
-          activeScopeRef.current.bucket !== bucket
-        ) {
-          return
-        }
-        void runAudit()
-        if (subTabRef.current === 'config') void loadGovernance()
-        if (actionId === 'apply_cors_rule') setCorsResult(null)
-      })
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
-    }
+  const fixIt = async (bucket: string, fix: FixId, corsRule?: CorsRule) => {
+    const done = await changes.run({
+      conn: props.conn,
+      bucket,
+      intent: { type: 'fix', fix, corsRule },
+    })
+    if (done?.status === 'applied' && fix === 'add_cors_rule') setCorsResult(null)
   }
 
-  const handleRestoreSelected = async () => {
-    const items = deleted
-      .filter((d) => delSelected.has(d.deleteMarkerVersionId))
-      .map((d) => ({ key: d.key, deleteMarkerVersionId: d.deleteMarkerVersionId }))
-    if (items.length === 0 || restoringIds.size > 0) return
-    const targetScope = { ...activeScopeRef.current }
-    const batchIds = new Set(items.map((it) => it.deleteMarkerVersionId))
-    setRestoringIds(batchIds)
+  const restore = async (keys: string[]) => {
+    if (keys.length === 0 || restoring) return
+    setRestoring(true)
     try {
-      const res = await apiJson<{
-        restored: number
-        errors?: Array<{ key: string; message: string }>
-      }>('/api/ops/undelete', {
-        method: 'POST',
-        body: JSON.stringify({ conn: targetScope.conn, bucket: targetScope.bucket, items }),
+      await changes.run({
+        conn: props.conn,
+        bucket: props.bucket,
+        intent: { type: 'undelete', keys },
       })
-      if (res.errors && res.errors.length > 0) {
-        onNotifyRef.current(
-          props.lang === 'zh'
-            ? `已恢复 ${res.restored} 个，${res.errors.length} 个失败：${res.errors[0]?.message || ''}`
-            : `Restored ${res.restored}, ${res.errors.length} failed: ${res.errors[0]?.message || ''}`,
-          res.restored > 0 ? 'ok' : 'err',
-        )
-      } else {
-        onNotifyRef.current(
-          props.lang === 'zh'
-            ? `已恢复 ${res.restored} 个误删对象`
-            : `Restored ${res.restored} deleted object(s)`,
-        )
-      }
-      if (
-        activeScopeRef.current.conn === targetScope.conn &&
-        activeScopeRef.current.bucket === targetScope.bucket &&
-        activeScopeRef.current.prefix === targetScope.prefix
-      ) {
-        void loadDeleted()
-      }
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
     } finally {
-      if (
-        activeScopeRef.current.conn === targetScope.conn &&
-        activeScopeRef.current.bucket === targetScope.bucket &&
-        activeScopeRef.current.prefix === targetScope.prefix
-      ) {
-        setRestoringIds(new Set())
-      }
+      setRestoring(false)
     }
   }
 
@@ -534,7 +554,7 @@ export function GovernanceOpsView(props: {
     const seq = ++corsSeqRef.current
     setCorsLoading(true)
     try {
-      const res = await apiJson<CorsProbeResult>('/api/ops/cors-probe', {
+      const res = await apiJson<CorsProbeResult>('/api/cors-probe', {
         method: 'POST',
         body: JSON.stringify({
           conn: props.conn,
@@ -548,7 +568,7 @@ export function GovernanceOpsView(props: {
       setCorsResult(res)
     } catch (err) {
       if (corsSeqRef.current === seq) {
-        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+        props.onNotify(messageOf(err), 'err')
       }
     } finally {
       if (corsSeqRef.current === seq) setCorsLoading(false)
@@ -568,14 +588,14 @@ export function GovernanceOpsView(props: {
       setXrayResult(res)
     } catch (err) {
       if (xraySeqRef.current === seq) {
-        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+        props.onNotify(messageOf(err), 'err')
       }
     } finally {
       if (xraySeqRef.current === seq) setXrayLoading(false)
     }
   }
 
-  const allFindings = audit?.actionableFindings || audit?.buckets.flatMap((b) => b.findings) || []
+  const allFindings = audit?.buckets.flatMap((b) => b.findings) || []
   const findings = allFindings.filter((f) => sevFilter === 'all' || f.severity === sevFilter)
   const totalIssues = audit ? audit.summary.critical + audit.summary.high + audit.summary.medium : 0
 
@@ -618,7 +638,7 @@ export function GovernanceOpsView(props: {
                   key={item.id}
                   type="button"
                   title={item.label}
-                  onClick={() => setSubTab(item.id === 'tools' ? lastTool : item.id)}
+                  onClick={() => guard(() => setSubTab(item.id === 'tools' ? lastTool : item.id))}
                   className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-all sm:px-3 ${
                     active ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
                   }`}
@@ -640,7 +660,7 @@ export function GovernanceOpsView(props: {
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
           {subTab === 'audit' && audit && (
             <a
-              href="/api/audit/report.html"
+              href={`/api/audit/${encodeURIComponent(audit.reportId)}/report.html`}
               target="_blank"
               rel="noreferrer"
               title={t(props.lang, 'printPdf')}
@@ -745,28 +765,20 @@ export function GovernanceOpsView(props: {
                 <HealthScoreRing
                   score={audit.healthScore.score}
                   grade={audit.healthScore.grade}
-                  incomplete={Boolean(audit.incompleteAudit || audit.healthScore.incomplete)}
                   lang={props.lang}
                 />
                 <div>
                   <div className="flex flex-wrap items-center gap-2 text-[14.5px] font-semibold tracking-tight">
                     <span>
                       {t(props.lang, 'healthScore')}:{' '}
-                      {audit.incompleteAudit || audit.healthScore.incomplete
+                      {audit.healthScore.score === null
                         ? props.lang === 'zh'
-                          ? `不完整 (≤${audit.healthScore.score}/100)`
-                          : `Incomplete (≤${audit.healthScore.score}/100)`
+                          ? '体检不完整，不给分'
+                          : 'No score, the audit is incomplete'
                         : `${audit.healthScore.score}/100`}
                     </span>
-                    {(audit.incompleteAudit || audit.healthScore.incomplete) && (
-                      <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                        {props.lang === 'zh'
-                          ? '部分配置无读取权限'
-                          : 'Some sections unreadable (403)'}
-                      </span>
-                    )}
-                    {!audit.incompleteAudit &&
-                      !audit.healthScore.incomplete &&
+                    {audit.healthScore.score !== null &&
+                      audit.healthScore.projectedScore !== null &&
                       audit.healthScore.projectedScore > audit.healthScore.score && (
                         <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono-num text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                           → {audit.healthScore.projectedScore}/100 {t(props.lang, 'afterFixes')}
@@ -783,11 +795,6 @@ export function GovernanceOpsView(props: {
                     <span className="font-medium text-indigo-600 dark:text-indigo-400">
                       {audit.summary.medium} {t(props.lang, 'mediumSev')}
                     </span>
-                    {audit.summary.estimatedMonthlyWasteUsd > 0 && (
-                      <span className="font-medium text-emerald-600 dark:text-emerald-400">
-                        {t(props.lang, 'estWaste')}: ${audit.summary.estimatedMonthlyWasteUsd}/mo
-                      </span>
-                    )}
                   </div>
                 </div>
               </div>
@@ -815,9 +822,29 @@ export function GovernanceOpsView(props: {
               </div>
             </div>
 
+            {!audit.complete && (
+              <div
+                data-testid="audit-incomplete"
+                className="rounded-2xl border border-amber-500/30 bg-amber-500/8 px-4 py-3 text-xs text-amber-800 dark:text-amber-300"
+              >
+                <div className="font-semibold">
+                  {props.lang === 'zh'
+                    ? '下面的内容没能检查，不代表没有问题：'
+                    : 'These could not be checked, which does not mean they are fine:'}
+                </div>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                  {audit.incompleteReasons.map((r) => (
+                    <li key={r} className="break-words">
+                      {r}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
             {/* Findings List with 100% Localized Titles, Explanations & 1-Click Safe Fix */}
             {findings.length === 0 ? (
-              totalIssues === 0 && !audit.incompleteAudit && !audit.healthScore.incomplete ? (
+              totalIssues === 0 && audit.complete ? (
                 <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
                   <CheckCircle2 className="h-9 w-9 text-emerald-500" />
                   <div className="text-[13.5px] font-semibold">
@@ -837,8 +864,8 @@ export function GovernanceOpsView(props: {
                   </div>
                   <div className="max-w-md text-xs" style={{ color: 'var(--text-muted)' }}>
                     {props.lang === 'zh'
-                      ? '部分存储桶治理配置因 403 权限不足未能读取，当前结果不代表全部安全检查均已通过。'
-                      : 'One or more governance sections were unreadable (403 AccessDenied), so this bucket cannot be marked fully passing.'}
+                      ? '部分内容没能读取，当前结果不代表全部检查都已通过。'
+                      : 'Some of it could not be read, so this bucket cannot be called clean.'}
                   </div>
                 </div>
               ) : (
@@ -898,6 +925,14 @@ export function GovernanceOpsView(props: {
                         >
                           {loc.detail}
                         </p>
+                        {loc.facts && (
+                          <p
+                            className="break-words font-mono-num text-[11px]"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {loc.facts}
+                          </p>
+                        )}
                         <div className="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
                           → {loc.remediation}
                         </div>
@@ -910,7 +945,7 @@ export function GovernanceOpsView(props: {
                             onClick={() =>
                               props.onAskCopilot?.(
                                 props.lang === 'zh'
-                                  ? `针对存储桶 ${f.bucket} 的审计问题「${loc.title}」(${f.code})：${loc.detail} 请给出零中断的最小权限整改方案和验证步骤。`
+                                  ? `针对存储桶 ${f.bucket} 的审计问题「${loc.title}」(${f.code})：${f.title} ${f.detail} 请给出零中断的最小权限整改方案和验证步骤。`
                                   : `For bucket ${f.bucket} audit finding "${loc.title}" (${f.code}): ${loc.detail} Provide a zero-downtime least-privilege remediation plan and verification steps.`,
                               )
                             }
@@ -921,14 +956,14 @@ export function GovernanceOpsView(props: {
                             {t(props.lang, 'askAi')}
                           </button>
                         )}
-                        {f.fixActionId && (
+                        {f.fix && (
                           <button
                             type="button"
-                            onClick={() => void handlePreviewFix(f.bucket, f.fixActionId!)}
+                            onClick={() => void fixIt(f.bucket, f.fix!)}
                             className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
                           >
                             <Wrench className="h-3.5 w-3.5" />
-                            {loc.fixLabel || t(props.lang, 'previewSafeFix')}
+                            {props.lang === 'zh' ? ZH_FIX[f.fix] : t(props.lang, 'previewSafeFix')}
                           </button>
                         )}
                       </div>
@@ -956,8 +991,8 @@ export function GovernanceOpsView(props: {
                 {delSelected.size > 0 && (
                   <button
                     type="button"
-                    disabled={restoringIds.size > 0}
-                    onClick={() => void handleRestoreSelected()}
+                    disabled={restoring}
+                    onClick={() => void restore([...delSelected])}
                     className="btn-accent flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
@@ -975,6 +1010,14 @@ export function GovernanceOpsView(props: {
                 </button>
               </div>
             </div>
+
+            {delTruncated && !delError && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+                {props.lang === 'zh'
+                  ? '对象版本太多，只扫描了一部分。进入更具体的目录后再扫描，可以看到其余内容。'
+                  : 'There are too many versions, so only part was scanned. Open a deeper folder to see the rest.'}
+              </div>
+            )}
 
             {delError ? (
               <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
@@ -1029,33 +1072,37 @@ export function GovernanceOpsView(props: {
                   </thead>
                   <tbody>
                     {deleted.map((d) => {
-                      const checked = delSelected.has(d.deleteMarkerVersionId)
-                      const isRestoring = restoringIds.has(d.deleteMarkerVersionId)
+                      const checked = delSelected.has(d.key)
+                      const lost = !d.previousVersionId
                       return (
                         <tr
-                          key={d.deleteMarkerVersionId}
+                          key={d.key}
                           className="border-b last:border-b-0 transition hover:bg-black/[0.025] dark:hover:bg-white/[0.025]"
                           style={{ borderColor: 'var(--border-subtle)' }}
                         >
                           <td className="px-3 py-2.5">
                             <input
                               type="checkbox"
+                              aria-label={d.key}
                               checked={checked}
+                              disabled={lost}
                               onChange={() => {
                                 const next = new Set(delSelected)
-                                if (checked) next.delete(d.deleteMarkerVersionId)
-                                else next.add(d.deleteMarkerVersionId)
+                                if (checked) next.delete(d.key)
+                                else next.add(d.key)
                                 setDelSelected(next)
                               }}
                               className="accent-indigo-500"
                             />
                           </td>
-                          <td className="px-3 py-2.5 font-mono-num font-medium">{d.key}</td>
+                          <td className="break-all px-3 py-2.5 font-mono-num font-medium">
+                            {d.key}
+                          </td>
                           <td
                             className="px-3 py-2.5 font-mono-num"
                             style={{ color: 'var(--text-secondary)' }}
                           >
-                            {formatBytes(d.previousSize)}
+                            {d.previousSize === undefined ? '—' : formatBytes(d.previousSize)}
                           </td>
                           <td
                             className="px-3 py-2.5 font-mono-num"
@@ -1064,72 +1111,20 @@ export function GovernanceOpsView(props: {
                             {d.deletedAt.slice(0, 19)}
                           </td>
                           <td className="px-3 py-2.5 text-right">
-                            <button
-                              type="button"
-                              disabled={isRestoring}
-                              onClick={async () => {
-                                if (restoringIds.has(d.deleteMarkerVersionId)) return
-                                const targetScope = { ...activeScopeRef.current }
-                                setRestoringIds((prev) =>
-                                  new Set(prev).add(d.deleteMarkerVersionId),
-                                )
-                                try {
-                                  const res = await apiJson<{
-                                    restored: number
-                                    errors?: Array<{ key: string; message: string }>
-                                  }>('/api/ops/undelete', {
-                                    method: 'POST',
-                                    body: JSON.stringify({
-                                      conn: targetScope.conn,
-                                      bucket: targetScope.bucket,
-                                      items: [
-                                        {
-                                          key: d.key,
-                                          deleteMarkerVersionId: d.deleteMarkerVersionId,
-                                        },
-                                      ],
-                                    }),
-                                  })
-                                  if (res.errors && res.errors.length > 0) {
-                                    onNotifyRef.current(
-                                      res.errors[0]?.message || 'Restore failed',
-                                      'err',
-                                    )
-                                  } else {
-                                    onNotifyRef.current(
-                                      props.lang === 'zh' ? `已恢复 ${d.key}` : `Restored ${d.key}`,
-                                    )
-                                  }
-                                  if (
-                                    activeScopeRef.current.conn === targetScope.conn &&
-                                    activeScopeRef.current.bucket === targetScope.bucket &&
-                                    activeScopeRef.current.prefix === targetScope.prefix
-                                  ) {
-                                    void loadDeleted()
-                                  }
-                                } catch (err) {
-                                  onNotifyRef.current(
-                                    err instanceof Error ? err.message : String(err),
-                                    'err',
-                                  )
-                                } finally {
-                                  if (
-                                    activeScopeRef.current.conn === targetScope.conn &&
-                                    activeScopeRef.current.bucket === targetScope.bucket &&
-                                    activeScopeRef.current.prefix === targetScope.prefix
-                                  ) {
-                                    setRestoringIds((prev) => {
-                                      const next = new Set(prev)
-                                      next.delete(d.deleteMarkerVersionId)
-                                      return next
-                                    })
-                                  }
-                                }
-                              }}
-                              className="rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-400"
-                            >
-                              {isRestoring ? t(props.lang, 'saving') : t(props.lang, 'restoreNow')}
-                            </button>
+                            {lost ? (
+                              <span style={{ color: 'var(--text-muted)' }}>
+                                {props.lang === 'zh' ? '旧版本已不在' : 'No version left'}
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={restoring}
+                                onClick={() => void restore([d.key])}
+                                className="rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-400"
+                              >
+                                {t(props.lang, 'restoreNow')}
+                              </button>
+                            )}
                           </td>
                         </tr>
                       )
@@ -1227,11 +1222,7 @@ export function GovernanceOpsView(props: {
                     <button
                       type="button"
                       onClick={() =>
-                        void handlePreviewFix(
-                          props.bucket,
-                          'apply_cors_rule',
-                          corsResult.suggestedRule,
-                        )
+                        void fixIt(props.bucket, 'add_cors_rule', corsResult.suggestedRule)
                       }
                       className="btn-accent flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
                     >
@@ -1465,21 +1456,37 @@ export function GovernanceOpsView(props: {
                   {[
                     [
                       props.lang === 'zh' ? '版本控制' : 'Versioning',
-                      String(gov.versioning || (props.lang === 'zh' ? '未开启' : 'Disabled')),
+                      unreadable('versioning')
+                        ? props.lang === 'zh'
+                          ? '无法读取'
+                          : 'Unreadable'
+                        : String(gov.versioning || (props.lang === 'zh' ? '未开启' : 'Disabled')),
                     ],
                     [
                       props.lang === 'zh' ? '默认加密' : 'Encryption',
-                      String(gov.encryption || (props.lang === 'zh' ? '无' : 'None')),
+                      unreadable('encryption')
+                        ? props.lang === 'zh'
+                          ? '无法读取'
+                          : 'Unreadable'
+                        : String(gov.encryption || (props.lang === 'zh' ? '无' : 'None')),
                     ],
                     [
                       props.lang === 'zh' ? 'ACL / 所有权' : 'ACL / Ownership',
-                      String(
-                        gov.ownership || gov.acl || (props.lang === 'zh' ? '标准' : 'Standard'),
-                      ),
+                      gov.ownership ||
+                        gov.acl ||
+                        (unreadable('acl') || unreadable('ownership')
+                          ? props.lang === 'zh'
+                            ? '无法读取'
+                            : 'Unreadable'
+                          : '—'),
                     ],
                     [
                       props.lang === 'zh' ? '生命周期规则' : 'Lifecycle Rules',
-                      `${(gov.lifecycleRules || []).length}`,
+                      unreadable('lifecycle')
+                        ? props.lang === 'zh'
+                          ? '无法读取'
+                          : 'Unreadable'
+                        : `${gov.lifecycleRules.length}`,
                     ],
                   ].map(([k, v]) => (
                     <div
@@ -1503,23 +1510,25 @@ export function GovernanceOpsView(props: {
                   ))}
                 </div>
 
-                {gov.publicAccessBlock && (
+                {(writable('publicAccessBlock') ||
+                  unreadable('publicAccessBlock') ||
+                  gov.publicAccessBlock) && (
                   <div className="surface-card space-y-3.5 rounded-2xl p-5">
                     <div className="flex items-center justify-between">
                       <h3 className="text-[13.5px] font-semibold tracking-tight">
                         {t(props.lang, 'blockPublicAccess')}
                       </h3>
-                      <button
-                        type="button"
-                        disabled={Boolean(savingKind)}
-                        onClick={() =>
-                          void saveGov('bpa', { publicAccessBlock: gov.publicAccessBlock })
-                        }
-                        className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
-                      >
-                        <Save className="h-3.5 w-3.5" />
-                        {savingKind === 'bpa' ? t(props.lang, 'saving') : t(props.lang, 'saveBpa')}
-                      </button>
+                      <SectionActions
+                        lang={props.lang}
+                        label={t(props.lang, 'saveBpa')}
+                        unreadable={unreadable('publicAccessBlock')}
+                        writable={writable('publicAccessBlock')}
+                        dirty={Boolean(drafts.publicAccessBlock)}
+                        busy={Boolean(savingKind)}
+                        saving={savingKind === 'publicAccessBlock'}
+                        onRevert={() => dropDraft('publicAccessBlock')}
+                        onSave={() => void save('publicAccessBlock')}
+                      />
                     </div>
                     <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
                       {(
@@ -1556,16 +1565,18 @@ export function GovernanceOpsView(props: {
                         >
                           <input
                             type="checkbox"
-                            checked={Boolean(gov.publicAccessBlock[flag])}
-                            onChange={(e) =>
-                              setGov({
-                                ...gov,
+                            checked={accessBlock[flag]}
+                            disabled={!writable('publicAccessBlock')}
+                            onChange={(e) => {
+                              const value = { ...accessBlock, [flag]: e.target.checked }
+                              setDrafts((d) => ({
+                                ...d,
                                 publicAccessBlock: {
-                                  ...gov.publicAccessBlock,
-                                  [flag]: e.target.checked,
+                                  value,
+                                  base: d.publicAccessBlock?.base ?? gov.versions.publicAccessBlock,
                                 },
-                              })
-                            }
+                              }))
+                            }}
                             className="mt-0.5 accent-indigo-500"
                           />
                           <div className="min-w-0">
@@ -1588,36 +1599,36 @@ export function GovernanceOpsView(props: {
                     <h3 className="text-[13.5px] font-semibold tracking-tight">
                       {t(props.lang, 'bucketPolicyJson')}
                     </h3>
-                    <button
-                      type="button"
-                      disabled={Boolean(savingKind)}
-                      onClick={() => {
-                        try {
-                          const parsed = policyDraft.trim() ? JSON.parse(policyDraft) : null
-                          void saveGov('policy', { policy: parsed })
-                        } catch (err) {
-                          props.onNotify(
-                            `${props.lang === 'zh' ? '策略 JSON 格式无效' : 'Invalid Policy JSON'}: ${err instanceof Error ? err.message : String(err)}`,
-                            'err',
-                          )
-                        }
-                      }}
-                      className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
-                    >
-                      <Save className="h-3.5 w-3.5" />
-                      {savingKind === 'policy'
-                        ? t(props.lang, 'saving')
-                        : t(props.lang, 'savePolicy')}
-                    </button>
+                    <SectionActions
+                      lang={props.lang}
+                      label={t(props.lang, 'savePolicy')}
+                      unreadable={unreadable('policy')}
+                      writable={writable('policy')}
+                      dirty={Boolean(drafts.policy)}
+                      busy={Boolean(savingKind)}
+                      saving={savingKind === 'policy'}
+                      onRevert={() => dropDraft('policy')}
+                      onSave={() => void save('policy')}
+                    />
                   </div>
                   <textarea
                     rows={8}
-                    value={policyDraft}
-                    onChange={(e) => setPolicyDraft(e.target.value)}
+                    value={policyText}
+                    aria-label={t(props.lang, 'bucketPolicyJson')}
+                    readOnly={!writable('policy')}
+                    onChange={(e) => {
+                      const { value } = e.target
+                      setDrafts((d) => ({
+                        ...d,
+                        policy: { value, base: d.policy?.base ?? gov.versions.policy },
+                      }))
+                    }}
                     placeholder={
-                      props.lang === 'zh'
-                        ? '（空 — 当前未附加存储桶策略）'
-                        : '(Empty — no bucket policy attached)'
+                      unreadable('policy')
+                        ? ''
+                        : props.lang === 'zh'
+                          ? '（空 — 当前未附加存储桶策略）'
+                          : '(Empty — no bucket policy attached)'
                     }
                     className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                     style={{
@@ -1632,30 +1643,30 @@ export function GovernanceOpsView(props: {
                     <h3 className="text-[13.5px] font-semibold tracking-tight">
                       {t(props.lang, 'corsRulesJson')}
                     </h3>
-                    <button
-                      type="button"
-                      disabled={Boolean(savingKind)}
-                      onClick={() => {
-                        try {
-                          const parsed = JSON.parse(corsDraft || '[]')
-                          void saveGov('cors', { corsRules: parsed })
-                        } catch (err) {
-                          props.onNotify(
-                            `${props.lang === 'zh' ? 'CORS JSON 格式无效' : 'Invalid CORS JSON'}: ${err instanceof Error ? err.message : String(err)}`,
-                            'err',
-                          )
-                        }
-                      }}
-                      className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
-                    >
-                      <Save className="h-3.5 w-3.5" />
-                      {savingKind === 'cors' ? t(props.lang, 'saving') : t(props.lang, 'saveCors')}
-                    </button>
+                    <SectionActions
+                      lang={props.lang}
+                      label={t(props.lang, 'saveCors')}
+                      unreadable={unreadable('cors')}
+                      writable={writable('cors')}
+                      dirty={Boolean(drafts.cors)}
+                      busy={Boolean(savingKind)}
+                      saving={savingKind === 'cors'}
+                      onRevert={() => dropDraft('cors')}
+                      onSave={() => void save('cors')}
+                    />
                   </div>
                   <textarea
                     rows={6}
-                    value={corsDraft}
-                    onChange={(e) => setCorsDraft(e.target.value)}
+                    value={unreadable('cors') ? '' : corsText}
+                    aria-label={t(props.lang, 'corsRulesJson')}
+                    readOnly={!writable('cors')}
+                    onChange={(e) => {
+                      const { value } = e.target
+                      setDrafts((d) => ({
+                        ...d,
+                        cors: { value, base: d.cors?.base ?? gov.versions.cors },
+                      }))
+                    }}
                     className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',

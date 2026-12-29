@@ -18,6 +18,7 @@ export function CommandPaletteModal(props: {
   onAskCopilot?: (prompt: string) => void
   onOpenConnect: () => void
   onOpenModel: () => void
+  onOpenChanges: () => void
   onToggleTheme: () => void
   onToggleCopilot: () => void
   onToggleSidebar: () => void
@@ -125,6 +126,12 @@ export function CommandPaletteModal(props: {
       kbd: '⌘,',
       group: zh ? '操作' : 'Actions',
       run: props.onOpenModel,
+    },
+    {
+      id: 'act-changes',
+      label: zh ? '变更记录' : 'Changes',
+      group: zh ? '操作' : 'Actions',
+      run: props.onOpenChanges,
     },
     {
       id: 'act-agent',

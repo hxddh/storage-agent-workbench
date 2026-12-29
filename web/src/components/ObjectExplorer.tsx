@@ -28,19 +28,11 @@ import {
   X,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  apiJson,
-  batchSetStorageClass,
-  copyToClipboard,
-  createFolder,
-  deleteObjects,
-  qs,
-  searchObjects,
-  triggerSafeDownload,
-  uploadObjectStream,
-} from '../api'
+import { apiJson, copyToClipboard, messageOf, qs, searchObjects, triggerSafeDownload } from '../api'
+import { useChanges } from '../changes'
+import { guard } from '../dirty'
 import { formatBytes, formatTimeAgo, type Lang, t } from '../i18n'
-import type { ListPage, ObjectEntry, TransferJob } from '../types'
+import type { Intent, ListPage, ObjectEntry } from '../types'
 import { BrandMark } from './BrandMark'
 import { isQueryableKey, ObjectInspector } from './ObjectInspector'
 
@@ -190,7 +182,6 @@ export function ObjectExplorer(props: {
   prefix: string
   refreshNonce?: number
   selectedKeys: string[]
-  transfers?: TransferJob[]
   modalOpen?: boolean
   maxUploadBytes?: number
   externalInspect?: {
@@ -235,12 +226,11 @@ export function ObjectExplorer(props: {
     loadedBytes: number
     totalBytes: number
   } | null>(null)
-  const [confirmDelete, setConfirmDelete] = useState(false)
   const [newFolderOpen, setNewFolderOpen] = useState(false)
   const [newFolderName, setNewFolderName] = useState('')
-  const [creatingFolder, setCreatingFolder] = useState(false)
-  const [deletingBusy, setDeletingBusy] = useState(false)
-  const [batchClassBusy, setBatchClassBusy] = useState(false)
+  /** A change from this view is being decided or sent. */
+  const [busy, setBusy] = useState(false)
+  const changes = useChanges()
   const storageClassOptions = useMemo(
     () => getStorageClassOptions(props.provider),
     [props.provider],
@@ -249,12 +239,12 @@ export function ObjectExplorer(props: {
     () => getStorageClassOptions(props.provider)[1] || 'STANDARD_IA',
   )
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; entry: ObjectEntry } | null>(null)
-  const [ctxConfirmDelete, setCtxConfirmDelete] = useState(false)
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false)
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false)
-  const [pendingClassJobIds, setPendingClassJobIds] = useState<string[]>([])
 
   const [inspectedKey, setInspectedKey] = useState<string | null>(null)
+  const inspectedKeyRef = useRef(inspectedKey)
+  inspectedKeyRef.current = inspectedKey
   const [inspectorInitTab, setInspectorInitTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
     'preview',
   )
@@ -321,12 +311,27 @@ export function ObjectExplorer(props: {
 
   const openInspector = useCallback(
     (key: string, tab: 'preview' | 'sql' | 'meta' | 'versions' = 'preview', presign = false) => {
-      setInspectorInitTab(tab)
-      setInspectedKey(key)
-      setPresignRequest(presign ? { key, nonce: Date.now() } : null)
+      const go = () => {
+        setInspectorInitTab(tab)
+        setInspectedKey(key)
+        setPresignRequest(presign ? { key, nonce: Date.now() } : null)
+      }
+      if (key === inspectedKeyRef.current) go()
+      else guard(go)
     },
     [],
   )
+
+  const closeInspector = useCallback(() => {
+    guard(() => {
+      setInspectorExpanded(false)
+      setInspectedKey(null)
+      setInspectorInitSql(null)
+      setPresignRequest(null)
+    })
+  }, [])
+
+  const goTo = (prefix: string) => guard(() => props.onPrefixChange(prefix))
 
   const loadList = useCallback(async () => {
     if (!props.bucket) return
@@ -346,11 +351,39 @@ export function ObjectExplorer(props: {
       setPage(res)
     } catch (err) {
       if (listSeqRef.current !== seq) return
-      setError(err instanceof Error ? err.message : String(err))
+      setError(messageOf(err))
     } finally {
       if (listSeqRef.current === seq) setLoading(false)
     }
   }, [props.conn, props.bucket, props.prefix])
+
+  /** Reads the same view again: what was loaded and searched stays on screen. */
+  const reload = async () => {
+    if (recursiveMode && searchState) return runRecursiveSearch(filter)
+    if (!page) return loadList()
+    const seq = ++listSeqRef.current
+    const loaded = page.folders.length + page.objects.length
+    setLoadingMore(false)
+    try {
+      const res = await apiJson<ListPage>(
+        `/api/objects${qs({
+          conn: props.conn,
+          bucket: props.bucket,
+          prefix: props.prefix,
+          maxKeys: Math.min(1000, Math.max(200, loaded)),
+        })}`,
+      )
+      if (listSeqRef.current !== seq) return
+      setPage(res)
+      setError('')
+    } catch (err) {
+      if (listSeqRef.current === seq) setError(messageOf(err))
+    } finally {
+      if (listSeqRef.current === seq) setLoading(false)
+    }
+  }
+  const reloadRef = useRef(reload)
+  reloadRef.current = reload
 
   const loadMore = async () => {
     if (!page?.nextCursor || loadingMore) return
@@ -386,7 +419,7 @@ export function ObjectExplorer(props: {
       )
     } catch (err) {
       if (listSeqRef.current === seq) {
-        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+        props.onNotify(messageOf(err), 'err')
       }
     } finally {
       if (listSeqRef.current === seq) setLoadingMore(false)
@@ -405,7 +438,7 @@ export function ObjectExplorer(props: {
         bucket: scope.bucket,
         prefix: scope.prefix,
         q: clean,
-        maxScan: 3000,
+        maxScan: 20_000,
       })
       if (
         searchSeqRef.current !== seq ||
@@ -422,7 +455,7 @@ export function ObjectExplorer(props: {
       })
     } catch (err) {
       if (searchSeqRef.current === seq) {
-        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+        props.onNotify(messageOf(err), 'err')
       }
     } finally {
       if (searchSeqRef.current === seq) setSearching(false)
@@ -450,9 +483,7 @@ export function ObjectExplorer(props: {
     setInspectedKey(null)
     setPresignRequest(null)
     setInspectorExpanded(false)
-    setConfirmDelete(false)
     setCtxMenu(null)
-    setCtxConfirmDelete(false)
   }, [loadList])
 
   const onConsumeExternalInspectRef = useRef(props.onConsumeExternalInspect)
@@ -473,46 +504,15 @@ export function ObjectExplorer(props: {
     const nextNonce = props.refreshNonce ?? 0
     if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
       lastRefreshNonceRef.current = nextNonce
-      void loadList()
+      void reloadRef.current()
     }
-  }, [props.refreshNonce, loadList])
+  }, [props.refreshNonce])
 
-  // Refresh object list reactively as soon as tracked async storage-class transfer jobs settle
-  // (also reconciles terminal SSE updates that arrived before the POST response returned)
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
   useEffect(() => {
-    if (!props.transfers || pendingClassJobIds.length === 0) return
-    const pendingSet = new Set(pendingClassJobIds)
-    const settledIds = new Set<string>()
-    const currentDest = `${props.conn}/${props.bucket}`
-    let shouldReload = false
-    for (const job of props.transfers) {
-      if (!pendingSet.has(job.id)) continue
-      if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
-        settledIds.add(job.id)
-        if (job.status === 'failed') {
-          onNotifyRef.current(
-            job.error ||
-              (props.lang === 'zh' ? '存储类型变更任务失败' : 'Storage class update failed'),
-            'err',
-          )
-        }
-        if (job.destination === currentDest && (job.status === 'completed' || job.itemsDone > 0)) {
-          shouldReload = true
-        }
-      }
-    }
-    if (settledIds.size > 0) {
-      setPendingClassJobIds((prev) => prev.filter((id) => !settledIds.has(id)))
-    }
-    if (shouldReload) void loadList()
-  }, [props.transfers, pendingClassJobIds, props.conn, props.bucket, loadList, props.lang])
-
-  useEffect(() => {
     const closeMenus = () => {
       setCtxMenu(null)
-      setCtxConfirmDelete(false)
       setMobileActionsOpen(false)
     }
     window.addEventListener('click', closeMenus)
@@ -553,6 +553,15 @@ export function ObjectExplorer(props: {
     return [...sortedFolders, ...sortedObjects]
   }, [page, filter, recursiveMode, searchState, sortKey, sortDir])
 
+  // What cannot be seen is not selected, so no batch action can touch it.
+  const { selectedKeys, onSelectedKeysChange } = props
+  useEffect(() => {
+    if (!page || selectedKeys.length === 0) return
+    const visible = new Set(rows.map((r) => r.key))
+    const kept = selectedKeys.filter((k) => visible.has(k))
+    if (kept.length < selectedKeys.length) onSelectedKeysChange(kept)
+  }, [page, rows, selectedKeys, onSelectedKeysChange])
+
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
@@ -587,7 +596,6 @@ export function ObjectExplorer(props: {
         if (ctxMenu || mobileActionsOpen) {
           e.preventDefault()
           setCtxMenu(null)
-          setCtxConfirmDelete(false)
           setMobileActionsOpen(false)
           return
         }
@@ -609,10 +617,7 @@ export function ObjectExplorer(props: {
       if (e.key === 'Escape' && inspectedKey) {
         e.preventDefault()
         if (inspectorExpanded) setInspectorExpanded(false)
-        else {
-          setInspectedKey(null)
-          setPresignRequest(null)
-        }
+        else closeInspector()
         return
       }
 
@@ -635,15 +640,13 @@ export function ObjectExplorer(props: {
           e.preventDefault()
           const targetKey = rows[focusedIndex]!.key
           if (inspectedKey === targetKey) {
-            setInspectedKey(null)
-            setPresignRequest(null)
+            closeInspector()
           } else {
             openInspector(targetKey)
           }
         } else if (inspectedKey) {
           e.preventDefault()
-          setInspectedKey(null)
-          setPresignRequest(null)
+          closeInspector()
         }
       } else if (
         e.key === 'ArrowDown' &&
@@ -679,13 +682,12 @@ export function ObjectExplorer(props: {
       ) {
         e.preventDefault()
         const entry = rows[focusedIndex]!
-        if (entry.isFolder) props.onPrefixChange(entry.key)
+        if (entry.isFolder) guard(() => props.onPrefixChange(entry.key))
         else openInspector(entry.key)
       } else if (e.key === 'Backspace' && !interactiveFocus && props.prefix) {
         e.preventDefault()
-        const segs = props.prefix.split('/').filter(Boolean)
-        segs.pop()
-        props.onPrefixChange(segs.length > 0 ? `${segs.join('/')}/` : '')
+        const here = props.prefix.replace(/\/$/, '')
+        guard(() => props.onPrefixChange(here.slice(0, here.lastIndexOf('/') + 1)))
       }
     }
     window.addEventListener('keydown', onKey)
@@ -701,204 +703,89 @@ export function ObjectExplorer(props: {
     props.prefix,
     props.onPrefixChange,
     openInspector,
+    closeInspector,
     rowVirtualizer,
   ])
 
   const uploadEntries = async (entries: Array<{ file: File; relPath: string }>) => {
-    if (entries.length === 0 || !props.bucket) return
-    const target = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
+    if (entries.length === 0 || !props.bucket || uploadProgress) return
+    const { conn, bucket, prefix } = props
     const maxBytes = props.maxUploadBytes
-    const uploadedNames: string[] = []
-    for (let i = 0; i < entries.length; i++) {
-      const { file, relPath } = entries[i]!
-      if (maxBytes && file.size > maxBytes) {
-        const limitLabel = formatBytes(maxBytes)
-        onNotifyRef.current(
-          props.lang === 'zh'
-            ? `${relPath}: 超出单文件上传上限 (${limitLabel})，可通过 SAGENT_MAX_UPLOAD_MB 调整`
-            : `${relPath}: exceeds max upload size (${limitLabel}; override with SAGENT_MAX_UPLOAD_MB)`,
-          'err',
-        )
-        continue
-      }
-      const key = `${target.prefix}${relPath.replace(/^\/+/, '')}`
+    const fits = entries.filter(({ file, relPath }) => {
+      if (!maxBytes || file.size <= maxBytes) return true
+      const limit = formatBytes(maxBytes)
+      props.onNotify(
+        props.lang === 'zh'
+          ? `${relPath}: 超出单文件上传上限 (${limit})，可通过 SAGENT_MAX_UPLOAD_BYTES 调整`
+          : `${relPath}: exceeds the upload limit (${limit}; change it with SAGENT_MAX_UPLOAD_BYTES)`,
+        'err',
+      )
+      return false
+    })
+    if (fits.length === 0) return
+    const progress = (i: number, loadedBytes: number, totalBytes: number) =>
       setUploadProgress({
         done: i,
-        total: entries.length,
-        current: relPath,
-        loadedBytes: 0,
-        totalBytes: file.size,
+        total: fits.length,
+        current: fits[i]!.relPath,
+        loadedBytes,
+        totalBytes,
       })
-      try {
-        await uploadObjectStream({
-          conn: target.conn,
-          bucket: target.bucket,
-          key,
-          file,
-          onProgress: (loadedBytes, totalBytes) => {
-            setUploadProgress({
-              done: i,
-              total: entries.length,
-              current: relPath,
-              loadedBytes,
-              totalBytes,
-            })
-          },
-        })
-        uploadedNames.push(relPath)
-      } catch (err) {
-        onNotifyRef.current(
-          `${relPath}: ${err instanceof Error ? err.message : String(err)}`,
-          'err',
-        )
-      }
-    }
-    setUploadProgress(null)
-    const stillOnTarget =
-      activeScopeRef.current.conn === target.conn &&
-      activeScopeRef.current.bucket === target.bucket &&
-      activeScopeRef.current.prefix === target.prefix
-    if (uploadedNames.length === 1) {
-      onNotifyRef.current(
-        props.lang === 'zh' ? `已上传 ${uploadedNames[0]}` : `Uploaded ${uploadedNames[0]}`,
+    try {
+      const results = await changes.upload(
+        fits.map(({ file, relPath }) => ({
+          conn,
+          bucket,
+          key: `${prefix}${relPath.replace(/^\/+/, '')}`,
+          body: file,
+          contentType: file.type,
+        })),
+        progress,
       )
-      if (stillOnTarget) void loadList()
-    } else if (uploadedNames.length > 1) {
-      onNotifyRef.current(
+      const done = fits.filter((_, i) => results[i]?.status === 'applied')
+      if (done.length === 0) return
+      const what = done.length === 1 ? done[0]!.relPath : `${done.length}`
+      props.onNotify(
         props.lang === 'zh'
-          ? `已上传 ${uploadedNames.length} 个对象`
-          : `Uploaded ${uploadedNames.length} objects`,
+          ? `已上传 ${what}${done.length > 1 ? ' 个对象' : ''}`
+          : `Uploaded ${what}${done.length > 1 ? ' objects' : ''}`,
       )
-      if (stillOnTarget) void loadList()
+    } finally {
+      setUploadProgress(null)
+    }
+  }
+
+  const run = async (intent: Intent) => {
+    if (busy) return null
+    setBusy(true)
+    try {
+      return await changes.run({ conn: props.conn, bucket: props.bucket, intent })
+    } finally {
+      setBusy(false)
     }
   }
 
   const handleCreateFolder = async () => {
-    if (creatingFolder) return
     const clean = newFolderName.trim().replace(/^\/+|\/+$/g, '')
     if (!clean) return
-    if (
-      clean.includes('\\') ||
-      clean.includes('//') ||
-      clean.split('/').some((s) => s === '.' || s === '..')
-    ) {
-      onNotifyRef.current(
-        props.lang === 'zh'
-          ? '目录名不能包含反斜杠或路径穿越 (..)'
-          : 'Folder name cannot contain backslashes or ".." segments',
-        'err',
-      )
-      return
-    }
-    const target = { ...activeScopeRef.current }
-    setCreatingFolder(true)
-    try {
-      await createFolder({
-        conn: target.conn,
-        bucket: target.bucket,
-        prefix: `${target.prefix}${clean}/`,
-      })
-      setNewFolderName('')
-      setNewFolderOpen(false)
-      onNotifyRef.current(props.lang === 'zh' ? `已创建目录 ${clean}/` : `Created folder ${clean}/`)
-      if (
-        activeScopeRef.current.conn === target.conn &&
-        activeScopeRef.current.bucket === target.bucket &&
-        activeScopeRef.current.prefix === target.prefix
-      ) {
-        void loadList()
-      }
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
-    } finally {
-      setCreatingFolder(false)
-    }
+    const done = await run({ type: 'folder', prefix: `${props.prefix}${clean}/` })
+    if (done?.status !== 'applied') return
+    setNewFolderName('')
+    setNewFolderOpen(false)
   }
 
   const handleDeleteKeys = async (keys: string[]) => {
-    if (keys.length === 0 || deletingBusy) return
-    const target = { ...activeScopeRef.current }
-    setDeletingBusy(true)
-    try {
-      const res = await deleteObjects({
-        conn: target.conn,
-        bucket: target.bucket,
-        items: keys.map((key) => ({ key })),
-      })
-      if (res.errors && res.errors.length > 0 && res.deleted === 0) {
-        onNotifyRef.current(res.errors[0]!.message || 'Delete failed', 'err')
-        return
-      }
-      onNotifyRef.current(
-        props.lang === 'zh'
-          ? `已删除 ${res.deleted} 个对象${res.errors?.length ? `（${res.errors.length} 个失败）` : ''}`
-          : `Deleted ${res.deleted} object(s)${res.errors?.length ? ` (${res.errors.length} failed)` : ''}`,
-        res.errors?.length ? 'err' : 'ok',
-      )
-      if (
-        activeScopeRef.current.conn === target.conn &&
-        activeScopeRef.current.bucket === target.bucket &&
-        activeScopeRef.current.prefix === target.prefix
-      ) {
-        props.onSelectedKeysChange([])
-        setConfirmDelete(false)
-        setCtxMenu(null)
-        setCtxConfirmDelete(false)
-        if (inspectedKey && keys.includes(inspectedKey)) {
-          setInspectedKey(null)
-          setPresignRequest(null)
-        }
-        void loadList()
-      }
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
-    } finally {
-      setDeletingBusy(false)
-    }
+    if (keys.length === 0) return
+    const { conn, bucket } = props
+    const done = await run({ type: 'delete', items: keys.map((key) => ({ key })) })
+    if (done?.status !== 'applied') return
+    if (activeScopeRef.current.conn !== conn || activeScopeRef.current.bucket !== bucket) return
+    props.onSelectedKeysChange([])
+    if (inspectedKeyRef.current && keys.includes(inspectedKeyRef.current)) closeInspector()
   }
 
-  const handleBatchStorageClass = async () => {
-    if (props.selectedKeys.length === 0 || batchClassBusy) return
-    const target = { ...activeScopeRef.current }
-    const keys = [...props.selectedKeys]
-    setBatchClassBusy(true)
-    try {
-      const res = await batchSetStorageClass({
-        conn: target.conn,
-        bucket: target.bucket,
-        keys,
-        storageClass: batchClass,
-      })
-      onNotifyRef.current(
-        props.lang === 'zh'
-          ? `已提交 ${keys.length} 个对象的存储类型变更 (${batchClass})`
-          : `Started storage class update for ${keys.length} object(s) -> ${batchClass}`,
-      )
-      if (res.job?.status === 'completed') {
-        if (
-          activeScopeRef.current.conn === target.conn &&
-          activeScopeRef.current.bucket === target.bucket
-        ) {
-          void loadList()
-        }
-      } else if (res.job?.status === 'failed') {
-        onNotifyRef.current(
-          res.job.error ||
-            (props.lang === 'zh' ? '存储类型变更任务失败' : 'Storage class update failed'),
-          'err',
-        )
-      } else if (res.job?.id) {
-        const jobId = res.job.id
-        setPendingClassJobIds((prev) => (prev.includes(jobId) ? prev : [...prev, jobId]))
-      }
-    } catch (err) {
-      onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
-    } finally {
-      setBatchClassBusy(false)
-    }
-  }
-
-  const segments = props.prefix.split('/').filter(Boolean)
+  // Empty segments are real: "a//b/" is not "a/b/".
+  const segments = props.prefix.split('/').slice(0, -1)
   const selectedSet = useMemo(() => new Set(props.selectedKeys), [props.selectedKeys])
   const zh = props.lang === 'zh'
 
@@ -907,7 +794,6 @@ export function ObjectExplorer(props: {
     if (next.has(key)) next.delete(key)
     else next.add(key)
     props.onSelectedKeysChange([...next])
-    setConfirmDelete(false)
   }
 
   const renderSortIcon = (k: SortKey) => {
@@ -963,7 +849,7 @@ export function ObjectExplorer(props: {
           {props.headerLeading}
           <button
             type="button"
-            onClick={() => props.onPrefixChange('')}
+            onClick={() => goTo('')}
             title={props.bucket}
             className={`btn-ghost min-w-0 truncate rounded-lg px-1.5 py-1 font-semibold tracking-[-0.015em] sm:shrink-0 sm:px-2 ${
               segments.length > 0 ? 'max-w-[116px] sm:max-w-none' : ''
@@ -979,10 +865,10 @@ export function ObjectExplorer(props: {
                 <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-30" />
                 <button
                   type="button"
-                  onClick={() => props.onPrefixChange(target)}
+                  onClick={() => goTo(target)}
                   className="btn-ghost truncate rounded-lg px-1.5 py-1 font-medium"
                 >
-                  {seg}
+                  {seg || (zh ? '(空)' : '(empty)')}
                 </button>
               </span>
             )
@@ -1007,7 +893,7 @@ export function ObjectExplorer(props: {
               </span>
               {searchState.truncated && (
                 <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
-                  {zh ? '已截断' : 'Truncated'}
+                  {zh ? '未搜完' : 'Not all searched'}
                 </span>
               )}
             </span>
@@ -1199,7 +1085,7 @@ export function ObjectExplorer(props: {
                   type="button"
                   onClick={() => {
                     setMobileActionsOpen(false)
-                    void loadList()
+                    void reload()
                   }}
                   className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left"
                 >
@@ -1230,7 +1116,7 @@ export function ObjectExplorer(props: {
             </button>
             <button
               type="button"
-              onClick={() => void loadList()}
+              onClick={() => void reload()}
               title={t(props.lang, 'refresh')}
               className="btn-ghost rounded-lg p-1.5"
             >
@@ -1310,7 +1196,7 @@ export function ObjectExplorer(props: {
               </span>
               {searchState.truncated && (
                 <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
-                  {zh ? '已截断' : 'Truncated'}
+                  {zh ? '未搜完' : 'Not all searched'}
                 </span>
               )}
             </div>
@@ -1341,11 +1227,11 @@ export function ObjectExplorer(props: {
           />
           <button
             type="button"
-            disabled={creatingFolder}
+            disabled={busy}
             onClick={() => void handleCreateFolder()}
             className="btn-primary rounded-xl px-3.5 py-1.5 text-xs font-medium"
           >
-            {creatingFolder ? t(props.lang, 'saving') : t(props.lang, 'create')}
+            {busy ? t(props.lang, 'saving') : t(props.lang, 'create')}
           </button>
           <button
             type="button"
@@ -1485,13 +1371,12 @@ export function ObjectExplorer(props: {
                           }`}
                           onClick={() => {
                             setFocusedIndex(vRow.index)
-                            if (entry.isFolder) props.onPrefixChange(entry.key)
+                            if (entry.isFolder) goTo(entry.key)
                             else openInspector(entry.key)
                           }}
                           onContextMenu={(e) => {
                             if (entry.isFolder) return
                             e.preventDefault()
-                            setCtxConfirmDelete(false)
                             setCtxMenu({ x: e.clientX, y: e.clientY, entry })
                           }}
                         >
@@ -1519,7 +1404,7 @@ export function ObjectExplorer(props: {
                                 entry.isFolder ? 'font-medium' : 'font-normal'
                               }`}
                             >
-                              {entry.name}
+                              {entry.name || (zh ? '(空名称)' : '(empty name)')}
                             </span>
                           </div>
                           <div
@@ -1578,7 +1463,6 @@ export function ObjectExplorer(props: {
                                     onClick={(e) => {
                                       e.stopPropagation()
                                       const rect = e.currentTarget.getBoundingClientRect()
-                                      setCtxConfirmDelete(false)
                                       setCtxMenu({
                                         x: rect.right - 192,
                                         y: rect.bottom + 4,
@@ -1601,6 +1485,16 @@ export function ObjectExplorer(props: {
                   </div>
                 )}
 
+                {page?.truncated && !searchState && filter.trim() && (
+                  <div
+                    className="px-3 pt-3 text-center text-[11.5px]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {zh
+                      ? '筛选只包含已载入的对象，后面还有未载入的内容。'
+                      : 'The filter only covers what is loaded. There is more.'}
+                  </div>
+                )}
                 {page?.truncated && page.nextCursor && !searchState && (
                   <div className="flex justify-center p-4">
                     <button
@@ -1687,8 +1581,14 @@ export function ObjectExplorer(props: {
                   </select>
                   <button
                     type="button"
-                    disabled={batchClassBusy}
-                    onClick={() => void handleBatchStorageClass()}
+                    disabled={busy}
+                    onClick={() =>
+                      void run({
+                        type: 'storage_class',
+                        keys: props.selectedKeys,
+                        storageClass: batchClass,
+                      })
+                    }
                     className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium"
                   >
                     <Layers className="h-3.5 w-3.5" />
@@ -1723,27 +1623,17 @@ export function ObjectExplorer(props: {
                   </button>
                   <button
                     type="button"
-                    disabled={deletingBusy}
-                    onClick={() => {
-                      if (!confirmDelete) setConfirmDelete(true)
-                      else void handleDeleteKeys(props.selectedKeys)
-                    }}
-                    className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition ${
-                      confirmDelete
-                        ? 'bg-rose-600 text-white'
-                        : 'text-rose-600 hover:bg-rose-500/12 dark:text-rose-400'
-                    }`}
+                    disabled={busy}
+                    onClick={() => void handleDeleteKeys(props.selectedKeys)}
+                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-rose-600 transition hover:bg-rose-500/12 dark:text-rose-400"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    {confirmDelete
-                      ? `${t(props.lang, 'confirmDelete')} (${props.selectedKeys.length})`
-                      : t(props.lang, 'delete')}
+                    {t(props.lang, 'delete')}
                   </button>
                   <button
                     type="button"
                     onClick={() => {
                       props.onSelectedKeysChange([])
-                      setConfirmDelete(false)
                     }}
                     className="btn-ghost rounded-md p-1"
                   >
@@ -1783,14 +1673,8 @@ export function ObjectExplorer(props: {
             width={inspectorWidth}
             expanded={inspectorExpanded}
             onToggleExpanded={() => setInspectorExpanded((v) => !v)}
-            onClose={() => {
-              setInspectorExpanded(false)
-              setInspectedKey(null)
-              setInspectorInitSql(null)
-              setPresignRequest(null)
-            }}
+            onClose={closeInspector}
             onAskCopilot={props.onAskCopilot}
-            onMutated={() => void loadList()}
             onNotify={props.onNotify}
           />
         )}
@@ -1873,23 +1757,11 @@ export function ObjectExplorer(props: {
           <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
           <button
             type="button"
-            disabled={deletingBusy}
-            onClick={(e) => {
-              e.stopPropagation()
-              if (!ctxConfirmDelete) {
-                setCtxConfirmDelete(true)
-                return
-              }
-              void handleDeleteKeys([ctxMenu.entry.key])
-            }}
-            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium transition ${
-              ctxConfirmDelete
-                ? 'bg-rose-600 text-white hover:bg-rose-500'
-                : 'text-rose-600 hover:bg-rose-500/10 dark:text-rose-400'
-            }`}
+            disabled={busy}
+            onClick={() => void handleDeleteKeys([ctxMenu.entry.key])}
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400"
           >
-            <Trash2 className="h-3.5 w-3.5" />{' '}
-            {ctxConfirmDelete ? t(props.lang, 'confirmDelete') : t(props.lang, 'delete')}
+            <Trash2 className="h-3.5 w-3.5" /> {t(props.lang, 'delete')}
           </button>
         </div>
       )}

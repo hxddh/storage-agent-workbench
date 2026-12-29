@@ -286,7 +286,10 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const scans = new ScanCache()
   const audits = new Map<string, AuditReport>()
   const approvals = new Map<string, (decision: ApprovalDecision) => void>()
-  const turns = new Map<string, { abort: AbortController; steerQueue: string[] }>()
+  const turns = new Map<
+    string,
+    { abort: AbortController; steerQueue: string[]; context?: string }
+  >()
   const grants = new Map<string, Set<string>>()
   const streams = new Set<() => void>()
   const turnGate = new AsyncLocalStorage<PermissionGate>()
@@ -344,7 +347,13 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     const wantedId = text(body.sessionId)
     const running = turns.get(wantedId)
     if (running) {
-      running.steerQueue.push(prompt)
+      // The person may have moved to another bucket since the turn began.
+      const here = describeWorkbench(body.workbenchContext)
+      running.steerQueue.push(
+        here && here !== running.context
+          ? `[The workbench now shows]\n${here}\n\n${prompt}`
+          : prompt,
+      )
       sendJson(c.res, 202, { steered: true, sessionId: wantedId })
       return DONE
     }
@@ -356,7 +365,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
     const abort = new AbortController()
     const steerQueue: string[] = []
-    turns.set(id, { abort, steerQueue })
+    const context = describeWorkbench(body.workbenchContext)
+    turns.set(id, { abort, steerQueue, context })
     const send = openEvents(c.res)
     send('session', { sessionId: id, title: session.meta.title })
     c.res.on('close', () => {
@@ -390,7 +400,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         runAgentTurn({
           session,
           prompt,
-          workbenchContext: describeWorkbench(body.workbenchContext),
+          workbenchContext: context,
           cwd: opts.cwd,
           mode,
           model: opts.testModel,
@@ -402,7 +412,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           onEvent: (ev) => send(ev.type, ev),
         }),
       )
-      send('done', { sessionId: id, ...result, unconsumedSteers: steerQueue.splice(0) })
+      // The page resends these with the context each was typed in.
+      send('done', { sessionId: id, ...result, unconsumedSteers: steerQueue.splice(0).length })
     } catch (err) {
       send('error', { message: errorResponse(new Error(describeModelError(err))).body.error })
     } finally {
@@ -913,8 +924,16 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         send('transfers', { jobs: jobs.list(50) })
         const onJob = (job: TransferJob) => send('transfer', job)
         const onCleared = () => send('transfers', { jobs: jobs.list(50) })
-        const onUpdate = ({ id, status, connectionId, bucket }: Change) =>
-          send('change', { id, status, connectionId, bucket })
+        const onUpdate = ({ id, status, connectionId: conn, bucket, op }: Change) =>
+          send('change', {
+            id,
+            status,
+            kind: op.kind,
+            places: [
+              { conn, bucket },
+              ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
+            ],
+          })
         jobs.on('update', onJob)
         jobs.on('cleared', onCleared)
         changeEvents.on('change', onUpdate)
