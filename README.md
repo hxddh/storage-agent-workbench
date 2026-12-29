@@ -21,7 +21,7 @@ Download **`Storage-Agent-darwin-arm64.dmg`** directly from the [Latest GitHub R
 
 If the release only has `Storage-Agent-darwin-arm64-unsigned.dmg` (or `-not-notarized.dmg`), that build was not notarized by Apple: macOS blocks the first launch until you allow it in **System Settings → Privacy & Security**.
 
-### CLI + Instant Local Workbench (macOS / Linux)
+### CLI + Instant Local Workbench (macOS on Apple Silicon / Linux)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.sh | sh
 sagent

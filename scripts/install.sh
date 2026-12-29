@@ -36,7 +36,7 @@ case "$ARCH_RAW" in
 esac
 
 if [ "$OS" = "darwin" ] && [ "$ARCH" = "x64" ]; then
-  echo "Error: Prebuilt macOS binaries target Apple Silicon (arm64). On an Intel Mac, build from source with Node.js 22.16 or newer: https://github.com/$REPO#development" >&2
+  echo "Error: On macOS, Storage Agent needs an Apple Silicon Mac (M1 or newer). Intel Macs are not supported." >&2
   exit 1
 fi
 

@@ -271,19 +271,7 @@ fn resolve_sidecar_path(handle: &tauri::AppHandle) -> PathBuf {
   let candidates: &[&str] = if cfg!(target_os = "windows") {
     &["sagent.exe", "sagent-x86_64-pc-windows-msvc.exe"]
   } else if cfg!(target_os = "macos") {
-    if cfg!(target_arch = "aarch64") {
-      &[
-        "sagent",
-        "sagent-aarch64-apple-darwin",
-        "sagent-x86_64-apple-darwin",
-      ]
-    } else {
-      &[
-        "sagent",
-        "sagent-x86_64-apple-darwin",
-        "sagent-aarch64-apple-darwin",
-      ]
-    }
+    &["sagent", "sagent-aarch64-apple-darwin"]
   } else if cfg!(target_arch = "aarch64") {
     &[
       "sagent",
