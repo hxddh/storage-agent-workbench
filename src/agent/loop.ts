@@ -22,6 +22,11 @@ import {
 } from '../state/files.js'
 import { listSkillSummaries } from '../state/skills.js'
 import { buildCoreTools } from '../tools/index.js'
+import {
+  type AgentActionCard,
+  type AgentUiEffect,
+  extractActionCardsFromToolResult,
+} from './cards.js'
 import { type ResolvedModel, resolveLanguageModel } from './model.js'
 import { buildSystemPrompt } from './prompt.js'
 
@@ -31,6 +36,8 @@ export type AgentEvent =
   | { type: 'tool_start'; callId: string; name: string; input: unknown }
   | { type: 'tool_output'; callId: string; chunk: string }
   | { type: 'tool_end'; callId: string; name: string; ok: boolean; summary: string }
+  | { type: 'action_card'; callId: string; card: AgentActionCard }
+  | { type: 'ui_effect'; effect: AgentUiEffect }
   | { type: 'subagent_start'; role: string; prompt: string }
   | { type: 'subagent_end'; role: string; summary: string }
   | { type: 'usage'; inputTokens: number; outputTokens: number }
@@ -49,7 +56,9 @@ export interface RunTurnOptions {
   prompter?: ApprovalPrompter
   signal?: AbortSignal
   extraTools?: ToolSet
+  workbenchContext?: string
   onEvent?: (event: AgentEvent) => void
+  onMutationApplied?: (info: { connectionId?: string; bucket?: string; kind: string }) => void
   steerQueue?: string[]
   isSubagent?: boolean
 }
@@ -125,7 +134,15 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   const env = probeEnvironment(cwd)
   const skills = listSkillSummaries(cwd)
   const { globalMemory, projectContext } = loadMemory(cwd)
-  const system = buildSystemPrompt({ env, skills, globalMemory, projectContext, mode, isSubagent })
+  const system = buildSystemPrompt({
+    env,
+    skills,
+    globalMemory,
+    projectContext,
+    workbenchContext: opts.workbenchContext,
+    mode,
+    isSubagent,
+  })
 
   const gate = opts.gate ?? new PermissionGate(mode, cwd, prompter)
 
@@ -136,6 +153,18 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     isSubagent,
     extraTools,
     onBashOutput: (callId, chunk) => onEvent?.({ type: 'tool_output', callId, chunk }),
+    onMutationApplied: (info) => {
+      opts.onMutationApplied?.(info)
+      onEvent?.({
+        type: 'ui_effect',
+        effect: {
+          kind: 'refresh_views',
+          connectionId: info.connectionId,
+          bucket: info.bucket,
+          reason: info.kind,
+        },
+      })
+    },
     onSpawnSubagent: isSubagent
       ? undefined
       : async ({ role, prompt: subPrompt, allowWrites }) => {
@@ -162,6 +191,8 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
               maxSteps: 10,
               prompter,
               signal,
+              workbenchContext: opts.workbenchContext,
+              onMutationApplied: opts.onMutationApplied,
               isSubagent: true,
             })
             onEvent?.({ type: 'subagent_end', role, summary: subRes.answer.slice(0, 180) })
@@ -192,6 +223,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   let lastToolSig = ''
   let repeatCount = 0
   let streamError: unknown = null
+  const toolInputs = new Map<string, unknown>()
 
   try {
     const result = streamText({
@@ -203,17 +235,17 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
       abortSignal: signal,
       providerOptions: resolved.providerOptions,
       prepareStep: ({ messages }) => {
-        // Inject any queued mid-turn steering notes from the human
+        // Inject any queued mid-turn steering notes from the human and persist to session history
         if (steerQueue && steerQueue.length > 0) {
           const notes = steerQueue.splice(0, steerQueue.length)
+          const steerMsg: ModelMessage = {
+            role: 'user',
+            content: `[Live user steering note]\n${notes.join('\n')}`,
+          }
+          session.messages.push(steerMsg)
+          if (!isSubagent) appendSessionMessage(session.meta.id, steerMsg)
           return {
-            messages: [
-              ...messages,
-              {
-                role: 'user',
-                content: `[Live user steering note]\n${notes.join('\n')}`,
-              } as ModelMessage,
-            ],
+            messages: [...messages, steerMsg],
           }
         }
         if (repeatCount >= 3) {
@@ -251,6 +283,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
         }
       } else if (part.type === 'tool-call') {
         const tc = part as { toolCallId: string; toolName: string; input?: unknown }
+        toolInputs.set(tc.toolCallId, tc.input)
         const sig = `${tc.toolName}:${JSON.stringify(tc.input ?? {})}`
         repeatCount = sig === lastToolSig ? repeatCount + 1 : 1
         lastToolSig = sig
@@ -266,6 +299,17 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
           ok,
           summary: redactSecrets(raw).replace(/\s+/g, ' ').slice(0, 140),
         })
+        if (ok) {
+          const cards = extractActionCardsFromToolResult(
+            tr.toolCallId,
+            tr.toolName,
+            toolInputs.get(tr.toolCallId),
+            tr.output,
+          )
+          for (const card of cards) {
+            onEvent?.({ type: 'action_card', callId: tr.toolCallId, card })
+          }
+        }
       } else if (part.type === 'tool-error') {
         const te = part as { toolCallId: string; toolName: string; error?: unknown }
         const msg = te.error instanceof Error ? te.error.message : String(te.error ?? 'tool error')

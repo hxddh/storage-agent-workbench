@@ -1,8 +1,12 @@
+<p align="left">
+  <img src="assets/brand/logo.svg" width="56" height="56" alt="Storage Agent logo" />
+</p>
+
 # Storage Agent (`sagent`)
 
 **Cursor / TablePlus for Object Storage** — A serene, modern Object Storage Desktop App & Workbench + Context-Aware Storage Agent backed by **official multi-cloud SDKs** (AWS S3, 阿里云 OSS, 腾讯云 COS, Cloudflare R2, MinIO / Ceph, and generic S3-compatible stores).
 
-> **Zero setup wall**: Works 100% out of the box with **zero AI API key** — includes a live interactive Sandbox with real Parquet, Delta Lake & Iceberg tables, plus 1-click Auto-Import of local `~/.aws`, `~/.ossutilconfig`, `~/.cos.yaml`, `rclone.conf`, and `~/.mc/config.json`.
+> **Zero setup wall**: Works 100% out of the box with **zero AI API key** — includes a live interactive Sandbox with real Parquet, Delta Lake, Apache Iceberg & Lance tables, plus 1-click Auto-Import of local `~/.aws`, `~/.ossutilconfig`, `~/.cos.yaml`, `rclone.conf`, and `~/.mc/config.json`.
 
 ---
 

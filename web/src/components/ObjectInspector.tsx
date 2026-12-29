@@ -20,6 +20,7 @@ import {
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   apiJson,
+  assistObjectSql,
   copyToClipboard,
   qs,
   queryObjectSql,
@@ -29,6 +30,7 @@ import {
 } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { ObjectPreviewResult, ObjectStat, ObjectVersion } from '../types'
+import { BrandMark } from './BrandMark'
 
 type SqlResult = SqlQueryResponse
 
@@ -158,6 +160,7 @@ export function ObjectInspector(props: {
   bucket: string
   objectKey: string
   initialTab?: 'preview' | 'sql' | 'meta' | 'versions'
+  initialSql?: { key: string; sql: string; nonce: number } | null
   presignRequest?: { key: string; nonce: number } | null
   width: number
   expanded: boolean
@@ -195,14 +198,19 @@ export function ObjectInspector(props: {
   const [sqlResult, setSqlResult] = useState<SqlResult | null>(null)
   const [sqlRunning, setSqlRunning] = useState(false)
   const [sqlError, setSqlError] = useState('')
+  const [sqlAssistInput, setSqlAssistInput] = useState('')
+  const [sqlAssisting, setSqlAssisting] = useState(false)
+  const [sqlAssistNote, setSqlAssistNote] = useState('')
 
   const sqlTextRef = useRef(sqlText)
   sqlTextRef.current = sqlText
   const presignTtlRef = useRef(presignTtl)
   presignTtlRef.current = presignTtl
   const handledPresignNonceRef = useRef<number>(0)
+  const handledInitialSqlNonceRef = useRef<number>(0)
   const loadSeqRef = useRef(0)
   const sqlSeqRef = useRef(0)
+  const sqlAssistSeqRef = useRef(0)
   const presignSeqRef = useRef(0)
   const loadedIdentityRef = useRef('')
   const activeObjRef = useRef({ conn: props.conn, bucket: props.bucket, key: props.objectKey })
@@ -256,13 +264,77 @@ export function ObjectInspector(props: {
     [props.conn, props.bucket],
   )
 
+  const handleSqlAssist = useCallback(
+    async (instructionOverride?: string, errToFix?: string) => {
+      const inst = (instructionOverride ?? sqlAssistInput).trim()
+      if ((!inst && !errToFix) || sqlAssisting) return
+      const targetConn = props.conn
+      const targetBucket = props.bucket
+      const targetKey = props.objectKey
+      const seq = ++sqlAssistSeqRef.current
+      setSqlAssisting(true)
+      setSqlAssistNote('')
+      try {
+        const cols =
+          preview && (preview.kind === 'parquet' || preview.kind === 'table')
+            ? preview.columns
+            : sqlResult?.columns || []
+        const res = await assistObjectSql({
+          conn: targetConn,
+          bucket: targetBucket,
+          key: targetKey,
+          instruction: inst || (zh ? '修复当前 SQL 报错' : 'Fix the current SQL error'),
+          currentSql: sqlTextRef.current,
+          lastError: errToFix,
+          columns: cols,
+        })
+        if (
+          seq !== sqlAssistSeqRef.current ||
+          activeObjRef.current.conn !== targetConn ||
+          activeObjRef.current.bucket !== targetBucket ||
+          activeObjRef.current.key !== targetKey
+        ) {
+          return
+        }
+        if (res.sql) {
+          setSqlText(res.sql)
+          sqlTextRef.current = res.sql
+          setSqlAssistNote(res.explanation)
+          if (!errToFix) setSqlAssistInput('')
+          void runSql(targetKey, res.sql)
+        }
+      } catch (err) {
+        if (seq !== sqlAssistSeqRef.current) return
+        onNotifyRef.current(err instanceof Error ? err.message : String(err), 'err')
+      } finally {
+        if (seq === sqlAssistSeqRef.current) setSqlAssisting(false)
+      }
+    },
+    [
+      props.conn,
+      props.bucket,
+      props.objectKey,
+      preview,
+      sqlResult,
+      sqlAssistInput,
+      sqlAssisting,
+      runSql,
+      zh,
+    ],
+  )
+
+  const initialSqlRef = useRef(props.initialSql)
+  initialSqlRef.current = props.initialSql
+
   const loadObject = useCallback(
     async (key: string, tab: 'preview' | 'sql' | 'meta' | 'versions' = 'preview') => {
       const seq = ++loadSeqRef.current
       loadedIdentityRef.current = `${props.conn}\0${props.bucket}\0${key}`
       presignSeqRef.current++
       sqlSeqRef.current++
+      sqlAssistSeqRef.current++
       setSqlRunning(false)
+      setSqlAssisting(false)
       setInspectorTab(tab)
       setParquetSubTab('data')
       setPreviewFilter('')
@@ -279,7 +351,15 @@ export function ObjectInspector(props: {
       setCopiedUrl(false)
       setSqlResult(null)
       setSqlError('')
-      const defaultSql = 'SELECT * FROM data LIMIT 50'
+      setSqlAssistNote('')
+      const incomingSql =
+        initialSqlRef.current &&
+        initialSqlRef.current.key === key &&
+        initialSqlRef.current.nonce !== handledInitialSqlNonceRef.current
+          ? initialSqlRef.current
+          : null
+      if (incomingSql) handledInitialSqlNonceRef.current = incomingSql.nonce
+      const defaultSql = incomingSql?.sql || 'SELECT * FROM data LIMIT 50'
       setSqlText(defaultSql)
       sqlTextRef.current = defaultSql
       setLoading(true)
@@ -345,6 +425,21 @@ export function ObjectInspector(props: {
       }
     }
   }, [props.initialTab])
+
+  useEffect(() => {
+    const req = props.initialSql
+    if (!req || req.key !== props.objectKey || req.nonce === handledInitialSqlNonceRef.current) {
+      return
+    }
+    const ctx = tabSwitchCtxRef.current
+    const identity = `${ctx.conn}\0${ctx.bucket}\0${ctx.objectKey}`
+    if (loadedIdentityRef.current !== identity) return
+    handledInitialSqlNonceRef.current = req.nonce
+    setInspectorTab('sql')
+    setSqlText(req.sql)
+    sqlTextRef.current = req.sql
+    void ctx.runSql(ctx.objectKey, req.sql)
+  }, [props.initialSql, props.objectKey])
 
   const handlePresign = useCallback(
     async (ttl?: number) => {
@@ -781,6 +876,57 @@ export function ObjectInspector(props: {
           </div>
         ) : inspectorTab === 'sql' ? (
           <div className="space-y-3.5">
+            {/* Compact 1-line Inline NL-to-SQL Bar */}
+            <div
+              className="flex items-center gap-2 rounded-xl border px-2.5 py-1.5 transition focus-within:border-indigo-500/60"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                backgroundColor: 'var(--bg-canvas)',
+              }}
+            >
+              <BrandMark className="h-3.5 w-3.5 shrink-0 opacity-70" />
+              <input
+                type="text"
+                value={sqlAssistInput}
+                disabled={sqlAssisting}
+                onChange={(e) => setSqlAssistInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    void handleSqlAssist()
+                  }
+                }}
+                placeholder={
+                  zh
+                    ? '用自然语言生成 SQL（如：按第一列分组统计前 10）...'
+                    : 'Generate SQL in plain English (e.g. top 10 grouped by first column)...'
+                }
+                aria-label={zh ? '自然语言生成 SQL' : 'Natural language to SQL'}
+                className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:opacity-60"
+              />
+              <button
+                type="button"
+                disabled={sqlAssisting || !sqlAssistInput.trim()}
+                onClick={() => void handleSqlAssist()}
+                className="btn-ghost shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                {sqlAssisting
+                  ? zh
+                    ? '生成中...'
+                    : 'Generating...'
+                  : zh
+                    ? '生成 SQL'
+                    : 'Write SQL'}
+              </button>
+            </div>
+            {sqlAssistNote && (
+              <div className="px-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {sqlAssistNote}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-1.5">
               {sqlPresets.map((pr) => (
                 <button
@@ -890,8 +1036,24 @@ export function ObjectInspector(props: {
             </div>
 
             {sqlError && (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-300">
-                {sqlError}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-300">
+                <span className="min-w-0 flex-1 break-words">{sqlError}</span>
+                <button
+                  type="button"
+                  disabled={sqlAssisting}
+                  onClick={() =>
+                    void handleSqlAssist(zh ? '修复此 SQL 报错' : 'Fix this SQL error', sqlError)
+                  }
+                  className="shrink-0 rounded-lg border border-rose-500/35 bg-rose-500/12 px-2.5 py-1 text-[11px] font-medium hover:bg-rose-500/20 disabled:opacity-50"
+                >
+                  {sqlAssisting
+                    ? zh
+                      ? '修复中...'
+                      : 'Fixing...'
+                    : zh
+                      ? '自动修复 SQL'
+                      : 'Fix SQL'}
+                </button>
               </div>
             )}
 

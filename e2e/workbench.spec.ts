@@ -163,13 +163,13 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await expect(page.getByText('orders_delta').first()).toBeVisible()
     await expect(page.getByText('metrics_iceberg').first()).toBeVisible()
 
-    // 3. Governance audit Ask AI button & sub-tab switch does NOT duplicate audit (#4)
+    // 3. Governance audit Ask Agent button & sub-tab switch does NOT duplicate audit (#4)
     let auditCalls = 0
     page.on('request', (req) => {
       if (req.url().includes('/api/audit')) auditCalls++
     })
     await page.getByRole('button', { name: /治理|Guard/i }).click()
-    await expect(page.getByRole('button', { name: /问 AI|Ask AI/i }).first()).toBeVisible()
+    await expect(page.getByRole('button', { name: /问 Agent|Ask Agent/i }).first()).toBeVisible()
     const auditsAfterOpen = auditCalls
     await page.getByRole('button', { name: /桶配置|Bucket Config/i }).click()
     await page.waitForTimeout(200)
@@ -309,8 +309,9 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await composer.fill('Check bucket health')
     await composer.press('Enter')
 
-    // While streaming, composer, New Chat, and History buttons must all be disabled (#7)
-    await expect(composer).toBeDisabled()
+    // While streaming, New Chat and History buttons must remain disabled (#7), while composer stays enabled for live Mid-Turn Steer (v59.0.0)
+    await expect(composer).toBeEnabled()
+    await expect(composer).toHaveAttribute('placeholder', /中途纠偏|Steer mid-turn/i)
     await expect(page.locator('button[title="新建对话"], button[title="New Chat"]')).toBeDisabled()
     await expect(page.locator('button[title="历史会话"], button[title="Session History"]')).toBeDisabled()
 
@@ -792,6 +793,81 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     await expect(page.getByText('vector<float>[1536]').first()).toBeVisible()
     await expect(page.getByText('embedding_ivf_pq_idx').first()).toBeVisible()
     await expect(page.getByText(/1 个分片未建索引|1 unindexed frag/i).first()).toBeVisible()
+
+    expect(failedRequests).toEqual([])
+    expect(consoleErrors).toEqual([])
+  })
+
+  test('v59.0.0: Design D logo, Command Palette Lance label, inline SQL NL-to-SQL bar, in-place Agent actions, and stopped-scan states', async ({
+    page,
+  }) => {
+    const { consoleErrors, failedRequests } = attachGuards(page)
+    await openWorkbench(page)
+
+    // 1. Design D BrandMark rendered in Sidebar and Agent toggle button
+    const brandMarks = page.locator('svg[data-brand-mark="design-d"]')
+    await expect(brandMarks.first()).toBeVisible()
+    expect(await brandMarks.count()).toBeGreaterThanOrEqual(2)
+
+    // 2. Command Palette shows Delta / Iceberg / Lance & Agent group for natural language
+    await page.keyboard.press('ControlOrMeta+k')
+    const cmdInput = page.locator('input[placeholder*="搜索"], input[placeholder*="Search"]').last()
+    await expect(cmdInput).toBeVisible()
+    await expect(page.getByText(/Delta \/ Iceberg \/ Lance/)).toBeVisible()
+    await cmdInput.fill('find largest files')
+    await expect(page.getByText('Agent', { exact: true }).first()).toBeVisible()
+    await page.keyboard.press('Escape')
+
+    // 3. Multi-select dock exposes in-place Ask Agent / 交给 Agent button
+    const firstCheckbox = page.locator('main input[type="checkbox"]').nth(1)
+    await firstCheckbox.check()
+    await expect(page.getByRole('button', { name: /交给 Agent|Ask Agent/i })).toBeVisible()
+    await firstCheckbox.uncheck()
+
+    // 4. ObjectInspector SQL Studio inline NL-to-SQL bar works out-of-the-box (zero API key)
+    await page.getByText('events').first().click()
+    await page.getByText('dt=2026-12-25').first().click()
+    await page.getByText('part-00000.parquet').first().click()
+    await page.getByRole('button', { name: /SQL 查询|SQL Query/i }).first().click()
+    const nlInput = page.locator(
+      'input[aria-label="自然语言生成 SQL"], input[aria-label="Natural language to SQL"]',
+    )
+    await expect(nlInput).toBeVisible()
+    await nlInput.fill('count total rows')
+    await page.getByRole('button', { name: /生成 SQL|Write SQL/i }).click()
+    await expect(page.locator('textarea').first()).toHaveValue(/SELECT COUNT\(\*\)/i)
+
+    // 5. Lakehouse table cards expose in-place Ask Agent / 问 Agent button
+    await page.getByRole('button', { name: /洞察|Insights/i }).click()
+    await page.getByRole('button', { name: /数据湖|Lakehouse/i }).click()
+    await page.getByRole('button', { name: /扫描整个存储桶|Scan entire bucket/i }).click()
+    await expect(page.getByText('embeddings.lance').first()).toBeVisible()
+    await expect(page.getByRole('button', { name: /问 Agent|Ask Agent/i }).first()).toBeVisible()
+
+    // 6. Stopping an in-flight Space scan shows explicit stopped card instead of blank screen (#11)
+    await page.route('**/api/analytics/space**', async (route) => {
+      await new Promise((r) => setTimeout(r, 4000))
+      await route.abort().catch(() => {})
+    })
+    await page.getByRole('button', { name: /空间成本|Space & Cost/i }).click()
+    const stopBtn = page.getByRole('button', { name: /停止|Stop/i }).first()
+    await expect(stopBtn).toBeVisible()
+    await stopBtn.click()
+    await expect(page.getByText(/空间扫描已停止|Space scan stopped/i)).toBeVisible()
+    await expect(page.getByRole('button', { name: /重新扫描|Rescan/i }).last()).toBeVisible()
+    await page.unroute('**/api/analytics/space**')
+
+    // 7. Stopping an in-flight Lakehouse scan shows explicit stopped card instead of "no tables" (#11)
+    await page.route('**/api/lakehouse/inspect**', async (route) => {
+      await new Promise((r) => setTimeout(r, 4000))
+      await route.abort().catch(() => {})
+    })
+    await page.getByRole('button', { name: /数据湖|Lakehouse/i }).click()
+    const stopLhBtn = page.getByRole('button', { name: /停止|Stop/i }).first()
+    await expect(stopLhBtn).toBeVisible()
+    await stopLhBtn.click()
+    await expect(page.getByText(/数据湖扫描已停止|Lakehouse scan stopped/i)).toBeVisible()
+    await page.unroute('**/api/lakehouse/inspect**')
 
     expect(failedRequests).toEqual([])
     expect(consoleErrors).toEqual([])

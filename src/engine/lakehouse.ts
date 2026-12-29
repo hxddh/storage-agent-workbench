@@ -164,6 +164,14 @@ function normalizeDirPrefix(p: string): string {
   return trimmed.endsWith('/') ? trimmed : `${trimmed}/`
 }
 
+function escapeSqlBacktick(s: string): string {
+  return s.replace(/[\r\n]/g, ' ').replace(/`/g, '``')
+}
+
+function escapeSqlSingleQuote(s: string): string {
+  return s.replace(/[\r\n]/g, ' ').replace(/'/g, "''")
+}
+
 export async function inspectCloudLakehouseDetailed(
   driver: StorageDriver,
   bucket: string,
@@ -171,8 +179,22 @@ export async function inspectCloudLakehouseDetailed(
   opts?: LakehouseInspectOptions,
 ): Promise<LakehouseInspectionResult> {
   const startedAt = Date.now()
-  const maxDepth = Math.min(5, Math.max(1, opts?.maxDepth ?? 3))
-  const maxListCalls = Math.min(120, Math.max(5, opts?.maxListCalls ?? 40))
+  const rawMaxDepth = opts?.maxDepth
+  const maxDepth = Math.min(
+    5,
+    Math.max(
+      1,
+      typeof rawMaxDepth === 'number' && Number.isFinite(rawMaxDepth) ? Math.trunc(rawMaxDepth) : 3,
+    ),
+  )
+  const rawMaxList = opts?.maxListCalls
+  const maxListCalls = Math.min(
+    120,
+    Math.max(
+      5,
+      typeof rawMaxList === 'number' && Number.isFinite(rawMaxList) ? Math.trunc(rawMaxList) : 40,
+    ),
+  )
   const signal = opts?.signal
   const checkAbort = () => {
     if (signal?.aborted) throw new Error('Scan aborted')
@@ -509,6 +531,7 @@ export async function inspectCloudLakehouseDetailed(
     if (latestCompleteCheckpointVer !== undefined && !hasUnknownCheckpoint) {
       const grp = checkpointGroups.get(latestCompleteCheckpointVer)!
       let cpOk = true
+      let cpCommitTs = ''
       for (const f of grp.files) {
         checkAbort()
         const rows = await readDeltaCheckpointRows(driver, bucket, f.key, f.size, counter)
@@ -518,13 +541,22 @@ export async function inspectCloudLakehouseDetailed(
         }
         for (const row of rows) {
           try {
-            applyDeltaEntry(row)
+            const res = applyDeltaEntry(row)
+            if (res.commitTs && (!cpCommitTs || res.commitTs > cpCommitTs)) {
+              cpCommitTs = res.commitTs
+            }
           } catch {
             // ignore malformed checkpoint row
           }
         }
       }
       if (cpOk) {
+        snapshots.push({
+          id: `v${latestCompleteCheckpointVer}`,
+          timestamp: cpCommitTs || new Date().toISOString(),
+          operation: 'CHECKPOINT',
+          summary: `${activeFiles.size} active file(s) at checkpoint`,
+        })
         const postCp = allDeltaCommits.filter((c) => c.ver > latestCompleteCheckpointVer)
         const isContiguous = postCp.every((c, i) => c.ver === latestCompleteCheckpointVer + 1 + i)
         if (!logListingTruncated && postCp.length <= MAX_FULL_DELTA_REPLAY && isContiguous) {
@@ -674,10 +706,13 @@ export async function inspectCloudLakehouseDetailed(
             ? 'needs-compaction'
             : 'healthy',
       recommendations: recs,
-      safeSqlCommands: [
-        `OPTIMIZE delta.\`s3://${bucket}/${root.replace(/\/$/, '')}\`;`,
-        `VACUUM delta.\`s3://${bucket}/${root.replace(/\/$/, '')}\` RETAIN 168 HOURS DRY RUN;`,
-      ],
+      safeSqlCommands: (() => {
+        const safeLoc = escapeSqlBacktick(`s3://${bucket}/${root.replace(/\/$/, '')}`)
+        return [
+          `OPTIMIZE delta.\`${safeLoc}\`;`,
+          `VACUUM delta.\`${safeLoc}\` RETAIN 168 HOURS DRY RUN;`,
+        ]
+      })(),
     })
   }
 
@@ -882,11 +917,14 @@ export async function inspectCloudLakehouseDetailed(
       orphanCandidates: [],
       healthStatus: smallFiles > 2 ? 'needs-compaction' : 'healthy',
       recommendations: recs,
-      safeSqlCommands: [
-        `CALL system.rewrite_data_files(table => '${tableName}');`,
-        `CALL system.expire_snapshots(table => '${tableName}', older_than => TIMESTAMP '${new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 19)}');`,
-        `CALL system.remove_orphan_files(table => '${tableName}', dry_run => true);`,
-      ],
+      safeSqlCommands: (() => {
+        const safeTbl = escapeSqlSingleQuote(tableName)
+        return [
+          `CALL system.rewrite_data_files(table => '${safeTbl}');`,
+          `CALL system.expire_snapshots(table => '${safeTbl}', older_than => TIMESTAMP '${new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 19)}');`,
+          `CALL system.remove_orphan_files(table => '${safeTbl}', dry_run => true);`,
+        ]
+      })(),
     })
   }
 

@@ -346,8 +346,8 @@ function parseCsvLine(line: string): string[] {
 }
 
 function safeDecodeInventoryKey(raw: string): string {
-  // AWS S3 Inventory URL-encodes object keys (e.g. `folder%2Fmy+file.json` or root `my+report.csv`)
-  if (!raw.includes('%') && (raw.includes('/') || !raw.includes('+'))) return raw
+  // AWS S3/OSS/COS Inventory URL-encodes object keys (spaces -> `+` or `%20`, literal `+` -> `%2B`)
+  if (!raw.includes('%') && !raw.includes('+')) return raw
   try {
     return decodeURIComponent(raw.replace(/\+/g, ' '))
   } catch {
@@ -419,8 +419,26 @@ export async function analyzeBucketInventory(
   const startedAt = Date.now()
   const invBucket = opts?.inventoryBucket || bucket
   const prefix = opts?.prefix ?? ''
-  const maxRows = Math.min(2_000_000, Math.max(1000, opts?.maxRows ?? DEFAULT_MAX_ROWS))
-  const maxFiles = Math.min(50, Math.max(1, opts?.maxFiles ?? MAX_INVENTORY_FILES))
+  const rawMaxRows = opts?.maxRows
+  const maxRows = Math.min(
+    2_000_000,
+    Math.max(
+      1000,
+      typeof rawMaxRows === 'number' && Number.isFinite(rawMaxRows)
+        ? Math.trunc(rawMaxRows)
+        : DEFAULT_MAX_ROWS,
+    ),
+  )
+  const rawMaxFiles = opts?.maxFiles
+  const maxFiles = Math.min(
+    50,
+    Math.max(
+      1,
+      typeof rawMaxFiles === 'number' && Number.isFinite(rawMaxFiles)
+        ? Math.trunc(rawMaxFiles)
+        : MAX_INVENTORY_FILES,
+    ),
+  )
   const signal = opts?.signal
   const checkAbort = () => {
     if (signal?.aborted) throw new Error('Scan aborted')
@@ -451,6 +469,10 @@ export async function analyzeBucketInventory(
     if (files.length === 0) {
       throw new InventoryValidationError(`Inventory manifest ${keyClean} lists 0 data files.`)
     }
+  } else if (keyClean.toLowerCase().endsWith('.orc')) {
+    throw new InventoryValidationError(
+      'ORC inventory format is not supported directly; configure CSV or Parquet inventory output.',
+    )
   } else if (keyClean.toLowerCase().endsWith('.parquet')) {
     format = 'PARQUET'
     files = [{ key: keyClean }]
@@ -494,6 +516,12 @@ export async function analyzeBucketInventory(
     if (rowsProcessed >= maxRows) {
       truncated = true
       break
+    }
+
+    if (file.key.toLowerCase().endsWith('.orc')) {
+      throw new InventoryValidationError(
+        'ORC inventory format is not supported directly; configure CSV or Parquet inventory output.',
+      )
     }
 
     if (format === 'PARQUET' || file.key.toLowerCase().endsWith('.parquet')) {
@@ -638,6 +666,11 @@ export async function analyzeBucketInventory(
               continue
             }
           }
+          // Only mark truncated when an actual extra data row exceeds maxRows (exact maxRows stays exact!)
+          if (rowsProcessed >= maxRows) {
+            truncated = true
+            break
+          }
           const cm = colMap!
           const objKey = fields[cm.keyIdx] || ''
           const sizeVal = Number(fields[cm.sizeIdx] || 0)
@@ -656,10 +689,6 @@ export async function analyzeBucketInventory(
             isDeleteMarker,
           })
           rowsProcessed++
-          if (rowsProcessed >= maxRows) {
-            truncated = true
-            break
-          }
         }
       } catch (err) {
         if (signal?.aborted) throw new Error('Scan aborted')

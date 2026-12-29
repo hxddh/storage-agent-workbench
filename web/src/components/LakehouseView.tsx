@@ -14,6 +14,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, copyToClipboard, qs } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { LakehouseTableReport, SpaceApiCost } from '../types'
+import { BrandMark } from './BrandMark'
 
 interface LakehouseApiResponse {
   tables: LakehouseTableReport[]
@@ -35,6 +36,7 @@ export function LakehouseView(props: {
   headerTrailing?: ReactNode
   onCountChange?: (count: number) => void
   onScanWholeBucket?: () => void
+  onAskCopilot?: (prompt: string) => void
   onNotify?: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const [tables, setTables] = useState<LakehouseTableReport[]>([])
@@ -45,6 +47,7 @@ export function LakehouseView(props: {
     cached?: boolean
   } | null>(null)
   const [loading, setLoading] = useState(false)
+  const [stopped, setStopped] = useState(false)
   const [error, setError] = useState('')
   const [copiedSql, setCopiedSql] = useState<string | null>(null)
   const loadSeqRef = useRef(0)
@@ -66,6 +69,7 @@ export function LakehouseView(props: {
       abortRef.current = ac
       const seq = ++loadSeqRef.current
       setLoading(true)
+      setStopped(false)
       setError('')
       try {
         const res = await apiJson<LakehouseApiResponse>(
@@ -110,6 +114,7 @@ export function LakehouseView(props: {
     setTables([])
     setMeta(null)
     setError('')
+    setStopped(false)
     void load(false)
     return () => {
       abortRef.current?.abort()
@@ -128,6 +133,7 @@ export function LakehouseView(props: {
     abortRef.current?.abort()
     loadSeqRef.current += 1
     setLoading(false)
+    setStopped(true)
   }
 
   return (
@@ -261,6 +267,31 @@ export function LakehouseView(props: {
               {zh ? '重试扫描' : 'Retry scan'}
             </button>
           </div>
+        ) : stopped && tables.length === 0 ? (
+          <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-14 text-center">
+            <div
+              className="flex h-11 w-11 items-center justify-center rounded-xl"
+              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+            >
+              <Square className="h-4 w-4" />
+            </div>
+            <div className="text-[13.5px] font-semibold">
+              {zh ? '数据湖扫描已停止' : 'Lakehouse scan stopped'}
+            </div>
+            <div className="max-w-md text-xs" style={{ color: 'var(--text-muted)' }}>
+              {zh
+                ? '本次 Delta / Iceberg / Lance 发现已中止，不代表桶内没有数据湖表。'
+                : 'Discovery was stopped before completion; tables may still exist in this prefix.'}
+            </div>
+            <button
+              type="button"
+              onClick={() => void load(true)}
+              className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {zh ? '重新扫描' : 'Rescan'}
+            </button>
+          </div>
         ) : tables.length === 0 ? (
           <div className="surface-card flex flex-col items-center justify-center gap-2.5 rounded-2xl py-16 text-center">
             <div
@@ -347,6 +378,30 @@ export function LakehouseView(props: {
                         : ''}
                     </div>
                   </div>
+                  {props.onAskCopilot && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const uri = `${uriScheme}://${tbl.bucket}/${tbl.tablePath}`
+                        const lanceDetail =
+                          tbl.format === 'lance' && tbl.lanceStats
+                            ? zh
+                              ? `，软删除率 ${tbl.lanceStats.deletionRatioPct}%，未建索引分片 ${tbl.lanceStats.unindexedFragments} 个`
+                              : `, deletion ratio ${tbl.lanceStats.deletionRatioPct}%, ${tbl.lanceStats.unindexedFragments} unindexed fragment(s)`
+                            : ''
+                        props.onAskCopilot?.(
+                          zh
+                            ? `诊断数据湖表 ${tbl.tableName} (${tbl.formatVersion || tbl.format}, ${uri})：当前 ${tbl.activeDataFiles} 个活跃文件 (${formatBytes(tbl.activeBytes)})、${tbl.smallFilesUnder32MiB} 个小文件、${tbl.orphanCandidates.length} 个疑似孤儿文件${lanceDetail}。请给出零中断的压缩、清理与维护方案。`
+                            : `Diagnose ${tbl.formatVersion || tbl.format} table ${tbl.tableName} (${uri}): ${tbl.activeDataFiles} active files (${formatBytes(tbl.activeBytes)}), ${tbl.smallFilesUnder32MiB} small files, ${tbl.orphanCandidates.length} orphan candidates${lanceDetail}. Provide a safe compaction and maintenance plan.`,
+                        )
+                      }}
+                      className="btn-ghost flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <BrandMark className="h-3.5 w-3.5" />
+                      {t(props.lang, 'askAi')}
+                    </button>
+                  )}
                 </div>
 
                 {/* Native Lance AI-Dataset Metrics Strip */}

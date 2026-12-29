@@ -66,8 +66,8 @@ export function CommandPaletteModal(props: {
     {
       id: 'tab-lakehouse',
       label: zh
-        ? '洞察：云端数据湖透视 (Delta / Iceberg)'
-        : 'Insights: Cloud Lakehouse (Delta / Iceberg)',
+        ? '洞察：云端数据湖透视 (Delta / Iceberg / Lance)'
+        : 'Insights: Cloud Lakehouse (Delta / Iceberg / Lance)',
       group: zh ? '视图' : 'Views',
       run: () => {
         props.onSelectTab('insights')
@@ -197,7 +197,7 @@ export function CommandPaletteModal(props: {
           {
             id: 'smart-ai',
             label: `${t(props.lang, 'askAiIntent')}：「${raw}」`,
-            group: 'AI',
+            group: 'Agent',
             accent: true,
             run: () => props.onAskCopilot?.(raw),
           },

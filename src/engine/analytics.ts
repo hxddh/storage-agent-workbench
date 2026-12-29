@@ -522,9 +522,15 @@ export async function analyzeBucketSpace(
         ? { maxFolders: 24, perFolderMax: 1000, defaultMaxObjects: 15_000 }
         : { maxFolders: 12, perFolderMax: 500, defaultMaxObjects: 5_000 }
 
+  const rawMaxObjects = opts?.maxObjects
   const maxObjects = Math.min(
     50_000,
-    Math.max(100, opts?.maxObjects ?? tierBudget.defaultMaxObjects),
+    Math.max(
+      100,
+      typeof rawMaxObjects === 'number' && Number.isFinite(rawMaxObjects)
+        ? Math.trunc(rawMaxObjects)
+        : tierBudget.defaultMaxObjects,
+    ),
   )
   const agg = new SpaceAggregator(bucket, prefix, driver.provider)
   const counter = { listCalls: 0, getCalls: 0 }
@@ -532,7 +538,13 @@ export async function analyzeBucketSpace(
 
   // Phase 1: Parallel top-level delimiter discovery + O(1) native bucket stat + bounded versions/MPU probes
   checkAbort()
-  const versionsTimeoutMs = opts?.versionsTimeoutMs ?? 4_000
+  const rawVersionsTimeoutMs = opts?.versionsTimeoutMs
+  const versionsTimeoutMs =
+    typeof rawVersionsTimeoutMs === 'number' &&
+    Number.isFinite(rawVersionsTimeoutMs) &&
+    rawVersionsTimeoutMs > 0
+      ? Math.min(60_000, Math.trunc(rawVersionsTimeoutMs))
+      : 4_000
 
   counter.listCalls++ // top-level list
   counter.listCalls++ // versions probe
@@ -569,9 +581,11 @@ export async function analyzeBucketSpace(
   agg.incompleteMultipartCount = mpus.length
 
   // Feed direct root-level objects from page 1 (bounded by maxObjects)
+  let hitObjectCap = false
   for (const o of firstPage.objects) {
     if (o.isFolder) continue
     if (agg.scannedObjects >= maxObjects) {
+      hitObjectCap = true
       truncated = true
       break
     }
@@ -592,17 +606,22 @@ export async function analyzeBucketSpace(
   collectFolders(firstPage.folders)
   if (firstPage.truncated) truncated = true
 
-  // If page 1 had only root objects and no folders yet, continue root delimiter pages first
-  // (so child folders sorting after page 1 of root files are discovered and sampled too!)
+  // Continue root delimiter pages when page 1 is truncated (even if page 1 already had folders),
+  // bounded by maxObjects, tierBudget.maxFolders, and 50 pages so large buckets stay cheap & complete.
   if (
-    folders.length === 0 &&
     firstPage.truncated &&
     firstPage.nextCursor &&
-    agg.scannedObjects < maxObjects
+    agg.scannedObjects < maxObjects &&
+    folders.length < tierBudget.maxFolders
   ) {
     let cursor: string | undefined = firstPage.nextCursor
     let pages = 1
-    while (agg.scannedObjects < maxObjects && pages < 50 && cursor) {
+    while (
+      agg.scannedObjects < maxObjects &&
+      folders.length < tierBudget.maxFolders &&
+      pages < 50 &&
+      cursor
+    ) {
       checkAbort()
       pages++
       counter.listCalls++
@@ -615,6 +634,7 @@ export async function analyzeBucketSpace(
       for (const o of page.objects) {
         if (o.isFolder) continue
         if (agg.scannedObjects >= maxObjects) {
+          hitObjectCap = true
           truncated = true
           break
         }
@@ -622,10 +642,15 @@ export async function analyzeBucketSpace(
       }
       collectFolders(page.folders)
       if (!page.truncated) {
-        truncated = false
+        if (!hitObjectCap) truncated = false
         break
       }
-      if (!page.nextCursor || agg.scannedObjects >= maxObjects || pages >= 50) {
+      if (
+        !page.nextCursor ||
+        agg.scannedObjects >= maxObjects ||
+        folders.length >= tierBudget.maxFolders ||
+        pages >= 50
+      ) {
         truncated = true
         break
       }

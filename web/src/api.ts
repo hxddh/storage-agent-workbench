@@ -237,3 +237,29 @@ export function uploadObjectStream(params: {
     xhr.send(params.file)
   })
 }
+
+export async function assistObjectSql(params: {
+  conn: string
+  bucket: string
+  key: string
+  instruction: string
+  currentSql?: string
+  lastError?: string
+  columns?: string[]
+}): Promise<{
+  sql: string
+  explanation: string
+  mode: 'ai' | 'heuristic'
+  configured: boolean
+}> {
+  return apiJson('/api/objects/sql-assist', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  })
+}
+
+export async function fetchOpsSnapshot(
+  id: string,
+): Promise<{ snapshot: import('./types').OpsSnapshot }> {
+  return apiJson(`/api/ops/snapshots/${encodeURIComponent(id)}`)
+}

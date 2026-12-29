@@ -918,7 +918,7 @@ export function GovernanceOpsView(props: {
                             style={{ borderColor: 'var(--border-subtle)' }}
                           >
                             <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
-                            {props.lang === 'zh' ? '问 AI' : 'Ask AI'}
+                            {t(props.lang, 'askAi')}
                           </button>
                         )}
                         {f.fixActionId && (

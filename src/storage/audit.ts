@@ -722,7 +722,7 @@ export function renderAuditHtml(report: AuditReport): string {
 <div class="wrap">
   <div class="top">
     <div>
-      <h1>Storage Agent Audit Report</h1>
+      <h1 style="display:flex;align-items:center;gap:10px"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true"><rect x="3.4" y="9.8" width="12.6" height="3.6" rx="1.8" fill="currentColor"/><rect x="7.8" y="15.4" width="12.6" height="3.6" rx="1.8" fill="currentColor"/><circle cx="18.6" cy="6.8" r="1.9" fill="currentColor"/></svg>Storage Agent Audit Report</h1>
       <div class="meta">Profile: <code>${esc(report.profile)}</code> (${esc(report.provider)} / ${esc(report.region)}) · Generated: ${esc(report.generatedAt)} · sagent v${esc(report.version)}</div>
     </div>
     <div class="score-box">

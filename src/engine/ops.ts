@@ -763,6 +763,24 @@ export async function restoreDeletedObjects(
   bucket: string,
   items: Array<{ key: string; deleteMarkerVersionId: string }>,
 ): Promise<{ restored: number; errors: Array<{ key: string; message: string }> }> {
+  // P0 safety invariant: verify every versionId is truly a Delete Marker so real object versions can never be destroyed.
+  const uniqueKeys = Array.from(new Set(items.map((it) => it.key)))
+  const validDeleteMarkers = new Set<string>()
+  for (const key of uniqueKeys) {
+    const versions = await driver.listObjectVersions(bucket, { prefix: key, maxKeys: 1000 })
+    for (const v of versions) {
+      if (v.key === key && v.isDeleteMarker && v.versionId) {
+        validDeleteMarkers.add(`${v.key}\0${v.versionId}`)
+      }
+    }
+  }
+  for (const it of items) {
+    if (!validDeleteMarkers.has(`${it.key}\0${it.deleteMarkerVersionId}`)) {
+      throw new Error(
+        `Refusing to undelete "${it.key}" (version "${it.deleteMarkerVersionId}"): target version is not a verified Delete Marker.`,
+      )
+    }
+  }
   const res = await driver.deleteObjects(
     bucket,
     items.map((it) => ({ key: it.key, versionId: it.deleteMarkerVersionId })),

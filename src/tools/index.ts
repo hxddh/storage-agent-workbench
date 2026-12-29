@@ -1,22 +1,37 @@
 /**
- * Orthogonal Agent Primitives (Zero god-tools, zero subprocess overhead for built-in engines):
- *   1. inspect_storage       — Direct in-process read-only S3/audit/cost/URL/403/Lakehouse engine
- *   2. propose_bucket_change — Safe Mutation Protocol (snapshot, lossless merge, LCS diff, HCL, rollback)
- *   3. bash                  — Real shell execution (aws/gcloud/az/rclone/mc/duckdb/python/terraform)
- *   4. read_file             — Read file lines (symlink-safe credential boundary)
- *   5. write_file            — Create/overwrite files (gated)
- *   6. edit_file             — Exact search-replace edits (gated)
- *   7. load_skill            — Progressive-disclosure Object Storage Skills + bundled scripts
- *   8. spawn_agent           — Dynamic parallel subagent delegation (root turns only)
+ * Orthogonal Agent Primitives (Engine = Agent = MCP Single Source of Truth):
+ *   1. inspect_storage        — Direct in-process multi-cloud read engine (audit/ls/stat/preview/sql/space/inventory/lakehouse+lance/search/deleted/cors/presign/url/cost/eval_access/transfers/snapshots)
+ *   2. propose_bucket_change  — Safe Mutation Protocol (all 8 multi-cloud Safe Fixes + rollback + raw policy/lifecycle/BPA/encryption with Diff, HCL & snapshots)
+ *   3. execute_storage_action — Gated object actions (Time-Travel Undelete, Cross-Cloud Copy, Prefix Sync, Batch Storage Class)
+ *   4. bash                   — Real shell execution (aws/gcloud/az/rclone/mc/duckdb/python/terraform)
+ *   5. read_file              — Read file lines (symlink-safe credential boundary)
+ *   6. write_file             — Create/overwrite files (gated)
+ *   7. edit_file              — Exact search-replace edits (gated)
+ *   8. load_skill             — Progressive-disclosure Object Storage Skills + bundled scripts
+ *   9. spawn_agent            — Dynamic parallel subagent delegation (root turns only)
  */
 import { type ToolSet, tool } from 'ai'
 import { z } from 'zod'
 import { getDriver } from '../drivers/registry.js'
+import type { CorsRule } from '../drivers/types.js'
 import { analyzeBucketSpace } from '../engine/analytics.js'
-import { inspectCloudLakehouseTables } from '../engine/lakehouse.js'
-import { probeCors, runDriverAudit, scanDeletedObjects } from '../engine/ops.js'
+import { analyzeBucketInventory, discoverBucketInventories } from '../engine/inventory.js'
+import { inspectCloudLakehouseDetailed } from '../engine/lakehouse.js'
+import {
+  applySafeFix,
+  listOpsSnapshots,
+  loadOpsSnapshot,
+  previewSafeFix,
+  probeCors,
+  restoreDeletedObjects,
+  rollbackSafeFix,
+  runDriverAudit,
+  type SafeFixActionId,
+  scanDeletedObjects,
+} from '../engine/ops.js'
 import { previewObject } from '../engine/preview.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
+import { transferManager } from '../engine/transfers.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import type { PermissionGate } from '../safety/policy.js'
@@ -28,12 +43,24 @@ import { explainPresignedUrl } from '../storage/presigned.js'
 import { runBashCommand } from './bash.js'
 import { execEditFile, execReadFile, execWriteFile } from './files.js'
 
+const SAFE_FIX_ACTION_IDS = [
+  'enable_bpa',
+  'add_abort_mpu_7d',
+  'fix_128kib_lifecycle',
+  'enable_encryption_aes256',
+  'remove_public_policy_wildcard',
+  'add_noncurrent_expire_90d',
+  'abort_stale_multiparts',
+  'apply_cors_rule',
+] as const
+
 export interface ToolRuntimeContext {
   cwd: string
   gate: PermissionGate
   signal?: AbortSignal
   isSubagent?: boolean
   onBashOutput?: (callId: string, chunk: string) => void
+  onMutationApplied?: (info: { connectionId?: string; bucket?: string; kind: string }) => void
   onSpawnSubagent?: (task: {
     role: string
     prompt: string
@@ -46,24 +73,29 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   const tools: ToolSet = {
     inspect_storage: tool({
       description:
-        'Fast, zero-subprocess multi-cloud Object Storage engine backed by official AWS S3, Aliyun OSS, Tencent COS, and Sandbox SDKs. Supports: audit, ls, stat, preview (zero-download Range Parquet/CSV/JSONL/text), sql_query (run SELECT/WHERE/GROUP BY SQL on cloud Parquet/CSV/JSONL), space_analytics (prefix treemap & 128KiB trap), lakehouse (cloud Delta/Iceberg), deleted (Delete Markers for undelete), cors_probe, explain_url, cost, eval_access, inspect_table, snapshots.',
+        'Fast, zero-subprocess multi-cloud Object Storage engine backed by official AWS S3, Aliyun OSS, Tencent COS, R2/MinIO, and Sandbox SDKs. Supports: audit, ls, search (recursive substring), stat, preview (zero-download Range Parquet/CSV/JSONL/text), sql_query (SELECT/WHERE/GROUP BY SQL on cloud Parquet/CSV/JSONL), space_analytics (quick/standard/deep 3-tier treemap & 128KiB trap), inventory_discover & inventory_analyze (0-LIST S3/OSS/COS Inventory), lakehouse (cloud Delta/Iceberg/Lance + API cost), deleted (Delete Markers for undelete), cors_probe, presign, explain_url, cost, eval_access, inspect_table, transfers_list, snapshots.',
       inputSchema: z.object({
         operation: z.enum([
           'audit',
           'ls',
+          'search',
           'stat',
           'head',
           'preview',
           'sql_query',
           'inspect_bucket',
           'space_analytics',
+          'inventory_discover',
+          'inventory_analyze',
           'lakehouse',
           'deleted',
           'cors_probe',
+          'presign',
           'explain_url',
           'cost',
           'eval_access',
           'inspect_table',
+          'transfers_list',
           'snapshots',
         ]),
         target: z
@@ -79,7 +111,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           .record(z.string(), z.unknown())
           .optional()
           .describe(
-            'Structured params: {bucket, key, prefix, sql, origin, method, objectCount, avgObjectBytes, fromTier, toTier, request, state, format}',
+            'Structured params: {bucket, key, prefix, query, sql, mode ("quick"|"standard"|"deep"), manifestKey, inventoryBucket, expiresInSeconds, origin, method, objectCount, avgObjectBytes, fromTier, toTier, request, state, format}',
           ),
       }),
       execute: async ({ operation, target, profile, limit, params }) => {
@@ -104,6 +136,61 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           if (!bucket) out = await driver.listBuckets()
           else
             out = await driver.listObjects(bucket, { prefix: keyOrPrefix, maxKeys: limit ?? 200 })
+        } else if (operation === 'search') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          const q = String(p.query || p.q || '')
+            .trim()
+            .toLowerCase()
+          if (!bucket) throw new Error('bucket is required for search')
+          if (!q) throw new Error('params.query is required for search')
+          const maxMatches = Math.min(200, Math.max(1, limit ?? 100))
+          const matches: Array<{
+            key: string
+            size: number
+            lastModified?: string
+            storageClass?: string
+          }> = []
+          let cursor: string | undefined
+          let scanned = 0
+          let truncated = false
+          for (let page = 0; page < 20; page++) {
+            if (ctx.signal?.aborted) throw new Error('Search aborted')
+            const res = await driver.listObjects(bucket, {
+              prefix: keyOrPrefix,
+              delimiter: '',
+              maxKeys: 1000,
+              cursor,
+            })
+            for (const obj of res.objects) {
+              scanned++
+              if (obj.key.toLowerCase().includes(q)) {
+                matches.push({
+                  key: obj.key,
+                  size: obj.size,
+                  lastModified: obj.lastModified,
+                  storageClass: obj.storageClass,
+                })
+                if (matches.length >= maxMatches) {
+                  truncated = true
+                  break
+                }
+              }
+            }
+            if (matches.length >= maxMatches) break
+            if (!res.truncated || !res.nextCursor) break
+            cursor = res.nextCursor
+            if (page === 19) truncated = true
+          }
+          out = {
+            bucket,
+            prefix: keyOrPrefix,
+            query: q,
+            matchesCount: matches.length,
+            scannedObjects: scanned,
+            truncated,
+            objects: matches,
+          }
         } else if (operation === 'stat') {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
@@ -126,14 +213,50 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         } else if (operation === 'space_analytics') {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
+          const modeRaw = typeof p.mode === 'string' ? p.mode.toLowerCase() : 'quick'
+          const mode: 'quick' | 'standard' | 'deep' =
+            modeRaw === 'standard' || modeRaw === 'deep' ? modeRaw : 'quick'
           out = await analyzeBucketSpace(driver, bucket, {
             prefix: keyOrPrefix,
-            maxObjects: limit ?? 3000,
+            mode,
+            ...(limit !== undefined ? { maxObjects: limit } : {}),
+            signal: ctx.signal,
+          })
+        } else if (operation === 'inventory_discover') {
+          const driver = getDriver(profile)
+          const { bucket } = parseTarget()
+          if (!bucket) throw new Error('bucket is required for inventory_discover')
+          out = {
+            bucket,
+            inventories: await discoverBucketInventories(driver, bucket, ctx.signal),
+          }
+        } else if (operation === 'inventory_analyze') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          const manifestKey = String(p.manifestKey || p.key || '').trim()
+          if (!bucket || !manifestKey) {
+            throw new Error('bucket and params.manifestKey are required for inventory_analyze')
+          }
+          out = await analyzeBucketInventory(driver, bucket, manifestKey, {
+            inventoryBucket:
+              typeof p.inventoryBucket === 'string' && p.inventoryBucket.trim()
+                ? p.inventoryBucket.trim()
+                : undefined,
+            prefix:
+              typeof p.prefix === 'string'
+                ? p.prefix
+                : keyOrPrefix && keyOrPrefix !== manifestKey
+                  ? keyOrPrefix
+                  : '',
+            maxRows: limit,
+            signal: ctx.signal,
           })
         } else if (operation === 'lakehouse') {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
-          out = await inspectCloudLakehouseTables(driver, bucket, keyOrPrefix)
+          out = await inspectCloudLakehouseDetailed(driver, bucket, keyOrPrefix, {
+            signal: ctx.signal,
+          })
         } else if (operation === 'deleted') {
           const driver = getDriver(profile)
           const { bucket, keyOrPrefix } = parseTarget()
@@ -147,6 +270,33 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
             origin: String(p.origin || 'https://app.example.com'),
             method: String(p.method || 'GET'),
           })
+        } else if (operation === 'presign') {
+          const driver = getDriver(profile)
+          const { bucket, keyOrPrefix } = parseTarget()
+          if (!bucket || !keyOrPrefix) throw new Error('bucket and key are required for presign')
+          const requestedMethod = String(p.method || 'GET').toUpperCase()
+          if (requestedMethod !== 'GET') {
+            throw new Error(
+              'inspect_storage(presign) is strictly read-only (GET only). Write/PUT presigned URLs are not permitted.',
+            )
+          }
+          const rawExp = Number(p.expiresInSeconds ?? 3600)
+          const expiresInSeconds = Number.isFinite(rawExp)
+            ? Math.max(60, Math.min(86400, Math.trunc(rawExp)))
+            : 3600
+          const url = await driver.getPresignedUrl(bucket, keyOrPrefix, expiresInSeconds, 'GET')
+          // Return the intentionally generated GET presigned URL without mangling X-Amz-Signature query params.
+          return JSON.stringify(
+            {
+              bucket: redactSecrets(bucket),
+              key: redactSecrets(keyOrPrefix),
+              method: 'GET',
+              expiresInSeconds,
+              url,
+            },
+            null,
+            2,
+          )
         } else if (operation === 'explain_url') {
           out = explainPresignedUrl(target || '')
         } else if (operation === 'cost') {
@@ -168,8 +318,14 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           out = inspectLocalTable(fmt, target || ctx.cwd, {
             retentionMs: Number(p.retentionDays ?? 7) * 864e5,
           })
+        } else if (operation === 'transfers_list') {
+          out = { jobs: transferManager.listJobs(Math.min(50, limit ?? 20)) }
         } else {
-          out = listSnapshots(limit ?? 20)
+          const cap = Math.min(100, limit ?? 20)
+          out = {
+            opsSnapshots: listOpsSnapshots(cap),
+            legacySnapshots: listSnapshots(cap),
+          }
         }
         return redactSecrets(JSON.stringify(out, null, 2))
       },
@@ -203,49 +359,194 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
 
     propose_bucket_change: tool({
       description:
-        'Safe Mutation Protocol for high-risk bucket configs (policy, lifecycle, public-access-block, encryption). Automatically fetches live state, saves a pre-flight rollback snapshot, losslessly merges lifecycle rules without stripping existing tags/transitions, runs 128 KiB & self-lockout guardrails, shows a real LCS unified diff + Terraform HCL, checks for concurrent drift, and asks human approval before applying.',
+        'Unified Safe Mutation Protocol for bucket governance & security/cost remediation across Sandbox, AWS S3, Aliyun OSS, Tencent COS, R2, and MinIO. Supports: (1) `safe_fix_action` (one of 8 multi-cloud Safe Fixes: enable_bpa, add_abort_mpu_7d, fix_128kib_lifecycle, enable_encryption_aes256, remove_public_policy_wildcard, add_noncurrent_expire_90d, abort_stale_multiparts, apply_cors_rule), (2) `rollback_snapshot_id` (1-click rollback of an applied OpsSnapshot), or (3) raw `kind` + `proposed` (policy, lifecycle, public-access-block, encryption). Always snapshots live state, generates Diff + Terraform HCL, and asks human approval unless `export_terraform_only: true`.',
       inputSchema: z.object({
-        bucket: z.string().describe('Target bucket name (e.g. prod-data)'),
+        bucket: z.string().optional().describe('Target bucket name (e.g. prod-datalake)'),
+        safe_fix_action: z
+          .enum(SAFE_FIX_ACTION_IDS)
+          .optional()
+          .describe('Multi-cloud Safe Fix action ID (works across Sandbox/AWS/OSS/COS/R2/MinIO)'),
+        cors_rule: z
+          .object({
+            allowedOrigins: z.array(z.string()).min(1),
+            allowedMethods: z.array(z.string()).min(1),
+            allowedHeaders: z.array(z.string()).optional(),
+            exposeHeaders: z.array(z.string()).optional(),
+            maxAgeSeconds: z.number().int().min(0).optional(),
+          })
+          .optional()
+          .describe('Optional CORS rule when safe_fix_action is apply_cors_rule'),
+        rollback_snapshot_id: z
+          .string()
+          .optional()
+          .describe('Existing OpsSnapshot ID to roll back'),
         kind: z
           .enum(['policy', 'lifecycle', 'public-access-block', 'encryption'])
-          .describe('Bucket configuration type'),
+          .optional()
+          .describe('Raw bucket configuration type (when not using safe_fix_action)'),
         proposed: z
           .unknown()
+          .optional()
           .describe(
-            'Proposed config object (policy JSON, lifecycle rule or rule array, BPA flags, or encryption spec)',
+            'Raw proposed config object (policy JSON, lifecycle rule or rule array, BPA flags, or encryption spec)',
           ),
-        profile: z.string().optional().describe('Optional saved storage profile name'),
+        profile: z.string().optional().describe('Connection ID / saved storage profile name'),
         merge: z
           .boolean()
           .optional()
           .describe(
-            'For lifecycle: losslessly merge with existing live rules by ID (default true)',
+            'For raw lifecycle: losslessly merge with existing live rules by ID (default true)',
           ),
         export_terraform_only: z
           .boolean()
           .optional()
-          .describe('Only generate diff, guardrails & Terraform HCL without applying live'),
+          .describe('Only preview diff, snapshot & Terraform HCL without applying live'),
       }),
-      execute: async ({ bucket, kind, proposed, profile, merge, export_terraform_only }) => {
+      execute: async ({
+        bucket,
+        safe_fix_action,
+        cors_rule,
+        rollback_snapshot_id,
+        kind,
+        proposed,
+        profile,
+        merge,
+        export_terraform_only,
+      }) => {
+        // Mode 1: Rollback an OpsSnapshot
+        if (rollback_snapshot_id?.trim()) {
+          const snapId = rollback_snapshot_id.trim()
+          const snap = loadOpsSnapshot(snapId)
+          if (!snap) throw new Error(`Snapshot "${snapId}" not found`)
+          const driver = getDriver(profile || snap.connectionId)
+          await ctx.gate.check({
+            tool: 'propose_bucket_change',
+            risk: 'destructive',
+            category: 'safe-fix-rollback',
+            reason: `Roll back "${snap.title}" on ${snap.bucket} (snapshot: ${snap.id})`,
+            preview: `Target connection: ${driver.id}\nBucket: ${snap.bucket}\nAction: ${snap.actionId}\nRestores previous state captured at ${snap.createdAt}.`,
+          })
+          const rolled = await rollbackSafeFix(driver, snap.id)
+          ctx.onMutationApplied?.({
+            connectionId: driver.id,
+            bucket: snap.bucket,
+            kind: 'safe-fix-rollback',
+          })
+          return redactSecrets(
+            JSON.stringify(
+              {
+                snapshotId: rolled.id,
+                connectionId: rolled.connectionId,
+                bucket: rolled.bucket,
+                actionId: rolled.actionId,
+                title: rolled.title,
+                status: rolled.rolledBackAt
+                  ? 'rolled-back'
+                  : rolled.applied
+                    ? 'applied'
+                    : 'preview',
+                rolledBackAt: rolled.rolledBackAt,
+              },
+              null,
+              2,
+            ),
+          )
+        }
+
+        // Mode 2: Multi-cloud Safe Fix via driver registry + ops.ts
+        if (safe_fix_action) {
+          if (!bucket?.trim()) {
+            throw new Error('bucket is required when using safe_fix_action')
+          }
+          const driver = getDriver(profile)
+          const snap = await previewSafeFix(
+            driver,
+            bucket.trim(),
+            safe_fix_action as SafeFixActionId,
+            cors_rule ? { corsRule: cors_rule as CorsRule } : undefined,
+          )
+          if (export_terraform_only) {
+            return redactSecrets(
+              JSON.stringify(
+                {
+                  mode: 'preview-only',
+                  snapshotId: snap.id,
+                  connectionId: snap.connectionId,
+                  bucket: snap.bucket,
+                  actionId: snap.actionId,
+                  title: snap.title,
+                  summary: snap.title,
+                  status: snap.applied ? 'applied' : 'preview',
+                  applied: false,
+                  previousState: snap.previousState,
+                  proposedState: snap.proposedState,
+                  terraformHcl: snap.terraformHcl,
+                },
+                null,
+                2,
+              ),
+            )
+          }
+          await ctx.gate.check({
+            tool: 'propose_bucket_change',
+            risk: 'write',
+            category: `safe-fix-${safe_fix_action}`,
+            reason: `${snap.title} (connection: ${driver.id}, snapshot: ${snap.id})`,
+            preview: `--- PREVIOUS ---\n${JSON.stringify(snap.previousState, null, 2).slice(0, 800)}\n\n--- PROPOSED ---\n${JSON.stringify(snap.proposedState, null, 2).slice(0, 800)}\n\n--- TERRAFORM EQUIVALENT ---\n${snap.terraformHcl.slice(0, 700)}`,
+          })
+          const applied = await applySafeFix(driver, snap.id)
+          ctx.onMutationApplied?.({
+            connectionId: driver.id,
+            bucket: snap.bucket,
+            kind: safe_fix_action,
+          })
+          return redactSecrets(
+            JSON.stringify(
+              {
+                snapshotId: applied.id,
+                connectionId: applied.connectionId,
+                bucket: applied.bucket,
+                actionId: applied.actionId,
+                title: applied.title,
+                summary: applied.title,
+                status: applied.applied ? 'applied' : 'preview',
+                applied: applied.applied,
+                terraformHcl: applied.terraformHcl,
+              },
+              null,
+              2,
+            ),
+          )
+        }
+
+        // Mode 3: Backwards-compatible raw bucket mutation (policy/lifecycle/bpa/encryption)
+        if (!bucket?.trim() || !kind) {
+          throw new Error(
+            'Provide either safe_fix_action + bucket, rollback_snapshot_id, or kind + proposed + bucket',
+          )
+        }
         const plan = await proposeBucketMutation({
-          bucket,
+          bucket: bucket.trim(),
           kind,
           proposed,
           profileName: profile,
           merge,
         })
         if (export_terraform_only) {
-          return JSON.stringify(
-            {
-              mode: 'terraform-only',
-              snapshotId: plan.snapshot.id,
-              summary: plan.summary,
-              warnings: plan.warnings,
-              diff: plan.diff,
-              terraformHcl: plan.terraformHcl,
-            },
-            null,
-            2,
+          return redactSecrets(
+            JSON.stringify(
+              {
+                mode: 'terraform-only',
+                snapshotId: plan.snapshot.id,
+                bucket: bucket.trim(),
+                summary: plan.summary,
+                warnings: plan.warnings,
+                diff: plan.diff,
+                terraformHcl: plan.terraformHcl,
+              },
+              null,
+              2,
+            ),
           )
         }
         const warnBlock =
@@ -260,16 +561,168 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           preview: `${warnBlock}--- STRUCTURAL DIFF ---\n${plan.diff.slice(0, 1800)}\n\n--- TERRAFORM EQUIVALENT ---\n${plan.terraformHcl.slice(0, 900)}`,
         })
         const applied = await applyBucketMutation(plan.snapshot.id)
-        return JSON.stringify(
-          {
-            ...applied,
-            summary: plan.summary,
-            warnings: plan.warnings,
-            terraformHcl: plan.terraformHcl,
-          },
-          null,
-          2,
+        ctx.onMutationApplied?.({
+          connectionId: profile,
+          bucket: bucket.trim(),
+          kind: `s3-${kind}`,
+        })
+        return redactSecrets(
+          JSON.stringify(
+            {
+              ...applied,
+              applied: true,
+              status: 'applied',
+              bucket: bucket.trim(),
+              summary: plan.summary,
+              warnings: plan.warnings,
+              terraformHcl: plan.terraformHcl,
+            },
+            null,
+            2,
+          ),
         )
+      },
+    }),
+
+    execute_storage_action: tool({
+      description:
+        'Execute gated object-level Workbench actions across multi-cloud connections: `undelete` (restore versioned Delete Markers via Time-Travel Undelete), `copy` (streaming same-cloud or cross-cloud copy), `sync` (incremental prefix sync), or `storage_class` (batch storage class transition). Always requires human approval via PermissionGate before mutating.',
+      inputSchema: z.object({
+        action: z.enum(['undelete', 'copy', 'sync', 'storage_class']),
+        profile: z.string().optional().describe('Source connection ID (default: sandbox)'),
+        bucket: z.string().describe('Source bucket name'),
+        prefix: z.string().optional().describe('Source prefix (for sync)'),
+        keys: z
+          .array(z.string())
+          .max(200)
+          .optional()
+          .describe('Object keys (for copy / storage_class)'),
+        items: z
+          .array(
+            z.object({
+              key: z.string().min(1),
+              deleteMarkerVersionId: z.string().min(1),
+            }),
+          )
+          .max(200)
+          .optional()
+          .describe('Delete marker items (for undelete)'),
+        dest_profile: z.string().optional().describe('Destination connection ID (for copy / sync)'),
+        dest_bucket: z.string().optional().describe('Destination bucket name (for copy / sync)'),
+        dest_prefix: z.string().optional().describe('Destination prefix (for copy / sync)'),
+        storage_class: z
+          .string()
+          .optional()
+          .describe('Target storage class (e.g. STANDARD_IA, GLACIER_IR, IA, ARCHIVE)'),
+      }),
+      execute: async ({
+        action,
+        profile,
+        bucket,
+        prefix,
+        keys,
+        items,
+        dest_profile,
+        dest_bucket,
+        dest_prefix,
+        storage_class,
+      }) => {
+        const srcConn = profile?.trim() || 'sandbox'
+        if (action === 'undelete') {
+          if (!items || items.length === 0) {
+            throw new Error('items (key + deleteMarkerVersionId) are required for undelete')
+          }
+          const driver = getDriver(srcConn)
+          await ctx.gate.check({
+            tool: 'execute_storage_action',
+            risk: 'write',
+            category: 'storage-undelete',
+            reason: `Restore ${items.length} deleted object(s) in ${srcConn}/${bucket}`,
+            preview: items
+              .slice(0, 10)
+              .map((it) => `RESTORE ${it.key} (deleteMarker=${it.deleteMarkerVersionId})`)
+              .join('\n'),
+          })
+          const res = await restoreDeletedObjects(driver, bucket, items)
+          ctx.onMutationApplied?.({ connectionId: driver.id, bucket, kind: 'undelete' })
+          return redactSecrets(
+            JSON.stringify({ action, connectionId: driver.id, bucket, ...res }, null, 2),
+          )
+        }
+
+        if (action === 'copy') {
+          if (!keys || keys.length === 0) throw new Error('keys are required for copy')
+          if (!dest_bucket?.trim()) throw new Error('dest_bucket is required for copy')
+          const dstConn = dest_profile?.trim() || srcConn
+          await ctx.gate.check({
+            tool: 'execute_storage_action',
+            risk: 'write',
+            category: 'storage-copy',
+            reason: `Copy ${keys.length} object(s) from ${srcConn}/${bucket} -> ${dstConn}/${dest_bucket.trim()}/${dest_prefix || ''}`,
+            preview: keys.slice(0, 10).join('\n'),
+          })
+          const job = transferManager.startCrossCloudCopy({
+            sourceConnectionId: srcConn,
+            sourceBucket: bucket,
+            sourceKeys: keys,
+            destConnectionId: dstConn,
+            destBucket: dest_bucket.trim(),
+            destPrefix: dest_prefix || '',
+            storageClass: storage_class,
+          })
+          ctx.onMutationApplied?.({
+            connectionId: dstConn,
+            bucket: dest_bucket.trim(),
+            kind: 'copy',
+          })
+          return redactSecrets(JSON.stringify({ action, job }, null, 2))
+        }
+
+        if (action === 'sync') {
+          if (!dest_bucket?.trim()) throw new Error('dest_bucket is required for sync')
+          const dstConn = dest_profile?.trim() || srcConn
+          await ctx.gate.check({
+            tool: 'execute_storage_action',
+            risk: 'write',
+            category: 'storage-sync',
+            reason: `Incremental sync ${srcConn}/${bucket}/${prefix || ''} -> ${dstConn}/${dest_bucket.trim()}/${dest_prefix || ''}`,
+            preview: `Source: ${srcConn}/${bucket}/${prefix || '*'}\nDestination: ${dstConn}/${dest_bucket.trim()}/${dest_prefix || ''}\nStorage class: ${storage_class || '(source default)'}`,
+          })
+          const job = transferManager.startPrefixSync({
+            sourceConnectionId: srcConn,
+            sourceBucket: bucket,
+            sourcePrefix: prefix || '',
+            destConnectionId: dstConn,
+            destBucket: dest_bucket.trim(),
+            destPrefix: dest_prefix || '',
+            storageClass: storage_class,
+          })
+          ctx.onMutationApplied?.({
+            connectionId: dstConn,
+            bucket: dest_bucket.trim(),
+            kind: 'sync',
+          })
+          return redactSecrets(JSON.stringify({ action, job }, null, 2))
+        }
+
+        // storage_class
+        if (!keys || keys.length === 0) throw new Error('keys are required for storage_class')
+        if (!storage_class?.trim()) throw new Error('storage_class is required')
+        await ctx.gate.check({
+          tool: 'execute_storage_action',
+          risk: 'write',
+          category: 'storage-class',
+          reason: `Change storage class of ${keys.length} object(s) in ${srcConn}/${bucket} to ${storage_class.trim()}`,
+          preview: keys.slice(0, 10).join('\n'),
+        })
+        const job = transferManager.startBatchStorageClass({
+          connectionId: srcConn,
+          bucket,
+          keys,
+          storageClass: storage_class.trim(),
+        })
+        ctx.onMutationApplied?.({ connectionId: srcConn, bucket, kind: 'storage_class' })
+        return redactSecrets(JSON.stringify({ action, job }, null, 2))
       },
     }),
 
