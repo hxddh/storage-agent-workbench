@@ -6,6 +6,7 @@ Every write now takes one path: propose, confirm, apply, receipt. It is shown fi
 
 ### Before you upgrade
 
+- **Not yet tested against real clouds or a real AI model.** Writes to AWS, OSS, COS and others were tested only against simulated services, and the agent only with a scripted model. Try it on a test bucket before you use it on data you cannot lose.
 - **Connect your storage again.** v61 keeps its state in a new place, `~/.storage-agent`, and starts empty. The old `~/.sagent` is neither read nor changed. Delete it yourself once you no longer need it: it holds your old keys.
 - **Changes made with v60 cannot be rolled back from v61.** If you may need one of the v60 snapshots, roll it back with v60 first.
 - **`auto-edit` and `yolo` are gone.** The modes are `default` and `plan`. Everything an agent proposes waits for a person.
