@@ -404,12 +404,16 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           const loaded = loadUnifiedSnapshot(snapId)
           if (!loaded) throw new Error(`Snapshot "${snapId}" not found`)
           const snap = loaded.snapshot
-          const driver =
-            loaded.source === 'ops'
-              ? getDriver(profile || snap.connectionId)
-              : profile
-                ? getDriver(profile)
-                : undefined
+          if (
+            profile &&
+            snap.connectionId &&
+            profile.trim().toLowerCase() !== snap.connectionId.toLowerCase()
+          ) {
+            throw new Error(
+              `Snapshot "${snapId}" belongs to connection "${snap.connectionId}", not "${profile.trim()}".`,
+            )
+          }
+          const driver = loaded.source === 'ops' ? getDriver(snap.connectionId) : undefined
           const targetConn = driver?.id || snap.connectionId
           const rbPreview = previewRollbackSafeFix(snap)
           if (export_terraform_only) {

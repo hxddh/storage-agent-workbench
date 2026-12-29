@@ -1337,16 +1337,34 @@ export function SnapshotsModal(props: {
     async (isCancelled?: () => boolean) => {
       setLoading(true)
       try {
-        const res = await apiJson<{ opsSnapshots?: OpsSnapshot[]; snapshots?: OpsSnapshot[] }>(
-          '/api/ops/snapshots',
-        )
+        const res = await apiJson<{
+          opsSnapshots?: OpsSnapshot[]
+          snapshots?: Array<
+            Partial<OpsSnapshot> & { profileName?: string; kind?: string; bucket?: string }
+          >
+        }>('/api/ops/snapshots')
         if (isCancelled?.() || !openRef.current) return
         const byId = new Map<string, OpsSnapshot>()
         for (const item of res.opsSnapshots || []) {
           if (item?.id) byId.set(item.id, item)
         }
-        for (const item of res.snapshots || []) {
-          if (item?.id && !byId.has(item.id)) byId.set(item.id, item)
+        for (const raw of res.snapshots || []) {
+          if (!raw?.id || byId.has(raw.id)) continue
+          const bucket = String(raw.bucket || '')
+          const kind = String(raw.kind || 'config')
+          byId.set(raw.id, {
+            id: raw.id,
+            createdAt: String(raw.createdAt || ''),
+            connectionId: String(raw.connectionId || raw.profileName || 'default'),
+            bucket,
+            actionId: String(raw.actionId || `raw_${kind}`),
+            title: String(raw.title || `Raw ${kind} change on ${bucket}`),
+            diff: String(raw.diff || ''),
+            terraformHcl: String(raw.terraformHcl || ''),
+            applied: Boolean(raw.applied),
+            ...(raw.rolledBackAt ? { rolledBackAt: raw.rolledBackAt } : {}),
+            source: 'legacy',
+          })
         }
         setSnaps(
           [...byId.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
@@ -1458,48 +1476,57 @@ export function SnapshotsModal(props: {
                           : ' · PREVIEW'}
                   </div>
                 </div>
-                {s.applied && !s.rolledBackAt && (
-                  <button
-                    type="button"
-                    disabled={Boolean(rollingBackId)}
-                    onClick={async () => {
-                      if (rollingBackId) return
-                      if (confirmId !== s.id) {
-                        setConfirmId(s.id)
-                        return
-                      }
-                      setRollingBackId(s.id)
-                      try {
-                        await apiJson(`/api/ops/snapshots/${encodeURIComponent(s.id)}/rollback`, {
-                          method: 'POST',
-                          body: JSON.stringify({ conn: s.connectionId }),
-                        })
-                        props.onNotify(
-                          props.lang === 'zh' ? `已回滚快照 ${s.id}` : `Rolled back ${s.id}`,
-                        )
-                        if (openRef.current) {
-                          setConfirmId(null)
-                          void load()
+                {s.applied &&
+                  !s.rolledBackAt &&
+                  (s.actionId === 'abort_stale_multiparts' ? (
+                    <span
+                      className="shrink-0 rounded-lg border px-2.5 py-1 text-[10.5px]"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                    >
+                      {props.lang === 'zh' ? '已中止 · 不可逆' : 'Irreversible'}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={Boolean(rollingBackId)}
+                      onClick={async () => {
+                        if (rollingBackId) return
+                        if (confirmId !== s.id) {
+                          setConfirmId(s.id)
+                          return
                         }
-                        props.onRolledBack()
-                      } catch (err) {
-                        props.onNotify(err instanceof Error ? err.message : String(err), 'err')
-                      } finally {
-                        if (openRef.current) setRollingBackId(null)
-                      }
-                    }}
-                    className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                      confirmId === s.id
-                        ? 'bg-rose-600 text-white hover:bg-rose-500'
-                        : 'border border-amber-500/35 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300'
-                    }`}
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    {confirmId === s.id
-                      ? t(props.lang, 'confirmRollback')
-                      : t(props.lang, 'rollback')}
-                  </button>
-                )}
+                        setRollingBackId(s.id)
+                        try {
+                          await apiJson(`/api/ops/snapshots/${encodeURIComponent(s.id)}/rollback`, {
+                            method: 'POST',
+                            body: JSON.stringify({ conn: s.connectionId }),
+                          })
+                          props.onNotify(
+                            props.lang === 'zh' ? `已回滚快照 ${s.id}` : `Rolled back ${s.id}`,
+                          )
+                          if (openRef.current) {
+                            setConfirmId(null)
+                            void load()
+                          }
+                          props.onRolledBack()
+                        } catch (err) {
+                          props.onNotify(err instanceof Error ? err.message : String(err), 'err')
+                        } finally {
+                          if (openRef.current) setRollingBackId(null)
+                        }
+                      }}
+                      className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                        confirmId === s.id
+                          ? 'bg-rose-600 text-white hover:bg-rose-500'
+                          : 'border border-amber-500/35 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300'
+                      }`}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {confirmId === s.id
+                        ? t(props.lang, 'confirmRollback')
+                        : t(props.lang, 'rollback')}
+                    </button>
+                  ))}
               </div>
             ))
           )}

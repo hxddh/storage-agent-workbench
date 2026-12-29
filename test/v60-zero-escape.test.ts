@@ -391,11 +391,38 @@ describe('v60 Zero-Escape Suite', () => {
       expect(snapMpu.terraformHcl).toContain('id     = "sagent-abort-incomplete-mpu-7d"')
       expect(snapMpu.terraformHcl).toContain('days_after_initiation = 7')
 
-      // 3. abort_stale_multiparts MUST NOT mutate or append lifecycle rules
+      // 3. abort_stale_multiparts MUST NOT mutate or append lifecycle rules, and rollback MUST fail clearly as irreversible
       const snapAbortOnly = await previewSafeFix(driver, '123-prod', 'abort_stale_multiparts')
       expect(snapAbortOnly.terraformHcl).not.toContain('sagent-abort-incomplete-mpu-7d')
       await applySafeFix(driver, snapAbortOnly.id)
       expect(lifecyclePutCount).toBe(0)
+      await expect(rollbackUnifiedSnapshot(snapAbortOnly.id, driver)).rejects.toThrow(
+        /cannot be restored/i,
+      )
+
+      // 3b. HCL2 template escaping for AWS IAM policy variables (${aws:username} -> $${aws:username})
+      existingGov.policy = {
+        Version: '2012-10-17',
+        Statement: [
+          {
+            Sid: 'AllowPublic',
+            Effect: 'Allow',
+            Principal: '*',
+            Action: 's3:GetObject',
+            Resource: 'arn:aws:s3:::123-prod/*',
+          },
+          {
+            Sid: 'UserHome',
+            Effect: 'Allow',
+            Principal: { AWS: 'arn:aws:iam::111111111111:root' },
+            Action: 's3:GetObject',
+            Resource: `arn:aws:s3:::123-prod/home/${'$'}{aws:username}/*`,
+          },
+        ],
+      }
+      const snapPolicy = await previewSafeFix(driver, '123-prod', 'remove_public_policy_wildcard')
+      expect(snapPolicy.terraformHcl).toContain('$${aws:username}')
+      expect(snapPolicy.terraformHcl).not.toMatch(/(?<!\$)\$\{aws:username\}/)
 
       // 4. add_noncurrent_expire_90d MUST preserve BOTH existing lifecycle rules + add 90d rule
       const snapVer = await previewSafeFix(driver, '123-prod', 'add_noncurrent_expire_90d')
@@ -565,6 +592,14 @@ describe('v60 Zero-Escape Suite', () => {
       )
       expect(unappliedRb.status).toBe(409)
 
+      // 3b. Cross-connection sandbox bypass MUST be blocked with 403 on legacy snap_* apply!
+      const wrongConnApply = await fetch(`${base}/api/ops/fix/apply`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ snapshotId: rawPreview.snapshotId, conn: 'sandbox' }),
+      })
+      expect(wrongConnApply.status).toBe(403)
+
       // 4. Apply snap_* via unified /api/ops/fix/apply, then preview & execute rollback via Agent tool!
       const applyRes = await fetch(`${base}/api/ops/fix/apply`, {
         method: 'POST',
@@ -573,6 +608,19 @@ describe('v60 Zero-Escape Suite', () => {
       })
       expect(applyRes.status).toBe(200)
       expect(livePolicy).toContain('ReadOnlyApp')
+
+      // Wrong connection on rollback MUST also fail with 403 (no sandbox bypass!)
+      const wrongConnRb = await fetch(
+        `${base}/api/ops/snapshots/${encodeURIComponent(rawPreview.snapshotId)}/rollback`,
+        { method: 'POST', headers: authHeaders, body: JSON.stringify({ conn: 'sandbox' }) },
+      )
+      expect(wrongConnRb.status).toBe(403)
+      await expect(
+        tools.propose_bucket_change!.execute!(
+          { rollback_snapshot_id: rawPreview.snapshotId, profile: 'sandbox' },
+          { toolCallId: 'tc_rb_wrong_conn', messages: [] },
+        ),
+      ).rejects.toThrow(/belongs to connection/i)
 
       const rbPreviewStr = (await tools.propose_bucket_change!.execute!(
         { rollback_snapshot_id: rawPreview.snapshotId, export_terraform_only: true },
@@ -629,6 +677,7 @@ describe('v60 Zero-Escape Suite', () => {
     const sampleRows = [
       { a: 1, name: 'alpha', status: 200 },
       { a: 2, name: 'beta', status: 404 },
+      { a: 3, name: 'alpha', status: 200 },
     ]
     const malformedQueries = [
       'SELECT * FROM data WHERE a = ; ; DROP',
@@ -652,12 +701,28 @@ describe('v60 Zero-Escape Suite', () => {
       'SELECT * FROM data WHERE ???',
       'DELETE FROM data',
       'SELECT * AS alias FROM data',
+      'SELECT SUM(*) FROM data',
+      'SELECT *, a FROM data',
     ]
 
     for (const badSql of malformedQueries) {
       expect(() => executeSqlOnRows(sampleRows, ['a', 'name', 'status'], badSql), badSql).toThrow()
       expect(() => executeSqlOnRows([], [], badSql), `empty-rows: ${badSql}`).toThrow()
     }
+
+    // Valid SQL: multiline IN, GROUP BY SELECT alias, ORDER BY COUNT(*) DESC, and maxResultRows > 200 without LIMIT
+    const multiIn = executeSqlOnRows(
+      sampleRows,
+      ['a', 'name', 'status'],
+      'SELECT name AS grp, COUNT(*) FROM data WHERE status IN (\n  200,\n  500\n) GROUP BY grp ORDER BY COUNT(*) DESC',
+    )
+    expect(multiIn.rows.length).toBe(1)
+    expect(multiIn.rows[0]?.grp).toBe('alpha')
+    expect(multiIn.rows[0]?.count_all).toBe(2)
+
+    const manyRows = Array.from({ length: 300 }, (_, i) => ({ a: i }))
+    const over200 = executeSqlOnRows(manyRows, ['a'], 'SELECT * FROM data', { maxResultRows: 250 })
+    expect(over200.rows.length).toBe(250)
 
     // Valid SQL (including trailing single semicolon, quoted strings with semicolons, negative/decimal numbers) MUST succeed
     const okSemiInString = executeSqlOnRows(

@@ -746,6 +746,10 @@ export async function rollbackSafeFix(
     const prev = snap.previousState as { lifecycleRules?: LifecycleRuleView[] } | null
     if (prev?.lifecycleRules && driver.putBucketLifecycle) {
       await driver.putBucketLifecycle(snap.bucket, prev.lifecycleRules)
+    } else {
+      throw new Error(
+        `Snapshot "${snapshotId}" only aborted incomplete multipart uploads, which cannot be restored after deletion.`,
+      )
     }
   } else if (snap.actionId === 'add_abort_mpu_7d' && driver.putBucketLifecycle) {
     const prev = snap.previousState as { lifecycleRules?: LifecycleRuleView[] }
@@ -828,7 +832,6 @@ export async function applyUnifiedSnapshot(
   if (
     driver &&
     loaded.raw.profileName &&
-    driver.id.toLowerCase() !== 'sandbox' &&
     loaded.raw.profileName.toLowerCase() !== driver.id.toLowerCase()
   ) {
     throw new Error(
@@ -855,7 +858,6 @@ export async function rollbackUnifiedSnapshot(
   if (
     driver &&
     loaded.raw.profileName &&
-    driver.id.toLowerCase() !== 'sandbox' &&
     loaded.raw.profileName.toLowerCase() !== driver.id.toLowerCase()
   ) {
     throw new Error(

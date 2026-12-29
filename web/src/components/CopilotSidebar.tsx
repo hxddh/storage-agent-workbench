@@ -131,6 +131,7 @@ export function CopilotSidebar(props: {
   const messagesScrollRef = useRef<HTMLDivElement | null>(null)
   const approvalCardRef = useRef<HTMLDivElement | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
+  const stickToBottomRef = useRef(true)
   const streamingRef = useRef(false)
   const resumingRef = useRef(false)
   const sessionIdRef = useRef('')
@@ -150,7 +151,9 @@ export function CopilotSidebar(props: {
     }
   }, [])
 
-  const scrollToBottom = useCallback((instant = false) => {
+  const scrollToBottom = useCallback((instant = false, force = false) => {
+    if (!force && !stickToBottomRef.current) return
+    if (force) stickToBottomRef.current = true
     const el = messagesScrollRef.current
     if (el) {
       if (instant) {
@@ -205,10 +208,10 @@ export function CopilotSidebar(props: {
     setApprovalTab(parsed.diff ? 'diff' : parsed.hcl ? 'hcl' : 'summary')
     let raf2 = 0
     const raf1 = window.requestAnimationFrame(() => {
-      scrollToBottom(true)
+      scrollToBottom(true, true)
       approvalCardRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
       raf2 = window.requestAnimationFrame(() => {
-        scrollToBottom(true)
+        scrollToBottom(true, true)
         approvalCardRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
       })
     })
@@ -218,20 +221,29 @@ export function CopilotSidebar(props: {
     }
   }, [approval, scrollToBottom])
 
-  // Keep newly committed messages (tool_start, action_card, errors, resumed sessions) scrolled into view
+  // Keep newly committed messages scrolled into view only while pinned to bottom
   useEffect(() => {
     if (messages.length === 0) return
     const raf = window.requestAnimationFrame(() => {
-      scrollToBottom(true)
+      scrollToBottom(true, false)
     })
     return () => window.cancelAnimationFrame(raf)
   }, [messages.length, scrollToBottom])
 
   // Keyboard shortcuts while an approval card is active: Cmd/Ctrl+Enter -> Approve Once, Esc -> Deny
+  // Never hijack open modals ([role="dialog"]) or editable inputs (e.g. SQL Studio textarea)
   useEffect(() => {
     if (!props.open || !approval || approving) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return
+      if (e.isComposing || e.defaultPrevented) return
+      if (document.querySelector('[role="dialog"]')) return
+      const target = e.target as HTMLElement | null
+      const isEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        Boolean(target?.isContentEditable)
+      if (isEditable) return
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault()
         e.stopPropagation()
@@ -991,6 +1003,10 @@ export function CopilotSidebar(props: {
         <div
           ref={messagesScrollRef}
           data-testid="agent-messages-scroll"
+          onScroll={(e) => {
+            const el = e.currentTarget
+            stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 72
+          }}
           className="flex-1 space-y-3.5 overflow-y-auto p-4"
         >
           {messages.length === 0 && (

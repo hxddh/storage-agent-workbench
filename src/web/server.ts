@@ -1657,7 +1657,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           const msg = formatFriendlyError(err)
           if (/not found/i.test(msg)) sendJson(res, 404, { error: msg })
           else if (/belongs to connection/i.test(msg)) sendJson(res, 403, { error: msg })
-          else if (/(?:not|never) applied|already rolled back/i.test(msg))
+          else if (/(?:not|never) applied|already rolled back|cannot be restored/i.test(msg))
             sendJson(res, 409, { error: msg })
           else throw err
         }

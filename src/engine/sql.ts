@@ -342,7 +342,7 @@ function compileSimpleCondition(cond: string): WherePredicate {
   }
 
   // Handle IN (...) / NOT IN (...)
-  const inM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s+(NOT\s+)?IN\s*\((.*)\)$/i.exec(c)
+  const inM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s+(NOT\s+)?IN\s*\((.*)\)$/is.exec(c)
   if (inM) {
     const field = assertValidIdentifier(inM[1]!, 'column')
     const negate = Boolean(inM[2])
@@ -358,7 +358,7 @@ function compileSimpleCondition(cond: string): WherePredicate {
   }
 
   // Handle LIKE / NOT LIKE (strictly requires quoted string pattern)
-  const likeM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s+(NOT\s+)?(?:I?LIKE)\s+(.+)$/i.exec(c)
+  const likeM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s+(NOT\s+)?(?:I?LIKE)\s+(.+)$/is.exec(c)
   if (likeM) {
     const field = assertValidIdentifier(likeM[1]!, 'column')
     const negate = Boolean(likeM[2])
@@ -371,7 +371,7 @@ function compileSimpleCondition(cond: string): WherePredicate {
   }
 
   // Handle binary comparison operators
-  const opM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/.exec(c)
+  const opM = /^([a-zA-Z_][a-zA-Z0-9_.-]*)\s*(>=|<=|!=|<>|=|>|<)\s*(.+)$/s.exec(c)
   if (opM) {
     const field = assertValidIdentifier(opM[1]!, 'column')
     const op = opM[2]!
@@ -407,10 +407,12 @@ function compileWhere(whereClause: string): WherePredicate {
   return compileSimpleCondition(cleaned)
 }
 
+const AGG_EXPR_RE = /^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-zA-Z_][a-zA-Z0-9_.-]*)\s*\)$/i
+
 function parseSelectList(selectPart: string): SelectExpr[] {
   const items = splitTopLevel(selectPart, ',')
   if (items.length === 0) throw new Error('Invalid SQL SELECT list: no columns specified.')
-  return items.map((raw) => {
+  const parsed = items.map((raw) => {
     const aliasM = /^(.+?)\s+AS\s+([a-zA-Z_][a-zA-Z0-9_]*)$/i.exec(raw)
     const expr = (aliasM ? aliasM[1]! : raw).trim()
     const explicitAlias = aliasM ? aliasM[2]!.trim() : ''
@@ -418,10 +420,13 @@ function parseSelectList(selectPart: string): SelectExpr[] {
       throw new Error(`Disallowed SQL column alias: "${explicitAlias}"`)
     }
 
-    const aggM = /^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-zA-Z_][a-zA-Z0-9_.-]*)\s*\)$/i.exec(expr)
+    const aggM = AGG_EXPR_RE.exec(expr)
     if (aggM) {
       const agg = aggM[1]!.toUpperCase() as NonNullable<SelectExpr['agg']>
       const field = aggM[2]!
+      if (field === '*' && agg !== 'COUNT') {
+        throw new Error(`Invalid SQL aggregate: ${agg}(*) is not supported (only COUNT(*)).`)
+      }
       if (field !== '*') assertValidIdentifier(field, 'column')
       const alias = explicitAlias || `${agg.toLowerCase()}_${field === '*' ? 'all' : field}`
       return { raw, alias, agg, field }
@@ -437,6 +442,10 @@ function parseSelectList(selectPart: string): SelectExpr[] {
       field: validField,
     }
   })
+  if (parsed.length > 1 && parsed.some((e) => !e.agg && e.field === '*')) {
+    throw new Error('Invalid SQL syntax: "*" cannot be combined with explicit columns.')
+  }
+  return parsed
 }
 
 function computeAgg(agg: NonNullable<SelectExpr['agg']>, field: string, group: Row[]): unknown {
@@ -568,7 +577,7 @@ function parseSqlClauses(rawSql: string): ParsedSqlClauses {
   if (sections.LIMIT !== undefined) {
     if (!/^\d+$/.test(sections.LIMIT)) throw syntaxErr()
     hasExplicitLimit = true
-    limit = Math.min(2000, Math.max(0, Number(sections.LIMIT)))
+    limit = Math.min(5000, Math.max(0, Number(sections.LIMIT)))
   }
   let offset = 0
   if (sections.OFFSET !== undefined) {
@@ -588,19 +597,35 @@ function parseSqlClauses(rawSql: string): ParsedSqlClauses {
   }
 }
 
-function parseOrderSpecs(orderRaw: string): Array<{ field: string; dir: 1 | -1 }> {
+function parseOrderSpecs(
+  orderRaw: string,
+  exprs: SelectExpr[],
+): Array<{ field: string; dir: 1 | -1 }> {
   const parts = splitTopLevel(orderRaw, ',')
   if (parts.length === 0) throw new Error('Invalid SQL syntax: empty ORDER BY clause.')
   return parts.map((part) => {
-    const om = /^([a-zA-Z_][a-zA-Z0-9_.-]*)(?:\s+(ASC|DESC))?$/i.exec(part)
-    if (!om) {
+    const dirM = /^(.+?)(?:\s+(ASC|DESC))$/i.exec(part)
+    const targetRaw = (dirM ? dirM[1]! : part).trim()
+    const dir: 1 | -1 = (dirM?.[2] || 'ASC').toUpperCase() === 'DESC' ? -1 : 1
+
+    const aggM = AGG_EXPR_RE.exec(targetRaw)
+    if (aggM) {
+      const agg = aggM[1]!.toUpperCase() as NonNullable<SelectExpr['agg']>
+      const field = aggM[2]!
+      if (field === '*' && agg !== 'COUNT') {
+        throw new Error(`Invalid SQL ORDER BY aggregate: ${agg}(*) is not supported.`)
+      }
+      if (field !== '*') assertValidIdentifier(field, 'ORDER BY column')
+      const matched = exprs.find((e) => e.agg === agg && e.field === field)
+      const alias = matched?.alias || `${agg.toLowerCase()}_${field === '*' ? 'all' : field}`
+      return { field: alias, dir }
+    }
+
+    if (!VALID_IDENTIFIER_RE.test(targetRaw)) {
       throw new Error(`Invalid SQL ORDER BY expression: "${part}"`)
     }
-    const field = assertValidIdentifier(om[1]!, 'ORDER BY column')
-    return {
-      field,
-      dir: (om[2] || 'ASC').toUpperCase() === 'DESC' ? -1 : 1,
-    }
+    const field = assertValidIdentifier(targetRaw, 'ORDER BY column')
+    return { field, dir }
   })
 }
 
@@ -610,16 +635,26 @@ export function executeSqlOnRows(
   rawSql: string,
   opts?: { maxResultRows?: number },
 ): Omit<SqlQueryResult, 'scannedRows' | 'truncatedSource' | 'elapsedMs' | 'engine'> {
-  const { sql, selectRaw, whereRaw, groupRaw, orderRaw, limit, offset } = parseSqlClauses(rawSql)
+  const { sql, selectRaw, whereRaw, groupRaw, orderRaw, limit, hasExplicitLimit, offset } =
+    parseSqlClauses(rawSql)
 
   // Always compile & validate all clauses upfront (even when input rows are empty!)
   const wherePredicate = whereRaw ? compileWhere(whereRaw) : null
   const exprs = parseSelectList(selectRaw)
   const hasAgg = exprs.some((e) => Boolean(e.agg))
+  const selectAliasMap = new Map<string, string>()
+  for (const e of exprs) {
+    if (!e.agg && e.alias && e.field !== '*') {
+      selectAliasMap.set(e.alias, e.field)
+    }
+  }
   const groupFields = groupRaw
-    ? splitTopLevel(groupRaw, ',').map((f) => assertValidIdentifier(f, 'GROUP BY column'))
+    ? splitTopLevel(groupRaw, ',').map((f) => {
+        const ident = assertValidIdentifier(f, 'GROUP BY column')
+        return selectAliasMap.get(ident) || ident
+      })
     : []
-  const orderSpecs = orderRaw ? parseOrderSpecs(orderRaw) : []
+  const orderSpecs = orderRaw ? parseOrderSpecs(orderRaw, exprs) : []
 
   const filtered = wherePredicate ? rows.filter((r) => wherePredicate(r)) : rows
 
@@ -673,11 +708,16 @@ export function executeSqlOnRows(
   }
 
   const totalMatched = resultRows.length
-  const effectiveLimit =
+  const hasMaxResult =
     typeof opts?.maxResultRows === 'number' &&
     Number.isFinite(opts.maxResultRows) &&
     Math.trunc(opts.maxResultRows) >= 1
-      ? Math.min(limit, Math.trunc(opts.maxResultRows))
+  const cappedResult = hasMaxResult ? Math.min(5000, Math.trunc(opts!.maxResultRows!)) : undefined
+  const effectiveLimit =
+    cappedResult !== undefined
+      ? hasExplicitLimit
+        ? Math.min(limit, cappedResult)
+        : cappedResult
       : limit
   return {
     sql,

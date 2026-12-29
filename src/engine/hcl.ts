@@ -30,6 +30,27 @@ export function sanitizeTfResourceName(bucket: string): string {
   return /^[0-9]/.test(cleaned) ? `b_${cleaned}` : cleaned
 }
 
+function escapeHclTemplateString(s: string): string {
+  return s.replace(/\$\{/g, () => '$${').replace(/%\{/g, () => '%%{')
+}
+
+function hclString(s: string): string {
+  return JSON.stringify(escapeHclTemplateString(s))
+}
+
+function escapeHclTemplates(value: unknown): unknown {
+  if (typeof value === 'string') return escapeHclTemplateString(value)
+  if (Array.isArray(value)) return value.map(escapeHclTemplates)
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[escapeHclTemplateString(k)] = escapeHclTemplates(v)
+    }
+    return out
+  }
+  return value
+}
+
 export function renderPublicAccessBlockHcl(
   bucket: string,
   cfg: Partial<PublicAccessBlockConfig> | Record<string, unknown> | null,
@@ -46,7 +67,7 @@ export function renderPublicAccessBlockHcl(
   const restrictPublicBuckets = Boolean(c.restrictPublicBuckets ?? c.RestrictPublicBuckets)
   return [
     `resource "aws_s3_bucket_public_access_block" "${tfName}" {`,
-    `  bucket                  = ${JSON.stringify(bucket)}`,
+    `  bucket                  = ${hclString(bucket)}`,
     `  block_public_acls       = ${blockPublicAcls}`,
     `  ignore_public_acls      = ${ignorePublicAcls}`,
     `  block_public_policy     = ${blockPublicPolicy}`,
@@ -68,8 +89,8 @@ export function renderBucketPolicyHcl(
   }
   return [
     `resource "aws_s3_bucket_policy" "${tfName}" {`,
-    `  bucket = ${JSON.stringify(bucket)}`,
-    `  policy = jsonencode(${JSON.stringify(policy, null, 2)})`,
+    `  bucket = ${hclString(bucket)}`,
+    `  policy = jsonencode(${JSON.stringify(escapeHclTemplates(policy), null, 2)})`,
     '}',
   ].join('\n')
 }
@@ -94,9 +115,9 @@ export function renderBucketEncryptionHcl(
         : undefined
   const bucketKeyEnabled =
     typeof enc?.BucketKeyEnabled === 'boolean' ? enc.BucketKeyEnabled : undefined
-  const defaultLines = [`      sse_algorithm = ${JSON.stringify(algo)}`]
+  const defaultLines = [`      sse_algorithm = ${hclString(algo)}`]
   if (algo === 'aws:kms' && kms) {
-    defaultLines.push(`      kms_master_key_id = ${JSON.stringify(kms)}`)
+    defaultLines.push(`      kms_master_key_id = ${hclString(kms)}`)
   }
   const ruleLines = [
     '  rule {',
@@ -110,7 +131,7 @@ export function renderBucketEncryptionHcl(
   ruleLines.push('  }')
   return [
     `resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" {`,
-    `  bucket = ${JSON.stringify(bucket)}`,
+    `  bucket = ${hclString(bucket)}`,
     ...ruleLines,
     '}',
   ].join('\n')
@@ -131,15 +152,15 @@ export function renderBucketCorsHcl(
     .map((r) => {
       const lines = ['  cors_rule {']
       if (typeof r.id === 'string' && r.id.trim()) {
-        lines.push(`    id              = ${JSON.stringify(r.id.trim())}`)
+        lines.push(`    id              = ${hclString(r.id.trim())}`)
       }
-      lines.push(`    allowed_origins = ${JSON.stringify(r.allowedOrigins)}`)
-      lines.push(`    allowed_methods = ${JSON.stringify(r.allowedMethods)}`)
+      lines.push(`    allowed_origins = ${JSON.stringify(escapeHclTemplates(r.allowedOrigins))}`)
+      lines.push(`    allowed_methods = ${JSON.stringify(escapeHclTemplates(r.allowedMethods))}`)
       if (Array.isArray(r.allowedHeaders) && r.allowedHeaders.length > 0) {
-        lines.push(`    allowed_headers = ${JSON.stringify(r.allowedHeaders)}`)
+        lines.push(`    allowed_headers = ${JSON.stringify(escapeHclTemplates(r.allowedHeaders))}`)
       }
       if (Array.isArray(r.exposeHeaders) && r.exposeHeaders.length > 0) {
-        lines.push(`    expose_headers  = ${JSON.stringify(r.exposeHeaders)}`)
+        lines.push(`    expose_headers  = ${JSON.stringify(escapeHclTemplates(r.exposeHeaders))}`)
       }
       if (typeof r.maxAgeSeconds === 'number' && Number.isFinite(r.maxAgeSeconds)) {
         lines.push(`    max_age_seconds = ${Math.trunc(r.maxAgeSeconds)}`)
@@ -148,7 +169,7 @@ export function renderBucketCorsHcl(
       return lines.join('\n')
     })
     .join('\n')
-  return `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = ${JSON.stringify(bucket)}\n${blocks}\n}`
+  return `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = ${hclString(bucket)}\n${blocks}\n}`
 }
 
 export function renderBucketLifecycleHcl(
@@ -170,8 +191,8 @@ export function renderBucketLifecycleHcl(
     .map((r) => {
       const lines: string[] = [
         '  rule {',
-        `    id     = ${JSON.stringify(r.id)}`,
-        `    status = ${JSON.stringify(r.status || 'Enabled')}`,
+        `    id     = ${hclString(r.id)}`,
+        `    status = ${hclString(r.status || 'Enabled')}`,
       ]
       const hasPrefix = typeof r.prefix === 'string' && r.prefix.length > 0
       const hasMinSize =
@@ -181,7 +202,7 @@ export function renderBucketLifecycleHcl(
       if (hasPrefix && hasMinSize) {
         lines.push('    filter {')
         lines.push('      and {')
-        lines.push(`        prefix                   = ${JSON.stringify(r.prefix)}`)
+        lines.push(`        prefix                   = ${hclString(r.prefix || '')}`)
         lines.push(`        object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
         lines.push('      }')
         lines.push('    }')
@@ -190,7 +211,7 @@ export function renderBucketLifecycleHcl(
         lines.push(`      object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
         lines.push('    }')
       } else {
-        lines.push(`    filter { prefix = ${JSON.stringify(r.prefix || '')} }`)
+        lines.push(`    filter { prefix = ${hclString(r.prefix || '')} }`)
       }
       if (Array.isArray(r.transitions)) {
         for (const tr of r.transitions) {
@@ -198,7 +219,7 @@ export function renderBucketLifecycleHcl(
           if (typeof tr.days === 'number' && Number.isFinite(tr.days)) {
             lines.push(`      days          = ${Math.trunc(tr.days)}`)
           }
-          lines.push(`      storage_class = ${JSON.stringify(tr.storageClass)}`)
+          lines.push(`      storage_class = ${hclString(tr.storageClass)}`)
           lines.push('    }')
         }
       }
@@ -234,7 +255,7 @@ export function renderBucketLifecycleHcl(
       return lines.join('\n')
     })
     .join('\n')
-  return `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = ${JSON.stringify(bucket)}\n${blocks}\n}${note}`
+  return `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = ${hclString(bucket)}\n${blocks}\n}${note}`
 }
 
 function extractLifecycleRulesFromState(state: unknown): LifecycleRuleView[] {
