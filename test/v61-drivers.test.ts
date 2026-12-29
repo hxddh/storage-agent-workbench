@@ -3,7 +3,8 @@ import http from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import type { S3Client } from '@aws-sdk/client-s3'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CosStorageDriver } from '../src/drivers/cos.js'
 import { OssStorageDriver } from '../src/drivers/oss.js'
 import { S3StorageDriver } from '../src/drivers/s3.js'
@@ -432,6 +433,25 @@ describe('s3', () => {
     const url = await s3().getPresignedUrl('b', 'k', 600, 'PUT')
     expect(url).toContain('X-Amz-Signature')
     expect(url).not.toMatch(/checksum/i)
+  })
+
+  it('presigns for the region the bucket is in, not the one of the connection', async () => {
+    const aws = new S3StorageDriver({
+      name: 'aws',
+      provider: 'aws',
+      region: 'us-east-1',
+      accessKeyId: 'AKIAEXAMPLE',
+      secretAccessKey: 'secret',
+    })
+    const { client } = aws as unknown as { client: S3Client }
+    const send = vi.spyOn(client, 'send')
+    send.mockResolvedValueOnce({ BucketRegion: 'eu-west-1' } as never)
+    const url = new URL(await aws.getPresignedUrl('my-bucket', 'k'))
+    expect(url.host).toBe('my-bucket.s3.eu-west-1.amazonaws.com')
+    expect(url.searchParams.get('X-Amz-Credential')).toContain('/eu-west-1/s3/')
+    send.mockRejectedValueOnce(new Error('denied') as never)
+    expect(await aws.getPresignedUrl('my-bucket', 'k')).toContain('us-east-1')
+    aws.destroy()
   })
 
   it('reads a bucket with nothing configured as readable', async () => {

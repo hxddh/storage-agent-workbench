@@ -158,7 +158,8 @@ export class S3StorageDriver implements StorageDriver {
    */
   readonly conditionalWrites: boolean
   private readonly client: S3Client
-  private readonly presignClient: S3Client
+  private readonly presignIn: (region: string) => S3Client
+  private readonly presignClients = new Map<string, S3Client>()
 
   constructor(profile: StorageProfile) {
     this.id = profile.name
@@ -198,12 +199,27 @@ export class S3StorageDriver implements StorageDriver {
     }
     this.client = new S3Client(config)
     // By default a presigned PUT is signed with the checksum of an empty body, which no upload matches.
-    this.presignClient = new S3Client({ ...config, requestChecksumCalculation: 'WHEN_REQUIRED' })
+    this.presignIn = (region) =>
+      new S3Client({ ...config, region, requestChecksumCalculation: 'WHEN_REQUIRED' })
   }
 
   destroy(): void {
     this.client.destroy()
-    this.presignClient.destroy()
+    for (const client of this.presignClients.values()) client.destroy()
+  }
+
+  /** A signature names the region and nothing follows a redirect for it, so AWS is asked first. */
+  private async presignClientFor(bucket: string): Promise<S3Client> {
+    let region = this.region
+    if (this.provider === 'aws' && !this.endpoint) {
+      const head = await this.client
+        .send(new HeadBucketCommand({ Bucket: bucket }))
+        .catch(() => undefined)
+      region = head?.BucketRegion || region
+    }
+    const client = this.presignClients.get(region) ?? this.presignIn(region)
+    this.presignClients.set(region, client)
+    return client
   }
 
   /** Not an S3 feature here, as opposed to a read that failed. */
@@ -576,7 +592,7 @@ export class S3StorageDriver implements StorageDriver {
       method === 'PUT'
         ? new PutObjectCommand({ Bucket: bucket, Key: key })
         : new GetObjectCommand({ Bucket: bucket, Key: key })
-    return getSignedUrl(this.presignClient, cmd, {
+    return getSignedUrl(await this.presignClientFor(bucket), cmd, {
       expiresIn: Math.max(60, Math.min(7 * 86400, expiresInSec)),
     })
   }
