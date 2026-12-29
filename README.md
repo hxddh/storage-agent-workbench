@@ -37,7 +37,7 @@ sagent
 `sagent` opens the workbench in your browser, in 中文 or English. `⌘K` opens the command palette, `⌘B` hides the sidebar and `⌘L` opens the agent. `sagent --help` lists the commands.
 
 <details>
-<summary>China / Proxy Mirror, Docker, and Local Tauri Desktop Build</summary>
+<summary>China / Proxy Mirror and Local Tauri Desktop Build</summary>
 
 **With GitHub Mirror (macOS / Linux)**
 ```bash
@@ -47,14 +47,6 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-
 **With GitHub Mirror (Windows PowerShell)**
 ```powershell
 $env:SAGENT_MIRROR="https://gh-proxy.com"; irm https://gh-proxy.com/https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts/install.ps1 | iex
-```
-
-**Docker (GHCR)**
-```bash
-docker run -it --rm -p 127.0.0.1:7420:7420 \
-  -v sagent-data:/data \
-  -v "$HOME/.aws:/home/sagent/.aws:ro" \
-  ghcr.io/hxddh/storage-agent-workbench:latest
 ```
 
 **Build Native Desktop App Locally (Tauri v2, needs Bun 1.4.5+ and Rust)**

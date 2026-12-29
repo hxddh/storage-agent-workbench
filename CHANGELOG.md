@@ -14,6 +14,7 @@ Every write now takes one path: propose, confirm, apply, receipt. It is shown fi
 - `sagent audit --fail-on` exits 3 when part of the audit could not be read. It used to pass.
 - A `.sagent/mcp.json` inside a project is ignored. Add trusted servers to `~/.storage-agent/mcp.json`.
 - Running from npm or source needs Node.js 22.16 or newer.
+- **There is no Docker image any more.** Images that were already published stay at their version and get no updates. Use the binary for Linux instead.
 
 ### New
 

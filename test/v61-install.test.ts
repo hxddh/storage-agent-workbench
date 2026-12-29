@@ -165,11 +165,9 @@ describe('release configuration', () => {
   })
 
   it('publishes nothing until every binary has been built and run', () => {
-    for (const name of ['docker', 'github-release']) {
-      const needs = /needs: \[(.*)\]/.exec(job(name))?.[1] ?? ''
-      for (const dep of ['verify-and-build-linux-win', 'smoke', 'build-macos-arm64']) {
-        expect(needs, `${name} needs ${dep}`).toContain(dep)
-      }
+    const needs = /needs: \[(.*)\]/.exec(job('github-release'))?.[1] ?? ''
+    for (const dep of ['verify-and-build-linux-win', 'smoke', 'build-macos-arm64']) {
+      expect(needs).toContain(dep)
     }
     for (const asset of ['linux-x64.tar.gz', 'linux-arm64.tar.gz', 'windows-x64.zip']) {
       expect(job('smoke')).toContain(`sagent-${asset}`)
