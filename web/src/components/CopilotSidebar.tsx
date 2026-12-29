@@ -1,6 +1,5 @@
 import {
   ArrowUpRight,
-  Bot,
   Brain,
   Check,
   ChevronDown,
@@ -13,7 +12,6 @@ import {
   Plus,
   Send,
   ShieldAlert,
-  Sparkles,
   Square,
   Terminal,
   X,
@@ -22,16 +20,27 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson } from '../api'
 import { type Lang, t } from '../i18n'
-import type { ActiveTab } from '../types'
+import type {
+  ActiveTab,
+  AgentActionCard,
+  AgentUiEffect,
+  InsightSummaryActionCard,
+  SafeFixActionCard,
+  SqlResultActionCard,
+  TransferJobActionCard,
+} from '../types'
+import { AgentActionCardView } from './AgentActionCard'
+import { BrandMark } from './BrandMark'
 import { MarkdownView } from './MarkdownView'
 
 interface ChatMessage {
   id: string
-  role: 'user' | 'assistant' | 'tool' | 'error'
+  role: 'user' | 'steer' | 'assistant' | 'tool' | 'card' | 'error'
   text: string
   thinking?: string
   toolName?: string
   ok?: boolean
+  card?: AgentActionCard
 }
 
 interface PendingApproval {
@@ -48,8 +57,8 @@ interface SessionSummary {
   updatedAt: string
 }
 
-function uniqueErrId(): string {
-  return `e_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+function uniqueId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
 }
 
 export function CopilotSidebar(props: {
@@ -67,11 +76,18 @@ export function CopilotSidebar(props: {
   onConsumeQueuedPrompt: () => void
   onOpenModelSetup: () => void
   onJumpUri?: (uri: string) => void
+  onUiEffect?: (effect: AgentUiEffect) => void
+  onPreviewSafeFix?: (card: SafeFixActionCard) => void
+  onOpenSnapshots?: () => void
+  onOpenSqlStudio?: (card: SqlResultActionCard) => void
+  onOpenInsight?: (card: InsightSummaryActionCard, useInventory?: boolean) => void
+  onOpenTransfers?: (card: TransferJobActionCard) => void
   onClose: () => void
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
+  const [steering, setSteering] = useState(false)
   const [sessionId, setSessionId] = useState<string>('')
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [sessionsOpen, setSessionsOpen] = useState(false)
@@ -84,6 +100,8 @@ export function CopilotSidebar(props: {
   const streamingRef = useRef(false)
   const resumingRef = useRef(false)
   const sessionIdRef = useRef('')
+  const onUiEffectRef = useRef(props.onUiEffect)
+  onUiEffectRef.current = props.onUiEffect
 
   useEffect(() => {
     sessionIdRef.current = sessionId
@@ -103,6 +121,12 @@ export function CopilotSidebar(props: {
   }, [])
 
   const abortRef = useRef<AbortController | null>(null)
+  const pendingSteersRef = useRef<string[]>([])
+  const pendingFollowUpRef = useRef<string | null>(null)
+  const lastTurnAbortedRef = useRef(false)
+  const sendPromptRef = useRef<
+    ((text: string, opts?: { skipUserBubble?: boolean }) => Promise<void>) | null
+  >(null)
   const [approving, setApproving] = useState(false)
 
   useEffect(() => {
@@ -111,26 +135,109 @@ export function CopilotSidebar(props: {
     }
   }, [])
 
-  const sendPrompt = useCallback(
+  const dispatchSteer = useCallback(async (sid: string, clean: string) => {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: clean, sessionId: sid, steerOnly: true }),
+    })
+    if (res.status === 409) {
+      // Turn already finished on the server. If our SSE stream already closed & drained
+      // pendingFollowUpRef, dispatch immediately so the steering instruction is never dropped.
+      if (!streamingRef.current) {
+        if (!lastTurnAbortedRef.current) {
+          setTimeout(() => {
+            void sendPromptRef.current?.(clean, { skipUserBubble: true })
+          }, 0)
+        }
+        return
+      }
+      pendingFollowUpRef.current = pendingFollowUpRef.current
+        ? `${pendingFollowUpRef.current}\n${clean}`
+        : clean
+      return
+    }
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      throw new Error(data.error || `Steer failed (HTTP ${res.status})`)
+    }
+  }, [])
+
+  const sendSteer = useCallback(
     async (text: string) => {
       const clean = text.trim()
-      if (!clean || streamingRef.current || resumingRef.current) return
+      if (!clean || !streamingRef.current) return
+      setSteering(true)
+      setInput('')
+      setMessages((prev) => [...prev, { id: uniqueId('st'), role: 'steer', text: clean }])
+      setTimeout(scrollToBottom, 20)
+      const sid = sessionIdRef.current
+      if (!sid) {
+        // Queue until `event: session` arrives (or fall back to follow-up if turn finishes first)
+        pendingSteersRef.current.push(clean)
+        setSteering(false)
+        return
+      }
+      try {
+        await dispatchSteer(sid, clean)
+      } catch (err) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: uniqueId('e'),
+            role: 'error',
+            text: err instanceof Error ? err.message : String(err),
+          },
+        ])
+      } finally {
+        setSteering(false)
+      }
+    },
+    [scrollToBottom, dispatchSteer],
+  )
+
+  const sendPrompt = useCallback(
+    async (text: string, opts?: { skipUserBubble?: boolean }) => {
+      const clean = text.trim()
+      if (!clean || resumingRef.current) return
+      if (streamingRef.current) {
+        await sendSteer(clean)
+        return
+      }
       if (!props.configured) {
         setInput(clean)
         props.onOpenModelSetup()
         return
       }
       streamingRef.current = true
+      lastTurnAbortedRef.current = false
+      pendingSteersRef.current = []
+      pendingFollowUpRef.current = null
       setSessionsOpen(false)
       setInput('')
-      setMessages((m) => [...m, { id: `u_${Date.now()}`, role: 'user', text: clean }])
+      if (!opts?.skipUserBubble) {
+        setMessages((m) => [...m, { id: uniqueId('u'), role: 'user', text: clean }])
+      }
       setStreaming(true)
       setTimeout(scrollToBottom, 30)
 
-      const assistantId = `a_${Date.now()}`
-      setMessages((m) => [...m, { id: assistantId, role: 'assistant', text: '', thinking: '' }])
+      let activeAssistantId: string | null = uniqueId('a')
+      const initialAssistantId = activeAssistantId
+      setMessages((m) => [
+        ...m,
+        { id: initialAssistantId, role: 'assistant', text: '', thinking: '' },
+      ])
       const ac = new AbortController()
       abortRef.current = ac
+
+      const ensureAssistantSegment = (): string => {
+        if (activeAssistantId) return activeAssistantId
+        const nextId = uniqueId('a')
+        activeAssistantId = nextId
+        setMessages((prev) => [...prev, { id: nextId, role: 'assistant', text: '', thinking: '' }])
+        return nextId
+      }
 
       const handleSseLine = (rawLine: string, stateRef: { curEvent: string }) => {
         const line = rawLine.trimEnd()
@@ -154,32 +261,50 @@ export function CopilotSidebar(props: {
           const sid = String(payload.sessionId)
           sessionIdRef.current = sid
           setSessionId(sid)
+          if (pendingSteersRef.current.length > 0) {
+            const early = pendingSteersRef.current.splice(0, pendingSteersRef.current.length)
+            void dispatchSteer(sid, early.join('\n')).catch(() => {})
+          }
         } else if (curEvent === 'thinking' && payload.delta) {
+          const aid = ensureAssistantSegment()
           setMessages((prev) =>
             prev.map((msg) =>
-              msg.id === assistantId
+              msg.id === aid
                 ? { ...msg, thinking: (msg.thinking || '') + String(payload.delta) }
                 : msg,
             ),
           )
         } else if (curEvent === 'text' && payload.delta) {
+          const aid = ensureAssistantSegment()
           setMessages((prev) =>
             prev.map((msg) =>
-              msg.id === assistantId ? { ...msg, text: msg.text + String(payload.delta) } : msg,
+              msg.id === aid ? { ...msg, text: msg.text + String(payload.delta) } : msg,
             ),
           )
           scrollToBottom()
         } else if (curEvent === 'tool_start') {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `t_${payload.callId}`,
-              role: 'tool',
-              toolName: String(payload.name),
-              text:
-                props.lang === 'zh' ? `正在执行 ${payload.name}...` : `Running ${payload.name}...`,
-            },
-          ])
+          const closingId = activeAssistantId
+          activeAssistantId = null
+          setMessages((prev) => {
+            const cleaned = closingId
+              ? prev.filter(
+                  (msg) => !(msg.id === closingId && !msg.text.trim() && !msg.thinking?.trim()),
+                )
+              : prev
+            return [
+              ...cleaned,
+              {
+                id: `t_${payload.callId}`,
+                role: 'tool',
+                toolName: String(payload.name),
+                text:
+                  props.lang === 'zh'
+                    ? `正在执行 ${payload.name}...`
+                    : `Running ${payload.name}...`,
+              },
+            ]
+          })
+          scrollToBottom()
         } else if (curEvent === 'tool_end') {
           setMessages((prev) =>
             prev.map((msg) =>
@@ -192,6 +317,20 @@ export function CopilotSidebar(props: {
                 : msg,
             ),
           )
+        } else if (curEvent === 'action_card' && payload.card) {
+          const card = payload.card as AgentActionCard
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: card.id || uniqueId('card'),
+              role: 'card',
+              text: '',
+              card,
+            },
+          ])
+          scrollToBottom()
+        } else if (curEvent === 'ui_effect' && payload.effect) {
+          onUiEffectRef.current?.(payload.effect as AgentUiEffect)
         } else if (curEvent === 'usage') {
           setTokenUsage({
             inTok: Number(payload.inputTokens || 0),
@@ -200,11 +339,20 @@ export function CopilotSidebar(props: {
         } else if (curEvent === 'approval_request') {
           setApproval(payload as PendingApproval)
           scrollToBottom()
+        } else if (curEvent === 'done' && Array.isArray(payload.unconsumedSteers)) {
+          const remaining = (payload.unconsumedSteers as unknown[])
+            .map((s) => String(s || '').trim())
+            .filter(Boolean)
+          if (remaining.length > 0) {
+            pendingFollowUpRef.current = pendingFollowUpRef.current
+              ? `${pendingFollowUpRef.current}\n${remaining.join('\n')}`
+              : remaining.join('\n')
+          }
         } else if (curEvent === 'error') {
           setMessages((prev) => [
             ...prev,
             {
-              id: uniqueErrId(),
+              id: uniqueId('e'),
               role: 'error',
               text: String(payload.message || 'Error'),
             },
@@ -257,26 +405,45 @@ export function CopilotSidebar(props: {
           setMessages((prev) => [
             ...prev,
             {
-              id: uniqueErrId(),
+              id: uniqueId('e'),
               role: 'error',
               text: err instanceof Error ? err.message : String(err),
             },
           ])
         }
       } finally {
+        const wasAborted = ac.signal.aborted
+        lastTurnAbortedRef.current = wasAborted
         abortRef.current = null
         streamingRef.current = false
         setStreaming(false)
         setApproval(null)
         setMessages((prev) =>
           prev
-            .filter((msg) => !(msg.id === assistantId && !msg.text.trim() && !msg.thinking?.trim()))
+            .filter(
+              (msg) =>
+                !(
+                  (msg.id === initialAssistantId || msg.id === activeAssistantId) &&
+                  !msg.text.trim() &&
+                  !msg.thinking?.trim()
+                ),
+            )
             .map((msg) =>
               msg.role === 'tool' && msg.ok === undefined
                 ? { ...msg, ok: false, text: props.lang === 'zh' ? '已中止' : 'Cancelled' }
                 : msg,
             ),
         )
+        const leftoverEarly = pendingSteersRef.current.splice(0, pendingSteersRef.current.length)
+        const queuedFollowUp = [pendingFollowUpRef.current, ...leftoverEarly]
+          .filter((s): s is string => Boolean(s?.trim()))
+          .join('\n')
+        pendingFollowUpRef.current = null
+        if (!wasAborted && queuedFollowUp) {
+          setTimeout(() => {
+            void sendPrompt(queuedFollowUp, { skipUserBubble: true })
+          }, 0)
+        }
       }
     },
     [
@@ -292,8 +459,11 @@ export function CopilotSidebar(props: {
       sessionId,
       scrollToBottom,
       loadSessions,
+      sendSteer,
+      dispatchSteer,
     ],
   )
+  sendPromptRef.current = sendPrompt
 
   const queuedRef = useRef(props.onConsumeQueuedPrompt)
   queuedRef.current = props.onConsumeQueuedPrompt
@@ -314,29 +484,116 @@ export function CopilotSidebar(props: {
       const data = await apiJson<{
         meta: { id: string }
         messages: Array<{ role: string; content: unknown }>
+        cardsByCallId?: Record<string, AgentActionCard[]>
       }>(`/api/sessions/${encodeURIComponent(id)}`)
       sessionIdRef.current = data.meta.id
       setSessionId(data.meta.id)
       const parsed: ChatMessage[] = []
+      const toolIdxByCallId = new Map<string, number>()
+      const cardsByCallId = data.cardsByCallId || {}
+
       data.messages.forEach((m, i) => {
-        if (m.role !== 'user' && m.role !== 'assistant') return
-        const text =
-          typeof m.content === 'string'
-            ? m.content
-            : Array.isArray(m.content)
+        if (m.role === 'user') {
+          const text =
+            typeof m.content === 'string'
               ? m.content
-                  .map((part: any) => (part?.type === 'text' ? String(part.text || '') : ''))
-                  .filter(Boolean)
-                  .join('\n')
-              : ''
-        if (text.trim()) {
-          parsed.push({
-            id: `hist_${i}`,
-            role: m.role as 'user' | 'assistant',
-            text: text.replace(/^\[Active Workbench Context:[\s\S]*?\]\n\n/, ''),
-          })
+              : Array.isArray(m.content)
+                ? m.content
+                    .map((part: any) => (part?.type === 'text' ? String(part.text || '') : ''))
+                    .filter(Boolean)
+                    .join('\n')
+                : ''
+          const cleaned = text.replace(/^\[Active Workbench Context:[\s\S]*?\]\n\n/, '').trim()
+          if (cleaned) {
+            const isSteer = cleaned.startsWith('[Live user steering note]\n')
+            parsed.push({
+              id: `hist_u_${i}`,
+              role: isSteer ? 'steer' : 'user',
+              text: isSteer ? cleaned.replace(/^\[Live user steering note\]\n/, '') : cleaned,
+            })
+          }
+          return
+        }
+
+        if (m.role === 'assistant') {
+          if (typeof m.content === 'string') {
+            if (m.content.trim()) {
+              parsed.push({ id: `hist_a_${i}`, role: 'assistant', text: m.content })
+            }
+            return
+          }
+          if (Array.isArray(m.content)) {
+            let textBuf = ''
+            let thinkBuf = ''
+            const flushAssistant = (suffix: string) => {
+              if (textBuf.trim() || thinkBuf.trim()) {
+                parsed.push({
+                  id: `hist_a_${i}_${suffix}`,
+                  role: 'assistant',
+                  text: textBuf,
+                  thinking: thinkBuf || undefined,
+                })
+                textBuf = ''
+                thinkBuf = ''
+              }
+            }
+            m.content.forEach((part: any, j: number) => {
+              if (part?.type === 'reasoning' && part.text) {
+                thinkBuf += String(part.text)
+              } else if (part?.type === 'text' && part.text) {
+                textBuf += String(part.text)
+              } else if (part?.type === 'tool-call' && part.toolCallId) {
+                flushAssistant(`pre_${j}`)
+                const callId = String(part.toolCallId)
+                const idx = parsed.length
+                toolIdxByCallId.set(callId, idx)
+                parsed.push({
+                  id: `t_${callId}`,
+                  role: 'tool',
+                  toolName: String(part.toolName || 'tool'),
+                  ok: true,
+                  text: props.lang === 'zh' ? '已完成' : 'Done',
+                })
+              }
+            })
+            flushAssistant('end')
+          }
+          return
+        }
+
+        if (m.role === 'tool' && Array.isArray(m.content)) {
+          for (const part of m.content as Array<Record<string, any>>) {
+            if (part?.type !== 'tool-result' || !part.toolCallId) continue
+            const callId = String(part.toolCallId)
+            const outObj = part.output && typeof part.output === 'object' ? part.output : null
+            const outType = outObj ? String(outObj.type || '') : ''
+            const isExplicitError =
+              outType === 'error-text' || outType === 'error-json' || outType === 'execution-denied'
+            const rawVal = outObj && 'value' in outObj ? outObj.value : (part.output ?? part.result)
+            const rawStr = typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal ?? '')
+            const ok =
+              !isExplicitError &&
+              !rawStr.startsWith('Error:') &&
+              !/^exit_code=(?!0\b)\S+\n/.test(rawStr)
+            const summary = rawStr.replace(/\s+/g, ' ').slice(0, 140)
+            const existingIdx = toolIdxByCallId.get(callId)
+            if (existingIdx !== undefined && parsed[existingIdx]) {
+              parsed[existingIdx] = {
+                ...parsed[existingIdx]!,
+                ok,
+                text: summary || parsed[existingIdx]!.text,
+              }
+            }
+            const cards = ok ? cardsByCallId[callId] : undefined
+            if (cards && cards.length > 0) {
+              for (const card of cards) {
+                parsed.push({ id: card.id, role: 'card', text: '', card })
+              }
+            }
+          }
         }
       })
+
       setMessages(parsed)
       setTokenUsage(null)
       setApproval(null)
@@ -346,7 +603,7 @@ export function CopilotSidebar(props: {
       setMessages((prev) => [
         ...prev,
         {
-          id: uniqueErrId(),
+          id: uniqueId('e'),
           role: 'error',
           text: err instanceof Error ? err.message : String(err),
         },
@@ -411,12 +668,12 @@ export function CopilotSidebar(props: {
         ? [
             `基于 ${bucketLabel} 的容量与小文件分布，给出 Top 3 可直接落地的降本方案`,
             `对比 ${bucketLabel} 转为低频/归档存储的收益与 128 KiB 计费陷阱`,
-            `诊断 ${bucketLabel} 中的 Delta/Iceberg 表健康度、小文件与孤儿 Parquet 风险`,
+            `诊断 ${bucketLabel} 中的 Delta/Iceberg/Lance 表健康度、小文件与孤儿文件风险`,
           ]
         : [
             `Give the top 3 concrete cost-saving actions for ${bucketLabel} based on size distribution`,
             `Compare IA/Archive savings vs 128 KiB minimum-billing traps in ${bucketLabel}`,
-            `Inspect Delta/Iceberg health, small files, and orphan Parquet risks in ${bucketLabel}`,
+            `Inspect Delta/Iceberg/Lance health, small files, and orphan file risks in ${bucketLabel}`,
           ]
     }
     if (props.activeTab === 'governance') {
@@ -436,12 +693,12 @@ export function CopilotSidebar(props: {
       ? [
           `分析 ${bucketLabel} 费用热点和小文件浪费，给出可落地的省钱方案`,
           `全面检查 ${bucketLabel} 的安全暴露风险与最小权限整改方案`,
-          `诊断 ${bucketLabel} 中的 Delta/Iceberg 表结构、快照和孤儿文件风险`,
+          `诊断 ${bucketLabel} 中的 Delta/Iceberg/Lance 表结构、快照和孤儿文件风险`,
         ]
       : [
           `Analyze ${bucketLabel} storage hotspots & small-file IA traps`,
           `Audit ${bucketLabel} for public exposure and least-privilege fixes`,
-          `Inspect Delta/Iceberg tables and orphan Parquet risk in ${bucketLabel}`,
+          `Inspect Delta/Iceberg/Lance tables and orphan file risk in ${bucketLabel}`,
         ]
   })()
 
@@ -466,8 +723,15 @@ export function CopilotSidebar(props: {
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2 font-semibold tracking-tight">
-            <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
-              <Sparkles className="h-3.5 w-3.5" />
+            <span
+              className="flex h-6 w-6 items-center justify-center rounded-lg border"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <BrandMark className="h-3.5 w-3.5" />
             </span>
             <span className="text-[13px]">{t(props.lang, 'agent')}</span>
           </div>
@@ -610,8 +874,15 @@ export function CopilotSidebar(props: {
         <div className="flex-1 space-y-3.5 overflow-y-auto p-4">
           {messages.length === 0 && (
             <div className="flex flex-col items-center pt-5 pb-2 text-center">
-              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-500/18 to-sky-500/12 text-indigo-600 shadow-xs dark:text-indigo-400">
-                <Sparkles className="h-5 w-5" />
+              <div
+                className="flex h-11 w-11 items-center justify-center rounded-2xl border shadow-xs"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <BrandMark className="h-5.5 w-5.5" />
               </div>
               <div className="mt-3 text-[14px] font-semibold tracking-[-0.015em]">
                 {props.lang === 'zh' ? 'Storage Agent 智能体' : 'Storage Agent'}
@@ -669,6 +940,27 @@ export function CopilotSidebar(props: {
               >
                 {m.text}
               </div>
+            ) : m.role === 'steer' ? (
+              <div
+                key={m.id}
+                className="ml-8 flex items-start gap-1.5 break-words rounded-xl border border-indigo-500/25 bg-indigo-500/8 px-3 py-1.5 text-[11.5px] leading-relaxed text-indigo-800 dark:text-indigo-200"
+              >
+                <span className="shrink-0 font-mono-num text-[10px] font-semibold uppercase opacity-75">
+                  ↪ {zh ? '纠偏' : 'Steer'}
+                </span>
+                <span>{m.text}</span>
+              </div>
+            ) : m.role === 'card' && m.card ? (
+              <AgentActionCardView
+                key={m.id}
+                lang={props.lang}
+                card={m.card}
+                onPreviewSafeFix={props.onPreviewSafeFix}
+                onOpenSnapshots={props.onOpenSnapshots}
+                onOpenSqlStudio={props.onOpenSqlStudio}
+                onOpenInsight={props.onOpenInsight}
+                onOpenTransfers={props.onOpenTransfers}
+              />
             ) : m.role === 'tool' ? (
               <div
                 key={m.id}
@@ -703,7 +995,7 @@ export function CopilotSidebar(props: {
                   className="flex items-center gap-1.5 text-[11px] font-medium"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  <Bot className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <BrandMark className="h-3.5 w-3.5" />
                   <span>Storage Agent</span>
                 </div>
                 {m.thinking && (
@@ -793,7 +1085,7 @@ export function CopilotSidebar(props: {
                         setMessages((prev) => [
                           ...prev,
                           {
-                            id: uniqueErrId(),
+                            id: uniqueId('e'),
                             role: 'error',
                             text: err instanceof Error ? err.message : String(err),
                           },
@@ -817,12 +1109,12 @@ export function CopilotSidebar(props: {
           <div ref={bottomRef} />
         </div>
 
-        {/* Floating Input Composer */}
+        {/* Floating Input Composer (stays active during streaming for live Mid-Turn Steer) */}
         <div className="p-3">
-          <div className="surface-card flex items-end gap-2 rounded-2xl p-2.5 transition focus-within:border-indigo-500/60 focus-within:ring-2 focus-within:ring-indigo-500/15">
+          <div className="surface-card flex items-end gap-1.5 rounded-2xl p-2.5 transition focus-within:border-indigo-500/60 focus-within:ring-2 focus-within:ring-indigo-500/15">
             <textarea
               rows={2}
-              disabled={busy}
+              disabled={resuming}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
@@ -835,34 +1127,48 @@ export function CopilotSidebar(props: {
               placeholder={
                 streaming
                   ? zh
-                    ? '正在流式回复，点击右侧按钮可中止...'
-                    : 'Streaming reply... click stop to cancel'
+                    ? '中途纠偏 / 补充指令，按 Enter 实时注入...'
+                    : 'Steer mid-turn... press Enter to inject live'
                   : t(props.lang, 'askPlaceholder')
               }
               className="flex-1 resize-none bg-transparent px-1 text-[12.5px] leading-relaxed outline-none disabled:cursor-not-allowed disabled:opacity-50"
             />
             {streaming ? (
-              <button
-                type="button"
-                onClick={() => {
-                  abortRef.current?.abort()
-                  const sid = sessionIdRef.current || sessionId
-                  if (sid) {
-                    void apiJson('/api/cancel', {
-                      method: 'POST',
-                      body: JSON.stringify({ sessionId: sid }),
-                    }).catch(() => {})
-                  }
-                }}
-                className="rounded-xl bg-rose-600 p-2 text-white transition hover:bg-rose-500"
-                aria-label="Stop"
-              >
-                <Square className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                {input.trim().length > 0 && (
+                  <button
+                    type="button"
+                    disabled={steering}
+                    onClick={() => void sendSteer(input)}
+                    title={zh ? '发送中途纠偏' : 'Send live steer'}
+                    className="btn-primary rounded-xl p-2 disabled:opacity-45"
+                    aria-label="Steer"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    abortRef.current?.abort()
+                    const sid = sessionIdRef.current || sessionId
+                    if (sid) {
+                      void apiJson('/api/cancel', {
+                        method: 'POST',
+                        body: JSON.stringify({ sessionId: sid }),
+                      }).catch(() => {})
+                    }
+                  }}
+                  className="rounded-xl bg-rose-600 p-2 text-white transition hover:bg-rose-500"
+                  aria-label="Stop"
+                >
+                  <Square className="h-3.5 w-3.5" />
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
-                disabled={busy}
+                disabled={resuming}
                 onClick={() => void sendPrompt(input)}
                 className="btn-primary rounded-xl p-2 disabled:cursor-not-allowed disabled:opacity-45"
                 aria-label="Send"

@@ -41,6 +41,7 @@ import {
 } from '../api'
 import { formatBytes, formatTimeAgo, type Lang, t } from '../i18n'
 import type { ListPage, ObjectEntry, TransferJob } from '../types'
+import { BrandMark } from './BrandMark'
 import { isQueryableKey, ObjectInspector } from './ObjectInspector'
 
 type SortKey = 'name' | 'size' | 'class' | 'modified'
@@ -192,6 +193,13 @@ export function ObjectExplorer(props: {
   transfers?: TransferJob[]
   modalOpen?: boolean
   maxUploadBytes?: number
+  externalInspect?: {
+    key: string
+    tab?: 'preview' | 'sql' | 'meta' | 'versions'
+    sql?: string
+    nonce: number
+  } | null
+  onConsumeExternalInspect?: () => void
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onPrefixChange: (prefix: string) => void
@@ -250,6 +258,11 @@ export function ObjectExplorer(props: {
   const [inspectorInitTab, setInspectorInitTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
     'preview',
   )
+  const [inspectorInitSql, setInspectorInitSql] = useState<{
+    key: string
+    sql: string
+    nonce: number
+  } | null>(null)
   const [presignRequest, setPresignRequest] = useState<{ key: string; nonce: number } | null>(null)
   const [inspectorExpanded, setInspectorExpanded] = useState(false)
   const [inspectorWidth, setInspectorWidth] = useState(660)
@@ -263,6 +276,7 @@ export function ObjectExplorer(props: {
   const listSeqRef = useRef(0)
   const searchSeqRef = useRef(0)
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
+  const handledExternalInspectNonceRef = useRef<number>(0)
   const activeScopeRef = useRef({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })
   activeScopeRef.current = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
 
@@ -440,6 +454,20 @@ export function ObjectExplorer(props: {
     setCtxMenu(null)
     setCtxConfirmDelete(false)
   }, [loadList])
+
+  const onConsumeExternalInspectRef = useRef(props.onConsumeExternalInspect)
+  onConsumeExternalInspectRef.current = props.onConsumeExternalInspect
+
+  useEffect(() => {
+    const ext = props.externalInspect
+    if (!ext || ext.nonce === handledExternalInspectNonceRef.current) return
+    handledExternalInspectNonceRef.current = ext.nonce
+    setInspectorInitTab(ext.tab || 'preview')
+    setInspectorInitSql(ext.sql ? { key: ext.key, sql: ext.sql, nonce: ext.nonce } : null)
+    setPresignRequest(null)
+    setInspectedKey(ext.key)
+    onConsumeExternalInspectRef.current?.()
+  }, [props.externalInspect])
 
   useEffect(() => {
     const nextNonce = props.refreshNonce ?? 0
@@ -1676,6 +1704,25 @@ export function ObjectExplorer(props: {
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      const sample = props.selectedKeys.slice(0, 8).join(', ')
+                      const extra =
+                        props.selectedKeys.length > 8
+                          ? ` (+${props.selectedKeys.length - 8} more)`
+                          : ''
+                      props.onAskCopilot(
+                        props.lang === 'zh'
+                          ? `分析我在 ${uriScheme}://${props.bucket}/${props.prefix} 中选中的 ${props.selectedKeys.length} 个对象（${sample}${extra}）：给出存储类型降本、跨云同步或清理建议。`
+                          : `Analyze the ${props.selectedKeys.length} selected object(s) in ${uriScheme}://${props.bucket}/${props.prefix} (${sample}${extra}): suggest tiering, migration, or cleanup actions.`,
+                      )
+                    }}
+                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-indigo-600 dark:text-indigo-400"
+                  >
+                    <BrandMark className="h-3.5 w-3.5" />
+                    {props.lang === 'zh' ? '交给 Agent' : 'Ask Agent'}
+                  </button>
+                  <button
+                    type="button"
                     disabled={deletingBusy}
                     onClick={() => {
                       if (!confirmDelete) setConfirmDelete(true)
@@ -1731,6 +1778,7 @@ export function ObjectExplorer(props: {
             bucket={props.bucket}
             objectKey={inspectedKey}
             initialTab={inspectorInitTab}
+            initialSql={inspectorInitSql}
             presignRequest={presignRequest}
             width={inspectorWidth}
             expanded={inspectorExpanded}
@@ -1738,6 +1786,7 @@ export function ObjectExplorer(props: {
             onClose={() => {
               setInspectorExpanded(false)
               setInspectedKey(null)
+              setInspectorInitSql(null)
               setPresignRequest(null)
             }}
             onAskCopilot={props.onAskCopilot}

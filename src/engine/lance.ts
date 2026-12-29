@@ -971,8 +971,20 @@ function reconstructLanceSchema(fields: LanceFieldProto[]): {
     byParent.set(f.parentId, arr)
   }
 
+  const isBlobField = (f: LanceFieldProto): boolean => {
+    const ext = (f.metadata['ARROW:extension:name'] || '').trim().toLowerCase()
+    const lt = (f.logicalType || '').trim().toLowerCase()
+    return (
+      f.metadata['lance-encoding:blob'] === 'true' ||
+      lt === 'blob' ||
+      ext === 'lance.blob' ||
+      ext.startsWith('lance.blob.')
+    )
+  }
+
   const formatType = (f: LanceFieldProto, depth = 0, visited = new Set<number>()): string => {
     const lt = (f.logicalType || '').trim()
+    if (isBlobField(f)) return 'blob'
     if (depth > 16 || visited.has(f.id)) return lt || 'unknown'
     const nextVisited = new Set(visited)
     nextVisited.add(f.id)
@@ -996,9 +1008,6 @@ function reconstructLanceSchema(fields: LanceFieldProto[]): {
         .join(', ')
       return `struct<${inner}${kids.length > 4 ? ', ...' : ''}>`
     }
-    if (f.metadata['lance-encoding:blob'] === 'true' || lt === 'blob') {
-      return 'blob'
-    }
     return lt || 'unknown'
   }
 
@@ -1013,7 +1022,7 @@ function reconstructLanceSchema(fields: LanceFieldProto[]): {
     if (type.startsWith('vector<') || /fixed_size_list/i.test(f.logicalType)) {
       vectorColumns.push(`${f.name} (${type})`)
     }
-    if (type === 'blob' || f.metadata['lance-encoding:blob'] === 'true') {
+    if (type === 'blob' || isBlobField(f)) {
       blobColumns.push(f.name)
     }
   }

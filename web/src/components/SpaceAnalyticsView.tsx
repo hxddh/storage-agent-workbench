@@ -26,6 +26,8 @@ export function SpaceAnalyticsView(props: {
   prefix: string
   refreshNonce?: number
   initialMode?: { mode: 'space' | 'lakehouse'; nonce: number } | null
+  initialInventory?: { bucket: string; manifestKey: string | null; nonce: number } | null
+  onConsumeInitialInventory?: () => void
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onDrillPrefix: (prefix: string) => void
@@ -46,13 +48,20 @@ export function SpaceAnalyticsView(props: {
   const [lakehouseRescanNonce, setLakehouseRescanNonce] = useState(0)
   const [report, setReport] = useState<SpaceAnalyticsReport | null>(null)
   const [loading, setLoading] = useState(false)
+  const [stopped, setStopped] = useState(false)
   const [error, setError] = useState('')
 
   const loadSeqRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const loadedScopeRef = useRef('')
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
+  const handledInventoryNonceRef = useRef(0)
+  const pendingInvKeyRef = useRef<string | null>(null)
   const bucketScopeKey = `${props.conn}\0${props.bucket}`
+  const bucketScopeKeyRef = useRef(bucketScopeKey)
+  bucketScopeKeyRef.current = bucketScopeKey
+  const onConsumeInventoryRef = useRef(props.onConsumeInitialInventory)
+  onConsumeInventoryRef.current = props.onConsumeInitialInventory
   const effectiveInventory =
     activeInventory && activeInventory.sourceBucketScope === bucketScopeKey ? activeInventory : null
   const invKey = effectiveInventory
@@ -74,6 +83,7 @@ export function SpaceAnalyticsView(props: {
       const seq = ++loadSeqRef.current
       const targetScope = scopeKey
       setLoading(true)
+      setStopped(false)
       setError('')
       try {
         const data = effectiveInventory
@@ -121,7 +131,7 @@ export function SpaceAnalyticsView(props: {
     [props.conn, props.bucket, props.prefix, scanDepth, effectiveInventory, scopeKey],
   )
 
-  // Reset inventory selection when switching connection/bucket
+  // Reset inventory selection when switching connection/bucket (MUST run before applying external initialInventory)
   const prevBucketScopeRef = useRef(bucketScopeKey)
   useEffect(() => {
     if (prevBucketScopeRef.current === bucketScopeKey) return
@@ -132,6 +142,37 @@ export function SpaceAnalyticsView(props: {
     setLakehouseCount(null)
   }, [bucketScopeKey])
 
+  // Apply external 0-LIST inventory selection (or explicit live-scan reset when manifestKey is null)
+  useEffect(() => {
+    const req = props.initialInventory
+    if (!req || req.nonce === handledInventoryNonceRef.current) return
+    handledInventoryNonceRef.current = req.nonce
+    if (req.manifestKey === null) {
+      if (effectiveInventory !== null) {
+        pendingInvKeyRef.current = ''
+      }
+      setMode('space')
+      setActiveInventory(null)
+      onConsumeInventoryRef.current?.()
+      return
+    }
+    const nextInv = {
+      bucket: req.bucket,
+      manifestKey: req.manifestKey,
+      sourceBucketScope: bucketScopeKeyRef.current,
+    }
+    const alreadySame =
+      effectiveInventory?.bucket === nextInv.bucket &&
+      effectiveInventory?.manifestKey === nextInv.manifestKey &&
+      effectiveInventory?.sourceBucketScope === nextInv.sourceBucketScope
+    if (!alreadySame) {
+      pendingInvKeyRef.current = `${nextInv.bucket}\0${nextInv.manifestKey}`
+    }
+    setMode('space')
+    setActiveInventory(nextInv)
+    onConsumeInventoryRef.current?.()
+  }, [props.initialInventory, effectiveInventory])
+
   // Clear stale analytics data immediately when location or mode changes
   const prevScopeRef = useRef(scopeKey)
   useEffect(() => {
@@ -141,6 +182,7 @@ export function SpaceAnalyticsView(props: {
     loadSeqRef.current += 1
     loadedScopeRef.current = ''
     setLoading(false)
+    setStopped(false)
     setReport(null)
     setError('')
   }, [scopeKey])
@@ -148,9 +190,14 @@ export function SpaceAnalyticsView(props: {
   // Load space analytics lazily only when space mode is active; abort immediately when switching to Lakehouse
   useEffect(() => {
     if (mode !== 'space') {
+      pendingInvKeyRef.current = null
       abortRef.current?.abort()
       setLoading(false)
       return
+    }
+    if (pendingInvKeyRef.current !== null) {
+      if (invKey !== pendingInvKeyRef.current) return
+      pendingInvKeyRef.current = null
     }
     if (loadedScopeRef.current !== scopeKey) {
       void load(false)
@@ -158,7 +205,7 @@ export function SpaceAnalyticsView(props: {
     return () => {
       abortRef.current?.abort()
     }
-  }, [mode, scopeKey, load])
+  }, [mode, scopeKey, invKey, load])
 
   useEffect(() => {
     return () => {
@@ -182,6 +229,7 @@ export function SpaceAnalyticsView(props: {
     abortRef.current?.abort()
     loadSeqRef.current += 1
     setLoading(false)
+    setStopped(true)
   }
 
   const runInventory = (inv: DiscoveredInventoryRef) => {
@@ -360,6 +408,7 @@ export function SpaceAnalyticsView(props: {
             refreshNonce={(props.refreshNonce ?? 0) + lakehouseRescanNonce}
             onCountChange={setLakehouseCount}
             onScanWholeBucket={props.prefix ? () => props.onDrillPrefix('') : undefined}
+            onAskCopilot={props.onAskCopilot}
             onNotify={props.onNotify}
           />
         ) : loading && !report ? (
@@ -871,6 +920,43 @@ export function SpaceAnalyticsView(props: {
                   ))}
                 </div>
               </div>
+            </div>
+          </div>
+        ) : stopped ? (
+          <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-14 text-center">
+            <div
+              className="flex h-11 w-11 items-center justify-center rounded-xl"
+              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+            >
+              <Square className="h-4 w-4" />
+            </div>
+            <div className="text-[13.5px] font-semibold">
+              {zh ? '空间扫描已停止' : 'Space scan stopped'}
+            </div>
+            <div className="max-w-md text-xs" style={{ color: 'var(--text-muted)' }}>
+              {zh
+                ? '已中止当前请求，未产生额外 LIST/GET 费用。可随时重新扫描或切换扫描深度。'
+                : 'Scan was cancelled before completion. No further LIST/GET calls were issued.'}
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void load(true)}
+                className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {zh ? '重新扫描' : 'Rescan'}
+              </button>
+              {effectiveInventory && (
+                <button
+                  type="button"
+                  onClick={() => setActiveInventory(null)}
+                  className="btn-ghost rounded-xl border px-3 py-1.5 text-xs font-medium"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  {zh ? '返回实时采样' : 'Back to Live Scan'}
+                </button>
+              )}
             </div>
           </div>
         ) : null}

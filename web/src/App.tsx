@@ -1,6 +1,7 @@
-import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw, Sparkles } from 'lucide-react'
+import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, checkForUpdate, qs } from './api'
+import { apiJson, checkForUpdate, fetchOpsSnapshot, qs } from './api'
+import { BrandMark } from './components/BrandMark'
 import { CommandPaletteModal } from './components/CommandPalette'
 import { CopilotSidebar } from './components/CopilotSidebar'
 import { GovernanceOpsView } from './components/GovernanceOpsView'
@@ -16,7 +17,17 @@ import { ObjectExplorer } from './components/ObjectExplorer'
 import { Sidebar } from './components/Sidebar'
 import { SpaceAnalyticsView } from './components/SpaceAnalyticsView'
 import { type Lang, t } from './i18n'
-import type { ActiveTab, BucketInfo, OpsSnapshot, TransferJob, WorkbenchState } from './types'
+import type {
+  ActiveTab,
+  AgentUiEffect,
+  BucketInfo,
+  InsightSummaryActionCard,
+  OpsSnapshot,
+  SafeFixActionCard,
+  SqlResultActionCard,
+  TransferJob,
+  WorkbenchState,
+} from './types'
 
 function readPref(key: string, fallback: string): string {
   try {
@@ -127,33 +138,7 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
           boxShadow: 'var(--shadow-sheet)',
         }}
       >
-        <svg
-          viewBox="0 0 24 24"
-          className={`h-7 w-7 ${effectiveError ? '' : 'animate-pulse'}`}
-          aria-hidden="true"
-        >
-          <defs>
-            <linearGradient id="saBootGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="#6366f1" />
-              <stop offset="100%" stopColor="#38bdf8" />
-            </linearGradient>
-          </defs>
-          <path
-            d="M4.5 8.2L12 3.8l7.5 4.4v7.6L12 20.2l-7.5-4.4V8.2z"
-            fill="url(#saBootGrad)"
-            fillOpacity="0.16"
-            stroke="url(#saBootGrad)"
-            strokeWidth="1.8"
-            strokeLinejoin="round"
-          />
-          <path
-            d="M4.5 8.2L12 12.5l7.5-4.3M12 12.5v7.7"
-            fill="none"
-            stroke="url(#saBootGrad)"
-            strokeWidth="1.65"
-            strokeLinecap="round"
-          />
-        </svg>
+        <BrandMark className={`h-7 w-7 ${effectiveError ? '' : 'animate-pulse'}`} />
       </div>
       <div className="text-center">
         <div className="text-[14px] font-semibold tracking-[-0.02em]">Storage Agent</div>
@@ -224,6 +209,17 @@ export function App() {
 
   const [copilotOpen, setCopilotOpen] = useState(false)
   const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null)
+  const [externalInspect, setExternalInspect] = useState<{
+    key: string
+    tab?: 'preview' | 'sql' | 'meta' | 'versions'
+    sql?: string
+    nonce: number
+  } | null>(null)
+  const [insightsInventory, setInsightsInventory] = useState<{
+    bucket: string
+    manifestKey: string | null
+    nonce: number
+  } | null>(null)
   const [connectModal, setConnectModal] = useState<{ open: boolean; tab: 'new' | 'discover' }>({
     open: false,
     tab: 'new',
@@ -233,7 +229,11 @@ export function App() {
     open: false,
     keys: [],
   })
-  const [fixModal, setFixModal] = useState<{ snap: OpsSnapshot | null; onApplied: () => void }>({
+  const [fixModal, setFixModal] = useState<{
+    snap: OpsSnapshot | null
+    mode?: 'apply' | 'rollback'
+    onApplied: () => void
+  }>({
     snap: null,
     onApplied: () => {},
   })
@@ -277,6 +277,8 @@ export function App() {
     setActiveBucket(bucketName)
     setPrefix(nextPrefix)
     setInspectedKey(null)
+    setExternalInspect(null)
+    setInsightsInventory(null)
     setSelectedKeys([])
   }, [])
 
@@ -594,11 +596,18 @@ export function App() {
   const hasBooted = Boolean(state)
   useEffect(() => {
     if (!hasBooted) return
+    const settledIds = new Set<string>()
     const es = new EventSource('/api/transfers/stream')
     es.addEventListener('init', (ev) => {
       try {
         const d = JSON.parse((ev as MessageEvent).data) as { jobs: TransferJob[] }
-        setTransfers(d.jobs || [])
+        const jobs = d.jobs || []
+        for (const j of jobs) {
+          if (j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled') {
+            settledIds.add(j.id)
+          }
+        }
+        setTransfers(jobs)
       } catch {
         // ignore
       }
@@ -615,6 +624,14 @@ export function App() {
           }
           return [job, ...prev].slice(0, 50)
         })
+        const isTerminal =
+          job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
+        if (isTerminal && !settledIds.has(job.id)) {
+          settledIds.add(job.id)
+          if (job.status === 'completed' || job.itemsDone > 0) {
+            setViewRefreshNonce((n) => n + 1)
+          }
+        }
       } catch {
         // ignore
       }
@@ -718,6 +735,9 @@ export function App() {
     setExpandedConns((m) => ({ ...m, [nextConn]: true }))
     navigateLocation(nextConn, targetBucket, targetPrefix)
     setActiveTab('objects')
+    if (rest && !rest.endsWith('/')) {
+      setExternalInspect({ key: rest, tab: 'preview', nonce: Date.now() })
+    }
     if (!matchedConn) {
       notify(
         lang === 'zh'
@@ -725,6 +745,110 @@ export function App() {
           : `Bucket "${targetBucket}" not found in connected accounts; opening in active connection`,
         'err',
       )
+    }
+  }
+
+  const handleAgentUiEffect = (effect: AgentUiEffect) => {
+    if (effect.kind === 'refresh_views') {
+      setViewRefreshNonce((n) => n + 1)
+      setGovRefreshNonce((n) => n + 1)
+      void refreshState(false)
+    }
+  }
+
+  const handlePreviewSafeFixCard = async (card: SafeFixActionCard) => {
+    try {
+      let snap: OpsSnapshot | null = null
+      if (card.snapshotId) {
+        const res = await fetchOpsSnapshot(card.snapshotId)
+        snap = res.snapshot
+      } else if (card.actionId) {
+        snap = await apiJson<OpsSnapshot>('/api/ops/fix/preview', {
+          method: 'POST',
+          body: JSON.stringify({
+            conn: card.connectionId,
+            bucket: card.bucket,
+            actionId: card.actionId,
+          }),
+        })
+      }
+      if (snap) {
+        const modalSnap = card.rollback
+          ? {
+              ...snap,
+              title: card.title || snap.title,
+              diff: card.diff ?? snap.diff,
+              terraformHcl: card.terraformHcl ?? snap.terraformHcl,
+            }
+          : snap
+        setFixModal({
+          snap: modalSnap,
+          mode: card.rollback ? 'rollback' : 'apply',
+          onApplied: () => {
+            setGovRefreshNonce((n) => n + 1)
+            setViewRefreshNonce((n) => n + 1)
+          },
+        })
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'err')
+    }
+  }
+
+  const handleOpenSqlStudioCard = (card: SqlResultActionCard) => {
+    if (!card.bucket || !card.key) return
+    const connId = card.connectionId || activeConn
+    if (!state.connections.some((c) => c.id === connId)) {
+      notify(
+        lang === 'zh'
+          ? `连接「${connId}」已不存在，请先重新连接后再打开`
+          : `Connection "${connId}" no longer exists; reconnect before opening`,
+        'err',
+      )
+      return
+    }
+    const slash = card.key.lastIndexOf('/')
+    const parentPrefix = slash >= 0 ? card.key.slice(0, slash + 1) : ''
+    setExpandedConns((m) => ({ ...m, [connId]: true }))
+    if (!bucketsByConn[connId]) void loadBuckets(connId, false)
+    navigateLocation(connId, card.bucket, parentPrefix)
+    setActiveTab('objects')
+    setExternalInspect({ key: card.key, tab: 'sql', sql: card.sql, nonce: Date.now() })
+  }
+
+  const handleOpenInsightCard = (card: InsightSummaryActionCard, useInventory = false) => {
+    if (!card.bucket) return
+    const connId = card.connectionId || activeConn
+    if (!state.connections.some((c) => c.id === connId)) {
+      notify(
+        lang === 'zh'
+          ? `连接「${connId}」已不存在，请先重新连接后再打开`
+          : `Connection "${connId}" no longer exists; reconnect before opening`,
+        'err',
+      )
+      return
+    }
+    setExpandedConns((m) => ({ ...m, [connId]: true }))
+    if (!bucketsByConn[connId]) void loadBuckets(connId, false)
+    navigateLocation(connId, card.bucket, card.prefix || '')
+    setActiveTab('insights')
+    if (card.subtype === 'lakehouse') {
+      setInsightsMode({ mode: 'lakehouse', nonce: Date.now() })
+    } else {
+      setInsightsMode({ mode: 'space', nonce: Date.now() })
+      if ((useInventory || card.subtype === 'inventory') && card.inventoryManifestKey) {
+        setInsightsInventory({
+          bucket: card.inventoryBucket || card.bucket,
+          manifestKey: card.inventoryManifestKey,
+          nonce: Date.now(),
+        })
+      } else {
+        setInsightsInventory({
+          bucket: card.bucket,
+          manifestKey: null,
+          nonce: Date.now(),
+        })
+      }
     }
   }
 
@@ -763,7 +887,7 @@ export function App() {
           copilotOpen ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300' : 'btn-ghost'
         }`}
       >
-        <Sparkles className="h-3.5 w-3.5" />
+        <BrandMark className="h-3.5 w-3.5" />
         <span className="hidden sm:inline">{t(lang, 'agent')}</span>
         {state.configured && (
           <span
@@ -858,7 +982,7 @@ export function App() {
             totalTransferSpeed={totalSpeed}
             totalTransfers={transfers.length}
             snapshotsCount={state.snapshotsCount ?? 0}
-            version={state.version || '58.5.0'}
+            version={state.version || '59.0.0'}
             availableUpdate={availableUpdate}
             onSelectTab={(tab) => {
               setActiveTab(tab)
@@ -1006,6 +1130,8 @@ export function App() {
               maxUploadBytes={
                 activeConn === 'sandbox' ? state.sandboxMaxUploadBytes : state.maxUploadBytes
               }
+              externalInspect={externalInspect}
+              onConsumeExternalInspect={() => setExternalInspect(null)}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
               onPrefixChange={handlePrefixChange}
@@ -1031,6 +1157,8 @@ export function App() {
               prefix={prefix}
               refreshNonce={viewRefreshNonce}
               initialMode={insightsMode}
+              initialInventory={insightsInventory}
+              onConsumeInitialInventory={() => setInsightsInventory(null)}
               headerLeading={headerLeading}
               headerTrailing={copilotTrigger}
               onDrillPrefix={handlePrefixChange}
@@ -1038,6 +1166,7 @@ export function App() {
                 const slash = key.lastIndexOf('/')
                 handlePrefixChange(slash >= 0 ? key.slice(0, slash + 1) : '')
                 setActiveTab('objects')
+                setExternalInspect({ key, tab: 'preview', nonce: Date.now() })
               }}
               onAskCopilot={(p) => {
                 setCopilotOpen(true)
@@ -1081,6 +1210,12 @@ export function App() {
           onConsumeQueuedPrompt={() => setQueuedPrompt(null)}
           onOpenModelSetup={() => setModelModalOpen(true)}
           onJumpUri={(u) => void jumpToUri(u)}
+          onUiEffect={handleAgentUiEffect}
+          onPreviewSafeFix={(card) => void handlePreviewSafeFixCard(card)}
+          onOpenSnapshots={() => setSnapshotsOpen(true)}
+          onOpenSqlStudio={handleOpenSqlStudioCard}
+          onOpenInsight={handleOpenInsightCard}
+          onOpenTransfers={() => setTransfersOpen(true)}
           onClose={() => setCopilotOpen(false)}
         />
       </div>
@@ -1135,6 +1270,7 @@ export function App() {
         snapshot={fixModal.snap}
         conn={fixModal.snap?.connectionId || activeConn}
         provider={fixConnInfo?.provider}
+        mode={fixModal.mode}
         onClose={() => setFixModal({ snap: null, onApplied: () => {} })}
         onApplied={() => {
           fixModal.onApplied()

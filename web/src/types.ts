@@ -386,3 +386,69 @@ export interface WorkbenchState {
 }
 
 export type ActiveTab = 'objects' | 'insights' | 'governance'
+
+export interface SafeFixActionCard {
+  kind: 'safe_fix'
+  id: string
+  connectionId: string
+  bucket: string
+  actionId?: string
+  snapshotId?: string
+  title: string
+  severity?: 'critical' | 'high' | 'medium' | 'info'
+  summary: string
+  applied?: boolean
+  rollback?: boolean
+  diff?: string
+  terraformHcl?: string
+}
+
+export interface SqlResultActionCard {
+  kind: 'sql_result'
+  id: string
+  connectionId: string
+  bucket: string
+  key: string
+  sql: string
+  columns: string[]
+  rows: Record<string, unknown>[]
+  totalMatched: number
+  scannedRows: number
+  sourceTruncated?: boolean
+}
+
+export interface InsightSummaryActionCard {
+  kind: 'insight_summary'
+  id: string
+  connectionId: string
+  bucket: string
+  prefix: string
+  subtype: 'space' | 'lakehouse' | 'inventory'
+  title: string
+  metrics: Array<{ label: string; value: string; tone?: 'default' | 'warn' | 'good' }>
+  hasInventoryOption?: boolean
+  inventoryManifestKey?: string
+  inventoryBucket?: string
+}
+
+export interface TransferJobActionCard {
+  kind: 'transfer_job'
+  id: string
+  jobId: string
+  jobKind: string
+  title: string
+  source?: string
+  destination: string
+  status: string
+  itemsTotal: number
+}
+
+export type AgentActionCard =
+  SafeFixActionCard | SqlResultActionCard | InsightSummaryActionCard | TransferJobActionCard
+
+export interface AgentUiEffect {
+  kind: 'refresh_views'
+  connectionId?: string
+  bucket?: string
+  reason: string
+}

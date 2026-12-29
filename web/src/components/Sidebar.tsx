@@ -19,6 +19,7 @@ import {
 import { useState } from 'react'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
+import { BrandMark } from './BrandMark'
 
 const PROVIDER_BADGE: Record<string, { label: string; cls: string }> = {
   aws: {
@@ -49,34 +50,6 @@ const PROVIDER_BADGE: Record<string, { label: string; cls: string }> = {
     label: 'DEMO',
     cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/20',
   },
-}
-
-function BrandMark() {
-  return (
-    <svg viewBox="0 0 24 24" className="h-4.5 w-4.5 shrink-0" aria-hidden="true">
-      <defs>
-        <linearGradient id="saBrandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stopColor="#6366f1" />
-          <stop offset="100%" stopColor="#38bdf8" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M4.5 8.2L12 3.8l7.5 4.4v7.6L12 20.2l-7.5-4.4V8.2z"
-        fill="url(#saBrandGrad)"
-        fillOpacity="0.16"
-        stroke="url(#saBrandGrad)"
-        strokeWidth="1.8"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M4.5 8.2L12 12.5l7.5-4.3M12 12.5v7.7"
-        fill="none"
-        stroke="url(#saBrandGrad)"
-        strokeWidth="1.65"
-        strokeLinecap="round"
-      />
-    </svg>
-  )
 }
 
 export function Sidebar(props: {

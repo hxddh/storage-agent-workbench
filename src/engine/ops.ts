@@ -721,6 +721,161 @@ export async function rollbackSafeFix(
   return snap
 }
 
+/**
+ * Compute a read-only rollback preview (reverse unified diff + restoration Terraform HCL)
+ * for an OpsSnapshot without mutating live cloud state.
+ */
+export function previewRollbackSafeFix(snap: OpsSnapshot): {
+  currentState: unknown
+  restoreTargetState: unknown
+  diff: string
+  terraformHcl: string
+} {
+  const tfName = snap.bucket.replace(/[^a-zA-Z0-9_]/g, '_')
+  const diff = computeUnifiedDiff(snap.proposedState, snap.previousState)
+  let terraformHcl = ''
+
+  if (snap.actionId === 'enable_bpa') {
+    const prev = (snap.previousState || {}) as Partial<PublicAccessBlockConfig>
+    terraformHcl = `resource "aws_s3_bucket_public_access_block" "${tfName}" {\n  bucket                  = "${snap.bucket}"\n  block_public_acls       = ${Boolean(prev.blockPublicAcls)}\n  ignore_public_acls      = ${Boolean(prev.ignorePublicAcls)}\n  block_public_policy     = ${Boolean(prev.blockPublicPolicy)}\n  restrict_public_buckets = ${Boolean(prev.restrictPublicBuckets)}\n}`
+  } else if (snap.actionId === 'remove_public_policy_wildcard') {
+    terraformHcl = snap.previousState
+      ? `resource "aws_s3_bucket_policy" "${tfName}" {\n  bucket = "${snap.bucket}"\n  policy = jsonencode(${JSON.stringify(snap.previousState, null, 2)})\n}`
+      : `# Rollback target for "${snap.bucket}" has no bucket policy; delete aws_s3_bucket_policy.${tfName} if present`
+  } else if (snap.actionId === 'enable_encryption_aes256') {
+    const prev = (snap.previousState || {}) as { encryption?: string; kmsKeyId?: string }
+    const prevAlgo = String(prev.encryption || 'None')
+    if (prevAlgo === 'None' || !prevAlgo) {
+      terraformHcl = `# Rollback target for "${snap.bucket}" is unencrypted (None).\n# Remove resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" from Terraform state/config.`
+    } else {
+      const kmsLine =
+        prevAlgo === 'aws:kms' && prev.kmsKeyId
+          ? `\n      kms_master_key_id = "${prev.kmsKeyId}"`
+          : ''
+      terraformHcl = `resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n  rule {\n    apply_server_side_encryption_by_default {\n      sse_algorithm = "${prevAlgo}"${kmsLine}\n    }\n  }\n}`
+    }
+  } else if (snap.actionId === 'apply_cors_rule') {
+    const prevRules = Array.isArray(snap.previousState) ? (snap.previousState as CorsRule[]) : []
+    if (prevRules.length === 0) {
+      terraformHcl = `# Rollback target for "${snap.bucket}" has no CORS rules.\n# Remove resource "aws_s3_bucket_cors_configuration" "${tfName}".`
+    } else {
+      const blocks = prevRules
+        .map((r) => {
+          const lines = [
+            '  cors_rule {',
+            `    allowed_origins = ${JSON.stringify(r.allowedOrigins)}`,
+            `    allowed_methods = ${JSON.stringify(r.allowedMethods)}`,
+          ]
+          if (Array.isArray(r.allowedHeaders) && r.allowedHeaders.length > 0) {
+            lines.push(`    allowed_headers = ${JSON.stringify(r.allowedHeaders)}`)
+          }
+          if (Array.isArray(r.exposeHeaders) && r.exposeHeaders.length > 0) {
+            lines.push(`    expose_headers  = ${JSON.stringify(r.exposeHeaders)}`)
+          }
+          if (typeof r.maxAgeSeconds === 'number' && Number.isFinite(r.maxAgeSeconds)) {
+            lines.push(`    max_age_seconds = ${Math.trunc(r.maxAgeSeconds)}`)
+          }
+          lines.push('  }')
+          return lines.join('\n')
+        })
+        .join('\n')
+      terraformHcl = `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n${blocks}\n}`
+    }
+  } else {
+    const prevRules = Array.isArray(snap.previousState)
+      ? (snap.previousState as LifecycleRuleView[])
+      : Array.isArray(
+            (snap.previousState as { lifecycleRules?: LifecycleRuleView[] })?.lifecycleRules,
+          )
+        ? (snap.previousState as { lifecycleRules: LifecycleRuleView[] }).lifecycleRules
+        : []
+    const mpuNote =
+      snap.actionId === 'add_abort_mpu_7d' || snap.actionId === 'abort_stale_multiparts'
+        ? '\n# Note: already-aborted multipart uploads cannot be restored; only prior lifecycle rules are restored.'
+        : ''
+    if (prevRules.length === 0) {
+      terraformHcl = `# Rollback target for "${snap.bucket}" has 0 lifecycle rules.\n# Remove resource "aws_s3_bucket_lifecycle_configuration" "${tfName}".${mpuNote}`
+    } else {
+      const blocks = prevRules
+        .map((r) => {
+          const lines: string[] = [
+            '  rule {',
+            `    id     = ${JSON.stringify(r.id)}`,
+            `    status = ${JSON.stringify(r.status)}`,
+          ]
+          const hasPrefix = typeof r.prefix === 'string' && r.prefix.length > 0
+          const hasMinSize =
+            typeof r.minObjectSizeBytes === 'number' &&
+            Number.isFinite(r.minObjectSizeBytes) &&
+            r.minObjectSizeBytes > 0
+          if (hasPrefix && hasMinSize) {
+            lines.push('    filter {')
+            lines.push('      and {')
+            lines.push(`        prefix                   = ${JSON.stringify(r.prefix)}`)
+            lines.push(`        object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
+            lines.push('      }')
+            lines.push('    }')
+          } else if (hasMinSize) {
+            lines.push('    filter {')
+            lines.push(`      object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
+            lines.push('    }')
+          } else {
+            lines.push(`    filter { prefix = ${JSON.stringify(r.prefix || '')} }`)
+          }
+          if (Array.isArray(r.transitions)) {
+            for (const tr of r.transitions) {
+              lines.push('    transition {')
+              if (typeof tr.days === 'number' && Number.isFinite(tr.days)) {
+                lines.push(`      days          = ${Math.trunc(tr.days)}`)
+              }
+              lines.push(`      storage_class = ${JSON.stringify(tr.storageClass)}`)
+              lines.push('    }')
+            }
+          }
+          if (typeof r.expirationDays === 'number' && Number.isFinite(r.expirationDays)) {
+            lines.push(`    expiration { days = ${Math.trunc(r.expirationDays)} }`)
+          }
+          if (
+            typeof r.noncurrentExpirationDays === 'number' &&
+            Number.isFinite(r.noncurrentExpirationDays)
+          ) {
+            lines.push(
+              `    noncurrent_version_expiration { noncurrent_days = ${Math.trunc(r.noncurrentExpirationDays)} }`,
+            )
+          }
+          if (
+            typeof r.abortIncompleteMultipartDays === 'number' &&
+            Number.isFinite(r.abortIncompleteMultipartDays)
+          ) {
+            lines.push(
+              `    abort_incomplete_multipart_upload { days_after_initiation = ${Math.trunc(r.abortIncompleteMultipartDays)} }`,
+            )
+          }
+          if (r.raw && typeof r.raw === 'object') {
+            const rawFilter =
+              (r.raw as Record<string, unknown>).Filter ?? (r.raw as Record<string, unknown>).filter
+            if (rawFilter && typeof rawFilter === 'object') {
+              lines.push(
+                `    # Original provider filter preserved in snapshot: ${JSON.stringify(rawFilter)}`,
+              )
+            }
+          }
+          lines.push('  }')
+          return lines.join('\n')
+        })
+        .join('\n')
+      terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n${blocks}\n}${mpuNote}`
+    }
+  }
+
+  return {
+    currentState: snap.proposedState,
+    restoreTargetState: snap.previousState,
+    diff,
+    terraformHcl,
+  }
+}
+
 export interface DeletedObjectCandidate {
   key: string
   deleteMarkerVersionId: string
@@ -763,6 +918,24 @@ export async function restoreDeletedObjects(
   bucket: string,
   items: Array<{ key: string; deleteMarkerVersionId: string }>,
 ): Promise<{ restored: number; errors: Array<{ key: string; message: string }> }> {
+  // P0 safety invariant: verify every versionId is truly a Delete Marker so real object versions can never be destroyed.
+  const uniqueKeys = Array.from(new Set(items.map((it) => it.key)))
+  const validDeleteMarkers = new Set<string>()
+  for (const key of uniqueKeys) {
+    const versions = await driver.listObjectVersions(bucket, { prefix: key, maxKeys: 1000 })
+    for (const v of versions) {
+      if (v.key === key && v.isDeleteMarker && v.versionId) {
+        validDeleteMarkers.add(`${v.key}\0${v.versionId}`)
+      }
+    }
+  }
+  for (const it of items) {
+    if (!validDeleteMarkers.has(`${it.key}\0${it.deleteMarkerVersionId}`)) {
+      throw new Error(
+        `Refusing to undelete "${it.key}" (version "${it.deleteMarkerVersionId}"): target version is not a verified Delete Marker.`,
+      )
+    }
+  }
   const res = await driver.deleteObjects(
     bucket,
     items.map((it) => ({ key: it.key, versionId: it.deleteMarkerVersionId })),

@@ -11,12 +11,16 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { generateText } from 'ai'
+import { type AgentActionCard, extractActionCardsFromToolResult } from '../agent/cards.js'
 import { runAgentTurn } from '../agent/loop.js'
 import {
   formatFriendlyError,
   hasConfiguredModel,
   type ProviderName,
   parseModelSpec,
+  type ResolvedModel,
+  resolveLanguageModel,
   verifyModelConnection,
   WORKBENCH_MODEL_PRESETS,
 } from '../agent/model.js'
@@ -42,6 +46,7 @@ import {
 import {
   applySafeFix,
   listOpsSnapshots,
+  loadOpsSnapshot,
   previewSafeFix,
   probeCors,
   restoreDeletedObjects,
@@ -338,6 +343,8 @@ export interface WebServerOptions {
   host?: string
   port?: number
   token?: string
+  /** Optional programmatic language model override used exclusively by automated tests. */
+  testModel?: ResolvedModel
 }
 
 export async function startWebServer(opts: WebServerOptions): Promise<{
@@ -893,6 +900,130 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           safeInt(body.maxScanRows, 5000, 10, 50000),
         )
         sendJson(res, 200, resSql)
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/objects/sql-assist') {
+        const body = await readJsonBody(req)
+        const instruction = String(body.instruction || '')
+          .trim()
+          .slice(0, 1000)
+        const currentSql =
+          typeof body.currentSql === 'string' ? body.currentSql.trim().slice(0, 2000) : ''
+        const lastError =
+          typeof body.lastError === 'string' ? body.lastError.trim().slice(0, 600) : ''
+        const BLOCKED_COLS = new Set(['__proto__', 'constructor', 'prototype'])
+        const SAFE_COL_RE = /^[a-zA-Z_][a-zA-Z0-9_.-]{0,127}$/
+        const columns = Array.isArray(body.columns)
+          ? body.columns
+              .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+              .map((c) => c.trim().slice(0, 128))
+              .filter((c) => SAFE_COL_RE.test(c) && !BLOCKED_COLS.has(c))
+              .slice(0, 60)
+          : []
+        const keyName = String(body.key || 'data').slice(0, 256)
+        if (!instruction && !lastError) {
+          sendJson(res, 400, { error: 'instruction or lastError is required.' })
+          return
+        }
+
+        const sanitizeSql = (raw: string): string => {
+          const cleaned = raw
+            .replace(/^```(?:sql)?\s*/i, '')
+            .replace(/\s*```$/i, '')
+            .trim()
+            .replace(/;+\s*$/, '')
+          // Allow only a single SELECT statement
+          if (!/^SELECT\b/i.test(cleaned) || cleaned.includes(';')) {
+            return ''
+          }
+          return cleaned
+        }
+
+        const buildHeuristicSql = (): { sql: string; explanation: string } => {
+          const lower = instruction.toLowerCase()
+          const matchedCols = columns.filter((c) => lower.includes(c.toLowerCase()))
+          const firstCol = matchedCols[0] || columns[0]
+          const limitMatch = /(?:\b(?:top|limit)|前)\s*(\d{1,3})\b/i.exec(instruction)
+          const lim = limitMatch ? Math.max(1, Math.min(200, Number(limitMatch[1]))) : 50
+
+          if (/(?:count|总数|行数|多少条|条数)/i.test(instruction)) {
+            if (/(?:group|按|每个|分布|分组)/i.test(instruction) && firstCol) {
+              return {
+                sql: `SELECT ${firstCol}, COUNT(*) AS cnt FROM data GROUP BY ${firstCol} ORDER BY cnt DESC LIMIT ${lim}`,
+                explanation: `Grouped count by "${firstCol}"`,
+              }
+            }
+            return {
+              sql: 'SELECT COUNT(*) AS total_rows FROM data',
+              explanation: 'Count total scanned rows',
+            }
+          }
+          if (/(?:group|按|分组|汇总|分布)/i.test(instruction) && firstCol) {
+            return {
+              sql: `SELECT ${firstCol}, COUNT(*) AS cnt FROM data GROUP BY ${firstCol} ORDER BY cnt DESC LIMIT ${lim}`,
+              explanation: `Aggregated by "${firstCol}"`,
+            }
+          }
+          if (/(?:order|sort|最大|最高|排序|top|前)/i.test(instruction) && firstCol) {
+            const dir = /(?:asc|最小|最低|升序)/i.test(instruction) ? 'ASC' : 'DESC'
+            return {
+              sql: `SELECT * FROM data ORDER BY ${firstCol} ${dir} LIMIT ${lim}`,
+              explanation: `Sorted by "${firstCol}" ${dir}`,
+            }
+          }
+          return {
+            sql: `SELECT * FROM data LIMIT ${lim}`,
+            explanation: 'Preview top rows (configure an AI model for arbitrary NL-to-SQL)',
+          }
+        }
+
+        if (!hasConfiguredModel(currentModel)) {
+          const h = buildHeuristicSql()
+          sendJson(res, 200, { ...h, mode: 'heuristic', configured: false })
+          return
+        }
+
+        try {
+          const resolved = resolveLanguageModel(currentModel)
+          const promptLines = [
+            'You are a SQL generator for an in-process single-table SQL engine querying a cloud object.',
+            'STRICT DIALECT RULES:',
+            '- Output ONLY a single valid SELECT statement (no markdown fences, no commentary, no semicolon).',
+            '- The table name is ALWAYS `data`.',
+            '- Supported clauses: SELECT (columns, *, COUNT(*), SUM(col), AVG(col), MIN(col), MAX(col), AS alias), FROM data, WHERE (=, !=, <>, >, >=, <, <=, LIKE, IN, IS NULL, IS NOT NULL, AND, OR), GROUP BY, ORDER BY (ASC/DESC), LIMIT.',
+            '- NO JOINs, NO CTEs (WITH), NO subqueries, NO window functions.',
+            `Object key: ${keyName}`,
+            `Available columns: ${columns.length > 0 ? columns.join(', ') : '(unknown — use *)'}`,
+            ...(currentSql ? [`Current SQL: ${currentSql}`] : []),
+            ...(lastError ? [`Last execution error to fix: ${lastError}`] : []),
+            `User request: ${instruction || 'Fix the SQL syntax/column error above.'}`,
+          ]
+          const resAi = await generateText({
+            model: resolved.model,
+            prompt: promptLines.join('\n'),
+            abortSignal: AbortSignal.timeout(30_000),
+          })
+          const sqlOut = sanitizeSql(resAi.text)
+          if (!sqlOut) {
+            const fallback = buildHeuristicSql()
+            sendJson(res, 200, {
+              ...fallback,
+              mode: 'heuristic',
+              configured: true,
+              explanation: 'Model output was not a single SELECT query; applied safe template.',
+            })
+            return
+          }
+          sendJson(res, 200, {
+            sql: sqlOut,
+            mode: 'ai',
+            configured: true,
+            explanation: lastError ? 'Fixed SQL query' : 'Generated SQL from natural language',
+          })
+        } catch (err) {
+          sendJson(res, 502, { error: formatFriendlyError(err) })
+        }
         return
       }
 
@@ -1511,6 +1642,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         return
       }
 
+      const opsSnapGet = /^\/api\/ops\/snapshots\/([^/]+)$/.exec(path)
+      if (req.method === 'GET' && opsSnapGet) {
+        const snapId = safeDecodeURIComponent(opsSnapGet[1]!, 'snapshot ID')
+        const snap = loadOpsSnapshot(snapId)
+        if (!snap) {
+          sendJson(res, 404, { error: `Snapshot "${snapId}" not found` })
+          return
+        }
+        sendJson(res, 200, { snapshot: snap })
+        return
+      }
+
       const opsRb = /^\/api\/ops\/snapshots\/([^/]+)\/rollback$/.exec(path)
       if (req.method === 'POST' && opsRb) {
         const snapId = safeDecodeURIComponent(opsRb[1]!, 'snapshot ID')
@@ -1851,7 +1994,45 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             sendJson(res, 404, { error: 'Session not found' })
             return
           }
-          sendJson(res, 200, data)
+          // Reconstruct structured Action Cards for persisted tool calls so session reload restores full UI
+          const callInputs = new Map<string, { toolName: string; input: unknown }>()
+          const cardsByCallId: Record<string, AgentActionCard[]> = {}
+          for (const msg of data.messages) {
+            if (!Array.isArray(msg.content)) continue
+            for (const part of msg.content as Array<Record<string, unknown>>) {
+              if (part.type === 'tool-call' && typeof part.toolCallId === 'string') {
+                callInputs.set(part.toolCallId, {
+                  toolName: String(part.toolName || ''),
+                  input: part.input ?? part.args,
+                })
+              } else if (part.type === 'tool-result' && typeof part.toolCallId === 'string') {
+                const outObj =
+                  part.output && typeof part.output === 'object'
+                    ? (part.output as Record<string, unknown>)
+                    : null
+                const outType = outObj ? String(outObj.type || '') : ''
+                if (
+                  outType === 'error-text' ||
+                  outType === 'error-json' ||
+                  outType === 'execution-denied'
+                ) {
+                  continue
+                }
+                const meta = callInputs.get(part.toolCallId)
+                const toolName = String(part.toolName || meta?.toolName || '')
+                const rawOut =
+                  outObj && 'value' in outObj ? outObj.value : (part.output ?? part.result)
+                const cards = extractActionCardsFromToolResult(
+                  part.toolCallId,
+                  toolName,
+                  meta?.input,
+                  rawOut,
+                )
+                if (cards.length > 0) cardsByCallId[part.toolCallId] = cards
+              }
+            }
+          }
+          sendJson(res, 200, { ...data, cardsByCallId })
           return
         }
         if (req.method === 'DELETE') {
@@ -1900,7 +2081,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           return
         }
 
-        // Inject active Workbench context so Copilot knows exact connection/bucket/prefix/inspected/selected objects
+        // Build ephemeral Workbench UI focus context (injected via system prompt, never polluting persisted user JSONL)
         const rawWb =
           body.workbenchContext &&
           typeof body.workbenchContext === 'object' &&
@@ -1928,29 +2109,46 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
               .filter((k): k is string => Boolean(k))
               .slice(0, 10)
           : []
-        const ctxParts = wbBucket
+        let wbProvider = ''
+        try {
+          wbProvider = getDriver(wbConn).provider
+        } catch {
+          // ignore unknown connection
+        }
+        const ctxLines = wbBucket
           ? [
-              `connection="${wbConn}"`,
-              `bucket="${wbBucket}"`,
-              `prefix="${wbPrefix}"`,
-              `tab="${wbTab}"`,
-              ...(wbInspectedKey ? [`currentlyInspecting="${wbInspectedKey}"`] : []),
+              `- active_connection: ${wbConn}${wbProvider ? ` (${wbProvider})` : ''}`,
+              `- active_bucket: ${wbBucket}`,
+              `- active_prefix: ${wbPrefix || '(root)'}`,
+              `- active_tab: ${wbTab}`,
+              ...(wbInspectedKey ? [`- currently_inspecting_object: ${wbInspectedKey}`] : []),
               ...(wbSelectedKeys.length > 0
-                ? [`selectedKeys=${JSON.stringify(wbSelectedKeys)}`]
+                ? [
+                    `- selected_objects (${wbSelectedKeys.length}): ${JSON.stringify(wbSelectedKeys)}`,
+                  ]
                 : []),
             ]
           : []
-        const ctxNote =
-          ctxParts.length > 0 ? `[Active Workbench Context: ${ctxParts.join(', ')}]\n\n` : ''
-        const prompt = `${ctxNote}${rawPrompt}`
+        const workbenchContext = ctxLines.length > 0 ? ctxLines.join('\n') : undefined
 
         const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+        const steerOnly = Boolean(body.steerOnly)
+        if (steerOnly) {
+          if (!sessionId || !activeTurns.has(sessionId)) {
+            sendJson(res, 409, { steered: false, error: 'No active turn to steer' })
+            return
+          }
+          activeTurns.get(sessionId)!.steerQueue.push(rawPrompt)
+          sendJson(res, 202, { steered: true, sessionId })
+          return
+        }
+
         const session =
           (sessionId ? loadSession(sessionId) : null) ??
           createSession(opts.cwd, rawPrompt.slice(0, 60), currentModel)
 
         if (activeTurns.has(session.meta.id)) {
-          activeTurns.get(session.meta.id)!.steerQueue.push(prompt)
+          activeTurns.get(session.meta.id)!.steerQueue.push(rawPrompt)
           sendJson(res, 202, { steered: true, sessionId: session.meta.id })
           return
         }
@@ -2007,14 +2205,19 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           const result = await turnGateStore.run(turnGate, () =>
             runAgentTurn({
               session,
-              prompt,
+              prompt: rawPrompt,
+              workbenchContext,
               cwd: opts.cwd,
               mode: currentMode,
+              model: opts.testModel,
               modelSpec: currentModel,
               gate: turnGate,
               signal: ac.signal,
               extraTools: mcp.tools,
               steerQueue,
+              onMutationApplied: (info) => {
+                invalidateInsightsCache(info.connectionId)
+              },
               onEvent: (ev) => {
                 if (ev.type === 'done' || ev.type === 'error') return
                 sendEvent(ev.type, ev)
@@ -2022,7 +2225,15 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
               prompter,
             }),
           )
-          sendEvent('done', { sessionId: session.meta.id, ...result })
+          const unconsumedSteers = steerQueue
+            .splice(0, steerQueue.length)
+            .map((s) => s.trim())
+            .filter(Boolean)
+          sendEvent('done', {
+            sessionId: session.meta.id,
+            ...result,
+            ...(unconsumedSteers.length > 0 ? { unconsumedSteers } : {}),
+          })
         } catch (err) {
           sendEvent('error', { message: formatFriendlyError(err) })
         } finally {
@@ -2064,10 +2275,20 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     resolveMcpReady()
   }
 
+  const onTransferSettled = (job: TransferJob) => {
+    const isTerminal =
+      job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
+    if (isTerminal && (job.status === 'completed' || job.itemsDone > 0)) {
+      invalidateInsightsCache()
+    }
+  }
+  transferManager.on('update', onTransferSettled)
+
   return {
     url: `http://${urlHost}:${actualPort}`,
     token,
     close: async () => {
+      transferManager.off('update', onTransferSettled)
       for (const closeStream of [...sseClosers]) closeStream()
       for (const { ac } of activeTurns.values()) ac.abort('shutdown')
       for (const { ac } of insightsInFlight.values()) ac.abort('shutdown')
