@@ -1176,6 +1176,39 @@ describe('v60 Zero-Escape Suite', () => {
       expect(
         rbUnknown.terraformHcl.split('\n').filter((ln) => /^\s*resource\s+"/.test(ln)),
       ).toEqual([])
+
+      // 4. Significant whitespace in <Prefix> </Prefix> and <Tag> values MUST be preserved verbatim (never collapsed to bucket-wide prefix = "")
+      liveLifecycleXml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<LifecycleConfiguration>',
+        '  <Rule>',
+        '    <ID>space-prefix-exp</ID>',
+        '    <Filter><Prefix> </Prefix></Filter>',
+        '    <Status>Enabled</Status>',
+        '    <Expiration><Days>1</Days></Expiration>',
+        '  </Rule>',
+        '  <Rule>',
+        '    <ID>space-tag-exp</ID>',
+        '    <Filter><Tag><Key> env </Key><Value> dev </Value></Tag></Filter>',
+        '    <Status>Enabled</Status>',
+        '    <Expiration><Days>2</Days></Expiration>',
+        '  </Rule>',
+        '</LifecycleConfiguration>',
+      ].join('')
+      const propWs = await proposeBucketMutation({
+        profileName: 'xml-test',
+        bucket: 'xml-bkt',
+        kind: 'lifecycle',
+        proposed: [{ id: 'keep-other', status: 'Enabled', prefix: 'x/', expirationDays: 90 }],
+      })
+      expect(propWs.terraformHcl).toContain('filter { prefix = " " }')
+      expect(propWs.terraformHcl).toContain('key   = " env "')
+      expect(propWs.terraformHcl).toContain('value = " dev "')
+      const rbWs = previewRollbackSafeFix(loadUnifiedSnapshot(propWs.snapshot.id)!.snapshot)
+      expect(rbWs.terraformHcl).toContain('filter { prefix = " " }')
+      expect(rbWs.terraformHcl).not.toContain('filter { prefix = "" }')
+      expect(rbWs.terraformHcl).toContain('key   = " env "')
+      expect(rbWs.terraformHcl).toContain('value = " dev "')
     } finally {
       mockS3.close()
       if (prevHome === undefined) delete process.env.SAGENT_HOME

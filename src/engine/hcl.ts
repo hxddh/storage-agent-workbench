@@ -785,13 +785,15 @@ interface XmlNode {
 }
 
 function decodeXmlEntities(str: string): string {
-  const unwrapped = str.replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, '$1')
-  return unwrapped
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&')
+  return str.replace(/&(lt|gt|quot|apos|amp|#x[0-9a-fA-F]+|#\d+);/g, (match, ent: string) => {
+    if (ent === 'lt') return '<'
+    if (ent === 'gt') return '>'
+    if (ent === 'quot') return '"'
+    if (ent === 'apos') return "'"
+    if (ent === 'amp') return '&'
+    const cp = ent.startsWith('#x') ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10)
+    return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match
+  })
 }
 
 function parseXmlDocument(xml: string): XmlNode | null {
@@ -841,7 +843,7 @@ function parseXmlDocument(xml: string): XmlNode | null {
 
 function xmlNodeToRawValue(node: XmlNode): unknown {
   if (node.children.length === 0) {
-    return node.text.trim()
+    return node.text
   }
   const obj: Record<string, unknown> = {}
   for (const child of node.children) {
@@ -879,8 +881,8 @@ export function parseLifecycleXmlToViews(
     const rawStatus = readRawField(rawObj, 'Status')
     const rawPrefix = readRawField(rawObj, 'Prefix')
     rules.push({
-      id: typeof rawId === 'string' && rawId ? rawId : `rule-${i + 1}`,
-      status: String(rawStatus || 'Enabled') === 'Disabled' ? 'Disabled' : 'Enabled',
+      id: typeof rawId === 'string' && rawId.length > 0 ? rawId : `rule-${i + 1}`,
+      status: String(rawStatus || 'Enabled').trim() === 'Disabled' ? 'Disabled' : 'Enabled',
       prefix: typeof rawPrefix === 'string' ? rawPrefix : '',
       raw: rawObj,
     })
