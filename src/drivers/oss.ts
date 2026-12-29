@@ -4,6 +4,8 @@
  * Bucket Policy, CORS, Lifecycle, Encryption, Versioning, Range reads, and Multipart uploads.
  */
 import { createHash } from 'node:crypto'
+import http from 'node:http'
+import https from 'node:https'
 import type { Readable } from 'node:stream'
 import OSS from 'ali-oss'
 import { assertSafeExternalUrl } from '../safety/url.js'
@@ -86,6 +88,14 @@ function checkKey(key: string): string {
   return key
 }
 
+async function complete(c: any, name: string, uploadId: string, parts: unknown[]) {
+  const { res } = await c.completeMultipartUpload(name, uploadId, parts, {
+    timeout: TRANSFER_TIMEOUT,
+  })
+  // The SDK reads the ETag from a header, but OSS documents it in the body.
+  return { etag: cleanEtag((await c.parseXML(res.data)).ETag) }
+}
+
 export class OssStorageDriver implements StorageDriver {
   readonly id: string
   readonly provider: CloudProvider = 'oss'
@@ -109,7 +119,7 @@ export class OssStorageDriver implements StorageDriver {
     this.profile = profile
   }
 
-  private newClient(region: string, bucket?: string): any {
+  private newClient(region: string, bucket?: string, agents?: Record<string, http.Agent>): any {
     return new OSS({
       region,
       ...(this.endpoint ? { endpoint: this.endpoint } : {}),
@@ -119,6 +129,7 @@ export class OssStorageDriver implements StorageDriver {
       ...(bucket ? { bucket } : {}),
       secure: !this.endpoint?.startsWith('http://'),
       timeout: 60_000,
+      ...agents,
     })
   }
 
@@ -301,8 +312,35 @@ export class OssStorageDriver implements StorageDriver {
   ): Promise<{ etag?: string }> {
     const signal = opts?.signal
     signal?.throwIfAborted()
-    const c = await this.clientFor(bucket)
-    const name = checkKey(key)
+    const region = await this.regionOf(bucket)
+    const c = this.newClient(region, bucket)
+    // ali-oss cannot cancel a request, so data goes through connections that can be cut.
+    const agents = {
+      agent: new http.Agent({ keepAlive: true }),
+      httpsAgent: new https.Agent({ keepAlive: true }),
+    }
+    const sender = this.newClient(region, bucket, agents)
+    const cut = () => {
+      agents.agent.destroy()
+      agents.httpsAgent.destroy()
+    }
+    signal?.addEventListener('abort', cut)
+    try {
+      return await this.upload(c, sender, checkKey(key), body, opts)
+    } finally {
+      signal?.removeEventListener('abort', cut)
+      cut()
+    }
+  }
+
+  private async upload(
+    c: any,
+    sender: any,
+    name: string,
+    body: Uint8Array | Readable,
+    opts?: PutObjectOptions,
+  ): Promise<{ etag?: string }> {
+    const signal = opts?.signal
     const headers = objectHeaders('x-oss-', opts)
     const size = body instanceof Uint8Array ? body.byteLength : opts?.contentLength
     const partSize = Math.max(UPLOAD_PART_BYTES, Math.ceil((size || 0) / 10_000))
@@ -314,11 +352,12 @@ export class OssStorageDriver implements StorageDriver {
     const first = (await chunks.next()).value || Buffer.alloc(0)
     const second = (await chunks.next()).value
     if (!second) {
+      signal?.throwIfAborted()
       const request = { headers, timeout: TRANSFER_TIMEOUT }
       const res =
         first.length === 0
-          ? await c.put(name, first, request)
-          : await c.putStream(name, bodyStream(first, { signal }), {
+          ? await sender.put(name, first, request)
+          : await sender.putStream(name, bodyStream(first), {
               ...request,
               headers: { ...headers, 'Content-MD5': md5(first) },
               contentLength: first.length,
@@ -338,11 +377,11 @@ export class OssStorageDriver implements StorageDriver {
       concurrency: 4,
       signal,
       upload: async (part, number) => {
-        const res = await c.uploadPart(
+        const res = await sender.uploadPart(
           name,
           uploadId,
           number,
-          bodyStream(part, { signal }),
+          bodyStream(part),
           0,
           part.length,
           { timeout: TRANSFER_TIMEOUT, headers: { 'Content-MD5': md5(part) } },
@@ -351,12 +390,7 @@ export class OssStorageDriver implements StorageDriver {
         opts?.onProgress?.(sent, size)
         return { number, etag: res.etag }
       },
-      complete: async (parts) => {
-        const res = await c.completeMultipartUpload(name, uploadId, parts, {
-          timeout: TRANSFER_TIMEOUT,
-        })
-        return { etag: cleanEtag(res.etag) }
-      },
+      complete: (parts) => complete(c, name, uploadId, parts),
       abort: () => c.abortMultipartUpload(name, uploadId),
     })
   }
@@ -419,12 +453,7 @@ export class OssStorageDriver implements StorageDriver {
         )
         return { number, etag: res.etag }
       },
-      complete: async (parts) => {
-        const res = await c.completeMultipartUpload(name, uploadId, parts, {
-          timeout: TRANSFER_TIMEOUT,
-        })
-        return { etag: cleanEtag(res.etag) }
-      },
+      complete: (parts) => complete(c, name, uploadId, parts),
       abort: () => c.abortMultipartUpload(name, uploadId),
     })
   }

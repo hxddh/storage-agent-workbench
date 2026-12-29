@@ -290,7 +290,7 @@ export class CosStorageDriver implements StorageDriver {
     }
     // Only a streamed body can be aborted; a buffer is what lets the SDK retry.
     const streamed = body instanceof Readable || (opts?.signal && body.byteLength > 0)
-    const res = await this.cos.putObject({
+    const upload = this.cos.putObject({
       ...(await this.at(bucket)),
       Key: key,
       Body: streamed ? bodyStream(body, opts) : Buffer.from(body as Uint8Array),
@@ -299,6 +299,7 @@ export class CosStorageDriver implements StorageDriver {
       SkipTask: true, // the SDK's upload queue runs three uploads at a time and cannot report an abort
       onProgress: (p: { loaded: number; total?: number }) => opts?.onProgress?.(p.loaded, p.total),
     })
+    const res = await untilAborted<{ ETag: string }>(upload, opts?.signal)
     return { etag: cleanEtag(res.ETag) }
   }
 
@@ -571,6 +572,17 @@ export class CosStorageDriver implements StorageDriver {
     if (rules.length === 0) await this.cos.deleteBucketLifecycle(at)
     else await this.cos.putBucketLifecycle({ ...at, Rules: rules.map(serializeCosLifecycleRule) })
   }
+}
+
+/** Once the body is sent, the SDK offers no way to stop waiting for the response. */
+function untilAborted<T>(request: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return request
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(signal.reason)
+    signal.addEventListener('abort', stop)
+    if (signal.aborted) stop()
+    request.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
+  })
 }
 
 function toTagMap(tags: Array<{ Key: string; Value?: string }>): Record<string, string> {
