@@ -982,7 +982,7 @@ export function App() {
             totalTransferSpeed={totalSpeed}
             totalTransfers={transfers.length}
             snapshotsCount={state.snapshotsCount ?? 0}
-            version={state.version || '59.0.0'}
+            version={state.version || '60.0.0'}
             availableUpdate={availableUpdate}
             onSelectTab={(tab) => {
               setActiveTab(tab)

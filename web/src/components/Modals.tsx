@@ -1341,7 +1341,16 @@ export function SnapshotsModal(props: {
           '/api/ops/snapshots',
         )
         if (isCancelled?.() || !openRef.current) return
-        setSnaps(res.opsSnapshots || res.snapshots || [])
+        const byId = new Map<string, OpsSnapshot>()
+        for (const item of res.opsSnapshots || []) {
+          if (item?.id) byId.set(item.id, item)
+        }
+        for (const item of res.snapshots || []) {
+          if (item?.id && !byId.has(item.id)) byId.set(item.id, item)
+        }
+        setSnaps(
+          [...byId.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
+        )
       } catch (err) {
         if (isCancelled?.() || !openRef.current) return
         props.onNotify(err instanceof Error ? err.message : String(err), 'err')
@@ -1418,11 +1427,19 @@ export function SnapshotsModal(props: {
             snaps.map((s) => (
               <div
                 key={s.id}
+                data-testid="snapshots-modal-item"
                 className="flex items-center justify-between gap-3 rounded-xl border p-3.5 text-xs"
                 style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
               >
                 <div className="min-w-0">
-                  <div className="font-semibold">{s.title}</div>
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <span className="truncate">{s.title}</span>
+                    {(s.source === 'legacy' || s.id.startsWith('snap_')) && (
+                      <span className="shrink-0 rounded bg-indigo-500/12 px-1.5 py-0.5 font-mono-num text-[9.5px] font-semibold text-indigo-700 dark:text-indigo-300">
+                        RAW
+                      </span>
+                    )}
+                  </div>
                   <div
                     className="mt-0.5 font-mono-num text-[11px]"
                     style={{ color: 'var(--text-muted)' }}

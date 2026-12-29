@@ -420,24 +420,18 @@ export async function analyzeBucketInventory(
   const invBucket = opts?.inventoryBucket || bucket
   const prefix = opts?.prefix ?? ''
   const rawMaxRows = opts?.maxRows
+  const parsedMaxRows =
+    typeof rawMaxRows === 'number' && Number.isFinite(rawMaxRows) ? Math.trunc(rawMaxRows) : 0
   const maxRows = Math.min(
     2_000_000,
-    Math.max(
-      1000,
-      typeof rawMaxRows === 'number' && Number.isFinite(rawMaxRows)
-        ? Math.trunc(rawMaxRows)
-        : DEFAULT_MAX_ROWS,
-    ),
+    Math.max(1, parsedMaxRows >= 1 ? parsedMaxRows : DEFAULT_MAX_ROWS),
   )
   const rawMaxFiles = opts?.maxFiles
+  const parsedMaxFiles =
+    typeof rawMaxFiles === 'number' && Number.isFinite(rawMaxFiles) ? Math.trunc(rawMaxFiles) : 0
   const maxFiles = Math.min(
     50,
-    Math.max(
-      1,
-      typeof rawMaxFiles === 'number' && Number.isFinite(rawMaxFiles)
-        ? Math.trunc(rawMaxFiles)
-        : MAX_INVENTORY_FILES,
-    ),
+    Math.max(1, parsedMaxFiles >= 1 ? parsedMaxFiles : MAX_INVENTORY_FILES),
   )
   const signal = opts?.signal
   const checkAbort = () => {

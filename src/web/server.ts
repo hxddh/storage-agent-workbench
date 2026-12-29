@@ -44,18 +44,19 @@ import {
   type LakehouseInspectionResult,
 } from '../engine/lakehouse.js'
 import {
-  applySafeFix,
-  listOpsSnapshots,
-  loadOpsSnapshot,
+  applyUnifiedSnapshot,
+  listUnifiedSnapshots,
+  loadUnifiedSnapshot,
   previewSafeFix,
   probeCors,
   restoreDeletedObjects,
-  rollbackSafeFix,
+  rollbackUnifiedSnapshot,
   runDriverAudit,
   type SafeFixActionId,
   scanDeletedObjects,
 } from '../engine/ops.js'
 import { previewObject } from '../engine/preview.js'
+import { searchBucketObjects } from '../engine/search.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { getMaxUploadBytes, type TransferJob, transferManager } from '../engine/transfers.js'
 import { APP_VERSION, EMBEDDED_WEB_ASSETS } from '../generated/assets.js'
@@ -91,7 +92,7 @@ import {
   renderAuditHtml,
   runDemoStorageAudit,
 } from '../storage/audit.js'
-import { listSnapshots, rollbackBucketSnapshot } from '../storage/mutate.js'
+import { listSnapshots } from '../storage/mutate.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
 import { listSafeStorageProfiles } from '../storage/s3.js'
 import { type ConnectedMcp, connectMcpServers } from '../tools/mcp.js'
@@ -607,7 +608,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           env: probeEnvironment(opts.cwd),
           skills: listSkillSummaries(opts.cwd),
           sessions: listSessions(30),
-          snapshotsCount: listOpsSnapshots(50).length + listSnapshots(50).length,
+          snapshotsCount: listUnifiedSnapshots(100).length,
           transfers: transferManager.listJobs(30),
           mcpServers: mcp.names,
         })
@@ -830,55 +831,27 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const prefix = url.searchParams.get('prefix') || ''
         const q = (url.searchParams.get('q') || '').trim().toLowerCase()
         const maxScan = safeInt(url.searchParams.get('maxScan'), 3000, 100, 5000)
+        const limit = safeInt(url.searchParams.get('limit'), 500, 1, 500)
         if (!bucket) {
           sendJson(res, 400, { error: 'bucket is required' })
           return
         }
         const driver = getDriver(conn)
-        const matches: Array<{
-          key: string
-          name: string
-          isFolder: boolean
-          size: number
-          lastModified?: string
-          storageClass?: string
-          etag?: string
-        }> = []
-        let scanned = 0
-        let cursor: string | undefined
-        let truncated = false
-        while (scanned < maxScan && matches.length < 500) {
-          const page = await driver.listObjects(bucket, {
-            prefix,
-            delimiter: '',
-            cursor,
-            maxKeys: Math.min(1000, maxScan - scanned),
-          })
-          for (let i = 0; i < page.objects.length; i++) {
-            const o = page.objects[i]!
-            scanned++
-            if (o.isFolder) continue
-            if (!q || o.key.toLowerCase().includes(q)) {
-              matches.push({ ...o, name: o.key.slice(prefix.length) || o.key })
-              if (matches.length >= 500) {
-                if (i + 1 < page.objects.length || page.truncated) truncated = true
-                break
-              }
-            }
-          }
-          if (matches.length >= 500) break
-          if (!page.truncated) {
-            truncated = false
-            break
-          }
-          if (!page.nextCursor) {
-            truncated = true
-            break
-          }
-          cursor = page.nextCursor
-          if (scanned >= maxScan) truncated = true
-        }
-        sendJson(res, 200, { bucket, prefix, q, scanned, truncated, objects: matches })
+        const result = await searchBucketObjects(driver, bucket, {
+          prefix,
+          query: q,
+          limit,
+          maxScan,
+          maxPages: 20,
+        })
+        sendJson(res, 200, {
+          bucket: result.bucket,
+          prefix: result.prefix,
+          q,
+          scanned: result.scanned,
+          truncated: result.truncated,
+          objects: result.objects.map((o) => ({ ...o, name: o.key.slice(prefix.length) || o.key })),
+        })
         return
       }
 
@@ -1619,15 +1592,19 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           sendJson(res, 400, { error: 'snapshotId is required' })
           return
         }
-        const driver = getDriver(body.conn)
+        const driver = body.conn
+          ? getDriver(body.conn)
+          : snapshotId.startsWith('ops_')
+            ? getDriver(undefined)
+            : undefined
         try {
-          const snap = await applySafeFix(driver, snapshotId)
+          const snap = await applyUnifiedSnapshot(snapshotId, driver)
           sendJson(res, 200, { ok: true, snapshot: snap })
         } catch (err) {
           const msg = formatFriendlyError(err)
           if (/not found/i.test(msg)) sendJson(res, 404, { error: msg })
           else if (/belongs to connection/i.test(msg)) sendJson(res, 403, { error: msg })
-          else if (/already(?: been)? applied|already rolled back/i.test(msg))
+          else if (/already(?: been)? applied|already rolled back|concurrent drift/i.test(msg))
             sendJson(res, 409, { error: msg })
           else throw err
         }
@@ -1635,32 +1612,46 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       }
 
       if (req.method === 'GET' && (path === '/api/ops/snapshots' || path === '/api/snapshots')) {
+        const unified = listUnifiedSnapshots(100)
         sendJson(res, 200, {
-          opsSnapshots: listOpsSnapshots(50),
+          opsSnapshots: unified,
           snapshots: listSnapshots(50),
         })
         return
       }
 
-      const opsSnapGet = /^\/api\/ops\/snapshots\/([^/]+)$/.exec(path)
+      const opsSnapGet =
+        /^\/api\/ops\/snapshots\/([^/]+)$/.exec(path) || /^\/api\/snapshots\/([^/]+)$/.exec(path)
       if (req.method === 'GET' && opsSnapGet) {
         const snapId = safeDecodeURIComponent(opsSnapGet[1]!, 'snapshot ID')
-        const snap = loadOpsSnapshot(snapId)
-        if (!snap) {
+        const loaded = loadUnifiedSnapshot(snapId)
+        if (!loaded) {
           sendJson(res, 404, { error: `Snapshot "${snapId}" not found` })
           return
         }
-        sendJson(res, 200, { snapshot: snap })
+        sendJson(res, 200, { snapshot: loaded.snapshot })
         return
       }
 
-      const opsRb = /^\/api\/ops\/snapshots\/([^/]+)\/rollback$/.exec(path)
-      if (req.method === 'POST' && opsRb) {
-        const snapId = safeDecodeURIComponent(opsRb[1]!, 'snapshot ID')
+      const unifiedRb =
+        /^\/api\/ops\/snapshots\/([^/]+)\/rollback$/.exec(path) ||
+        /^\/api\/snapshots\/([^/]+)\/rollback$/.exec(path)
+      if (req.method === 'POST' && unifiedRb) {
+        const snapId = safeDecodeURIComponent(unifiedRb[1]!, 'snapshot ID')
         const body = await readJsonBody(req)
-        const driver = getDriver(body.conn)
+        const loaded = loadUnifiedSnapshot(snapId)
+        if (!loaded) {
+          sendJson(res, 404, { error: `Snapshot "${snapId}" not found` })
+          return
+        }
+        const driver =
+          loaded.source === 'ops'
+            ? getDriver(body.conn || loaded.snapshot.connectionId)
+            : body.conn
+              ? getDriver(body.conn)
+              : undefined
         try {
-          const snap = await rollbackSafeFix(driver, snapId)
+          const snap = await rollbackUnifiedSnapshot(snapId, driver)
           sendJson(res, 200, { ok: true, snapshot: snap })
         } catch (err) {
           const msg = formatFriendlyError(err)
@@ -1670,13 +1661,6 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             sendJson(res, 409, { error: msg })
           else throw err
         }
-        return
-      }
-
-      const legacyRb = /^\/api\/snapshots\/([^/]+)\/rollback$/.exec(path)
-      if (req.method === 'POST' && legacyRb) {
-        const snapId = safeDecodeURIComponent(legacyRb[1]!, 'snapshot ID')
-        sendJson(res, 200, await rollbackBucketSnapshot(snapId))
         return
       }
 

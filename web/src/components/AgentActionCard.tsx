@@ -2,12 +2,16 @@ import {
   ArrowRightLeft,
   ArrowUpRight,
   BarChart3,
+  Check,
   CheckCircle2,
+  Code2,
+  Copy,
   Database,
   FileSpreadsheet,
   History,
   Wrench,
 } from 'lucide-react'
+import { useState } from 'react'
 import type { Lang } from '../i18n'
 import type {
   AgentActionCard,
@@ -35,6 +39,8 @@ export function AgentActionCardView(props: {
 }) {
   const { card } = props
   const zh = props.lang === 'zh'
+  const [inlinePreview, setInlinePreview] = useState<'none' | 'diff' | 'hcl'>('none')
+  const [copiedHcl, setCopiedHcl] = useState(false)
 
   if (card.kind === 'safe_fix') {
     const sevCls =
@@ -43,6 +49,8 @@ export function AgentActionCardView(props: {
         : card.severity === 'high'
           ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
           : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+    const hasDiff = Boolean(card.diff?.trim())
+    const hasHcl = Boolean(card.terraformHcl?.trim())
     return (
       <div
         data-action-card="safe_fix"
@@ -64,6 +72,11 @@ export function AgentActionCardView(props: {
                 </span>
               )}
               <span className="truncate font-mono-num text-[10.5px] opacity-70">{card.bucket}</span>
+              {card.snapshotId && (
+                <span className="truncate font-mono-num text-[9.5px] opacity-50">
+                  {card.snapshotId}
+                </span>
+              )}
             </div>
             <div className="mt-1 font-semibold leading-snug">{card.title}</div>
             {card.summary && card.summary !== card.title && (
@@ -76,6 +89,84 @@ export function AgentActionCardView(props: {
             )}
           </div>
         </div>
+
+        {inlinePreview !== 'none' && (
+          <div
+            className="overflow-hidden rounded-lg border"
+            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+          >
+            <div
+              className="flex items-center justify-between border-b px-2.5 py-1 text-[10px] font-medium"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+            >
+              <div className="flex items-center gap-1">
+                {hasDiff && (
+                  <button
+                    type="button"
+                    onClick={() => setInlinePreview('diff')}
+                    className={`rounded px-1.5 py-0.5 transition ${
+                      inlinePreview === 'diff'
+                        ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                        : 'opacity-65 hover:opacity-100'
+                    }`}
+                  >
+                    Diff
+                  </button>
+                )}
+                {hasHcl && (
+                  <button
+                    type="button"
+                    onClick={() => setInlinePreview('hcl')}
+                    className={`rounded px-1.5 py-0.5 transition ${
+                      inlinePreview === 'hcl'
+                        ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                        : 'opacity-65 hover:opacity-100'
+                    }`}
+                  >
+                    Terraform HCL
+                  </button>
+                )}
+              </div>
+              {inlinePreview === 'hcl' && card.terraformHcl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      ?.writeText(card.terraformHcl || '')
+                      .then(() => {
+                        setCopiedHcl(true)
+                        setTimeout(() => setCopiedHcl(false), 1500)
+                      })
+                      .catch(() => {})
+                  }}
+                  className="inline-flex items-center gap-1 text-indigo-600 hover:underline dark:text-indigo-400"
+                >
+                  {copiedHcl ? <Check className="h-2.5 w-2.5" /> : <Copy className="h-2.5 w-2.5" />}
+                  {copiedHcl ? (zh ? '已复制' : 'Copied') : 'HCL'}
+                </button>
+              )}
+            </div>
+            <pre className="max-h-44 overflow-auto p-2.5 font-mono-num text-[10.5px] leading-relaxed">
+              {inlinePreview === 'diff' && card.diff
+                ? card.diff.split('\n').map((ln, idx) => (
+                    <div
+                      key={idx}
+                      className={
+                        ln.startsWith('+ ')
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : ln.startsWith('- ')
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'opacity-75'
+                      }
+                    >
+                      {ln}
+                    </div>
+                  ))
+                : card.terraformHcl}
+            </pre>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           {!card.applied && props.onPreviewSafeFix && (card.snapshotId || card.actionId) && (
             <button
@@ -91,6 +182,25 @@ export function AgentActionCardView(props: {
                 : zh
                   ? '预览 Diff 并修复'
                   : 'Preview Diff & Fix'}
+            </button>
+          )}
+          {(hasDiff || hasHcl) && (
+            <button
+              type="button"
+              onClick={() =>
+                setInlinePreview((cur) => (cur === 'none' ? (hasDiff ? 'diff' : 'hcl') : 'none'))
+              }
+              className="btn-ghost inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <Code2 className="h-3 w-3" />
+              {inlinePreview === 'none'
+                ? zh
+                  ? '展开 Diff / HCL'
+                  : 'Inspect Diff / HCL'
+                : zh
+                  ? '收起代码'
+                  : 'Hide'}
             </button>
           )}
           {card.applied && props.onOpenSnapshots && (

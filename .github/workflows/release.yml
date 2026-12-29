@@ -31,7 +31,7 @@ jobs:
       - run: pnpm lint
       - run: pnpm build
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: pnpm test:coverage
       - name: Install Playwright Chromium & run E2E regression gate
         run: |
           pnpm exec playwright install --with-deps chromium

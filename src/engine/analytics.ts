@@ -523,14 +523,13 @@ export async function analyzeBucketSpace(
         : { maxFolders: 12, perFolderMax: 500, defaultMaxObjects: 5_000 }
 
   const rawMaxObjects = opts?.maxObjects
+  const parsedMaxObjects =
+    typeof rawMaxObjects === 'number' && Number.isFinite(rawMaxObjects)
+      ? Math.trunc(rawMaxObjects)
+      : 0
   const maxObjects = Math.min(
     50_000,
-    Math.max(
-      100,
-      typeof rawMaxObjects === 'number' && Number.isFinite(rawMaxObjects)
-        ? Math.trunc(rawMaxObjects)
-        : tierBudget.defaultMaxObjects,
-    ),
+    Math.max(1, parsedMaxObjects >= 1 ? parsedMaxObjects : tierBudget.defaultMaxObjects),
   )
   const agg = new SpaceAggregator(bucket, prefix, driver.provider)
   const counter = { listCalls: 0, getCalls: 0 }
@@ -663,17 +662,16 @@ export async function analyzeBucketSpace(
 
   // Phase 2: Stratified directory sampling across all discovered top-level folders (concurrency 4)
   if (folders.length > 0) {
-    const foldersToSample = folders.slice(0, tierBudget.maxFolders)
-    if (folders.length > foldersToSample.length) truncated = true
     const remainingBudget = Math.max(0, maxObjects - agg.scannedObjects)
     if (remainingBudget === 0) {
       truncated = true
     } else {
+      const folderCapCount = Math.min(tierBudget.maxFolders, remainingBudget)
+      const foldersToSample = folders.slice(0, folderCapCount)
+      if (folders.length > foldersToSample.length) truncated = true
       sampledFolders = foldersToSample.length
-      const perFolderCap = Math.min(
-        tierBudget.perFolderMax,
-        Math.max(1, Math.floor(remainingBudget / Math.max(1, foldersToSample.length))),
-      )
+      const baseCap = Math.floor(remainingBudget / Math.max(1, foldersToSample.length))
+      const extraSlots = remainingBudget % Math.max(1, foldersToSample.length)
 
       let nextIdx = 0
       const workers = Array.from({ length: Math.min(4, foldersToSample.length) }, async () => {
@@ -681,28 +679,56 @@ export async function analyzeBucketSpace(
           checkAbort()
           const i = nextIdx++
           if (i >= foldersToSample.length) return
+          if (agg.scannedObjects >= maxObjects) {
+            truncated = true
+            return
+          }
           const folderPrefix = foldersToSample[i]!
+          const folderTargetCap = Math.min(
+            tierBudget.perFolderMax,
+            Math.max(1, baseCap + (i < extraSlots ? 1 : 0)),
+          )
           let cursor: string | undefined
           let folderCount = 0
           let folderPages = 0
-          while (folderCount < perFolderCap && folderPages < 5) {
+          while (
+            folderCount < folderTargetCap &&
+            folderPages < 5 &&
+            agg.scannedObjects < maxObjects
+          ) {
             checkAbort()
             folderPages++
             counter.listCalls++
+            const want = Math.min(
+              1000,
+              folderTargetCap - folderCount,
+              Math.max(1, maxObjects - agg.scannedObjects),
+            )
             const page = await driver.listObjects(bucket, {
               prefix: folderPrefix,
               delimiter: '',
               cursor,
-              maxKeys: Math.min(1000, perFolderCap - folderCount),
+              maxKeys: want,
             })
+            let hitCapInPage = false
             for (const o of page.objects) {
               if (o.isFolder) continue
+              if (agg.scannedObjects >= maxObjects || folderCount >= folderTargetCap) {
+                hitCapInPage = true
+                truncated = true
+                break
+              }
               agg.addObject(o.key, o.size, o.storageClass, o.lastModified)
               folderCount++
-              if (folderCount >= perFolderCap) break
             }
+            if (hitCapInPage) break
             if (!page.truncated) break
-            if (!page.nextCursor || folderCount >= perFolderCap || folderPages >= 5) {
+            if (
+              !page.nextCursor ||
+              folderCount >= folderTargetCap ||
+              folderPages >= 5 ||
+              agg.scannedObjects >= maxObjects
+            ) {
               truncated = true
               break
             }

@@ -1,9 +1,151 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
-  <rect x="92" y="92" width="840" height="840" rx="192" fill="#0E0F12"/>
-  <rect x="94" y="94" width="836" height="836" rx="190" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="4"/>
-  <g transform="translate(176 176) scale(28)">
-    <rect x="3.4" y="9.8" width="12.6" height="3.6" rx="1.8" fill="#F5F5F5"/>
-    <rect x="7.8" y="15.4" width="12.6" height="3.6" rx="1.8" fill="#F5F5F5"/>
-    <circle cx="18.6" cy="6.8" r="1.9" fill="#F5F5F5"/>
+  <defs>
+    <!-- Soft macOS Sequoia ambient shadow -->
+    <filter id="squircleShadow" x="20" y="30" width="984" height="984" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#0F172A" flood-opacity="0.16" />
+    </filter>
+
+    <!-- Warm pearl-alabaster studio surface -->
+    <linearGradient id="bgPearl" x1="512" y1="92" x2="512" y2="932" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="60%" stop-color="#F7F8FC" />
+      <stop offset="100%" stop-color="#E9EDF6" />
+    </linearGradient>
+
+    <linearGradient id="bgRim" x1="512" y1="92" x2="512" y2="932" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#CFD8EA" stop-opacity="0.9" />
+    </linearGradient>
+
+    <!-- Silky cobalt-indigo ambient glow beneath cloud -->
+    <filter id="cloudGlow" x="140" y="240" width="744" height="580" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="26" />
+    </filter>
+
+    <!-- Smooth internal diffusion for liquid glass depth -->
+    <filter id="glassSoft" x="120" y="220" width="784" height="580" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="16" />
+    </filter>
+
+    <filter id="rimSoft" x="140" y="240" width="744" height="540" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="6" />
+    </filter>
+
+    <!-- Main translucent sapphire-indigo glass body -->
+    <radialGradient id="cloudBase" cx="44%" cy="30%" r="74%" fx="40%" fy="25%">
+      <stop offset="0%" stop-color="#9BAEFF" />
+      <stop offset="38%" stop-color="#6B7CEB" />
+      <stop offset="74%" stop-color="#4A57C8" />
+      <stop offset="100%" stop-color="#363FA6" />
+    </radialGradient>
+
+    <!-- Translucent overlapping crown glass sphere -->
+    <radialGradient id="crownGlass" cx="46%" cy="26%" r="58%">
+      <stop offset="0%" stop-color="#E6ECFF" stop-opacity="0.62" />
+      <stop offset="52%" stop-color="#8A9CF7" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#4450C2" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Translucent overlapping left glass sphere -->
+    <radialGradient id="leftGlass" cx="38%" cy="42%" r="56%">
+      <stop offset="0%" stop-color="#D7E1FF" stop-opacity="0.54" />
+      <stop offset="56%" stop-color="#7183EC" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#3A44AE" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Translucent right glass lobe veil -->
+    <radialGradient id="rightGlass" cx="56%" cy="62%" r="60%">
+      <stop offset="0%" stop-color="#98CEFF" stop-opacity="0.62" />
+      <stop offset="48%" stop-color="#6378EA" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#333C9F" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Soft icy-sky bottom refraction bounce -->
+    <radialGradient id="bottomRefract" cx="68%" cy="88%" r="54%">
+      <stop offset="0%" stop-color="#A6DCFF" stop-opacity="0.88" />
+      <stop offset="48%" stop-color="#7694F7" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#4652C4" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Delicate inner overlapping glass curve highlight -->
+    <linearGradient id="innerArcStroke" x1="340" y1="420" x2="710" y2="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45" />
+      <stop offset="55%" stop-color="#B8C8FF" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#99D4FF" stop-opacity="0.12" />
+    </linearGradient>
+
+    <!-- Crisp glass silhouette edge -->
+    <linearGradient id="cloudEdge" x1="512" y1="296" x2="512" y2="692" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72" />
+      <stop offset="50%" stop-color="#BAC7FF" stop-opacity="0.26" />
+      <stop offset="100%" stop-color="#9BD4FF" stop-opacity="0.7" />
+    </linearGradient>
+
+    <!-- Canonical smooth cloud silhouette (optically centered in 1024x1024) -->
+    <path
+      id="cloudShape"
+      d="M 336 692
+         H 684
+         C 762 692 820 637 820 564
+         C 820 500 772 447 709 438
+         C 687 355 612 296 520 296
+         C 424 296 346 361 329 448
+         C 256 456 204 511 204 576
+         C 204 642 261 692 336 692 Z"
+    />
+    <clipPath id="cloudClip">
+      <use href="#cloudShape" />
+    </clipPath>
+  </defs>
+
+  <!-- Pearl-Alabaster macOS Squircle -->
+  <g filter="url(#squircleShadow)">
+    <rect x="92" y="92" width="840" height="840" rx="194" fill="url(#bgPearl)" />
+    <rect x="94" y="94" width="836" height="836" rx="192" stroke="url(#bgRim)" stroke-width="4" />
+  </g>
+
+  <!-- Subtle indigo ambient shadow cast onto pearl surface -->
+  <g opacity="0.3" filter="url(#cloudGlow)">
+    <use href="#cloudShape" transform="translate(0 28) scale(0.94 0.91)" transform-origin="512 520" fill="#4C5EE0" />
+  </g>
+
+  <!-- Silky Translucent Cobalt-Indigo Liquid Glass Cloud -->
+  <g>
+    <use href="#cloudShape" fill="url(#cloudBase)" />
+
+    <g clip-path="url(#cloudClip)">
+      <!-- Three smooth intersecting glass spheres for natural liquid-glass layering -->
+      <circle cx="518" cy="462" r="218" fill="url(#crownGlass)" />
+      <circle cx="354" cy="574" r="168" fill="url(#leftGlass)" />
+      <circle cx="654" cy="574" r="184" fill="url(#rightGlass)" />
+
+      <!-- Whisper-subtle smooth curved glass seam arcs (zero hard corners) -->
+      <circle
+        cx="518"
+        cy="474"
+        r="204"
+        stroke="url(#innerArcStroke)"
+        stroke-width="4"
+        filter="url(#rimSoft)"
+      />
+      <circle
+        cx="666"
+        cy="584"
+        r="168"
+        stroke="url(#innerArcStroke)"
+        stroke-width="3.5"
+        filter="url(#rimSoft)"
+      />
+
+      <!-- Soft icy-sky refraction bounce along lower right -->
+      <ellipse cx="660" cy="666" rx="220" ry="104" fill="url(#bottomRefract)" filter="url(#glassSoft)" />
+
+      <!-- Gentle broad top-crown diffused pearl reflection -->
+      <ellipse cx="496" cy="348" rx="134" ry="48" fill="#FFFFFF" fill-opacity="0.28" filter="url(#glassSoft)" />
+      <ellipse cx="316" cy="518" rx="76" ry="38" transform="rotate(-22 316 518)" fill="#FFFFFF" fill-opacity="0.22" filter="url(#glassSoft)" />
+    </g>
+
+    <!-- Delicate liquid-glass outer rim highlight -->
+    <use href="#cloudShape" stroke="url(#cloudEdge)" stroke-width="4.5" />
   </g>
 </svg>

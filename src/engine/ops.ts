@@ -26,12 +26,21 @@ import {
   computeHealthScore,
   type HealthScoreResult,
 } from '../storage/audit.js'
-import { computeUnifiedDiff } from '../storage/mutate.js'
+import {
+  applyBucketMutation,
+  type BucketConfigKind,
+  type BucketSnapshot,
+  computeUnifiedDiff,
+  listSnapshots,
+  loadSnapshot,
+  rollbackBucketSnapshot,
+} from '../storage/mutate.js'
 import {
   hasRestrictiveCondition,
   isWildcardPrincipal,
   normalizePolicyStatements,
 } from '../storage/policy-eval.js'
+import { renderLegacyMutationHcl, renderOpsStateHcl } from './hcl.js'
 
 export type SafeFixActionId =
   | 'enable_bpa'
@@ -377,12 +386,14 @@ export async function runDriverAudit(
   }
 }
 
+export type UnifiedSnapshotActionId = SafeFixActionId | `raw_${BucketConfigKind}`
+
 export interface OpsSnapshot {
   id: string
   createdAt: string
   connectionId: string
   bucket: string
-  actionId: SafeFixActionId
+  actionId: UnifiedSnapshotActionId
   title: string
   previousState: unknown
   proposedState: unknown
@@ -390,6 +401,8 @@ export interface OpsSnapshot {
   terraformHcl: string
   applied: boolean
   rolledBackAt?: string
+  source?: 'ops' | 'legacy'
+  legacyKind?: BucketConfigKind
 }
 
 function opsSnapshotsDir(): string {
@@ -404,7 +417,8 @@ export function listOpsSnapshots(limit = 40): OpsSnapshot[] {
   for (const name of readdirSync(dir)) {
     if (!name.endsWith('.json')) continue
     try {
-      out.push(JSON.parse(readFileSync(join(dir, name), 'utf8')) as OpsSnapshot)
+      const parsed = JSON.parse(readFileSync(join(dir, name), 'utf8')) as OpsSnapshot
+      out.push({ ...parsed, source: 'ops' })
     } catch {
       // skip
     }
@@ -438,10 +452,50 @@ export function loadOpsSnapshot(id: string): OpsSnapshot | null {
     ) {
       return null
     }
-    return parsed as OpsSnapshot
+    return { ...(parsed as OpsSnapshot), source: 'ops' }
   } catch {
     return null
   }
+}
+
+export function legacySnapshotToOpsView(snap: BucketSnapshot): OpsSnapshot {
+  const previousState = snap.existed ? snap.previousParsed : null
+  return {
+    id: snap.id,
+    createdAt: snap.createdAt,
+    connectionId: snap.profileName || 'default',
+    bucket: snap.bucket,
+    actionId: `raw_${snap.kind}`,
+    title: `Raw ${snap.kind} change on ${snap.bucket}`,
+    previousState,
+    proposedState: snap.proposedParsed,
+    diff: computeUnifiedDiff(previousState, snap.proposedParsed),
+    terraformHcl: renderLegacyMutationHcl(snap.bucket, snap.kind, snap.proposedParsed, 'apply'),
+    applied: Boolean(snap.applied),
+    ...(snap.rolledBackAt ? { rolledBackAt: snap.rolledBackAt } : {}),
+    source: 'legacy',
+    legacyKind: snap.kind,
+  }
+}
+
+export function listUnifiedSnapshots(limit = 50): OpsSnapshot[] {
+  const fetchLimit = Math.max(limit, 50)
+  const ops = listOpsSnapshots(fetchLimit)
+  const legacy = listSnapshots(fetchLimit).map(legacySnapshotToOpsView)
+  return [...ops, ...legacy].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit)
+}
+
+export function loadUnifiedSnapshot(
+  id: string,
+):
+  | { source: 'ops'; snapshot: OpsSnapshot }
+  | { source: 'legacy'; snapshot: OpsSnapshot; raw: BucketSnapshot }
+  | null {
+  const ops = loadOpsSnapshot(id)
+  if (ops) return { source: 'ops', snapshot: ops }
+  const legacy = loadSnapshot(id)
+  if (legacy) return { source: 'legacy', snapshot: legacySnapshotToOpsView(legacy), raw: legacy }
+  return null
 }
 
 function saveOpsSnapshot(snap: OpsSnapshot): void {
@@ -479,8 +533,6 @@ export async function previewSafeFix(
   let title = ''
   let previousState: unknown = null
   let proposedState: unknown = null
-  let terraformHcl = ''
-  const tfName = bucket.replace(/[^a-zA-Z0-9_]/g, '_')
 
   if (actionId === 'enable_bpa') {
     title = `Enable all 4 Block Public Access flags on ${bucket}`
@@ -496,7 +548,6 @@ export async function previewSafeFix(
       blockPublicPolicy: true,
       restrictPublicBuckets: true,
     } satisfies PublicAccessBlockConfig
-    terraformHcl = `resource "aws_s3_bucket_public_access_block" "${tfName}" {\n  bucket                  = "${bucket}"\n  block_public_acls       = true\n  ignore_public_acls      = true\n  block_public_policy     = true\n  restrict_public_buckets = true\n}`
   } else if (actionId === 'remove_public_policy_wildcard') {
     title = `Remove public wildcard Principal "*" policy statements on ${bucket}`
     previousState = gov.policy
@@ -510,9 +561,6 @@ export async function previewSafeFix(
         ),
     )
     proposedState = kept.length > 0 ? { ...(gov.policy || {}), Statement: kept } : null
-    terraformHcl = proposedState
-      ? `resource "aws_s3_bucket_policy" "${tfName}" {\n  bucket = "${bucket}"\n  policy = jsonencode(${JSON.stringify(proposedState, null, 2)})\n}`
-      : `# Delete overly permissive bucket policy on "${bucket}"`
   } else if (actionId === 'fix_128kib_lifecycle') {
     title = `Add 128 KiB minimum object size filter to IA lifecycle rules on ${bucket}`
     previousState = gov.lifecycleRules
@@ -521,8 +569,15 @@ export async function previewSafeFix(
       if (!hasIa || (r.minObjectSizeBytes ?? 0) >= 131072) return r
       return { ...r, minObjectSizeBytes: 131072 }
     })
-    terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  # Adds filter { object_size_greater_than = 131072 } while preserving existing rules\n}`
-  } else if (actionId === 'add_abort_mpu_7d' || actionId === 'abort_stale_multiparts') {
+  } else if (actionId === 'abort_stale_multiparts') {
+    title = `Abort ${gov.incompleteMultiparts.length} stale incomplete multipart upload(s) on ${bucket}`
+    previousState = {
+      incompleteMultiparts: gov.incompleteMultiparts.length,
+    }
+    proposedState = {
+      incompleteMultiparts: 0,
+    }
+  } else if (actionId === 'add_abort_mpu_7d') {
     title = `Abort ${gov.incompleteMultiparts.length} stale multipart(s) & enforce 7-day auto-abort rule on ${bucket}`
     previousState = {
       lifecycleRules: gov.lifecycleRules,
@@ -539,7 +594,6 @@ export async function previewSafeFix(
       },
     ]
     proposedState = { lifecycleRules: nextRules, incompleteMultiparts: 0 }
-    terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}_mpu" {\n  bucket = "${bucket}"\n  rule {\n    id     = "sagent-abort-incomplete-mpu-7d"\n    status = "Enabled"\n    abort_incomplete_multipart_upload { days_after_initiation = 7 }\n  }\n}`
   } else if (actionId === 'add_noncurrent_expire_90d') {
     title = `Add 90-day noncurrent version expiration lifecycle rule on ${bucket}`
     previousState = gov.lifecycleRules
@@ -552,7 +606,6 @@ export async function previewSafeFix(
         noncurrentExpirationDays: 90,
       },
     ]
-    terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}_ver" {\n  bucket = "${bucket}"\n  rule {\n    id     = "sagent-expire-noncurrent-90d"\n    status = "Enabled"\n    noncurrent_version_expiration { noncurrent_days = 90 }\n  }\n}`
   } else if (actionId === 'enable_encryption_aes256') {
     title = `Enable AES256 default server-side encryption on ${bucket}`
     previousState = {
@@ -560,7 +613,6 @@ export async function previewSafeFix(
       ...(gov.encryptionKmsKeyId ? { kmsKeyId: gov.encryptionKmsKeyId } : {}),
     }
     proposedState = { encryption: 'AES256' }
-    terraformHcl = `resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  rule { apply_server_side_encryption_by_default { sse_algorithm = "AES256" } }\n}`
   } else if (actionId === 'apply_cors_rule') {
     const newRule: CorsRule = extra?.corsRule || {
       id: 'sagent-cors-rule',
@@ -572,11 +624,11 @@ export async function previewSafeFix(
     title = `Add CORS rule for ${newRule.allowedOrigins.join(', ')} on ${bucket}`
     previousState = gov.corsRules
     proposedState = [...gov.corsRules, newRule]
-    terraformHcl = `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = "${bucket}"\n  cors_rule {\n    allowed_origins = ${JSON.stringify(newRule.allowedOrigins)}\n    allowed_methods = ${JSON.stringify(newRule.allowedMethods)}\n    allowed_headers = ${JSON.stringify(newRule.allowedHeaders || ['*'])}\n    max_age_seconds = ${newRule.maxAgeSeconds ?? 3600}\n  }\n}`
   } else {
     throw new Error(`Unsupported Safe Fix action: "${String(actionId)}".`)
   }
 
+  const terraformHcl = renderOpsStateHcl(bucket, actionId, proposedState, 'apply')
   const snap: OpsSnapshot = {
     id: `ops_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`,
     createdAt: new Date().toISOString(),
@@ -589,6 +641,7 @@ export async function previewSafeFix(
     diff: computeUnifiedDiff(previousState, proposedState),
     terraformHcl,
     applied: false,
+    source: 'ops',
   }
   saveOpsSnapshot(snap)
   return snap
@@ -630,12 +683,17 @@ export async function applySafeFix(
   ) {
     if (!driver.putBucketLifecycle) throw new Error('Driver does not support Lifecycle mutation.')
     await driver.putBucketLifecycle(snap.bucket, snap.proposedState as LifecycleRuleView[])
-  } else if (snap.actionId === 'add_abort_mpu_7d' || snap.actionId === 'abort_stale_multiparts') {
+  } else if (snap.actionId === 'abort_stale_multiparts') {
     const mpus = await driver.listMultipartUploads(snap.bucket, 200)
     for (const u of mpus) {
       await driver.abortMultipartUpload(snap.bucket, u.key, u.uploadId).catch(() => {})
     }
-    const next = snap.proposedState as { lifecycleRules: LifecycleRuleView[] }
+  } else if (snap.actionId === 'add_abort_mpu_7d') {
+    const mpus = await driver.listMultipartUploads(snap.bucket, 200)
+    for (const u of mpus) {
+      await driver.abortMultipartUpload(snap.bucket, u.key, u.uploadId).catch(() => {})
+    }
+    const next = snap.proposedState as { lifecycleRules?: LifecycleRuleView[] }
     if (driver.putBucketLifecycle && next?.lifecycleRules) {
       await driver.putBucketLifecycle(snap.bucket, next.lifecycleRules)
     }
@@ -684,10 +742,12 @@ export async function rollbackSafeFix(
     driver.putBucketLifecycle
   ) {
     await driver.putBucketLifecycle(snap.bucket, snap.previousState as LifecycleRuleView[])
-  } else if (
-    (snap.actionId === 'add_abort_mpu_7d' || snap.actionId === 'abort_stale_multiparts') &&
-    driver.putBucketLifecycle
-  ) {
+  } else if (snap.actionId === 'abort_stale_multiparts') {
+    const prev = snap.previousState as { lifecycleRules?: LifecycleRuleView[] } | null
+    if (prev?.lifecycleRules && driver.putBucketLifecycle) {
+      await driver.putBucketLifecycle(snap.bucket, prev.lifecycleRules)
+    }
+  } else if (snap.actionId === 'add_abort_mpu_7d' && driver.putBucketLifecycle) {
     const prev = snap.previousState as { lifecycleRules?: LifecycleRuleView[] }
     if (prev?.lifecycleRules) {
       await driver.putBucketLifecycle(snap.bucket, prev.lifecycleRules)
@@ -723,7 +783,7 @@ export async function rollbackSafeFix(
 
 /**
  * Compute a read-only rollback preview (reverse unified diff + restoration Terraform HCL)
- * for an OpsSnapshot without mutating live cloud state.
+ * for any unified snapshot (`ops_*` or legacy `snap_*`) without mutating live cloud state.
  */
 export function previewRollbackSafeFix(snap: OpsSnapshot): {
   currentState: unknown
@@ -731,142 +791,21 @@ export function previewRollbackSafeFix(snap: OpsSnapshot): {
   diff: string
   terraformHcl: string
 } {
-  const tfName = snap.bucket.replace(/[^a-zA-Z0-9_]/g, '_')
   const diff = computeUnifiedDiff(snap.proposedState, snap.previousState)
-  let terraformHcl = ''
-
-  if (snap.actionId === 'enable_bpa') {
-    const prev = (snap.previousState || {}) as Partial<PublicAccessBlockConfig>
-    terraformHcl = `resource "aws_s3_bucket_public_access_block" "${tfName}" {\n  bucket                  = "${snap.bucket}"\n  block_public_acls       = ${Boolean(prev.blockPublicAcls)}\n  ignore_public_acls      = ${Boolean(prev.ignorePublicAcls)}\n  block_public_policy     = ${Boolean(prev.blockPublicPolicy)}\n  restrict_public_buckets = ${Boolean(prev.restrictPublicBuckets)}\n}`
-  } else if (snap.actionId === 'remove_public_policy_wildcard') {
-    terraformHcl = snap.previousState
-      ? `resource "aws_s3_bucket_policy" "${tfName}" {\n  bucket = "${snap.bucket}"\n  policy = jsonencode(${JSON.stringify(snap.previousState, null, 2)})\n}`
-      : `# Rollback target for "${snap.bucket}" has no bucket policy; delete aws_s3_bucket_policy.${tfName} if present`
-  } else if (snap.actionId === 'enable_encryption_aes256') {
-    const prev = (snap.previousState || {}) as { encryption?: string; kmsKeyId?: string }
-    const prevAlgo = String(prev.encryption || 'None')
-    if (prevAlgo === 'None' || !prevAlgo) {
-      terraformHcl = `# Rollback target for "${snap.bucket}" is unencrypted (None).\n# Remove resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" from Terraform state/config.`
-    } else {
-      const kmsLine =
-        prevAlgo === 'aws:kms' && prev.kmsKeyId
-          ? `\n      kms_master_key_id = "${prev.kmsKeyId}"`
-          : ''
-      terraformHcl = `resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n  rule {\n    apply_server_side_encryption_by_default {\n      sse_algorithm = "${prevAlgo}"${kmsLine}\n    }\n  }\n}`
-    }
-  } else if (snap.actionId === 'apply_cors_rule') {
-    const prevRules = Array.isArray(snap.previousState) ? (snap.previousState as CorsRule[]) : []
-    if (prevRules.length === 0) {
-      terraformHcl = `# Rollback target for "${snap.bucket}" has no CORS rules.\n# Remove resource "aws_s3_bucket_cors_configuration" "${tfName}".`
-    } else {
-      const blocks = prevRules
-        .map((r) => {
-          const lines = [
-            '  cors_rule {',
-            `    allowed_origins = ${JSON.stringify(r.allowedOrigins)}`,
-            `    allowed_methods = ${JSON.stringify(r.allowedMethods)}`,
-          ]
-          if (Array.isArray(r.allowedHeaders) && r.allowedHeaders.length > 0) {
-            lines.push(`    allowed_headers = ${JSON.stringify(r.allowedHeaders)}`)
-          }
-          if (Array.isArray(r.exposeHeaders) && r.exposeHeaders.length > 0) {
-            lines.push(`    expose_headers  = ${JSON.stringify(r.exposeHeaders)}`)
-          }
-          if (typeof r.maxAgeSeconds === 'number' && Number.isFinite(r.maxAgeSeconds)) {
-            lines.push(`    max_age_seconds = ${Math.trunc(r.maxAgeSeconds)}`)
-          }
-          lines.push('  }')
-          return lines.join('\n')
-        })
-        .join('\n')
-      terraformHcl = `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n${blocks}\n}`
-    }
-  } else {
-    const prevRules = Array.isArray(snap.previousState)
-      ? (snap.previousState as LifecycleRuleView[])
-      : Array.isArray(
-            (snap.previousState as { lifecycleRules?: LifecycleRuleView[] })?.lifecycleRules,
-          )
-        ? (snap.previousState as { lifecycleRules: LifecycleRuleView[] }).lifecycleRules
-        : []
-    const mpuNote =
-      snap.actionId === 'add_abort_mpu_7d' || snap.actionId === 'abort_stale_multiparts'
-        ? '\n# Note: already-aborted multipart uploads cannot be restored; only prior lifecycle rules are restored.'
-        : ''
-    if (prevRules.length === 0) {
-      terraformHcl = `# Rollback target for "${snap.bucket}" has 0 lifecycle rules.\n# Remove resource "aws_s3_bucket_lifecycle_configuration" "${tfName}".${mpuNote}`
-    } else {
-      const blocks = prevRules
-        .map((r) => {
-          const lines: string[] = [
-            '  rule {',
-            `    id     = ${JSON.stringify(r.id)}`,
-            `    status = ${JSON.stringify(r.status)}`,
-          ]
-          const hasPrefix = typeof r.prefix === 'string' && r.prefix.length > 0
-          const hasMinSize =
-            typeof r.minObjectSizeBytes === 'number' &&
-            Number.isFinite(r.minObjectSizeBytes) &&
-            r.minObjectSizeBytes > 0
-          if (hasPrefix && hasMinSize) {
-            lines.push('    filter {')
-            lines.push('      and {')
-            lines.push(`        prefix                   = ${JSON.stringify(r.prefix)}`)
-            lines.push(`        object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
-            lines.push('      }')
-            lines.push('    }')
-          } else if (hasMinSize) {
-            lines.push('    filter {')
-            lines.push(`      object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
-            lines.push('    }')
-          } else {
-            lines.push(`    filter { prefix = ${JSON.stringify(r.prefix || '')} }`)
-          }
-          if (Array.isArray(r.transitions)) {
-            for (const tr of r.transitions) {
-              lines.push('    transition {')
-              if (typeof tr.days === 'number' && Number.isFinite(tr.days)) {
-                lines.push(`      days          = ${Math.trunc(tr.days)}`)
-              }
-              lines.push(`      storage_class = ${JSON.stringify(tr.storageClass)}`)
-              lines.push('    }')
-            }
-          }
-          if (typeof r.expirationDays === 'number' && Number.isFinite(r.expirationDays)) {
-            lines.push(`    expiration { days = ${Math.trunc(r.expirationDays)} }`)
-          }
-          if (
-            typeof r.noncurrentExpirationDays === 'number' &&
-            Number.isFinite(r.noncurrentExpirationDays)
-          ) {
-            lines.push(
-              `    noncurrent_version_expiration { noncurrent_days = ${Math.trunc(r.noncurrentExpirationDays)} }`,
-            )
-          }
-          if (
-            typeof r.abortIncompleteMultipartDays === 'number' &&
-            Number.isFinite(r.abortIncompleteMultipartDays)
-          ) {
-            lines.push(
-              `    abort_incomplete_multipart_upload { days_after_initiation = ${Math.trunc(r.abortIncompleteMultipartDays)} }`,
-            )
-          }
-          if (r.raw && typeof r.raw === 'object') {
-            const rawFilter =
-              (r.raw as Record<string, unknown>).Filter ?? (r.raw as Record<string, unknown>).filter
-            if (rawFilter && typeof rawFilter === 'object') {
-              lines.push(
-                `    # Original provider filter preserved in snapshot: ${JSON.stringify(rawFilter)}`,
-              )
-            }
-          }
-          lines.push('  }')
-          return lines.join('\n')
-        })
-        .join('\n')
-      terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n${blocks}\n}${mpuNote}`
-    }
-  }
+  const terraformHcl =
+    snap.source === 'legacy' || snap.legacyKind
+      ? renderLegacyMutationHcl(
+          snap.bucket,
+          (snap.legacyKind || String(snap.actionId).replace(/^raw_/, '')) as BucketConfigKind,
+          snap.previousState,
+          'rollback',
+        )
+      : renderOpsStateHcl(
+          snap.bucket,
+          snap.actionId as SafeFixActionId,
+          snap.previousState,
+          'rollback',
+        )
 
   return {
     currentState: snap.proposedState,
@@ -874,6 +813,59 @@ export function previewRollbackSafeFix(snap: OpsSnapshot): {
     diff,
     terraformHcl,
   }
+}
+
+export async function applyUnifiedSnapshot(
+  snapshotId: string,
+  driver?: StorageDriver,
+): Promise<OpsSnapshot> {
+  const loaded = loadUnifiedSnapshot(snapshotId)
+  if (!loaded) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (loaded.source === 'ops') {
+    if (!driver) throw new Error(`Connection driver is required to apply snapshot "${snapshotId}".`)
+    return await applySafeFix(driver, snapshotId)
+  }
+  if (
+    driver &&
+    loaded.raw.profileName &&
+    driver.id.toLowerCase() !== 'sandbox' &&
+    loaded.raw.profileName.toLowerCase() !== driver.id.toLowerCase()
+  ) {
+    throw new Error(
+      `Snapshot "${snapshotId}" belongs to connection "${loaded.raw.profileName}", not "${driver.id}".`,
+    )
+  }
+  await applyBucketMutation(snapshotId)
+  const refreshed = loadSnapshot(snapshotId)
+  if (!refreshed) throw new Error(`Snapshot "${snapshotId}" disappeared after apply.`)
+  return legacySnapshotToOpsView(refreshed)
+}
+
+export async function rollbackUnifiedSnapshot(
+  snapshotId: string,
+  driver?: StorageDriver,
+): Promise<OpsSnapshot> {
+  const loaded = loadUnifiedSnapshot(snapshotId)
+  if (!loaded) throw new Error(`Snapshot "${snapshotId}" not found.`)
+  if (loaded.source === 'ops') {
+    if (!driver)
+      throw new Error(`Connection driver is required to roll back snapshot "${snapshotId}".`)
+    return await rollbackSafeFix(driver, snapshotId)
+  }
+  if (
+    driver &&
+    loaded.raw.profileName &&
+    driver.id.toLowerCase() !== 'sandbox' &&
+    loaded.raw.profileName.toLowerCase() !== driver.id.toLowerCase()
+  ) {
+    throw new Error(
+      `Snapshot "${snapshotId}" belongs to connection "${loaded.raw.profileName}", not "${driver.id}".`,
+    )
+  }
+  await rollbackBucketSnapshot(snapshotId)
+  const refreshed = loadSnapshot(snapshotId)
+  if (!refreshed) throw new Error(`Snapshot "${snapshotId}" disappeared after rollback.`)
+  return legacySnapshotToOpsView(refreshed)
 }
 
 export interface DeletedObjectCandidate {

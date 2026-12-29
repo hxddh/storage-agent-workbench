@@ -804,8 +804,8 @@ test.describe('Storage Agent Workbench Automated E2E Regression Suite', () => {
     const { consoleErrors, failedRequests } = attachGuards(page)
     await openWorkbench(page)
 
-    // 1. Design D BrandMark rendered in Sidebar and Agent toggle button
-    const brandMarks = page.locator('svg[data-brand-mark="design-d"]')
+    // 1. Logo 01 (glass-cloud-01) BrandMark rendered in Sidebar and Agent toggle button
+    const brandMarks = page.locator('svg[data-brand-mark="glass-cloud-01"]')
     await expect(brandMarks.first()).toBeVisible()
     expect(await brandMarks.count()).toBeGreaterThanOrEqual(2)
 
