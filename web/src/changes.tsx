@@ -374,6 +374,20 @@ export function useChangeFlow(
     settle?.(false)
   }, [])
 
+  /** Tells how background work ended. Does nothing while it runs, or if that was told already. */
+  const reportEnd = useCallback((id: string) => {
+    void fetchChange(id).then(
+      (c) => {
+        if (c.status === 'applying' || !background.current.delete(id)) return
+        if (c.status === 'applied') {
+          const title = changeTitle(latest.current.lang, c)
+          latest.current.notify(`${latest.current.lang === 'zh' ? '已完成' : 'Done'}: ${title}`)
+        } else setShown((cur) => (cur.length > 0 ? cur : [c]))
+      },
+      () => {},
+    )
+  }, [])
+
   const api = useMemo<ChangeApi>(() => {
     const say = (zh: string, en: string) => (latest.current.lang === 'zh' ? zh : en)
 
@@ -403,6 +417,7 @@ export function useChangeFlow(
         background.current.add(c.id)
         setShown([])
         latest.current.notify(`${say('已开始', 'Started')}: ${title}`)
+        reportEnd(c.id)
       } else {
         setShown([c])
       }
@@ -531,7 +546,7 @@ export function useChangeFlow(
       },
     }
     return api
-  }, [])
+  }, [reportEnd])
 
   // Keep an open dialog, and the outcome of background work, in step with the server.
   const shownIds = useRef<string[]>([])
@@ -541,13 +556,7 @@ export function useChangeFlow(
       const { id, status } = (ev as CustomEvent<ChangeEventDetail>).detail
       if (!id || !status || status === 'applying') return
       if (background.current.has(id)) {
-        background.current.delete(id)
-        void fetchChange(id).then((c) => {
-          if (c.status === 'applied') {
-            const title = changeTitle(latest.current.lang, c)
-            latest.current.notify(`${latest.current.lang === 'zh' ? '已完成' : 'Done'}: ${title}`)
-          } else setShown((cur) => (cur.length > 0 ? cur : [c]))
-        })
+        reportEnd(id)
       } else if (shownIds.current.includes(id) && !answer.current) {
         // The event has no share link, so never replace a result that shows one.
         void fetchChange(id).then((c) =>
@@ -557,7 +566,7 @@ export function useChangeFlow(
     }
     window.addEventListener(CHANGE_EVENT, onChange)
     return () => window.removeEventListener(CHANGE_EVENT, onChange)
-  }, [])
+  }, [reportEnd])
 
   const zh = lang === 'zh'
   const first = shown[0]
@@ -580,6 +589,8 @@ export function useChangeFlow(
       if (done.status === 'applying') {
         background.current.add(done.id)
         setShown([])
+        // It may have ended before this answer arrived.
+        reportEnd(done.id)
       } else setShown([done])
     } catch (err) {
       notify(messageOf(err), 'err')

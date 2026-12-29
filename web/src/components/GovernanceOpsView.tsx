@@ -310,7 +310,7 @@ export function GovernanceOpsView(props: {
   const [govError, setGovError] = useState('')
   const [drafts, setDrafts] = useState<Drafts>({})
   const [savingKind, setSavingKind] = useState<Editable | null>(null)
-  useDirty('governance', Object.keys(drafts).length > 0)
+  useDirty('governance', Object.keys(drafts).length > 0, () => setDrafts({}))
 
   // Undelete state
   const [deleted, setDeleted] = useState<DeletedObject[]>([])
@@ -461,10 +461,8 @@ export function GovernanceOpsView(props: {
   useEffect(() => {
     if (!props.focusTool) return
     const { tool } = props.focusTool
-    guard(() => {
-      setLastTool(tool)
-      setSubTab(tool)
-    })
+    setLastTool(tool)
+    setSubTab(tool)
     if (props.focusTool.tool === 'xray' && props.focusTool.xrayUrl) {
       const targetUrl = props.focusTool.xrayUrl
       const seq = ++xraySeqRef.current

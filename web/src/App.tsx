@@ -1204,8 +1204,18 @@ export function App() {
           onClose={() => setPaletteOpen(false)}
           onSelectBucket={(c, b) => guard(() => navigateLocation(c, b, ''))}
           onSelectTab={(tab) => guard(() => setActiveTab(tab))}
-          onOpenInsightsMode={(mode) => guard(() => setInsightsMode({ mode, nonce: Date.now() }))}
-          onOpenGovTool={(tool, xrayUrl) => setGovFocusTool({ tool, xrayUrl, nonce: Date.now() })}
+          onOpenInsightsMode={(mode) =>
+            guard(() => {
+              setActiveTab('insights')
+              setInsightsMode({ mode, nonce: Date.now() })
+            })
+          }
+          onOpenGovTool={(tool, xrayUrl) =>
+            guard(() => {
+              setActiveTab('governance')
+              setGovFocusTool({ tool, xrayUrl, nonce: Date.now() })
+            })
+          }
           onOpenChanges={() => setChangesOpen(true)}
           onJumpUri={(u) => void jumpToUri(u)}
           onAskCopilot={(prompt) => {

@@ -3,6 +3,13 @@ import { X } from 'lucide-react'
 import { type ReactNode, useEffect, useRef } from 'react'
 
 const stack: symbol[] = []
+/** A button that is disabled while it works loses the focus before its dialog opens. */
+let lastFocused: HTMLElement | null = null
+if (typeof document !== 'undefined') {
+  document.addEventListener('focusin', (e) => {
+    lastFocused = e.target as HTMLElement
+  })
+}
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex="0"]'
 
@@ -26,7 +33,8 @@ export function Dialog(props: {
   useEffect(() => {
     const me = Symbol('dialog')
     stack.push(me)
-    const before = document.activeElement as HTMLElement | null
+    const active = document.activeElement as HTMLElement | null
+    const before = active && active !== document.body ? active : lastFocused
     const panel = panelRef.current!
     if (!panel.contains(document.activeElement)) {
       const wanted = panel.querySelector<HTMLElement>('[data-autofocus]')
@@ -66,7 +74,12 @@ export function Dialog(props: {
     return () => {
       window.removeEventListener('keydown', onKey, true)
       stack.splice(stack.indexOf(me), 1)
-      before?.focus?.()
+      before?.focus()
+      if (document.activeElement === before) return
+      // It may still be disabled until the view hears the answer.
+      setTimeout(() => {
+        if (document.activeElement === document.body) before?.focus()
+      }, 50)
     }
   }, [])
 
