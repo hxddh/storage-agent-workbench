@@ -10,8 +10,13 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { readUserConfig, type StorageProfile, upsertStorageProfile } from '../state/files.js'
-import { resolveStorageProfile } from '../storage/s3.js'
+import {
+  NoConnectionError,
+  readUserConfig,
+  resolveStorageProfile,
+  type StorageProfile,
+  upsertStorageProfile,
+} from '../state/files.js'
 import { CosStorageDriver } from './cos.js'
 import { OssStorageDriver } from './oss.js'
 import { S3StorageDriver } from './s3.js'
@@ -48,32 +53,13 @@ export function getDriver(connectionId?: string): StorageDriver {
   const id = (connectionId || '').trim()
   if (id === 'sandbox') return getSandboxDriver()
 
-  const cfg = readUserConfig()
-  const profiles = cfg.storageProfiles || []
-  let chosen: StorageProfile | undefined
-  if (id) {
-    chosen = profiles.find((p) => p.name.toLowerCase() === id.toLowerCase())
-    if (!chosen) {
-      try {
-        chosen = resolveStorageProfile(id)
-      } catch {
-        throw new Error(`Storage connection "${id}" not found.`)
-      }
-    }
-  } else if (cfg.defaultStorageProfile) {
-    chosen =
-      profiles.find((p) => p.name.toLowerCase() === cfg.defaultStorageProfile!.toLowerCase()) ||
-      profiles[0]
-  } else {
-    chosen = profiles[0]
-  }
-
-  if (!chosen) {
-    try {
-      chosen = resolveStorageProfile()
-    } catch {
-      return getSandboxDriver()
-    }
+  let chosen: StorageProfile
+  try {
+    chosen = resolveStorageProfile(id || undefined)
+  } catch (err) {
+    // Nothing is connected yet: show the demo data. A named connection must exist.
+    if (err instanceof NoConnectionError && !id) return getSandboxDriver()
+    throw err
   }
 
   const secretHash = createHash('sha256')
@@ -310,6 +296,44 @@ export function importDiscoveredConnection(conn: DiscoveredConnection): StorageP
   upsertStorageProfile(profile, true)
   clearDriverCache(profile.name)
   return profile
+}
+
+export interface ConnectionInfo {
+  id: string
+  name: string
+  provider: string
+  region: string
+  endpoint?: string
+  defaultBucket?: string
+  isDefault: boolean
+  builtIn: boolean
+}
+
+/** Saved connections without their secrets, then the built-in sandbox. */
+export function listConnections(): ConnectionInfo[] {
+  const cfg = readUserConfig()
+  const saved = cfg.storageProfiles ?? []
+  const fallback = cfg.defaultStorageProfile?.toLowerCase() ?? saved[0]?.name.toLowerCase()
+  return [
+    ...saved.map((p) => ({
+      id: p.name,
+      name: p.name,
+      provider: p.provider,
+      region: p.region,
+      endpoint: p.endpoint,
+      defaultBucket: p.defaultBucket,
+      isDefault: p.name.toLowerCase() === fallback,
+      builtIn: false,
+    })),
+    {
+      id: 'sandbox',
+      name: 'Sandbox (Demo)',
+      provider: 'sandbox',
+      region: 'us-east-1',
+      isDefault: saved.length === 0,
+      builtIn: true,
+    },
+  ]
 }
 
 export const PROVIDER_CATALOG = [

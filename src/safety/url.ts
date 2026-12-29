@@ -1,9 +1,4 @@
-/**
- * Single-source URL SSRF, Bucket Name, and Public Access Block runtime validators.
- * Shared across S3/OSS/COS drivers, CORS probe, AI model clients, Safe Mutation, and Web API.
- */
-import type { PublicAccessBlockConfig } from '../drivers/types.js'
-
+/** Checks on URLs and bucket names that come from people, files or models. */
 const METADATA_HOSTNAMES = new Set([
   '169.254.169.254',
   '100.100.100.200',
@@ -140,73 +135,4 @@ export function validateBucketName(
     return { ok: false, error: 'Invalid bucket name: cannot be formatted as an IPv4 address.' }
   }
   return { ok: true, name }
-}
-
-const PASCAL_BPA_KEYS = [
-  'BlockPublicAcls',
-  'IgnorePublicAcls',
-  'BlockPublicPolicy',
-  'RestrictPublicBuckets',
-] as const
-
-export interface StrictPascalBpaSpec {
-  BlockPublicAcls: boolean
-  IgnorePublicAcls: boolean
-  BlockPublicPolicy: boolean
-  RestrictPublicBuckets: boolean
-}
-
-/**
- * Strictly validates an AWS PascalCase PublicAccessBlock spec:
- * every one of the 4 keys MUST be a genuine JSON boolean (never `"false"` or omitted).
- */
-export function parseStrictPascalBpaSpec(raw: unknown): StrictPascalBpaSpec {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('public-access-block requires a JSON object with 4 boolean flags.')
-  }
-  const rec = raw as Record<string, unknown>
-  for (const key of PASCAL_BPA_KEYS) {
-    if (typeof rec[key] !== 'boolean') {
-      throw new Error(
-        `Invalid public-access-block flag "${key}": expected strict boolean (true/false), got ${typeof rec[key]}.`,
-      )
-    }
-  }
-  return {
-    BlockPublicAcls: rec.BlockPublicAcls as boolean,
-    IgnorePublicAcls: rec.IgnorePublicAcls as boolean,
-    BlockPublicPolicy: rec.BlockPublicPolicy as boolean,
-    RestrictPublicBuckets: rec.RestrictPublicBuckets as boolean,
-  }
-}
-
-const CAMEL_BPA_KEYS = [
-  'blockPublicAcls',
-  'ignorePublicAcls',
-  'blockPublicPolicy',
-  'restrictPublicBuckets',
-] as const
-
-/**
- * Strictly validates a camelCase PublicAccessBlockConfig (used by Web API & drivers):
- * all 4 fields MUST be genuine JSON booleans.
- */
-export function parseStrictBpaConfig(raw: unknown): PublicAccessBlockConfig {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('publicAccessBlock must be a JSON object with 4 boolean flags.')
-  }
-  const rec = raw as Record<string, unknown>
-  for (const key of CAMEL_BPA_KEYS) {
-    if (typeof rec[key] !== 'boolean') {
-      throw new Error(
-        `Invalid publicAccessBlock.${key}: expected strict boolean (true/false), got ${typeof rec[key]}.`,
-      )
-    }
-  }
-  return {
-    blockPublicAcls: rec.blockPublicAcls as boolean,
-    ignorePublicAcls: rec.ignorePublicAcls as boolean,
-    blockPublicPolicy: rec.blockPublicPolicy as boolean,
-    restrictPublicBuckets: rec.restrictPublicBuckets as boolean,
-  }
 }

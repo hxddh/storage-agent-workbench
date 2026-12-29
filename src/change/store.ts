@@ -99,3 +99,8 @@ export function saveChange(change: Change): Change {
     .run(next.status, JSON.stringify(body), next.id)
   return next
 }
+
+/** Changes when another process (the CLI, an MCP server) writes to the state database. */
+export function externalWriteCounter(): number {
+  return Number(Object.values(getDb().prepare('PRAGMA data_version').get() ?? {})[0] ?? 0)
+}

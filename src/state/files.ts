@@ -338,6 +338,8 @@ export function removeStorageProfile(name: string): boolean {
   })
 }
 
+export class NoConnectionError extends Error {}
+
 /** Named connection, else the default one, else ambient AWS credentials. */
 export function resolveStorageProfile(name?: string): StorageProfile {
   const cfg = readUserConfig()
@@ -348,10 +350,10 @@ export function resolveStorageProfile(name?: string): StorageProfile {
   if (!name && profiles[0]) return profiles[0]
   const ambient = readAmbientAwsProfile(name)
   if (ambient) return ambient
-  throw new Error(
+  throw new NoConnectionError(
     name
       ? `Storage connection "${name}" not found.`
-      : 'No storage connection or AWS credentials found. Run "sagent connect" to add one.',
+      : 'No storage connection or AWS credentials found. Run "sagent storage" to add one.',
   )
 }
 
