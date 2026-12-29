@@ -21,6 +21,7 @@ import {
   applySafeFix,
   listOpsSnapshots,
   loadOpsSnapshot,
+  previewRollbackSafeFix,
   previewSafeFix,
   probeCors,
   restoreDeletedObjects,
@@ -425,6 +426,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           if (!snap) throw new Error(`Snapshot "${snapId}" not found`)
           const driver = getDriver(profile || snap.connectionId)
           if (export_terraform_only) {
+            const rbPreview = previewRollbackSafeFix(snap)
             return redactSecrets(
               JSON.stringify(
                 {
@@ -432,14 +434,14 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
                   connectionId: driver.id,
                   bucket: snap.bucket,
                   actionId: snap.actionId,
-                  title: snap.title,
+                  title: `Rollback: ${snap.title}`,
                   status: 'rollback-preview',
                   applied: false,
                   previewOnly: true,
-                  previousState: snap.previousState,
-                  proposedState: snap.proposedState,
-                  diff: snap.diff,
-                  terraformHcl: snap.terraformHcl,
+                  currentState: rbPreview.currentState,
+                  restoreTargetState: rbPreview.restoreTargetState,
+                  diff: rbPreview.diff,
+                  terraformHcl: rbPreview.terraformHcl,
                   rolledBackAt: snap.rolledBackAt,
                 },
                 null,

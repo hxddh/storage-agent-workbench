@@ -178,7 +178,7 @@ export function extractActionCardsFromToolResult(
       typeof out.totalBytes === 'number'
     ) {
       const bkt = String(out.bucket || bucket)
-      const pfx = String(out.prefix || keyOrPrefix)
+      const pfx = typeof out.prefix === 'string' ? out.prefix : keyOrPrefix
       const scannedObj = Number(out.scannedObjects ?? out.totalObjects ?? 0)
       const smallCnt = Number(out.smallObjectCount ?? 0)
       const monthlyUsd = Number(out.estimatedMonthlyUsd ?? 0)

@@ -449,7 +449,7 @@ describe('Layer 4: Full-Loop Agent Runtime, SSE Stream, Mid-Turn Steer, Approval
       body: JSON.stringify({
         conn: 'sandbox',
         bucket: 'prod-datalake',
-        actionId: 'enable_encryption_aes256',
+        actionId: 'enable_bpa',
       }),
     })
     expect(snapRes.status).toBe(200)
@@ -475,6 +475,10 @@ describe('Layer 4: Full-Loop Agent Runtime, SSE Stream, Mid-Turn Steer, Approval
     const rbSessText = await rbSessRes.text()
     expect(rbSessText).toContain('rollback-preview')
     expect(rbSessText).toContain('\\"previewOnly\\": true')
+    expect(rbSessText).toContain('restoreTargetState')
+    expect(rbSessText).toContain('block_public_policy     = false')
+    expect(rbSessText).toContain('restrict_public_buckets = false')
+    expect(rbSessText).not.toContain('block_public_policy     = true')
 
     // Regression for Codex P2: abort_stale_multiparts MUST be classified as risk='destructive'
     let mpuStep = 0

@@ -169,6 +169,33 @@ describe('Layer 1: Cross-Boundary API & Action Card Contracts', () => {
       expect(parsedExact.metrics.find((m) => m.label === 'Objects')?.value).toBe('88')
     }
 
+    // Inventory analysis with params.key supplying manifest and whole-bucket out.prefix='' MUST preserve prefix: ''
+    const invCards = extractActionCardsFromToolResult(
+      'call_inv_1',
+      'inspect_storage',
+      {
+        operation: 'inventory_analyze',
+        target: 's3://prod-datalake',
+        params: { key: 'inventory/manifest.json' },
+      },
+      {
+        connectionId: 'prod-aws',
+        bucket: 'prod-datalake',
+        prefix: '',
+        totalBytes: 4096,
+        scannedObjects: 12,
+        truncated: false,
+        smallObjectCount: 2,
+        estimatedMonthlyUsd: 0.01,
+      },
+    )
+    const parsedInv = AgentActionCardSchema.parse(invCards[0])
+    expect(parsedInv.kind).toBe('insight_summary')
+    if (parsedInv.kind === 'insight_summary') {
+      expect(parsedInv.prefix).toBe('')
+      expect(parsedInv.title).toBe('prod-datalake')
+    }
+
     // SQL query card uses resolved out.connectionId when profile omitted
     const sqlCards = extractActionCardsFromToolResult(
       'call_sql_1',

@@ -721,6 +721,85 @@ export async function rollbackSafeFix(
   return snap
 }
 
+/**
+ * Compute a read-only rollback preview (reverse unified diff + restoration Terraform HCL)
+ * for an OpsSnapshot without mutating live cloud state.
+ */
+export function previewRollbackSafeFix(snap: OpsSnapshot): {
+  currentState: unknown
+  restoreTargetState: unknown
+  diff: string
+  terraformHcl: string
+} {
+  const tfName = snap.bucket.replace(/[^a-zA-Z0-9_]/g, '_')
+  const diff = computeUnifiedDiff(snap.proposedState, snap.previousState)
+  let terraformHcl = ''
+
+  if (snap.actionId === 'enable_bpa') {
+    const prev = (snap.previousState || {}) as Partial<PublicAccessBlockConfig>
+    terraformHcl = `resource "aws_s3_bucket_public_access_block" "${tfName}" {\n  bucket                  = "${snap.bucket}"\n  block_public_acls       = ${Boolean(prev.blockPublicAcls)}\n  ignore_public_acls      = ${Boolean(prev.ignorePublicAcls)}\n  block_public_policy     = ${Boolean(prev.blockPublicPolicy)}\n  restrict_public_buckets = ${Boolean(prev.restrictPublicBuckets)}\n}`
+  } else if (snap.actionId === 'remove_public_policy_wildcard') {
+    terraformHcl = snap.previousState
+      ? `resource "aws_s3_bucket_policy" "${tfName}" {\n  bucket = "${snap.bucket}"\n  policy = jsonencode(${JSON.stringify(snap.previousState, null, 2)})\n}`
+      : `# Rollback target for "${snap.bucket}" has no bucket policy; delete aws_s3_bucket_policy.${tfName} if present`
+  } else if (snap.actionId === 'enable_encryption_aes256') {
+    const prev = (snap.previousState || {}) as { encryption?: string; kmsKeyId?: string }
+    const prevAlgo = String(prev.encryption || 'None')
+    if (prevAlgo === 'None' || !prevAlgo) {
+      terraformHcl = `# Rollback target for "${snap.bucket}" is unencrypted (None).\n# Remove resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" from Terraform state/config.`
+    } else {
+      const kmsLine =
+        prevAlgo === 'aws:kms' && prev.kmsKeyId
+          ? `\n      kms_master_key_id = "${prev.kmsKeyId}"`
+          : ''
+      terraformHcl = `resource "aws_s3_bucket_server_side_encryption_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n  rule {\n    apply_server_side_encryption_by_default {\n      sse_algorithm = "${prevAlgo}"${kmsLine}\n    }\n  }\n}`
+    }
+  } else if (snap.actionId === 'apply_cors_rule') {
+    const prevRules = Array.isArray(snap.previousState) ? (snap.previousState as CorsRule[]) : []
+    if (prevRules.length === 0) {
+      terraformHcl = `# Rollback target for "${snap.bucket}" has no CORS rules.\n# Remove resource "aws_s3_bucket_cors_configuration" "${tfName}".`
+    } else {
+      const blocks = prevRules
+        .map(
+          (r) =>
+            `  cors_rule {\n    allowed_origins = ${JSON.stringify(r.allowedOrigins)}\n    allowed_methods = ${JSON.stringify(r.allowedMethods)}\n    allowed_headers = ${JSON.stringify(r.allowedHeaders ?? ['*'])}\n    max_age_seconds = ${r.maxAgeSeconds ?? 3600}\n  }`,
+        )
+        .join('\n')
+      terraformHcl = `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n${blocks}\n}`
+    }
+  } else {
+    const prevRules = Array.isArray(snap.previousState)
+      ? (snap.previousState as LifecycleRuleView[])
+      : Array.isArray(
+            (snap.previousState as { lifecycleRules?: LifecycleRuleView[] })?.lifecycleRules,
+          )
+        ? (snap.previousState as { lifecycleRules: LifecycleRuleView[] }).lifecycleRules
+        : []
+    const mpuNote =
+      snap.actionId === 'add_abort_mpu_7d' || snap.actionId === 'abort_stale_multiparts'
+        ? '\n# Note: already-aborted multipart uploads cannot be restored; only prior lifecycle rules are restored.'
+        : ''
+    if (prevRules.length === 0) {
+      terraformHcl = `# Rollback target for "${snap.bucket}" has 0 lifecycle rules.\n# Remove resource "aws_s3_bucket_lifecycle_configuration" "${tfName}".${mpuNote}`
+    } else {
+      const blocks = prevRules
+        .map(
+          (r) =>
+            `  rule {\n    id     = ${JSON.stringify(r.id)}\n    status = ${JSON.stringify(r.status)}\n    filter { prefix = ${JSON.stringify(r.prefix || '')} }\n  }`,
+        )
+        .join('\n')
+      terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n${blocks}\n}${mpuNote}`
+    }
+  }
+
+  return {
+    currentState: snap.proposedState,
+    restoreTargetState: snap.previousState,
+    diff,
+    terraformHcl,
+  }
+}
+
 export interface DeletedObjectCandidate {
   key: string
   deleteMarkerVersionId: string
