@@ -817,15 +817,13 @@ function decodeXmlEntities(str: string): string {
 }
 
 function parseXmlDocument(xml: string): XmlNode | null {
-  const cleaned = xml
-    .replace(/<\?[\s\S]*?\?>/g, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .trim()
+  const cleaned = xml.trim()
   if (!cleaned) return null
 
   const root: XmlNode = { name: '__root__', children: [], text: '' }
   const stack: XmlNode[] = [root]
-  const tokenRe = /<!\[CDATA\[[\s\S]*?\]\]>|<\/?[^>]+>|[^<]+/g
+  const tokenRe =
+    /<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<\/?(?:[^>"']|"[^"]*"|'[^']*')+>|[^<]+/g
   let lastIndex = 0
 
   for (const m of cleaned.matchAll(tokenRe)) {
@@ -836,7 +834,9 @@ function parseXmlDocument(xml: string): XmlNode | null {
     if (!top) return null
 
     if (tok.startsWith('<![CDATA[')) {
+      if (stack.length <= 1) return null
       top.text += tok.slice(9, -3)
+    } else if (tok.startsWith('<!--') || tok.startsWith('<?')) {
     } else if (tok.startsWith('</')) {
       const closeName = tok
         .slice(2, -1)
@@ -853,6 +853,10 @@ function parseXmlDocument(xml: string): XmlNode | null {
       top.children.push(node)
       if (!selfClosing) stack.push(node)
     } else {
+      if (stack.length === 1) {
+        if (tok.trim().length > 0) return null
+        continue
+      }
       top.text += decodeXmlEntities(tok)
     }
   }

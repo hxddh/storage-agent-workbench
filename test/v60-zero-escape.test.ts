@@ -1263,6 +1263,30 @@ describe('v60 Zero-Escape Suite', () => {
       expect(dsseHcl).toContain(
         'kms_master_key_id = "arn:aws:kms:us-east-1:111111111111:key/dsse-1"',
       )
+
+      // 7. CDATA containing comment/PI-like text MUST be preserved verbatim (never stripped to empty prefix = "")
+      liveLifecycleXml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!-- real xml comment outside cdata -->',
+        '<LifecycleConfiguration>',
+        '  <Rule>',
+        '    <ID>cdata-comment-prefix</ID>',
+        '    <Filter><Prefix><![CDATA[<!--cleanup-->]]></Prefix></Filter>',
+        '    <Status>Enabled</Status>',
+        '    <Expiration><Days>1</Days></Expiration>',
+        '  </Rule>',
+        '</LifecycleConfiguration>',
+      ].join('')
+      const propCdata = await proposeBucketMutation({
+        profileName: 'xml-test',
+        bucket: 'xml-bkt',
+        kind: 'lifecycle',
+        proposed: [{ id: 'other-2', status: 'Enabled', prefix: 'z/', expirationDays: 60 }],
+      })
+      expect(propCdata.terraformHcl).toContain('filter { prefix = "<!--cleanup-->" }')
+      const rbCdata = previewRollbackSafeFix(loadUnifiedSnapshot(propCdata.snapshot.id)!.snapshot)
+      expect(rbCdata.terraformHcl).toContain('filter { prefix = "<!--cleanup-->" }')
+      expect(rbCdata.terraformHcl).not.toContain('filter { prefix = "" }')
     } finally {
       mockS3.close()
       if (prevHome === undefined) delete process.env.SAGENT_HOME
