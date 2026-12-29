@@ -14,7 +14,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { ApiError, apiJson, messageOf, type UpdateCheckResponse } from '../api'
+import { ApiError, apiJson, messageOf, serverText, type UpdateCheckResponse } from '../api'
 import { useChanges } from '../changes'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
@@ -1119,7 +1119,7 @@ export function TransfersDrawer(props: {
             type="button"
             onClick={props.onClose}
             className="btn-ghost rounded-md p-1"
-            aria-label="Close"
+            aria-label={serverText('Close')}
           >
             <X className="h-3.5 w-3.5" />
           </button>

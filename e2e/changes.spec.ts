@@ -56,7 +56,9 @@ test.describe('a change proposed by another process', () => {
     await expect(list(page).getByText('待确认 (1)')).toBeVisible()
     await expect(rows(page)).toContainText('由 MCP 客户端提议')
     await rows(page).getByRole('button', { name: '查看并决定' }).click()
-    await expect(changeDialog(page).getByTestId('risk-data_loss')).toBeVisible()
+    await expect(changeDialog(page).getByTestId('risk-data_loss')).toContainText(
+      '删除 1 个对象。这个桶保留历史版本，所以可以撤销。',
+    )
     await expect(changeDialog(page).getByTestId('change-diff')).toContainText(`- ${KEY}`)
   })
 

@@ -14,7 +14,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, messageOf, qs } from '../api'
+import { apiJson, messageOf, qs, serverText } from '../api'
 import { useChanges } from '../changes'
 import { guard, useDirty } from '../dirty'
 import { formatBytes, type Lang, t } from '../i18n'
@@ -44,100 +44,6 @@ const SEV_BAR: Record<string, string> = {
   info: 'bg-slate-400',
 }
 
-const ZH_FINDINGS: Record<string, { title: string; detail: string; remediation: string }> = {
-  BPA_MISSING: {
-    title: '没有配置公共访问阻止 (Block Public Access)',
-    detail: '4 项桶级保护都没有打开，公开的 ACL 或策略可以生效。账号级别的设置不在检查范围内。',
-    remediation: '打开全部 4 项保护，除非这个桶本来就要公开。',
-  },
-  PUBLIC_ACL_IGNORED: {
-    title: '存储桶 ACL 是公开的，但现在不生效',
-    detail: '公共访问阻止让 S3 忽略公开的 ACL。如果关掉它，这个 ACL 会重新生效。',
-    remediation: '把存储桶 ACL 改为私有。',
-  },
-  BPA_INCOMPLETE: {
-    title: '公共访问阻止 (Block Public Access) 未全部开启',
-    detail: '有保护开关没有打开，公开的 ACL 或策略可以生效。账号级别的设置不在检查范围内。',
-    remediation: '打开全部 4 项保护，除非这个桶本来就要公开。',
-  },
-  PUBLIC_ACCESS_NOT_VISIBLE: {
-    title: '看不到 R2 桶是否公开',
-    detail: 'R2 的 S3 接口不返回 r2.dev 访问和自定义域名的设置，所以这一项没有检查。',
-    remediation: '请到 Cloudflare 控制台查看这个桶的公开访问设置。',
-  },
-  PUBLIC_BUCKET_ACL: {
-    title: '存储桶 ACL 对账号外开放',
-    detail: '当前 ACL 允许本账号以外的人访问。',
-    remediation: '把桶 ACL 设为私有，通过 CDN 或签名链接分发文件。',
-  },
-  PUBLIC_BUCKET_POLICY: {
-    title: '桶策略对所有人放行',
-    detail: '有一条策略语句允许任何人访问，而且没有能限定来源的条件。',
-    remediation: '写明需要访问的主体，或加上固定组织、账号、VPC、IP 段的条件。',
-  },
-  NO_DEFAULT_ENCRYPTION: {
-    title: '没有默认服务端加密',
-    detail: '桶上没有默认加密规则。',
-    remediation: '用服务商托管密钥或 KMS 开启默认加密。',
-  },
-  OBJECT_WRITER_OWNERSHIP: {
-    title: '对象归上传者所有 (ObjectWriter)',
-    detail: '其他账号上传的对象可能归对方所有，桶策略无法授权访问它们。',
-    remediation: '确认没有依赖 ACL 之后，改为 BucketOwnerEnforced。',
-  },
-  CORS_WILDCARD_WRITE: {
-    title: 'CORS 允许任意网站发起写请求',
-    detail: '请求仍然需要有效凭证或签名链接，但任何网站都可以发送。',
-    remediation: '把 "*" 换成你自己的网站地址。',
-  },
-  OSS_NO_REFERER: {
-    title: '没有配置防盗链 (Referer 白名单)',
-    detail: '只有当这个桶直接给网页提供文件时才有影响。',
-    remediation: '如果桶里放的是公开图片或视频，请设置 Referer 白名单。',
-  },
-  LIFECYCLE_128KIB_TRAP: {
-    title: '生命周期规则可能把小文件转入低频类存储',
-    detail: '低频类存储有最小计费大小，小文件转过去可能更贵，还要付转换请求费。',
-    remediation:
-      '如果前缀下小文件很多，另建一条带最小体积的转换规则。不要把体积过滤加到同时负责过期删除的规则上，否则小文件会不再过期。',
-  },
-  INCOMPLETE_MULTIPARTS: {
-    title: '有超过一天未完成的分片上传',
-    detail: '这些分片按存储计费，但普通列表里看不到。它们的大小没有测量。',
-    remediation: '添加自动清理规则，或手动清理规则还没处理到的部分。',
-  },
-  NO_ABORT_MPU_RULE: {
-    title: '没有（或没有完全覆盖的）未完成分片清理规则',
-    detail: '上传失败留下的分片会一直计费，直到有人清理。',
-    remediation: '添加 7 天后清理未完成上传的生命周期规则。',
-  },
-  VERSIONING_NO_EXPIRE: {
-    title: '旧版本没有（或没有完全覆盖的）过期规则',
-    detail: '被覆盖或删除的旧版本都会继续计费。',
-    remediation: '如果保留要求允许，让旧版本在一段时间（例如 90 天）后过期。过期后无法恢复。',
-  },
-  VERSIONING_NONCURRENT_BLOAT: {
-    title: '抽样中大部分是旧版本或删除标记',
-    detail: '它们不会出现在普通列表里。',
-    remediation: '检查旧版本的保留时间是否过长。',
-  },
-  ACTIVE_SMALL_FILES_IN_IA: {
-    title: '低频类存储里有按最小体积计费的小文件',
-    detail: '这些小文件的计费大小超过实际大小。',
-    remediation: '小文件留在标准存储，或合并成大文件。',
-  },
-  LAKEHOUSE_TABLE_DETECTED: {
-    title: '发现数据湖表',
-    detail: '表目录下的文件可能被表元数据引用，直接删除会损坏表。',
-    remediation: '用表引擎自带的合并与过期命令清理。',
-  },
-  AUDIT_COVERAGE_INCOMPLETE: {
-    title: '有内容没能检查',
-    detail: '部分配置无法读取，依赖它们的检查已跳过。',
-    remediation: '给当前凭证补充读取权限后重新体检。',
-  },
-}
-
 const ZH_FIX: Record<FixId, string> = {
   enable_bpa: '打开全部 4 项保护',
   remove_public_policy: '移除公开语句',
@@ -161,15 +67,12 @@ const ZH_CAT: Record<string, string> = {
 }
 
 function localizeFinding(lang: Lang, f: AuditFinding) {
-  const zh = lang === 'zh' ? ZH_FINDINGS[f.code] : undefined
   return {
     sev: (lang === 'zh' && ZH_SEV[f.severity]) || f.severity.toUpperCase(),
     cat: (lang === 'zh' && ZH_CAT[f.category]) || f.category,
-    title: zh?.title ?? f.title,
-    detail: zh?.detail ?? f.detail,
-    /** The names and numbers, which only the server's text has. */
-    facts: zh ? `${f.title} ${f.detail}` : undefined,
-    remediation: zh?.remediation ?? f.remediation,
+    title: serverText(f.title),
+    detail: serverText(f.detail),
+    remediation: serverText(f.remediation),
   }
 }
 
@@ -843,7 +746,7 @@ export function GovernanceOpsView(props: {
                 <ul className="mt-1 list-disc space-y-0.5 pl-4">
                   {audit.incompleteReasons.map((r) => (
                     <li key={r} className="break-words">
-                      {r}
+                      {serverText(r)}
                     </li>
                   ))}
                 </ul>
@@ -933,14 +836,6 @@ export function GovernanceOpsView(props: {
                         >
                           {loc.detail}
                         </p>
-                        {loc.facts && (
-                          <p
-                            className="break-words font-mono-num text-[11px]"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            {loc.facts}
-                          </p>
-                        )}
                         <div className="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
                           → {loc.remediation}
                         </div>
@@ -1243,7 +1138,7 @@ export function GovernanceOpsView(props: {
                   className="text-[12.5px] leading-relaxed"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  {corsResult.diagnosis}
+                  {serverText(corsResult.diagnosis)}
                 </div>
               </div>
             )}
@@ -1330,7 +1225,7 @@ export function GovernanceOpsView(props: {
                     [props.lang === 'zh' ? '过期时间' : 'Expires At', xrayResult.expiresAt],
                     [
                       props.lang === 'zh' ? '剩余时长' : 'Remaining',
-                      xrayResult.humanTimeDelta ||
+                      serverText(xrayResult.humanTimeDelta ?? '') ||
                         (xrayResult.expiresInSeconds != null
                           ? `${xrayResult.expiresInSeconds}s`
                           : ''),
@@ -1389,12 +1284,12 @@ export function GovernanceOpsView(props: {
                           >
                             <div className="font-medium">
                               {issue.code ? `[${issue.code}] ` : ''}
-                              {issue.message}
+                              {serverText(issue.message ?? '')}
                             </div>
                             {issue.fix && (
                               <div className="text-[11.5px] opacity-90">
                                 {props.lang === 'zh' ? '修复建议：' : 'Fix: '}
-                                {issue.fix}
+                                {serverText(issue.fix)}
                               </div>
                             )}
                           </div>

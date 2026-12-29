@@ -1,4 +1,6 @@
+import type { Lang } from './i18n'
 import type { ChangeView, Intent, ObjectEntry } from './types'
+import { toChinese } from './zh'
 
 export class ApiError extends Error {
   readonly status: number
@@ -10,7 +12,15 @@ export class ApiError extends Error {
   }
 }
 
-export const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err))
+let shownIn: Lang = 'en'
+export const setServerTextLang = (lang: Lang) => {
+  shownIn = lang
+}
+/** Text written by the server, in the language of the workbench. */
+export const serverText = (text: string) => (shownIn === 'zh' ? toChinese(text) : text)
+
+export const messageOf = (err: unknown) =>
+  serverText(err instanceof Error ? err.message : String(err))
 
 export async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {

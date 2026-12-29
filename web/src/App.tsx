@@ -1,6 +1,6 @@
 import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, checkForUpdate, messageOf, qs } from './api'
+import { apiJson, checkForUpdate, messageOf, qs, setServerTextLang } from './api'
 import {
   CHANGE_EVENT,
   type ChangeEventDetail,
@@ -181,6 +181,7 @@ export function App() {
   const [lang, setLang] = useState<Lang>(() =>
     readPref('sagent.lang', 'zh') === 'en' ? 'en' : 'zh',
   )
+  setServerTextLang(lang)
   const [dark, setDark] = useState(() => readPref('sagent.dark', '1') !== '0')
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(() => {

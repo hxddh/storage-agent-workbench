@@ -35,6 +35,7 @@ import {
   putChangeContent,
   qs,
   rejectChange,
+  serverText,
 } from './api'
 import { Dialog } from './components/Dialog'
 import type { Lang } from './i18n'
@@ -193,7 +194,7 @@ export function ChangeBody(props: { lang: Lang; change: ChangeView; compact?: bo
             <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
             <div className="min-w-0 break-words">
               <div className="font-semibold">{RISK[risk.code]?.[lang] ?? risk.code}</div>
-              <div className="mt-0.5 opacity-90">{risk.message}</div>
+              <div className="mt-0.5 opacity-90">{serverText(risk.message)}</div>
             </div>
           </div>
         ))}
@@ -202,7 +203,7 @@ export function ChangeBody(props: { lang: Lang; change: ChangeView; compact?: bo
           key={i}
           className="rounded-xl border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-amber-800 dark:text-amber-300"
         >
-          {note}
+          {serverText(note)}
         </div>
       ))}
       {c.status === 'interrupted' && (
@@ -243,10 +244,10 @@ export function ChangeBody(props: { lang: Lang; change: ChangeView; compact?: bo
                 : 'Written, but it could not be read back to confirm.'}
             </div>
           )}
-          {r.error && <div className="break-words">{r.error}</div>}
+          {r.error && <div className="break-words">{serverText(r.error)}</div>}
           {r.warnings?.map((w, i) => (
             <div key={i} className="break-words text-amber-700 dark:text-amber-300">
-              {w}
+              {serverText(w)}
             </div>
           ))}
           {r.problems.length > 0 && (
@@ -255,7 +256,7 @@ export function ChangeBody(props: { lang: Lang; change: ChangeView; compact?: bo
                 <li key={i} className="break-all">
                   <span className="font-mono-num">{p.key}</span>:{' '}
                   {p.reason === 'conflict' ? (zh ? '对象已被改动，' : 'changed since, ') : ''}
-                  {p.message}
+                  {serverText(p.message)}
                 </li>
               ))}
               {r.problemsTotal > r.problems.length && (
@@ -528,7 +529,7 @@ export function useChangeFlow(
               if (files.length === 1) tell(done)
               else failed(f.key, new Error(done.receipt?.error || done.status))
             } else if (done.receipt?.warnings?.length) {
-              latest.current.notify(`${f.key}: ${done.receipt.warnings[0]}`, 'err')
+              latest.current.notify(`${f.key}: ${serverText(done.receipt.warnings[0]!)}`, 'err')
             }
             results.push(done)
           } catch (err) {

@@ -22,6 +22,7 @@ Every write now takes one path: propose, confirm, apply, receipt. It is shown fi
 
 - **Change history** in Governance, and `sagent changes`, `apply`, `reject` and `undo`: one record of what the workbench, the agent, MCP clients and the CLI did.
 - SQL runs on SQLite in a separate process with time and memory limits: joins, subqueries, window functions and exact 64-bit integers.
+- With the workbench in Chinese, risks, notes, errors and audit details are in Chinese too. Messages from the storage provider itself stay as they are.
 - Results say whether they are complete. What could not be read shows as unknown, not as zero, "none" or a good score.
 
 ### Fixed

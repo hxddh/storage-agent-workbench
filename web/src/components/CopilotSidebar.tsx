@@ -18,7 +18,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, messageOf } from '../api'
+import { apiJson, messageOf, serverText } from '../api'
 import { ChangeBody, changeTitle } from '../changes'
 import { type Lang, t } from '../i18n'
 import type {
@@ -937,7 +937,7 @@ export function CopilotSidebar(props: {
               type="button"
               onClick={props.onClose}
               className="btn-ghost ml-0.5 rounded-lg p-1.5"
-              aria-label="Close Agent"
+              aria-label={serverText('Close Agent')}
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -1334,7 +1334,7 @@ export function CopilotSidebar(props: {
                     onClick={() => void sendSteer(input)}
                     title={zh ? '发送中途纠偏' : 'Send live steer'}
                     className="btn-primary rounded-xl p-2 disabled:opacity-45"
-                    aria-label="Steer"
+                    aria-label={serverText('Steer')}
                   >
                     <Send className="h-3.5 w-3.5" />
                   </button>
@@ -1352,7 +1352,7 @@ export function CopilotSidebar(props: {
                     }
                   }}
                   className="rounded-xl bg-rose-600 p-2 text-white transition hover:bg-rose-500"
-                  aria-label="Stop"
+                  aria-label={serverText('Stop')}
                 >
                   <Square className="h-3.5 w-3.5" />
                 </button>
@@ -1363,7 +1363,7 @@ export function CopilotSidebar(props: {
                 disabled={resuming}
                 onClick={() => void sendPrompt(input)}
                 className="btn-primary rounded-xl p-2 disabled:cursor-not-allowed disabled:opacity-45"
-                aria-label="Send"
+                aria-label={serverText('Send')}
               >
                 <Send className="h-3.5 w-3.5" />
               </button>

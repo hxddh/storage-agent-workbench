@@ -1,6 +1,7 @@
 /** Modal shell: backdrop, title, focus trap, focus return, and Esc for the topmost dialog only. */
 import { X } from 'lucide-react'
 import { type ReactNode, useEffect, useRef } from 'react'
+import { serverText } from '../api'
 
 const stack: symbol[] = []
 /** A button that is disabled while it works loses the focus before its dialog opens. */
@@ -118,7 +119,7 @@ export function Dialog(props: {
             disabled={!closable}
             onClick={props.onClose}
             className="btn-ghost rounded-lg p-1.5 disabled:opacity-40"
-            aria-label="Close"
+            aria-label={serverText('Close')}
           >
             <X className="h-4 w-4" />
           </button>

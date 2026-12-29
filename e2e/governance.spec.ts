@@ -61,7 +61,7 @@ test('a setting that someone else changed is not overwritten', async ({
     baseVersion: versions.policy,
   })
   await savePolicy(page).click()
-  await expect(page.getByText(/changed after you read it/)).toBeVisible()
+  await expect(page.getByText(/在你打开之后被改过/)).toBeVisible()
   await expect(changeDialog(page)).toHaveCount(0)
   await expect(policy(page)).toHaveValue('')
   expect((await api.config(BUCKET)).policy?.Statement[0]?.Sid).toBe('TheirRule')
@@ -152,7 +152,7 @@ test('unsaved settings keep the version they started from after a refresh', asyn
   await (await reloaded).finished()
   await expect(policy(page)).toHaveValue(DRAFT)
   await savePolicy(page).click()
-  await expect(page.getByText(/changed after you read it/)).toBeVisible()
+  await expect(page.getByText(/在你打开之后被改过/)).toBeVisible()
   expect((await api.config(BUCKET)).policy).toBeNull()
 })
 

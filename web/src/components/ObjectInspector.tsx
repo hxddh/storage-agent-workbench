@@ -26,6 +26,7 @@ import {
   qs,
   queryObjectSql,
   type SqlQueryResponse,
+  serverText,
   triggerSafeDownload,
 } from '../api'
 import { useChanges } from '../changes'
@@ -172,7 +173,7 @@ const READ_ONLY: Record<string, { zh: string; en: string }> = {
 function PreviewNotes(props: { lang: Lang; preview: ObjectPreviewResult }) {
   const { preview: p } = props
   const zh = props.lang === 'zh'
-  const notes = [...p.warnings]
+  const notes = p.warnings.map(serverText)
   if (p.kind === 'table' || p.kind === 'parquet') {
     if (p.truncated && p.rows.length > 0) {
       notes.push(
@@ -775,7 +776,7 @@ export function ObjectInspector(props: {
             type="button"
             onClick={props.onClose}
             className="btn-ghost rounded-lg p-1.5"
-            aria-label="Close"
+            aria-label={serverText('Close')}
           >
             <X className="h-4 w-4" />
           </button>
@@ -1081,7 +1082,7 @@ export function ObjectInspector(props: {
             {sqlResult && sqlResult.notes.length > 0 && (
               <div className="space-y-0.5 text-[11.5px] text-amber-700 dark:text-amber-300">
                 {sqlResult.notes.map((n) => (
-                  <div key={n}>{n}</div>
+                  <div key={n}>{serverText(n)}</div>
                 ))}
               </div>
             )}

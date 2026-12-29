@@ -12,7 +12,7 @@ import {
   Table2,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, copyToClipboard, qs } from '../api'
+import { apiJson, copyToClipboard, qs, serverText } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type { LakehouseTableReport, SpaceApiCost } from '../types'
 import { BrandMark } from './BrandMark'
@@ -402,7 +402,7 @@ export function LakehouseView(props: {
                         const incomplete = tbl.metadataComplete
                           ? ''
                           : zh
-                            ? `元数据未能完整读取（${tbl.incompleteReasons.map((r) => r.detail).join('；')}）。`
+                            ? `元数据未能完整读取（${tbl.incompleteReasons.map((r) => serverText(r.detail)).join('；')}）。`
                             : `Its metadata could not be read completely (${tbl.incompleteReasons.map((r) => r.detail).join('; ')}). `
                         props.onAskCopilot?.(
                           zh
@@ -425,7 +425,7 @@ export function LakehouseView(props: {
                     {tbl.incompleteReasons.slice(0, 5).map((r, i) => (
                       <div key={i} className="break-all">
                         {t(props.lang, `why_${r.code}`)}
-                        <span className="font-mono-num opacity-75"> · {r.detail}</span>
+                        <span className="font-mono-num opacity-75"> · {serverText(r.detail)}</span>
                       </div>
                     ))}
                   </div>

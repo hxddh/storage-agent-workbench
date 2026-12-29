@@ -1,0 +1,850 @@
+/**
+ * Chinese for the sentences the server sends (risks, notes, errors, audit facts). The server writes
+ * English for the CLI, agents and MCP clients too. `test/v61-zh.test.ts` fails when one is missing.
+ *
+ * `{}` stands for a name or number, `{*}` for text that is translated itself, `{,}` for a list of
+ * such texts. `$1`, `$2`… put them into the Chinese sentence.
+ */
+const TEXT: Array<[en: string, zh: string]> = [
+  // Words that fill the gaps.
+  ['policy', '桶策略'],
+  ['cors', 'CORS 规则'],
+  ['lifecycle', '生命周期规则'],
+  ['publicAccessBlock', '公共访问阻止'],
+  ['encryption', '默认加密'],
+  ['referer', '防盗链'],
+  ['acl', 'ACL'],
+  ['ownership', '对象归属'],
+  ['versioning', '版本控制'],
+  ['versions', '历史版本'],
+  ['multiparts', '未完成的分片上传'],
+  ['objects', '对象列表'],
+  ['applied', '已执行'],
+  ['applying', '执行中'],
+  ['partial', '部分完成'],
+  ['failed', '失败'],
+  ['conflict', '有冲突'],
+  ['rejected', '已拒绝'],
+  ['expired', '已过期'],
+  ['interrupted', '已中断'],
+
+  // Risks
+  ['The new policy lets anyone access this bucket.', '新策略允许任何人访问这个桶。'],
+  [
+    '{} Deny statement(s) are removed or changed, which can widen access.',
+    '有 $1 条拒绝 (Deny) 语句被移除或修改，访问范围可能变大。',
+  ],
+  [
+    'A new Deny statement could stop you from managing this bucket. On AWS, only the root user of the account can then repair the policy.',
+    '新的拒绝 (Deny) 语句可能让你自己也无法管理这个桶。在 AWS 上，之后只有账号的根用户能修复策略。',
+  ],
+  ['Public access protection is turned off: {}.', '以下公共访问保护会被关闭：$1。'],
+  [
+    'A CORS rule with a wildcard origin lets pages from many or all websites use this bucket.',
+    '来源带通配符的 CORS 规则，会让很多网站（甚至所有网站）的网页都能使用这个桶。',
+  ],
+  ['Rule "{}": {*}. Rule {}', '规则 "$1"：$2。规则 $3'],
+  ['Rule "{}": {*}.', '规则 "$1"：$2。'],
+  ['objects {*} expire after {} days', '$1的对象在 $2 天后自动删除'],
+  ['old versions {*} are deleted after {} days', '$1的旧版本在 $2 天后自动删除'],
+  ['objects or versions {*} are deleted automatically', '$1的对象或旧版本会被自动删除'],
+  ['in the WHOLE bucket', '整个桶里'],
+  ['under "{}"', '"$1" 下'],
+  ['The referer restriction becomes looser or is removed.', '防盗链限制会放宽或被移除。'],
+  ['Default encryption is removed for new objects.', '新对象将不再默认加密。'],
+  [
+    '{} item(s) are deleted permanently. This cannot be undone.',
+    '永久删除 $1 个对象或版本，无法撤销。',
+  ],
+  [
+    '{} object(s) are deleted. The bucket keeps versions, so this can be undone.',
+    '删除 $1 个对象。这个桶保留历史版本，所以可以撤销。',
+  ],
+  [
+    '{} unfinished upload(s) and their stored parts are discarded.',
+    '丢弃 $1 个未完成的上传，以及已经存下的分片。',
+  ],
+  [
+    '{} existing object(s) are replaced and the bucket keeps no old versions.',
+    '覆盖 $1 个现有对象，而且这个桶不保留旧版本。',
+  ],
+  ['Anyone with this link can upload to this key.', '拿到这个链接的人都可以上传内容到这个位置。'],
+
+  // Notes on a change
+  ['{} key(s) do not exist and are left out: {}', '有 $1 个对象不存在，已略过：$2'],
+  ['"{}" {*}, so it is left out.', '"$1" $2，已略过。'],
+  ['is not deleted', '没有被删除'],
+  ['was changed and deleted again since', '之后又被改动并再次删除'],
+  ['has no older version left to restore', '没有可以恢复的旧版本'],
+  [
+    '{} upload{} started within {} hours (or of unknown age) are kept.',
+    '保留 $1 个在 $3 小时内开始（或开始时间未知）的上传。',
+  ],
+  ['There are more; this change covers the first {}.', '还有更多，这次只处理前 $1 个。'],
+  ['The copies are stored as {}.', '拷贝后的存储类型是 $1。'],
+  [
+    'PARTIAL: this copies the first {} objects that differ. Run it again afterwards for the rest.',
+    '只是一部分：这次拷贝前 $1 个有差异的对象。完成后再运行一次，处理剩下的。',
+  ],
+  [
+    '{} of the up-to-date objects were compared by size and date only, because their checksums cannot be compared.',
+    '在判定为已是最新的对象中，有 $1 个只比较了大小和日期，因为它们的校验值无法比较。',
+  ],
+  [
+    '{} new, {} replaced, {} already up to date. Nothing is deleted at the destination.',
+    '新增 $1 个，覆盖 $2 个，已是最新 $3 个。不会删除目标位置的任何内容。',
+  ],
+  [
+    'The bucket keeps versions, so the old copies stay and are billed too.',
+    '这个桶保留历史版本，所以旧的副本还在，也会继续计费。',
+  ],
+  [
+    'Anyone who has the link can use it until it expires. It cannot be listed or revoked here.',
+    '在过期之前，拿到链接的人都可以使用。这里无法列出或撤回已生成的链接。',
+  ],
+
+  // Why a change cannot be made
+  [
+    'At least one object key is required, and keys cannot be empty.',
+    '至少要有一个对象，对象名不能为空。',
+  ],
+  [
+    '{} objects is more than one change can hold ({}). Split it, or use sync for a whole prefix.',
+    '$1 个对象超过了一次变更的上限（$2 个）。请分几次做，或对整个前缀使用同步。',
+  ],
+  ['None of these objects exist.', '这些对象都不存在。'],
+  ['The {*} already has exactly these settings.', '$1已经是这些设置了。'],
+  [
+    'A lifecycle rule "{}" already exists. Edit it instead.',
+    '生命周期规则 "$1" 已经存在，请直接修改它。',
+  ],
+  ['The bucket policy has no public statement to remove.', '桶策略里没有需要移除的公开语句。'],
+  ['Default encryption is already on.', '默认加密已经打开。'],
+  ['corsRule is required for add_cors_rule.', '缺少要添加的 CORS 规则。'],
+  [
+    'A bucket named "{}" already exists. Bucket names are shared with other accounts, so it may not be yours.',
+    '名为 "$1" 的桶已经存在。桶名在所有账号之间共用，所以它不一定是你的。',
+  ],
+  ['{} connections cannot change {*} here.', '$1 连接不支持在这里修改$2。'],
+  [
+    'The {*} of "{}" changed after you read it. Reload it and make your change again.',
+    '"$2" 的$1在你打开之后被改过。请重新加载，再做修改。',
+  ],
+  ['At most {} versions.', '一次最多 $1 个版本。'],
+  ['Nothing to restore.', '没有可以恢复的对象。'],
+  ['No unfinished upload is older than {} hours. {*}', '没有超过 $1 小时的未完成上传。$2'],
+  ['No unfinished upload is older than {} hours.', '没有超过 $1 小时的未完成上传。'],
+  ['Source and destination are the same.', '来源和目标相同。'],
+  ['Source and destination overlap.', '来源和目标有重叠。'],
+  [
+    'The {} prefix holds more than {} objects, which is too many to compare. Use a narrower prefix.',
+    '来源或目标前缀下的对象超过 $2 个，太多而无法比较。请换一个更小的前缀。',
+  ],
+  ['No objects under "{}".', '"$1" 下没有对象。'],
+  ['All {} listed objects are already up to date. {*}', '全部 $1 个对象都已是最新。$2'],
+  ['All {} listed objects are already up to date.', '全部 $1 个对象都已是最新。'],
+  ['storageClass is required.', '请选择存储类型。'],
+  ['These objects are already {}.', '这些对象已经是 $1 了。'],
+  [
+    'The current tags of "{}" could not be read, and writing tags replaces all of them.',
+    '读不到 "$1" 现在的标签，而写入会替换全部标签，所以没有修改。',
+  ],
+  ['The tags of "{}" changed after you read them.', '"$1" 的标签在你打开之后被改过。'],
+  ['The tags are already set.', '标签已经是这样了。'],
+  [
+    'A folder name must end with "/", and cannot contain empty, "." or ".." parts, backslashes or control characters.',
+    '目录名必须以 "/" 结尾，不能有空的、"." 或 ".." 层级，也不能有反斜杠或控制字符。',
+  ],
+  ['Folder "{}" already exists.', '目录 "$1" 已经存在。'],
+  [
+    'A bucket name is 3-63 lowercase letters, digits, hyphens or dots, starting and ending with a letter or digit.',
+    '桶名是 3 到 63 个小写字母、数字、连字符或点，开头和结尾必须是字母或数字。',
+  ],
+  ['{} connections cannot create buckets here.', '$1 连接不支持在这里新建存储桶。'],
+  ['A link can last from 60 seconds to 7 days.', '链接的有效期必须在 60 秒到 7 天之间。'],
+  ['"{}" does not exist.', '"$1" 不存在。'],
+  ['An object key is required.', '请填写对象名。'],
+  ['"{}" was changed by someone else after you opened it.', '"$1" 在你打开之后被别人改过。'],
+  ['"{}" was deleted after you opened it.', '"$1" 在你打开之后被删除了。'],
+  [
+    'The tags of "{}" could not be read, so saving would drop them.',
+    '读不到 "$1" 的标签，保存会丢掉它们，所以没有保存。',
+  ],
+  [
+    'The current {*} of "{}" could not be read, so it cannot be changed safely: it may contain settings that would be lost.',
+    '读不到 "$2" 现在的$1，直接修改可能会丢掉已有设置，所以没有修改。',
+  ],
+  ['Invalid {*}: {}: {}', '$1格式不对：$2：$3'],
+  ['Invalid change: {}: {}', '变更内容不对：$1：$2'],
+  ['Duplicate lifecycle rule ID "{}".', '生命周期规则 ID "$1" 重复了。'],
+  [
+    'Lifecycle rule "{}" has settings that cannot be edited here {}',
+    '生命周期规则 "$1" 含有这里不能编辑的设置（标签、日期、版本数量或服务商特有字段），修改会丢掉它们。请到服务商控制台编辑，或先删掉它再新建一条。',
+  ],
+  [
+    'Lifecycle rule "{}" differs from its original definition. Edit "raw", or drop it to build the rule from its fields.',
+    '生命周期规则 "$1" 和它的原始定义不一致。请修改 "raw"，或删掉 "raw" 只用其他字段。',
+  ],
+  [
+    'The lifecycle rules of "{}" use settings this version does not know ({}). Writing would delete them, so nothing was written.',
+    '"$1" 的生命周期规则里有这个版本不认识的设置（$2）。写入会删掉它们，所以没有写入。',
+  ],
+
+  // Outcome of a change
+  [
+    'It changed after this was proposed, so it was left alone.',
+    '它在提议之后被改过，所以没有动它。',
+  ],
+  ['{*} It is unknown whether it was written.', '$1 不确定是否已写入。'],
+  ['{*} It is unknown whether it took effect.', '$1 不确定是否已生效。'],
+  [
+    '{*} The object is now different from before, but it is unknown whether this change did that. Check it.',
+    '$1 对象现在和之前不同，但不确定是不是这次变更造成的，请检查。',
+  ],
+  ['Access denied: {*}', '没有权限：$1'],
+  [
+    'The access settings (ACL) of some objects could not be read. If they had their own, those are now reset.',
+    '有些对象的访问权限 (ACL) 读不到。如果它们有单独的设置，现在已被重置。',
+  ],
+  [
+    "It grants access to specific accounts, which rewriting it would remove. Use the provider's own tool.",
+    '它授权给了特定账号，重写会丢掉这些授权，所以没有动它。请用服务商自己的工具。',
+  ],
+  [
+    'The {*} of "{}" changed after this was proposed. Nothing was written; propose it again.',
+    '"$2" 的$1在提议之后被改过。没有写入任何内容，请重新提议。',
+  ],
+  [
+    'The write was accepted, but reading it back shows something different. Check it.',
+    '写入已被接受，但回读的内容不一样，请检查。',
+  ],
+  [
+    'The write was accepted, but it could not be read back to confirm.',
+    '写入已被接受，但没能回读确认。',
+  ],
+  [
+    'The delete markers were removed, but the object is still not visible.',
+    '删除标记已移除，但对象仍然看不到。',
+  ],
+  ['This change needs the object content.', '这个变更需要文件内容。'],
+  ['The upload is larger than the limit of {} bytes.', '上传的内容超过了 $1 字节的上限。'],
+  [
+    'The upload is larger than the limit of {} MiB. Set SAGENT_MAX_UPLOAD_BYTES to raise it.',
+    '上传的内容超过了 $1 MiB 的上限。可以用 SAGENT_MAX_UPLOAD_BYTES 调高。',
+  ],
+  [
+    'The current tags could not be read, so saving would drop them.',
+    '读不到现在的标签，保存会丢掉它们，所以没有保存。',
+  ],
+  ['Uploaded, but it could not be read back to confirm.', '已上传，但没能回读确认。'],
+  [
+    'The uploaded object does not have the expected size. Check it.',
+    '上传后的对象大小不对，请检查。',
+  ],
+  [
+    'The source object changed or was deleted after this was proposed.',
+    '来源对象在提议之后被修改或删除了。',
+  ],
+  ['{}: tags could not be read and were not copied.', '$1：读不到标签，所以没有拷贝标签。'],
+  ['The tags of "{}" changed after this was proposed.', '"$1" 的标签在提议之后被改过。'],
+  [
+    'The connection "{}" was edited and now points to a different account or endpoint than this change was made for. Nothing was written.',
+    '连接 "$1" 被修改过，现在指向另一个账号或地址，和这个变更当初针对的不同。没有写入任何内容。',
+  ],
+  ['A bucket is required.', '请选择存储桶。'],
+  ['Change "{}" not found.', '找不到变更 "$1"。'],
+  ['This change needs a person to confirm it.', '这个变更需要人来确认。'],
+  [
+    'The result ({*}, {} of {} written) could not be saved: {*}',
+    '执行结果（$1，写入 $2/$3）没能保存：$4',
+  ],
+  ['This change cannot be undone: {*}', '这个变更不能撤销：$1'],
+  ['It was not applied.', '它没有执行过。'],
+  ['It has already been undone.', '它已经撤销过了。'],
+  [
+    'Reading it back did not show what was written, so undoing could discard something else.',
+    '回读的内容和写入的不一致，撤销可能会丢掉别人的修改。',
+  ],
+  ['The objects were deleted permanently.', '这些对象已被永久删除。'],
+  ['This kind of change has no automatic undo.', '这类变更不支持自动撤销。'],
+  [
+    'The {*} of "{}" was changed again after this. Undoing would discard that, so edit it by hand.',
+    '"$2" 的$1在这之后又被改过，撤销会丢掉那次修改。请手动编辑。',
+  ],
+  [
+    'was proposed more than 24 hours ago; propose it again against the current state',
+    '是 24 小时前提议的，请按现在的状态重新提议',
+  ],
+  ['is already being applied', '正在执行'],
+  ['was interrupted; check the target, then propose it again', '中断了。请先检查目标，再重新提议'],
+  ['is already {*}', '的状态已经是“$1”'],
+  ['It no longer exists.', '它已经不存在了。'],
+  ['Upload ended early: {} of {} bytes arrived.', '上传提前结束：共 $2 字节，只收到 $1 字节。'],
+  ['The upload was interrupted by the sender.', '上传被发送方中断了。'],
+  ['Cancelled by user', '已取消'],
+
+  // Storage providers
+  [
+    'Uploading objects larger than 5 GB to COS is not supported.',
+    '不支持向 COS 上传超过 5 GB 的对象。',
+  ],
+  ['OSS object names cannot start with "/": {}', 'OSS 对象名不能以 "/" 开头：$1'],
+  [
+    'OSS cannot copy between regions on the server ({} to {}).',
+    'OSS 不能在服务端跨地域拷贝（$1 到 $2）。',
+  ],
+
+  // AI providers
+  [
+    'No API key is set for this model. Add one in Settings, or run "sagent setup".',
+    '这个模型还没有设置 API key。请在设置里添加，或运行 "sagent setup"。',
+  ],
+  [
+    'No AI model configured yet. Run "sagent setup" (or set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY).',
+    '还没有配置 AI 模型。请在设置里添加，或运行 "sagent setup"。',
+  ],
+  [
+    '{} API key missing. Run "sagent setup" or set {}.',
+    '缺少 $1 的 API key。请运行 "sagent setup"，或设置 $2。',
+  ],
+  ['Invalid Base URL: "{}".', 'Base URL 格式不对："$1"。'],
+  ['Base URL must use http:// or https://.', 'Base URL 必须以 http:// 或 https:// 开头。'],
+  [
+    'Blocked model endpoint pointing to link-local/metadata host "{}".',
+    '模型地址指向本机链路或云主机元数据地址 "$1"，已阻止。',
+  ],
+  [
+    'The AI provider rejected the API key ({}). Update it in Settings, or run "sagent setup".',
+    'AI 服务商不接受这个 API key（$1）。请在设置里更新，或运行 "sagent setup"。',
+  ],
+  [
+    'The AI provider does not have this model ({}). Pick another one.',
+    'AI 服务商没有这个模型（$1），请换一个。',
+  ],
+  [
+    "The AI provider's rate limit or quota was reached ({}). Wait, or switch models.",
+    '已达到 AI 服务商的速率或额度上限（$1）。请等一会儿，或换一个模型。',
+  ],
+  [
+    'Ollama is not reachable at port 11434. Start it with "ollama serve".',
+    '连不上端口 11434 上的 Ollama。请运行 "ollama serve" 启动它。',
+  ],
+  ['The AI provider returned an error: {}', 'AI 服务商返回了错误：$1'],
+
+  // Buttons that show only an icon
+  ['Close', '关闭'],
+  ['Close Agent', '关闭 Agent'],
+  ['Steer', '补充要求'],
+  ['Stop', '停止'],
+  ['Send', '发送'],
+
+  // Audit
+  [
+    'Buckets could not be listed ({*}); only "{}" was checked.',
+    '无法列出存储桶（$1），只检查了 "$2"。',
+  ],
+  [
+    'The provider returned no buckets, so nothing was checked.',
+    '服务商没有返回任何存储桶，所以什么都没有检查。',
+  ],
+  ['Only the first {} of {} buckets were checked.', '共 $2 个桶，只检查了前 $1 个。'],
+  ['{}: could not be read ({*}).', '$1：无法读取（$2）。'],
+  ['{}: not checked: {,}.', '$1：没有检查：$2。'],
+  ['Not checked: {,}', '没有检查：$1'],
+  [
+    'These could not be read, so the checks that need them were skipped.',
+    '这些内容读不到，依赖它们的检查已跳过。',
+  ],
+  ['Bucket could not be read', '无法读取这个桶'],
+  ['Nothing was checked: {*}', '什么都没有检查：$1'],
+  ['Block Public Access is partly off ({})', '公共访问阻止没有全部打开（$1）'],
+  ['Bucket has no Block Public Access configuration', '这个桶没有配置公共访问阻止'],
+  [
+    '{} of 4 bucket-level protections are off, so a public ACL or policy can take effect.{*}',
+    '4 项桶级保护中有 $1 项关闭，公开的 ACL 或策略可以生效。$2',
+  ],
+  [
+    ' Account-level Block Public Access is not visible to this audit; if it is on, it still protects the bucket.',
+    '这里看不到账号级别的设置；如果已打开，它仍会保护这个桶。',
+  ],
+  ['Public access of R2 buckets is not visible to this audit', '看不到 R2 桶是否公开'],
+  [
+    'The R2 S3 API does not report r2.dev access or public custom domains.',
+    'R2 的 S3 接口不返回 r2.dev 访问和公开的自定义域名。',
+  ],
+  ['Bucket ACL is {}, but it has no effect', '桶 ACL 是 $1，但现在不生效'],
+  [
+    'Block Public Access makes S3 ignore public ACLs. It would work again if that is turned off.',
+    '公共访问阻止让 S3 忽略公开的 ACL。关掉后，这个 ACL 会重新生效。',
+  ],
+  ['Bucket ACL is {}', '桶 ACL 是 $1'],
+  ['The ACL gives access to people outside this account.{*}', '这个 ACL 允许账号以外的人访问。$1'],
+  [
+    ' The OSS Block Public Access setting is not visible to this audit.',
+    '这里看不到 OSS 的阻止公共访问设置。',
+  ],
+  ['Policy statement {} allows everyone', '策略语句 $1 允许所有人'],
+  [
+    '{*} is allowed {} and no Condition limits it to a fixed identity, network or narrow IP range.{*}',
+    '$1被允许执行 $2，而且没有条件把它限定到固定的身份、网络或较小的 IP 段。$3',
+  ],
+  ['A wildcard principal', '任何人'],
+  ['Allow with NotPrincipal', '除指定主体以外的所有人 (NotPrincipal)'],
+  [
+    ' RestrictPublicBuckets currently blocks anonymous use of it.',
+    'RestrictPublicBuckets 目前阻止了匿名访问。',
+  ],
+  ['No default server-side encryption', '没有默认服务端加密'],
+  ['The bucket has no default encryption rule.', '桶上没有默认加密规则。'],
+  ['Uploaders keep ownership of their objects (ObjectWriter)', '对象归上传者所有 (ObjectWriter)'],
+  [
+    'Objects uploaded by another account without the bucket-owner-full-control ACL belong to that account, and the bucket policy cannot grant access to them.',
+    '其他账号上传时如果没有带 bucket-owner-full-control ACL，对象就归对方所有，桶策略无法授权访问它们。',
+  ],
+  ['CORS lets any website send {}', 'CORS 允许任何网站发送 $1 请求'],
+  [
+    'Requests still need valid credentials or a signed URL, but any origin may send them.',
+    '请求仍然需要有效凭证或签名链接，但任何网站都可以发送。',
+  ],
+  ['No referer allowlist (hotlink protection)', '没有配置防盗链（Referer 白名单）'],
+  [
+    'This only matters when the bucket serves files to web pages directly.',
+    '只有当这个桶直接给网页提供文件时才有影响。',
+  ],
+  ['Lifecycle rule "{}" may move small objects to {}', '生命周期规则 "$1" 可能把小文件转入 $2'],
+  [
+    'OSS bills objects under 64 KiB as 64 KiB in these classes, plus a request fee per transition.',
+    '在这些存储类型里，OSS 把小于 64 KiB 的对象按 64 KiB 计费，每次转换还要付请求费。',
+  ],
+  [
+    'Small objects can cost more after the move: 128 KiB minimum billing in IA classes, 40 KiB of added metadata in archive classes, and a request fee per transition.',
+    '小文件转过去可能更贵：低频类最少按 128 KiB 计费，归档类每个对象多 40 KiB 元数据，每次转换还要付请求费。',
+  ],
+  ['{} unfinished multipart upload{} older than a day', '$1 个分片上传超过一天还没完成'],
+  [
+    '{} unfinished uploads were listed. Their parts are billed as storage and do not show in normal listings; their size was not measured.',
+    '共列出 $1 个未完成的上传。它们的分片按存储计费，但普通列表里看不到；大小没有测量。',
+  ],
+  ['No lifecycle rule aborts unfinished multipart uploads', '没有清理未完成分片上传的生命周期规则'],
+  [
+    'The multipart abort rule covers only part of the bucket',
+    '清理未完成分片的规则只覆盖了桶的一部分',
+  ],
+  [
+    'Parts of failed uploads stay billed until someone aborts them.',
+    '上传失败留下的分片会一直计费，直到有人清理。',
+  ],
+  ['Old object versions are kept forever', '旧版本会一直保留'],
+  ['Old object versions expire in only part of the bucket', '旧版本的过期规则只覆盖了桶的一部分'],
+  [
+    'Versioning is {} and every overwritten or deleted version is billed. {*}',
+    '版本控制状态是 $1，每个被覆盖或删除的版本都会计费。$2',
+  ],
+  ['Existing versions could not be listed.', '没能列出现有的历史版本。'],
+  [
+    'All {} entries hold {} noncurrent version{} ({}) and {} delete marker{}.',
+    '全部 $1 条记录里有 $2 个旧版本（$4）和 $5 个删除标记。',
+  ],
+  [
+    'The first {} entries (not the whole bucket) hold {} noncurrent version{} ({}) and {} delete marker{}.',
+    '前 $1 条记录（不是整个桶）里有 $2 个旧版本（$4）和 $5 个删除标记。',
+  ],
+  ['Most listed entries are old versions or delete markers', '列出的大部分是旧版本或删除标记'],
+  ['They do not show in normal listings. {*}', '它们不会出现在普通列表里。$1'],
+  [
+    '{} small object{} billed above actual size in cold storage classes',
+    '冷存储里有 $1 个小文件的计费大小超过实际大小',
+  ],
+  [
+    'In {*}, these hold {} but are billed as {} because of the minimum billable size.',
+    '在$1中，它们实际共 $2，但因为有最小计费大小，按 $3 计费。',
+  ],
+  [
+    'the first {} objects by key (a sample, not the whole bucket)',
+    '前 $1 个对象（抽样，不是整个桶）',
+  ],
+  ['the whole bucket ({} object{})', '整个桶（$1 个对象）'],
+  ['Table data found ({})', '发现表数据（$1）'],
+  [
+    'Files under a table prefix may be referenced by table metadata. Deleting them directly can break the table.',
+    '表目录下的文件可能被表元数据引用，直接删除会损坏表。',
+  ],
+
+  [
+    'Turn on all four flags, unless this bucket is public on purpose.',
+    '打开全部 4 项保护，除非这个桶本来就要公开。',
+  ],
+  [
+    "Check the bucket's public access settings in the Cloudflare dashboard.",
+    '请到 Cloudflare 控制台查看这个桶的公开访问设置。',
+  ],
+  ['Set the bucket ACL to private.', '把桶 ACL 设为私有。'],
+  [
+    'Set the bucket ACL to private and share objects through a CDN or signed URLs.',
+    '把桶 ACL 设为私有，通过 CDN 或签名链接分发文件。',
+  ],
+  [
+    'Name the principals that need access, or add a Condition with a fixed organization, account, VPC or IP range.',
+    '写明需要访问的主体，或加上固定组织、账号、VPC、IP 段的条件。',
+  ],
+  [
+    'Turn on default encryption with provider-managed keys or KMS.',
+    '用服务商托管密钥或 KMS 打开默认加密。',
+  ],
+  [
+    'Switch to BucketOwnerEnforced once nothing depends on ACLs.',
+    '确认没有依赖 ACL 之后，改为 BucketOwnerEnforced。',
+  ],
+  ['List your own web origins instead of "*".', '把 "*" 换成你自己的网站地址。'],
+  [
+    'Set a referer allowlist if the bucket serves public media.',
+    '如果桶里放的是公开图片或视频，请设置 Referer 白名单。',
+  ],
+  [
+    'If the prefix holds many small files, add a separate transition rule with a minimum size. Do not add the size filter to a rule that also expires objects, or small objects will stop expiring.',
+    '如果前缀下小文件很多，另建一条带最小体积的转换规则。不要把体积过滤加到同时负责过期删除的规则上，否则小文件会不再过期。',
+  ],
+  [
+    'An abort rule exists. Abort what it does not reach yet.',
+    '已经有清理规则，请手动清理它还没处理到的部分。',
+  ],
+  [
+    'Abort old uploads and add a lifecycle rule that aborts them after 7 days.',
+    '清理旧的上传，并添加 7 天后自动清理的生命周期规则。',
+  ],
+  [
+    'Add a lifecycle rule that aborts unfinished uploads after 7 days.',
+    '添加 7 天后清理未完成上传的生命周期规则。',
+  ],
+  [
+    'If your retention rules allow it, expire noncurrent versions after a period such as 90 days. Expired versions cannot be recovered.',
+    '如果保留要求允许，让旧版本在一段时间（例如 90 天）后过期。过期后无法恢复。',
+  ],
+  [
+    'Check that the noncurrent expiration period is as short as you need.',
+    '检查旧版本的保留时间是否过长。',
+  ],
+  [
+    'Keep small files in the standard class, or combine them into larger files.',
+    '小文件留在标准存储，或合并成大文件。',
+  ],
+  [
+    "Clean up with the table engine's own compaction and expiration commands.",
+    '用表引擎自带的合并与过期命令清理。',
+  ],
+  [
+    'Check the region, endpoint and read permissions, then run the audit again.',
+    '检查地域、地址和读取权限，然后重新体检。',
+  ],
+  [
+    'Grant read access to these bucket settings and run the audit again.',
+    '给当前凭证加上这些配置的读取权限，然后重新体检。',
+  ],
+
+  // CORS probe
+  ['Allowed by bucket CORS rule "{}".', '桶的 CORS 规则 "$1" 允许这个请求。'],
+  [
+    'Blocked: Origin "{}" + Method "{}" {} is not matched by any of the {} CORS rule(s) on bucket "{}".',
+    '被拦截：桶 "$5" 的 $4 条 CORS 规则都不匹配来源 "$1"、方法 "$2"$3。',
+  ],
+  [
+    'Live OPTIONS preflight succeeded (HTTP {}): Access-Control-Allow-Origin="{}".',
+    '实际发送的 OPTIONS 预检通过（HTTP $1）：Access-Control-Allow-Origin="$2"。',
+  ],
+  [
+    'Live OPTIONS preflight FAILED (HTTP {}): {*}.',
+    '实际发送的 OPTIONS 预检没有通过（HTTP $1）：$2。',
+  ],
+  ['request header(s) {} not allowed', '不允许请求头 $1'],
+  ['ACAO="{}" did not match "{}"', '返回的允许来源是 "$1"，和 "$2" 不匹配'],
+  ['missing Access-Control-Allow-Origin header', '缺少 Access-Control-Allow-Origin 响应头'],
+  ['OPTIONS probe error: {*}', 'OPTIONS 探测出错：$1'],
+  [
+    'The CORS rules of "{}" could not be read, so nothing can be concluded.',
+    '读不到 "$1" 的 CORS 规则，无法下结论。',
+  ],
+
+  // Presigned URLs
+  ['Credential query parameter is missing or malformed.', '缺少 Credential 参数，或格式不对。'],
+  ['Generate the URL again with an official SDK.', '用官方 SDK 重新生成链接。'],
+  [
+    'Signing timestamp is in the future ({*}) — triggers RequestTimeTooSkewed.',
+    '签名时间在未来（$1），会报 RequestTimeTooSkewed。',
+  ],
+  ['Sync system clock (NTP) on the signing host.', '在签名的机器上同步系统时钟 (NTP)。'],
+  ['signed {} in the future', '比现在晚 $1'],
+  ['expired {} ago', '已过期 $1'],
+  ['valid for {}', '还有 $1'],
+  ['starts in {}', '$1 后生效'],
+  [
+    'Expires ({}s) exceeds the V4 maximum of 604800s (7 days).',
+    '有效期 $1 秒，超过了 V4 签名的上限 604800 秒（7 天）。',
+  ],
+  [
+    'Reduce expires to <= 604800 seconds (or use CloudFront signed URLs for longer TTLs).',
+    '把有效期改到 604800 秒以内；需要更久时，可以用 CloudFront 签名链接。',
+  ],
+  ['Presigned URL {*} (expired at {}).', '签名链接$1（过期时间 $2）。'],
+  ['Presigned URL {*}.', '签名链接$1。'],
+  [
+    'Generate a fresh presigned URL (remember STS role credentials cap effective TTL to role session remaining lifetime).',
+    '重新生成签名链接。注意：用临时凭证签名时，链接最多用到凭证过期为止。',
+  ],
+  ['Generate a fresh presigned URL.', '重新生成签名链接。'],
+  [
+    'The URL was signed with a temporary key, but {}Security-Token is missing.',
+    '链接是用临时密钥签名的，但缺少 $1Security-Token。',
+  ],
+  [
+    'Sign with the session token of the temporary credentials.',
+    '签名时带上临时凭证的 session token。',
+  ],
+  [
+    'Host region "{}" does not match Credential scope region "{}"!',
+    '域名里的地域 "$1" 和签名里的地域 "$2" 不一致。',
+  ],
+  [
+    'Sign the URL using region "{}" (or point to the regional endpoint for "{}").',
+    '用地域 "$1" 重新签名，或改用 "$2" 的地域域名。',
+  ],
+  ['Signature query parameter is missing.', '缺少签名参数。'],
+  [
+    'Ensure the full URL was not truncated by a terminal/chat wrap.',
+    '检查链接是否在终端或聊天里被截断了。',
+  ],
+  ['Re-sign the URL with a future expiration timestamp.', '重新签名，过期时间要晚于现在。'],
+  [
+    'Uses legacy SigV2 signing (rejected in newer AWS regions).',
+    '使用旧的 V2 签名，较新的 AWS 地域会拒绝。',
+  ],
+  [
+    'Upgrade signer to AWS Signature Version 4 (AWS4-HMAC-SHA256).',
+    '改用 AWS V4 签名 (AWS4-HMAC-SHA256)。',
+  ],
+  ['The signature {*} (at {}).', '签名$1（$2）。'],
+  [
+    'Sync the clock (NTP) on the signing host, or wait until the start time.',
+    '在签名的机器上同步时钟 (NTP)，或等到生效时间。',
+  ],
+  [
+    'No presigned authentication query parameters detected (public/unsigned URL).',
+    '没有发现签名参数，这是一个公开的或未签名的链接。',
+  ],
+  ['If bucket is private, generate a SigV4 presigned URL.', '如果桶是私有的，请生成签名链接。'],
+  [
+    'The signing or expiry time is missing or malformed, so the URL cannot be valid.',
+    '缺少签名时间或过期时间，或格式不对，所以链接无效。',
+  ],
+  ['Copy the complete URL again, or generate a fresh one.', '重新复制完整的链接，或重新生成。'],
+  [
+    'Client MUST send exact signed header(s): {} (omitting or altering any causes 403 SignatureDoesNotMatch).',
+    '请求必须原样带上这些已签名的请求头：$1。少带或改动会报 403 SignatureDoesNotMatch。',
+  ],
+  [
+    'Pass matching {} header(s) in curl/browser/SDK request, or remove them from the signer.',
+    '发请求时带上一致的 $1，或在签名时去掉它们。',
+  ],
+
+  // Preview and SQL
+  [
+    'Only the schema is shown. {*} A SQL query on a few columns may work.',
+    '只显示结构。$1 可以试试用 SQL 只查几列。',
+  ],
+  ['Only the first 4 MiB were read, so the image is incomplete.', '只读取了前 4 MiB，图片不完整。'],
+  ['The gzip data is damaged.', 'gzip 数据已损坏。'],
+  [
+    'The gzip data is damaged. Only the rows before the damage are shown.',
+    'gzip 数据已损坏，只显示损坏位置之前的行。',
+  ],
+  [
+    'A quote is never closed, so the last row may hold several lines.',
+    '有一个引号没有闭合，最后一行可能包含了多行内容。',
+  ],
+  [
+    'This file is not valid UTF-8 (it may be GBK), so some text is wrong and searching for it finds nothing. Convert it to UTF-8 first.',
+    '这个文件不是有效的 UTF-8（可能是 GBK），有些文字显示不对，也搜不到。请先转成 UTF-8。',
+  ],
+  ['{} row(s) do not have the same number of fields as the header.', '有 $1 行的列数和表头不同。'],
+  ['{} line(s) are not JSON objects and were skipped.', '有 $1 行不是 JSON 对象，已跳过。'],
+  [
+    'Column "{}" is text because it holds values such as "{}". CAST, SUM and AVG count such a value as 0 or by its first digits only. Exclude them with WHERE, or remove thousands separators with REPLACE(..., \',\', \'\'), before CAST(... AS REAL).',
+    '"$1" 列按文本处理，因为里面有 "$2" 这样的值。CAST、SUM、AVG 会把这种值算成 0，或只取开头的数字。请先用 WHERE 排除它们，或用 REPLACE(..., \',\', \'\') 去掉千分位，再 CAST(... AS REAL)。',
+  ],
+  [
+    'Column "{}" mixes numbers and text; they never compare as equal.',
+    '"$1" 列混有数字和文本，两者比较时永远不相等。',
+  ],
+  [
+    'Column "{}" holds numbers too long for SQLite, so it is rounded. "{}" keeps the exact digits as text.',
+    '"$1" 列的数字太长，SQLite 存不下，已四舍五入。"$2" 列以文本保留了全部数字。',
+  ],
+  ['Booleans are 1 and 0: {}.', '布尔值显示为 1 和 0：$1。'],
+  ['The SQL contains a NUL character.', 'SQL 里有 NUL 字符。'],
+  ['Only one SQL statement can be run at a time.', '一次只能运行一条 SQL。'],
+  ['Unterminated {} in the SQL.', 'SQL 里的 $1 没有闭合。'],
+  ['SQL parameters are not supported (found "{}").', '不支持 SQL 参数（发现 "$1"）。'],
+  [
+    'Only read-only SELECT (or WITH ... SELECT) queries are supported.',
+    '只支持只读的 SELECT（或 WITH ... SELECT）查询。',
+  ],
+  ['Too many SQL queries are running. Try again.', '正在运行的查询太多，请稍后再试。'],
+  ['The query was stopped after {} seconds.', '查询运行超过 $1 秒，已停止。'],
+  [
+    'The query was stopped because it used too much memory or crashed.',
+    '查询占用内存过多或崩溃，已停止。',
+  ],
+  [
+    "Timestamps are UTC text like '2024-01-31 09:00:00'. Write '{}' in that form.",
+    "时间是 UTC 文本，格式如 '2024-01-31 09:00:00'。请把 '$1' 改成这种写法。",
+  ],
+  [
+    '{*} The query was not run. Select fewer columns. The file has {} rows and {} columns: {}.',
+    '$1 查询没有运行，请少选几列。文件有 $2 行、$3 列：$4。',
+  ],
+  [
+    'SQL works on Parquet, CSV, TSV and JSONL objects (optionally gzipped).',
+    'SQL 支持 Parquet、CSV、TSV 和 JSONL 文件（可以是 gzip 压缩的）。',
+  ],
+  ['No rows could be read from this object.', '这个对象里读不到任何行。'],
+  [
+    'This object has more than 2,000 columns. Name the columns you need.',
+    '这个对象超过 2,000 列，请写明需要的列。',
+  ],
+  ['The object changed while it was being read. Try again.', '读取过程中对象被改动了，请重试。'],
+  ['This Parquet object is empty (0 bytes).', '这个 Parquet 对象是空的（0 字节）。'],
+  ['Reading this needs more than the {} MiB read budget.', '需要读取的数据超过了 $1 MiB 的上限。'],
+  ['Short read from a Parquet object.', 'Parquet 对象没有读完整。'],
+  [
+    'Reading the first rows needs {} MiB, over the {} MiB read budget.',
+    '读取前几行需要 $1 MiB，超过了 $2 MiB 的上限。',
+  ],
+
+  // Inventory and tables
+  [
+    'Inventory file exceeded maximum decompressed size limit ({} MiB).',
+    '清单文件解压后超过了 $1 MiB 的上限。',
+  ],
+  [
+    'Inventory CSV line exceeded maximum allowed length ({} KiB).',
+    '清单 CSV 里有一行超过了 $1 KiB 的上限。',
+  ],
+  ['Scan aborted', '扫描已停止'],
+  ['{} could not be read: {*}', '无法读取 $1：$2'],
+  [
+    '{} holds many objects and was not read to the end, so a newer inventory may exist.',
+    '$1 下对象很多，没有读完，所以可能还有更新的清单。',
+  ],
+  ['Inventory manifest is not valid JSON.', '清单的 manifest 不是有效的 JSON。'],
+  ['Inventory manifest must be a JSON object.', '清单的 manifest 必须是 JSON 对象。'],
+  [
+    'Inventory has no {} column, so space use cannot be computed. Add it to the inventory configuration.',
+    '清单里没有 $1 列，无法计算空间用量。请在清单配置里加上它。',
+  ],
+  [
+    'Inventory row {} has no valid size ("{}"). If this file has no header, open its manifest.json instead so the columns are known.',
+    '清单第 $1 行的大小无效（"$2"）。如果文件没有表头，请改为打开它的 manifest.json，这样才知道各列是什么。',
+  ],
+  ['Inventory key is required.', '请填写清单文件。'],
+  [
+    'This inventory describes the bucket "{}", not "{}". Open "{}" to analyze it.',
+    '这份清单描述的是桶 "$1"，不是 "$2"。请打开 "$3" 再分析。',
+  ],
+  [
+    'ORC inventory format is not supported directly; configure CSV or Parquet inventory output.',
+    '不支持 ORC 格式的清单，请把清单输出改为 CSV 或 Parquet。',
+  ],
+  ['Inventory manifest {} lists 0 data files.', '清单 $1 里没有数据文件。'],
+  [
+    '{} commits ({} MiB) to replay since the last readable checkpoint',
+    '最近一个可读的检查点之后还有 $1 次提交（$2 MiB）要处理',
+  ],
+  ['Only Delta V2 or incomplete checkpoints were found', '只找到 Delta V2 检查点或不完整的检查点'],
+  ['Commits are missing from _delta_log/', '_delta_log/ 里缺少部分提交'],
+  [
+    '{} metadata files could be the current one; only the catalog knows which',
+    '有 $1 个元数据文件都可能是当前版本，只有 catalog 知道是哪个',
+  ],
+  ['The current snapshot does not record its file totals', '当前快照没有记录文件总数'],
+  ['The current snapshot is missing from the table metadata', '表元数据里缺少当前快照'],
+  ['{} is {} MiB (limit {} MiB)', '$1 有 $2 MiB（上限 $3 MiB）'],
+  ['{} is empty', '$1 是空的'],
+  ['{}: got {} of {} bytes', '$1：共 $3 字节，只读到 $2 字节'],
+  ['Delta V2 checkpoint with sidecar files', '带 sidecar 文件的 Delta V2 检查点'],
+  [
+    'Delta reader version {} is newer than this tool understands',
+    'Delta reader 版本 $1 比这个工具支持的更新',
+  ],
+  [
+    'Catalog-managed Delta table: the newest commits may exist only in the catalog',
+    '由 catalog 管理的 Delta 表：最新的提交可能只在 catalog 里',
+  ],
+  ['No size recorded for {}', '没有记录 $1 的大小'],
+  ['{} has {} rows (limit {})', '$1 有 $2 行（上限 $3 行）'],
+  ['{}: decoded {} of {} rows', '$1：共 $3 行，只解析出 $2 行'],
+  [
+    '{} has more than {} entries, so the newest metadata file is not known',
+    '$1 下超过 $2 个文件，无法确定哪个元数据文件最新',
+  ],
+  ['{} has more than {} entries', '$1 下超过 $2 个文件'],
+
+  // Connections, sessions and the local server
+  [
+    'The connection name must start with a letter or digit and use only letters, digits, spaces, dots, dashes or underscores (64 at most).',
+    '连接名必须以字母或数字开头，只能用字母、数字、空格、点、连字符和下划线，最多 64 个字符。',
+  ],
+  [
+    'The name "sandbox" is reserved for the built-in demo.',
+    '"sandbox" 是内置演示用的名字，请换一个。',
+  ],
+  [
+    'Access Key ID and Secret Access Key are required.',
+    '请填写 Access Key ID 和 Secret Access Key。',
+  ],
+  ['No credentials named "{}" were found.', '找不到名为 "$1" 的凭证。'],
+  ['A connection named "{}" already exists.', '名为 "$1" 的连接已经存在。'],
+  ['Connection "{}" not found.', '找不到连接 "$1"。'],
+  ['No active turn to steer', '现在没有正在进行的回答'],
+  ['Session not found', '找不到这个会话'],
+  [
+    'Connect an AI model in Settings to write SQL from text.',
+    '要用文字生成 SQL，请先在设置里连接 AI 模型。',
+  ],
+  ['The model did not return any SQL.', '模型没有返回 SQL。'],
+  ['Run the audit again to export it.', '请重新体检后再导出。'],
+  ['This transfer is not running.', '这个传输已经结束。'],
+  ['This question was already answered.', '这个问题已经回答过了。'],
+  ['Blocked model base URL.', '这个模型地址不允许使用。'],
+  ['Failed to fetch', '连不上本地服务'],
+
+  // These fit many sentences, so they come last.
+  ['This change {*}.', '这个变更$1。'],
+  ['{*}, and {*}', '$1；$2'],
+]
+
+let rules: Array<{ match: RegExp; kinds: string[]; zh: string }> | undefined
+const compile = () =>
+  TEXT.map(([en, zh]) => {
+    const kinds: string[] = []
+    const source = en.replace(/\{([*,]?)\}|[\\^$.*+?()[\]{}|]/g, (part, kind) => {
+      if (kind === undefined) return `\\${part}`
+      kinds.push(kind)
+      return '([\\s\\S]*?)'
+    })
+    return { match: new RegExp(`^${source}$`), kinds, zh }
+  })
+
+/** The Chinese for a sentence from the server, or the sentence itself when there is none. */
+export function toChinese(text: string): string {
+  rules ??= compile()
+  for (const { match, kinds, zh } of rules) {
+    const found = match.exec(text)
+    if (!found) continue
+    return zh.replace(/\$(\d)/g, (_, n) => {
+      const value = found[Number(n)] ?? ''
+      const kind = kinds[Number(n) - 1]
+      if (kind === '*') return toChinese(value)
+      return kind === ',' ? value.split(', ').map(toChinese).join('、') : value
+    })
+  }
+  return text
+}
