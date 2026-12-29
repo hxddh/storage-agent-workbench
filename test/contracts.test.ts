@@ -334,6 +334,27 @@ describe('Layer 1: Cross-Boundary API & Action Card Contracts', () => {
       applied: true,
     })
     expect(corsPreview.terraformHcl).toContain('expose_headers  = ["ETag","x-amz-request-id"]')
+
+    const minimalCors = previewRollbackSafeFix({
+      id: 'ops_cors_2',
+      createdAt: '2026-12-28T00:00:00Z',
+      connectionId: 'prod-aws',
+      bucket: 'prod-datalake',
+      actionId: 'apply_cors_rule',
+      title: 'Apply CORS rule',
+      previousState: [
+        {
+          allowedOrigins: ['https://app.example.com'],
+          allowedMethods: ['GET'],
+        },
+      ],
+      proposedState: [],
+      diff: '',
+      terraformHcl: '',
+      applied: true,
+    })
+    expect(minimalCors.terraformHcl).not.toContain('allowed_headers')
+    expect(minimalCors.terraformHcl).not.toContain('max_age_seconds')
   })
 
   it('enforces zero duplicate routes in server.ts and zero frontend/backend API path or payload key drift', () => {

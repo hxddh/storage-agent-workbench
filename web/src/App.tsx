@@ -217,7 +217,7 @@ export function App() {
   } | null>(null)
   const [insightsInventory, setInsightsInventory] = useState<{
     bucket: string
-    manifestKey: string
+    manifestKey: string | null
     nonce: number
   } | null>(null)
   const [connectModal, setConnectModal] = useState<{ open: boolean; tab: 'new' | 'discover' }>({
@@ -840,6 +840,12 @@ export function App() {
         setInsightsInventory({
           bucket: card.inventoryBucket || card.bucket,
           manifestKey: card.inventoryManifestKey,
+          nonce: Date.now(),
+        })
+      } else {
+        setInsightsInventory({
+          bucket: card.bucket,
+          manifestKey: null,
           nonce: Date.now(),
         })
       }

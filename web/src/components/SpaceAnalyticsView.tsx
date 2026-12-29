@@ -26,7 +26,7 @@ export function SpaceAnalyticsView(props: {
   prefix: string
   refreshNonce?: number
   initialMode?: { mode: 'space' | 'lakehouse'; nonce: number } | null
-  initialInventory?: { bucket: string; manifestKey: string; nonce: number } | null
+  initialInventory?: { bucket: string; manifestKey: string | null; nonce: number } | null
   onConsumeInitialInventory?: () => void
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
@@ -142,11 +142,20 @@ export function SpaceAnalyticsView(props: {
     setLakehouseCount(null)
   }, [bucketScopeKey])
 
-  // Apply external 0-LIST inventory selection after any bucket-scope reset so cross-bucket card clicks stick
+  // Apply external 0-LIST inventory selection (or explicit live-scan reset when manifestKey is null)
   useEffect(() => {
     const req = props.initialInventory
     if (!req || req.nonce === handledInventoryNonceRef.current) return
     handledInventoryNonceRef.current = req.nonce
+    if (req.manifestKey === null) {
+      if (effectiveInventory !== null) {
+        pendingInvKeyRef.current = ''
+      }
+      setMode('space')
+      setActiveInventory(null)
+      onConsumeInventoryRef.current?.()
+      return
+    }
     const nextInv = {
       bucket: req.bucket,
       manifestKey: req.manifestKey,

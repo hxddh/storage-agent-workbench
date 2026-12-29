@@ -765,12 +765,16 @@ export function previewRollbackSafeFix(snap: OpsSnapshot): {
             '  cors_rule {',
             `    allowed_origins = ${JSON.stringify(r.allowedOrigins)}`,
             `    allowed_methods = ${JSON.stringify(r.allowedMethods)}`,
-            `    allowed_headers = ${JSON.stringify(r.allowedHeaders ?? ['*'])}`,
           ]
+          if (Array.isArray(r.allowedHeaders) && r.allowedHeaders.length > 0) {
+            lines.push(`    allowed_headers = ${JSON.stringify(r.allowedHeaders)}`)
+          }
           if (Array.isArray(r.exposeHeaders) && r.exposeHeaders.length > 0) {
             lines.push(`    expose_headers  = ${JSON.stringify(r.exposeHeaders)}`)
           }
-          lines.push(`    max_age_seconds = ${r.maxAgeSeconds ?? 3600}`)
+          if (typeof r.maxAgeSeconds === 'number' && Number.isFinite(r.maxAgeSeconds)) {
+            lines.push(`    max_age_seconds = ${Math.trunc(r.maxAgeSeconds)}`)
+          }
           lines.push('  }')
           return lines.join('\n')
         })
