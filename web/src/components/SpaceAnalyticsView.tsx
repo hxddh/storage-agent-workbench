@@ -56,7 +56,7 @@ export function SpaceAnalyticsView(props: {
   const loadedScopeRef = useRef('')
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const handledInventoryNonceRef = useRef(0)
-  const pendingInventorySyncRef = useRef(false)
+  const pendingInvKeyRef = useRef<string | null>(null)
   const bucketScopeKey = `${props.conn}\0${props.bucket}`
   const bucketScopeKeyRef = useRef(bucketScopeKey)
   bucketScopeKeyRef.current = bucketScopeKey
@@ -157,7 +157,7 @@ export function SpaceAnalyticsView(props: {
       effectiveInventory?.manifestKey === nextInv.manifestKey &&
       effectiveInventory?.sourceBucketScope === nextInv.sourceBucketScope
     if (!alreadySame) {
-      pendingInventorySyncRef.current = true
+      pendingInvKeyRef.current = `${nextInv.bucket}\0${nextInv.manifestKey}`
     }
     setMode('space')
     setActiveInventory(nextInv)
@@ -181,14 +181,14 @@ export function SpaceAnalyticsView(props: {
   // Load space analytics lazily only when space mode is active; abort immediately when switching to Lakehouse
   useEffect(() => {
     if (mode !== 'space') {
-      pendingInventorySyncRef.current = false
+      pendingInvKeyRef.current = null
       abortRef.current?.abort()
       setLoading(false)
       return
     }
-    if (pendingInventorySyncRef.current) {
-      pendingInventorySyncRef.current = false
-      return
+    if (pendingInvKeyRef.current !== null) {
+      if (invKey !== pendingInvKeyRef.current) return
+      pendingInvKeyRef.current = null
     }
     if (loadedScopeRef.current !== scopeKey) {
       void load(false)
@@ -196,7 +196,7 @@ export function SpaceAnalyticsView(props: {
     return () => {
       abortRef.current?.abort()
     }
-  }, [mode, scopeKey, load])
+  }, [mode, scopeKey, invKey, load])
 
   useEffect(() => {
     return () => {
