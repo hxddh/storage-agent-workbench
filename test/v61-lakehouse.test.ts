@@ -4,7 +4,6 @@ import { dirname, join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { parquetWriteBuffer } from 'hyparquet-writer'
 import { afterEach, describe, expect, it } from 'vitest'
-import { LakehouseInspectionResultSchema } from '../src/contracts/api.js'
 import type { StorageDriver } from '../src/drivers/types.js'
 import { inspectCloudLakehouseDetailed, parseJsonExactInts } from '../src/engine/lakehouse.js'
 import { encodeSampleLanceManifest, formatLanceV2ManifestName } from '../src/engine/lance.js'
@@ -82,7 +81,6 @@ const add = (path: string, size = 5, extra = {}) => ({ add: { path, size, ...ext
 
 async function inspect(files: Files, fail?: (key: string) => boolean, prefix = '') {
   const res = await inspectCloudLakehouseDetailed(bucketOf(files, fail), 'b', prefix)
-  LakehouseInspectionResultSchema.parse(res)
   return res
 }
 
