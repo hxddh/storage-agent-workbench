@@ -229,7 +229,11 @@ export function App() {
     open: false,
     keys: [],
   })
-  const [fixModal, setFixModal] = useState<{ snap: OpsSnapshot | null; onApplied: () => void }>({
+  const [fixModal, setFixModal] = useState<{
+    snap: OpsSnapshot | null
+    mode?: 'apply' | 'rollback'
+    onApplied: () => void
+  }>({
     snap: null,
     onApplied: () => {},
   })
@@ -754,8 +758,17 @@ export function App() {
         })
       }
       if (snap) {
+        const modalSnap = card.rollback
+          ? {
+              ...snap,
+              title: card.title || snap.title,
+              diff: card.diff ?? snap.diff,
+              terraformHcl: card.terraformHcl ?? snap.terraformHcl,
+            }
+          : snap
         setFixModal({
-          snap,
+          snap: modalSnap,
+          mode: card.rollback ? 'rollback' : 'apply',
           onApplied: () => {
             setGovRefreshNonce((n) => n + 1)
             setViewRefreshNonce((n) => n + 1)
@@ -1236,6 +1249,7 @@ export function App() {
         snapshot={fixModal.snap}
         conn={fixModal.snap?.connectionId || activeConn}
         provider={fixConnInfo?.provider}
+        mode={fixModal.mode}
         onClose={() => setFixModal({ snap: null, onApplied: () => {} })}
         onApplied={() => {
           fixModal.onApplied()

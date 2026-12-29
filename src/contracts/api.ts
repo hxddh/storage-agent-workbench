@@ -29,6 +29,9 @@ export const SafeFixActionCardSchema = z.object({
   severity: z.enum(['critical', 'high', 'medium', 'info']).optional(),
   summary: z.string(),
   applied: z.boolean().optional(),
+  rollback: z.boolean().optional(),
+  diff: z.string().optional(),
+  terraformHcl: z.string().optional(),
 })
 
 export const SqlResultActionCardSchema = z.object({

@@ -398,6 +398,9 @@ export interface SafeFixActionCard {
   severity?: 'critical' | 'high' | 'medium' | 'info'
   summary: string
   applied?: boolean
+  rollback?: boolean
+  diff?: string
+  terraformHcl?: string
 }
 
 export interface SqlResultActionCard {

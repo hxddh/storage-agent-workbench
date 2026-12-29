@@ -54,13 +54,13 @@ export function AgentActionCardView(props: {
               {card.applied ? (
                 <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
                   <CheckCircle2 className="h-3 w-3" />
-                  {zh ? '已安全应用' : 'Applied'}
+                  {card.rollback ? (zh ? '已回滚' : 'Rolled Back') : zh ? '已安全应用' : 'Applied'}
                 </span>
               ) : (
                 <span
                   className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase ${sevCls}`}
                 >
-                  {card.severity || 'SAFE FIX'}
+                  {card.rollback ? 'ROLLBACK' : card.severity || 'SAFE FIX'}
                 </span>
               )}
               <span className="truncate font-mono-num text-[10.5px] opacity-70">{card.bucket}</span>
@@ -83,8 +83,14 @@ export function AgentActionCardView(props: {
               onClick={() => props.onPreviewSafeFix?.(card)}
               className="btn-primary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium"
             >
-              <Wrench className="h-3 w-3" />
-              {zh ? '预览 Diff 并修复' : 'Preview Diff & Fix'}
+              {card.rollback ? <History className="h-3 w-3" /> : <Wrench className="h-3 w-3" />}
+              {card.rollback
+                ? zh
+                  ? '预览回滚 Diff & HCL'
+                  : 'Preview Rollback Diff'
+                : zh
+                  ? '预览 Diff 并修复'
+                  : 'Preview Diff & Fix'}
             </button>
           )}
           {card.applied && props.onOpenSnapshots && (

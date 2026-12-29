@@ -12,6 +12,7 @@ import {
   SqlAssistResponseSchema,
   SqlQueryResponseSchema,
 } from '../src/contracts/api.js'
+import { previewRollbackSafeFix } from '../src/engine/ops.js'
 import { startWebServer } from '../src/web/server.js'
 
 function walkFiles(dir: string, out: string[] = []): string[] {
@@ -242,6 +243,63 @@ describe('Layer 1: Cross-Boundary API & Action Card Contracts', () => {
     if (parsedLhCard.kind === 'insight_summary') {
       expect(parsedLhCard.connectionId).toBe('prod-cos')
     }
+
+    // Rollback preview card preserves rollback flag + reverse diff + restoration HCL
+    const rbCards = extractActionCardsFromToolResult(
+      'call_rb_1',
+      'propose_bucket_change',
+      { rollback_snapshot_id: 'ops_snap_123', export_terraform_only: true },
+      {
+        snapshotId: 'ops_snap_123',
+        connectionId: 'prod-aws',
+        bucket: 'prod-datalake',
+        status: 'rollback-preview',
+        applied: false,
+        title: 'Rollback: Enable BPA',
+        diff: '- true\n+ false',
+        terraformHcl: 'block_public_policy = false',
+      },
+    )
+    const parsedRbCard = AgentActionCardSchema.parse(rbCards[0])
+    expect(parsedRbCard.kind).toBe('safe_fix')
+    if (parsedRbCard.kind === 'safe_fix') {
+      expect(parsedRbCard.rollback).toBe(true)
+      expect(parsedRbCard.applied).toBe(false)
+      expect(parsedRbCard.diff).toBe('- true\n+ false')
+      expect(parsedRbCard.terraformHcl).toBe('block_public_policy = false')
+    }
+
+    // previewRollbackSafeFix preserves full lifecycle filters & actions in restoration HCL
+    const lcPreview = previewRollbackSafeFix({
+      id: 'ops_lc_1',
+      createdAt: '2026-12-28T00:00:00Z',
+      connectionId: 'prod-aws',
+      bucket: 'prod-datalake',
+      actionId: 'fix_128kib_lifecycle',
+      title: 'Add 128 KiB filter',
+      previousState: [
+        {
+          id: 'tier-logs',
+          status: 'Enabled',
+          prefix: 'logs/',
+          minObjectSizeBytes: 65536,
+          transitions: [{ days: 30, storageClass: 'STANDARD_IA' }],
+          expirationDays: 365,
+          noncurrentExpirationDays: 90,
+          abortIncompleteMultipartDays: 7,
+        },
+      ],
+      proposedState: [],
+      diff: '',
+      terraformHcl: '',
+      applied: true,
+    })
+    expect(lcPreview.terraformHcl).toContain('object_size_greater_than = 65536')
+    expect(lcPreview.terraformHcl).toContain('storage_class = "STANDARD_IA"')
+    expect(lcPreview.terraformHcl).toContain('days          = 30')
+    expect(lcPreview.terraformHcl).toContain('expiration { days = 365 }')
+    expect(lcPreview.terraformHcl).toContain('noncurrent_days = 90')
+    expect(lcPreview.terraformHcl).toContain('days_after_initiation = 7')
   })
 
   it('enforces zero duplicate routes in server.ts and zero frontend/backend API path or payload key drift', () => {

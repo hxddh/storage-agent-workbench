@@ -783,10 +783,72 @@ export function previewRollbackSafeFix(snap: OpsSnapshot): {
       terraformHcl = `# Rollback target for "${snap.bucket}" has 0 lifecycle rules.\n# Remove resource "aws_s3_bucket_lifecycle_configuration" "${tfName}".${mpuNote}`
     } else {
       const blocks = prevRules
-        .map(
-          (r) =>
-            `  rule {\n    id     = ${JSON.stringify(r.id)}\n    status = ${JSON.stringify(r.status)}\n    filter { prefix = ${JSON.stringify(r.prefix || '')} }\n  }`,
-        )
+        .map((r) => {
+          const lines: string[] = [
+            '  rule {',
+            `    id     = ${JSON.stringify(r.id)}`,
+            `    status = ${JSON.stringify(r.status)}`,
+          ]
+          const hasPrefix = typeof r.prefix === 'string' && r.prefix.length > 0
+          const hasMinSize =
+            typeof r.minObjectSizeBytes === 'number' &&
+            Number.isFinite(r.minObjectSizeBytes) &&
+            r.minObjectSizeBytes > 0
+          if (hasPrefix && hasMinSize) {
+            lines.push('    filter {')
+            lines.push('      and {')
+            lines.push(`        prefix                   = ${JSON.stringify(r.prefix)}`)
+            lines.push(`        object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
+            lines.push('      }')
+            lines.push('    }')
+          } else if (hasMinSize) {
+            lines.push('    filter {')
+            lines.push(`      object_size_greater_than = ${Math.trunc(r.minObjectSizeBytes!)}`)
+            lines.push('    }')
+          } else {
+            lines.push(`    filter { prefix = ${JSON.stringify(r.prefix || '')} }`)
+          }
+          if (Array.isArray(r.transitions)) {
+            for (const tr of r.transitions) {
+              lines.push('    transition {')
+              if (typeof tr.days === 'number' && Number.isFinite(tr.days)) {
+                lines.push(`      days          = ${Math.trunc(tr.days)}`)
+              }
+              lines.push(`      storage_class = ${JSON.stringify(tr.storageClass)}`)
+              lines.push('    }')
+            }
+          }
+          if (typeof r.expirationDays === 'number' && Number.isFinite(r.expirationDays)) {
+            lines.push(`    expiration { days = ${Math.trunc(r.expirationDays)} }`)
+          }
+          if (
+            typeof r.noncurrentExpirationDays === 'number' &&
+            Number.isFinite(r.noncurrentExpirationDays)
+          ) {
+            lines.push(
+              `    noncurrent_version_expiration { noncurrent_days = ${Math.trunc(r.noncurrentExpirationDays)} }`,
+            )
+          }
+          if (
+            typeof r.abortIncompleteMultipartDays === 'number' &&
+            Number.isFinite(r.abortIncompleteMultipartDays)
+          ) {
+            lines.push(
+              `    abort_incomplete_multipart_upload { days_after_initiation = ${Math.trunc(r.abortIncompleteMultipartDays)} }`,
+            )
+          }
+          if (r.raw && typeof r.raw === 'object') {
+            const rawFilter =
+              (r.raw as Record<string, unknown>).Filter ?? (r.raw as Record<string, unknown>).filter
+            if (rawFilter && typeof rawFilter === 'object') {
+              lines.push(
+                `    # Original provider filter preserved in snapshot: ${JSON.stringify(rawFilter)}`,
+              )
+            }
+          }
+          lines.push('  }')
+          return lines.join('\n')
+        })
         .join('\n')
       terraformHcl = `resource "aws_s3_bucket_lifecycle_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n${blocks}\n}${mpuNote}`
     }

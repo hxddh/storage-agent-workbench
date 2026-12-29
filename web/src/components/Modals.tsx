@@ -1129,6 +1129,7 @@ export function SafeFixDiffModal(props: {
   snapshot: OpsSnapshot | null
   conn: string
   provider?: string
+  mode?: 'apply' | 'rollback'
   onClose: () => void
   onApplied: () => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
@@ -1137,21 +1138,32 @@ export function SafeFixDiffModal(props: {
   const [copiedTf, setCopiedTf] = useState(false)
   if (!props.snapshot) return null
   const snap = props.snapshot
+  const isRollback = props.mode === 'rollback'
   const uriScheme = props.provider === 'oss' ? 'oss' : props.provider === 'cos' ? 'cos' : 's3'
 
   const handleApply = async () => {
     if (applying) return
     setApplying(true)
     try {
-      await apiJson('/api/ops/fix/apply', {
-        method: 'POST',
-        body: JSON.stringify({ conn: snap.connectionId || props.conn, snapshotId: snap.id }),
-      })
-      props.onNotify(
-        props.lang === 'zh'
-          ? `已应用修复并保留快照 ${snap.id}`
-          : `Applied safe fix & saved rollback snapshot ${snap.id}`,
-      )
+      if (isRollback) {
+        await apiJson(`/api/ops/snapshots/${encodeURIComponent(snap.id)}/rollback`, {
+          method: 'POST',
+          body: JSON.stringify({ conn: snap.connectionId || props.conn }),
+        })
+        props.onNotify(
+          props.lang === 'zh' ? `已回滚快照 ${snap.id}` : `Rolled back snapshot ${snap.id}`,
+        )
+      } else {
+        await apiJson('/api/ops/fix/apply', {
+          method: 'POST',
+          body: JSON.stringify({ conn: snap.connectionId || props.conn, snapshotId: snap.id }),
+        })
+        props.onNotify(
+          props.lang === 'zh'
+            ? `已应用修复并保留快照 ${snap.id}`
+            : `Applied safe fix & saved rollback snapshot ${snap.id}`,
+        )
+      }
       props.onApplied()
       props.onClose()
     } catch (err) {
@@ -1280,14 +1292,26 @@ export function SafeFixDiffModal(props: {
           >
             {t(props.lang, 'cancel')}
           </button>
-          <button
-            type="button"
-            onClick={() => void handleApply()}
-            disabled={applying}
-            className="btn-accent rounded-lg px-4 py-1.5 text-xs font-medium"
-          >
-            {applying ? t(props.lang, 'applying') : t(props.lang, 'applyKeepSnap')}
-          </button>
+          {(!isRollback || (snap.applied && !snap.rolledBackAt)) && (
+            <button
+              type="button"
+              onClick={() => void handleApply()}
+              disabled={applying}
+              className="btn-accent rounded-lg px-4 py-1.5 text-xs font-medium"
+            >
+              {isRollback
+                ? applying
+                  ? props.lang === 'zh'
+                    ? '正在回滚...'
+                    : 'Rolling back...'
+                  : props.lang === 'zh'
+                    ? '确认回滚到此状态'
+                    : 'Confirm Rollback'
+                : applying
+                  ? t(props.lang, 'applying')
+                  : t(props.lang, 'applyKeepSnap')}
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -15,6 +15,9 @@ export interface SafeFixActionCard {
   severity?: 'critical' | 'high' | 'medium' | 'info'
   summary: string
   applied?: boolean
+  rollback?: boolean
+  diff?: string
+  terraformHcl?: string
 }
 
 export interface SqlResultActionCard {
@@ -261,9 +264,15 @@ export function extractActionCardsFromToolResult(
     const actionId =
       typeof inp.safe_fix_action === 'string' ? (inp.safe_fix_action as SafeFixActionId) : undefined
     const isOpsSnap = Boolean(snapId?.startsWith('ops_'))
+    const isRollback = Boolean(
+      out.status === 'rollback-preview' ||
+        out.status === 'rolled-back' ||
+        (typeof inp.rollback_snapshot_id === 'string' && inp.rollback_snapshot_id.trim()),
+    )
     const isApplied = Boolean(
       out.applied === true ||
         out.status === 'applied' ||
+        out.status === 'rolled-back' ||
         (out.ok === true && out.verified !== undefined),
     )
     if (snapId && bkt && (isOpsSnap || actionId || isApplied)) {
@@ -279,6 +288,11 @@ export function extractActionCardsFromToolResult(
           title: String(out.title || out.summary || `Safe Change on ${bkt}`),
           summary: String(out.summary || out.title || '').slice(0, 160),
           applied: isApplied,
+          ...(isRollback ? { rollback: true } : {}),
+          ...(isRollback && typeof out.diff === 'string' ? { diff: out.diff } : {}),
+          ...(isRollback && typeof out.terraformHcl === 'string'
+            ? { terraformHcl: out.terraformHcl }
+            : {}),
         },
       ]
     }
