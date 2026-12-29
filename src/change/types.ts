@@ -185,7 +185,10 @@ export interface ChangeReceipt {
   problems: Array<{ key: string; reason: 'conflict' | 'error'; message: string }>
   problemsTotal: number
   deleted?: Array<{ key: string; deleteMarkerVersionId?: string }>
+  /** Returned to the caller once; never stored, because the link itself grants access. */
   shareUrl?: string
+  /** Written, but with something the reader should know, e.g. tags that could not be read. */
+  warnings?: string[]
   error?: string
 }
 
