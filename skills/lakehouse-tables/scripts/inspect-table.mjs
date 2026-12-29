@@ -3,6 +3,10 @@
  * Deterministic Lakehouse Metadata & Orphan Inspector (Iceberg Avro OCF, Delta Lake, Apache Hudi).
  * Standalone zero-dependency CLI tool bundled with the `lakehouse-tables` Skill.
  *
+ * It works on a local copy of the table and never deletes anything. Orphans are listed only when
+ * every file reference could be read. Otherwise `lineageComplete` is false, the orphan fields are
+ * null (unknown), and `warnings` says why.
+ *
  * Usage:
  *   node inspect-table.mjs --format delta --dir /tmp/my-delta-table [--retention-days 7]
  *   node inspect-table.mjs --format iceberg --dir /tmp/my-iceberg-table
@@ -10,16 +14,18 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { inflateRawSync } from 'node:zlib'
+import { gunzipSync, inflateRawSync } from 'node:zlib'
 
-const DEFAULT_DELTA_RETENTION_MS = 7 * 24 * 3600 * 1000
+/** Also the minimum: a file younger than this may belong to a write that is still running. */
+const MIN_RETENTION_MS = 7 * 24 * 3600 * 1000
 
 // ---- Minimal Avro OCF (null + deflate) decoder for Iceberg manifests ----
 function readVarInt(buf, st) {
   let n = 0n
   let shift = 0n
-  while (st.pos < buf.length) {
-    const b = BigInt(buf[st.pos++] || 0)
+  while (true) {
+    if (st.pos >= buf.length) throw new Error('Avro data ends early')
+    const b = BigInt(buf[st.pos++])
     n |= (b & 0x7fn) << shift
     if ((b & 0x80n) === 0n) break
     shift += 7n
@@ -46,11 +52,13 @@ function readValue(buf, st, schema) {
       case 'double': { const v = buf.readDoubleLE(st.pos); st.pos += 8; return v }
       case 'bytes': return readBytes(buf, st)
       case 'string': return readBytes(buf, st).toString('utf8')
-      default: return null
+      // Skipping an unknown type would misread every value after it.
+      default: throw new Error(`Unsupported Avro type: ${schema}`)
     }
   }
   if (Array.isArray(schema)) {
     const idx = readVarInt(buf, st)
+    if (schema[idx] === undefined) throw new Error('Avro union index out of range')
     return readValue(buf, st, schema[idx])
   }
   if (schema && typeof schema === 'object') {
@@ -88,7 +96,7 @@ function readValue(buf, st, schema) {
       default: return readValue(buf, st, schema.type)
     }
   }
-  return null
+  throw new Error('Invalid Avro schema')
 }
 
 export function decodeAvroOcf(buf, maxRecords = 200_000) {
@@ -125,45 +133,76 @@ export function decodeAvroOcf(buf, maxRecords = 200_000) {
   return { records, truncated }
 }
 
+/** Returns null when not set, NaN when set to something this script cannot read. */
 function parseDeltaIntervalMs(val) {
-  const m = /^\s*interval\s+(\d+)\s+(second|minute|hour|day|week)s?\s*$/i.exec(String(val || ''))
-  if (!m) return null
+  if (val === undefined || val === null) return null
+  const m = /^\s*(?:interval\s+)?(\d+)\s+(second|minute|hour|day|week)s?\s*$/i.exec(String(val))
+  if (!m) return Number.NaN
   const unit = { second: 1e3, minute: 6e4, hour: 36e5, day: 864e5, week: 6048e5 }[m[2].toLowerCase()]
   return Number(m[1]) * unit
 }
 
-export function parseDeltaCommits(commitTexts, nowMs = Date.now(), defaultRetentionMs = DEFAULT_DELTA_RETENTION_MS) {
-  let retentionMs = defaultRetentionMs
-  const active = new Set()
-  const retainedTombstones = new Set()
+/** Delta identifies a logical file by (path, deletionVector.uniqueId), not by path alone. */
+function deltaFileKey(action) {
+  const dv = action.deletionVector
+  const dvId = dv?.storageType ? `${dv.storageType}${dv.pathOrInlineDv}@${dv.offset ?? ''}` : ''
+  return `${decodeURIComponent(action.path)}\0${dvId}`
+}
+
+/**
+ * Replays commits from version 0. `activePaths` are files in use or removed within the retention;
+ * `expiredPaths` were removed longer ago than that.
+ */
+export function parseDeltaCommits(commitTexts, nowMs = Date.now(), requestedRetentionMs = MIN_RETENTION_MS) {
+  let configuredRetentionMs = null
+  const live = new Set()
+  const removedAt = new Map()
+  const problems = []
   let parseErrors = 0
   for (const text of commitTexts) {
     for (const line of text.split(/\r?\n/)) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
+      if (!line.trim()) continue
       try {
-        const entry = JSON.parse(trimmed)
-        const cfg = parseDeltaIntervalMs(entry?.metaData?.configuration?.['delta.deletedFileRetentionDuration'])
-        if (cfg !== null) retentionMs = cfg
-        if (entry?.add?.path) {
-          const p = decodeURIComponent(entry.add.path)
-          active.add(p)
-          retainedTombstones.delete(p)
-        }
-        if (entry?.remove?.path) {
-          const p = decodeURIComponent(entry.remove.path)
-          active.delete(p)
-          if (typeof entry.remove.deletionTimestamp === 'number' && entry.remove.deletionTimestamp > nowMs - retentionMs) {
-            retainedTombstones.add(p)
+        const entry = JSON.parse(line)
+        if (entry?.protocol) {
+          const features = entry.protocol.readerFeatures || []
+          if (entry.protocol.minReaderVersion > 3 || features.some((f) => /^catalog/i.test(f))) {
+            problems.push('Delta table uses a protocol this script does not support')
           }
         }
+        if (entry?.metaData) {
+          configuredRetentionMs = parseDeltaIntervalMs(
+            entry.metaData.configuration?.['delta.deletedFileRetentionDuration'],
+          )
+        }
+        if (entry?.remove?.path) {
+          live.delete(deltaFileKey(entry.remove))
+          // Without a timestamp the removal may be recent, so the file stays protected.
+          const ts = Number(entry.remove.deletionTimestamp ?? Number.NaN)
+          const path = decodeURIComponent(entry.remove.path)
+          removedAt.set(path, Math.max(Number.isFinite(ts) ? ts : Infinity, removedAt.get(path) ?? 0))
+        }
+        if (entry?.add?.path) live.add(deltaFileKey(entry.add))
       } catch {
         parseErrors++
       }
     }
   }
-  for (const p of retainedTombstones) active.add(p)
-  return { activePaths: [...active], retainedTombstoneCount: retainedTombstones.size, parseErrors }
+  if (Number.isNaN(configuredRetentionMs)) {
+    problems.push('delta.deletedFileRetentionDuration is set to a value this script cannot read')
+  }
+  const retentionMs = Math.max(requestedRetentionMs, configuredRetentionMs || 0)
+  const active = new Set([...live].map((k) => k.split('\0')[0]))
+  const expired = []
+  let retainedTombstoneCount = 0
+  for (const [path, ts] of removedAt) {
+    if (active.has(path)) continue
+    if (ts > nowMs - retentionMs) {
+      active.add(path)
+      retainedTombstoneCount++
+    } else expired.push(path)
+  }
+  return { activePaths: [...active], expiredPaths: expired, retainedTombstoneCount, retentionMs, parseErrors, problems }
 }
 
 export function parseHudiCommits(commitTexts) {
@@ -171,12 +210,11 @@ export function parseHudiCommits(commitTexts) {
   let parseErrors = 0
   for (const text of commitTexts) {
     try {
-      const doc = JSON.parse(text)
-      const ptm = doc?.partitionToWriteStats || {}
-      for (const stats of Object.values(ptm)) {
-        for (const s of Array.isArray(stats) ? stats : []) {
-          if (typeof s?.path === 'string' && s.path.trim()) active.add(s.path.trim())
-        }
+      const stats = JSON.parse(text)?.partitionToWriteStats
+      if (!stats || typeof stats !== 'object') throw new Error('no partitionToWriteStats')
+      for (const s of Object.values(stats).flat()) {
+        if (typeof s?.path !== 'string' || !s.path.trim()) throw new Error('write without a path')
+        active.add(s.path.trim())
       }
     } catch {
       parseErrors++
@@ -189,86 +227,175 @@ function walkFiles(dir, base = dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name)
     if (entry.isDirectory()) walkFiles(full, base, out)
-    else if (entry.isFile()) out.push({ rel: relative(base, full).replaceAll('\\', '/'), full, size: statSync(full).size })
+    else if (entry.isFile()) {
+      const st = statSync(full)
+      out.push({ rel: relative(base, full).replaceAll('\\', '/'), full, size: st.size, mtimeMs: st.mtimeMs })
+    }
   }
   return out
 }
 
-export function inspectLocalTable(format, dir, options = {}) {
-  const files = walkFiles(dir)
-  const dataFiles = files.filter((f) => /\.(parquet|orc|avro)$/i.test(f.rel) && !f.rel.startsWith('_delta_log/') && !f.rel.startsWith('metadata/') && !f.rel.startsWith('.hoodie/'))
-  const smallFiles = dataFiles.filter((f) => f.size < 16 * 1024 * 1024)
-  const warnings = []
-  let activeSet = new Set()
-  let lineageComplete = true
+/** Each reader returns the referenced paths, and pushes a warning for anything it could not read. */
+function readDeltaReferences(files, warnings, nowMs, retentionMs) {
+  const log = files.filter((f) => f.rel.startsWith('_delta_log/'))
+  if (log.length === 0) {
+    warnings.push('Missing _delta_log/ directory')
+    return { activePaths: [] }
+  }
+  if (log.some((f) => /\/_(sidecars|staged_commits)\/|\.checkpoint\./.test(f.rel))) {
+    warnings.push('Delta checkpoint, sidecar or staged commit found: this script reads only plain JSON commits, so the file list may be incomplete')
+  }
+  const commits = log
+    .filter((f) => /^_delta_log\/\d{20}\.json$/.test(f.rel))
+    .sort((a, b) => a.rel.localeCompare(b.rel))
+  if (commits.length === 0 || commits.some((c, i) => Number(c.rel.slice(11, 31)) !== i)) {
+    warnings.push('Delta commits do not start at version 0 or have gaps')
+  }
+  const parsed = parseDeltaCommits(commits.map((c) => readFileSync(c.full, 'utf8')), nowMs, retentionMs)
+  if (parsed.parseErrors > 0) warnings.push(`Delta log has ${parsed.parseErrors} unreadable line(s)`)
+  warnings.push(...parsed.problems)
+  return parsed
+}
 
-  if (format === 'delta') {
-    const logDir = join(dir, '_delta_log')
-    if (!existsSync(logDir)) return { format, lineageComplete: false, warnings: ['Missing _delta_log/ directory'], dataFiles: dataFiles.length }
-    const logEntries = files.filter((f) => f.rel.startsWith('_delta_log/'))
-    if (logEntries.some((f) => f.rel.includes('_sidecars/') || f.rel.includes('.checkpoint.'))) {
-      lineageComplete = false
-      warnings.push('Delta checkpoint/V2 sidecar detected; use DuckDB read_parquet on checkpoint + commits before deleting orphans (fail-closed).')
-    }
-    const commits = logEntries.filter((f) => /\/\d{20}\.json$/.test(f.rel)).sort((a, b) => a.rel.localeCompare(b.rel))
-    const parsed = parseDeltaCommits(commits.map((c) => readFileSync(c.full, 'utf8')), options.nowMs, options.retentionMs)
-    if (parsed.parseErrors > 0) {
-      lineageComplete = false
-      warnings.push(`Delta log had ${parsed.parseErrors} corrupt JSON line(s) — failing closed.`)
-    }
-    activeSet = new Set(parsed.activePaths)
-  } else if (format === 'iceberg') {
-    const metaFiles = files.filter((f) => /^metadata\/.*\.metadata\.json$/i.test(f.rel)).sort((a, b) => a.rel.localeCompare(b.rel))
-    if (metaFiles.length === 0) return { format, lineageComplete: false, warnings: ['No metadata/*.metadata.json found'], dataFiles: dataFiles.length }
-    const latest = JSON.parse(readFileSync(metaFiles[metaFiles.length - 1].full, 'utf8'))
-    const snaps = Array.isArray(latest.snapshots) ? latest.snapshots : []
-    for (const snap of snaps) {
-      const mlRel = String(snap['manifest-list'] || '').replace(/^.*?(metadata\/)/, '$1')
-      const mlPath = join(dir, mlRel)
-      if (!existsSync(mlPath)) { lineageComplete = false; warnings.push(`Missing manifest-list: ${mlRel}`); continue }
-      const { records: manifests, truncated: t1 } = decodeAvroOcf(readFileSync(mlPath))
-      if (t1) { lineageComplete = false; warnings.push('Truncated manifest-list Avro') }
-      for (const m of manifests) {
-        const mRel = String(m.manifest_path || '').replace(/^.*?(metadata\/)/, '$1')
-        const mPath = join(dir, mRel)
-        if (!existsSync(mPath)) { lineageComplete = false; warnings.push(`Missing manifest: ${mRel}`); continue }
-        const { records: entries, truncated: t2 } = decodeAvroOcf(readFileSync(mPath))
-        if (t2) { lineageComplete = false; warnings.push('Truncated manifest Avro') }
-        for (const e of entries) {
-          if (e.status === 2) continue // DELETED
-          const fp = String(e.data_file?.file_path || '')
-          const norm = fp.replace(/^s3a?:\/\/[^/]+\//, '').replace(/^gs:\/\/[^/]+\//, '')
-          if (norm) activeSet.add(norm)
-        }
-      }
-    }
-  } else if (format === 'hudi') {
-    const commits = files.filter((f) => /^\.hoodie\/.*\.(commit|deltacommit|replacecommit)$/i.test(f.rel))
-    if (files.some((f) => /\.log\./i.test(f.rel))) {
-      lineageComplete = false
-      warnings.push('Hudi Merge-On-Read (.log.*) files present — failing closed on orphan detection.')
-    }
-    const parsed = parseHudiCommits(commits.map((c) => readFileSync(c.full, 'utf8')))
-    if (parsed.parseErrors > 0) {
-      lineageComplete = false
-      warnings.push(`Hudi had ${parsed.parseErrors} non-JSON/Avro commit(s) — failing closed.`)
-    }
-    activeSet = new Set(parsed.activePaths)
+function icebergVersion(rel) {
+  const m = /^metadata\/(?:v(\d+)(?:\.gz)?|(\d{1,6})-[^/]+)\.metadata\.json(?:\.gz)?$/i.exec(rel)
+  return m ? Number(m[1] ?? m[2]) : -1
+}
+
+function readIcebergReferences(files, warnings) {
+  const byRel = new Map(files.map((f) => [f.rel, f]))
+  const metaFiles = files.filter((f) => /^metadata\/[^/]+\.metadata\.json(\.gz)?$/i.test(f.rel))
+  if (metaFiles.length === 0) {
+    warnings.push('No metadata/*.metadata.json found')
+    return { activePaths: [] }
+  }
+  const top = metaFiles.reduce((max, f) => Math.max(max, icebergVersion(f.rel)), -1)
+  const newest = metaFiles.filter((f) => icebergVersion(f.rel) === top)
+  if (newest.length > 1) warnings.push('Several metadata files could be the current one; only the catalog knows which')
+  const hint = byRel.get('metadata/version-hint.text')
+  if (hint && Number(readFileSync(hint.full, 'utf8').trim()) > top) {
+    warnings.push('version-hint.text points to a newer metadata file that is not in this copy')
   }
 
-  const orphans = lineageComplete
-    ? dataFiles.filter((f) => !activeSet.has(f.rel) && ![...activeSet].some((a) => a.endsWith(`/${f.rel}`) || f.rel.endsWith(`/${a}`)))
-    : []
+  let raw = readFileSync(newest[0].full)
+  if (raw[0] === 0x1f && raw[1] === 0x8b) raw = gunzipSync(raw)
+  const meta = JSON.parse(raw.toString('utf8'))
+  const location = String(meta.location || '').replace(/\/+$/, '')
+  const relPath = (p) => (location && p.startsWith(`${location}/`) ? p.slice(location.length + 1) : p)
+  const openAvro = (path, what) => {
+    const p = String(path || '')
+    const rel = relPath(p)
+    const file = byRel.get(rel) || byRel.get(rel.replace(/^.*\/(metadata\/)/, '$1'))
+    if (!file) {
+      warnings.push(`Missing ${what}: ${p || '(not recorded)'}`)
+      return []
+    }
+    try {
+      const { records, truncated } = decodeAvroOcf(readFileSync(file.full))
+      if (truncated) warnings.push(`${what} is too large to read fully: ${rel}`)
+      return records
+    } catch (err) {
+      warnings.push(`Unreadable ${what} ${rel}: ${err instanceof Error ? err.message : err}`)
+      return []
+    }
+  }
+
+  const active = new Set()
+  const seenManifests = new Set()
+  for (const snap of Array.isArray(meta.snapshots) ? meta.snapshots : []) {
+    for (const m of openAvro(snap['manifest-list'], 'manifest list')) {
+      if (seenManifests.has(m.manifest_path)) continue
+      seenManifests.add(m.manifest_path)
+      for (const e of openAvro(m.manifest_path, 'manifest')) {
+        if (e.status === 2) continue // DELETED
+        const path = e.data_file?.file_path
+        if (path) active.add(relPath(String(path)))
+        else warnings.push(`Manifest entry without a file path: ${m.manifest_path}`)
+      }
+    }
+  }
+  return { activePaths: [...active] }
+}
+
+function readHudiReferences(files, dataFiles, warnings) {
+  if (files.some((f) => /\.log\./i.test(f.rel))) {
+    warnings.push('Hudi Merge-On-Read (.log.*) files present')
+  }
+  if (files.some((f) => /^\.hoodie\/(archived|timeline\/(history|archived))\//.test(f.rel))) {
+    warnings.push('Hudi moved older commits to its archived timeline, which this script does not read')
+  }
+  const instants = files.flatMap((f) => {
+    const m = /^\.hoodie\/(?:timeline\/)?(\d+)[^/]*\.([a-z]+)$/i.exec(f.rel)
+    return m ? [{ file: f, time: m[1], kind: m[2].toLowerCase() }] : []
+  })
+  const isPending = (i) => i.kind === 'requested' || i.kind === 'inflight'
+  const done = instants.filter((i) => !isPending(i))
+  const doneTimes = new Set(done.map((i) => i.time))
+  if (instants.some((i) => isPending(i) && !doneTimes.has(i.time))) {
+    warnings.push('A Hudi write is still pending')
+  }
+  const commits = done.filter((i) => /^(commit|deltacommit|replacecommit)$/.test(i.kind))
+  if (commits.length === 0) warnings.push('No completed Hudi commits found')
+  const parsed = parseHudiCommits(commits.map((c) => readFileSync(c.file.full, 'utf8')))
+  if (parsed.parseErrors > 0) {
+    warnings.push(`${parsed.parseErrors} Hudi commit(s) are not readable JSON (Hudi 1.x uses Avro)`)
+  }
+  // Hudi names data files <fileId>_<writeToken>_<instant>.<ext>.
+  const oldest = done.map((i) => i.time).sort()[0]
+  const instantOf = (f) => /_(\d{14,})\.[a-z]+$/i.exec(f.rel)?.[1]
+  if (oldest && dataFiles.some((f) => instantOf(f) && instantOf(f) < oldest)) {
+    warnings.push('Some data files are older than the oldest commit in this copy of the timeline')
+  }
+  return parsed
+}
+
+export function inspectLocalTable(format, dir, options = {}) {
+  const nowMs = options.nowMs ?? Date.now()
+  const requested = Number(options.retentionMs)
+  let retentionMs = Math.max(MIN_RETENTION_MS, Number.isFinite(requested) ? requested : 0)
+  const files = walkFiles(dir)
+  // Folders starting with "_" or "." belong to the table format (logs, change data, metadata).
+  const dataFiles = files.filter(
+    (f) => /\.(parquet|orc|avro)$/i.test(f.rel) && !/(^|\/)[_.]/.test(f.rel) && !f.rel.startsWith('metadata/'),
+  )
+  const warnings = []
+  let refs = { activePaths: [] }
+  try {
+    if (format === 'delta') refs = readDeltaReferences(files, warnings, nowMs, retentionMs)
+    else if (format === 'iceberg') refs = readIcebergReferences(files, warnings)
+    else if (format === 'hudi') refs = readHudiReferences(files, dataFiles, warnings)
+    else warnings.push(`Unsupported format: ${format}`)
+  } catch (err) {
+    warnings.push(`Table metadata could not be read: ${err instanceof Error ? err.message : err}`)
+  }
+  retentionMs = refs.retentionMs ?? retentionMs
+
+  const lineageComplete = warnings.length === 0
+  let orphans = null
+  if (lineageComplete) {
+    // References may be absolute URIs and the copy may sit in a subfolder, so any shared tail protects.
+    const tails = (p) => p.split('/').map((_, i, parts) => parts.slice(i).join('/'))
+    const active = new Set(refs.activePaths)
+    const activeTails = new Set(refs.activePaths.flatMap(tails))
+    const expired = new Set(refs.expiredPaths || [])
+    orphans = dataFiles.filter(
+      (f) =>
+        !activeTails.has(f.rel) &&
+        !tails(f.rel).some((t) => active.has(t)) &&
+        (expired.has(f.rel) || f.mtimeMs < nowMs - retentionMs),
+    )
+  }
 
   return {
     format,
     lineageComplete,
+    retentionDays: retentionMs / 864e5,
     totalDataFiles: dataFiles.length,
-    smallFilesUnder16MiB: smallFiles.length,
-    referencedFiles: activeSet.size,
-    orphanCount: orphans.length,
-    orphanBytes: orphans.reduce((s, f) => s + f.size, 0),
-    orphanSamples: orphans.slice(0, 20).map((f) => f.rel),
+    smallFilesUnder16MiB: dataFiles.filter((f) => f.size < 16 * 1024 * 1024).length,
+    referencedFiles: lineageComplete ? refs.activePaths.length : null,
+    orphanCount: orphans ? orphans.length : null,
+    orphanBytes: orphans ? orphans.reduce((s, f) => s + f.size, 0) : null,
+    orphanSamples: orphans ? orphans.slice(0, 20).map((f) => f.rel) : null,
     warnings,
   }
 }
@@ -283,6 +410,6 @@ if (process.argv[1]?.endsWith('inspect-table.mjs') && import.meta.url === `file:
     console.error('Usage: node inspect-table.mjs --format <delta|iceberg|hudi> --dir <local-table-dir> [--retention-days 7]')
     process.exit(1)
   }
-  const retentionMs = retIdx >= 0 ? Number(process.argv[retIdx + 1]) * 864e5 : DEFAULT_DELTA_RETENTION_MS
+  const retentionMs = retIdx >= 0 ? Number(process.argv[retIdx + 1]) * 864e5 : MIN_RETENTION_MS
   console.log(JSON.stringify(inspectLocalTable(format, dir, { retentionMs }), null, 2))
 }
