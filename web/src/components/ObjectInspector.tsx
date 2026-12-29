@@ -246,7 +246,7 @@ export function ObjectInspector(props: {
   const [editDraft, setEditDraft] = useState('')
   const [editSaving, setEditSaving] = useState(false)
   const [editStart, setEditStart] = useState('')
-  useDirty('object-edit', editing && editDraft !== editStart)
+  useDirty('object-edit', editing && editDraft !== editStart, () => setEditing(false))
   const changes = useChanges()
 
   const [tagDraftKey, setTagDraftKey] = useState('')

@@ -465,6 +465,12 @@ export function ObjectExplorer(props: {
   // Clear search/filter/popover state when switching connection or bucket
   const bucketScopeKey = `${props.conn}\0${props.bucket}`
   const lastBucketScopeRef = useRef(bucketScopeKey)
+  const [inspectedScope, setInspectedScope] = useState(bucketScopeKey)
+  if (inspectedScope !== bucketScopeKey) {
+    // During render, so the inspector never looks for the old key in the new bucket.
+    setInspectedScope(bucketScopeKey)
+    setInspectedKey(null)
+  }
   useEffect(() => {
     if (lastBucketScopeRef.current === bucketScopeKey) return
     lastBucketScopeRef.current = bucketScopeKey
