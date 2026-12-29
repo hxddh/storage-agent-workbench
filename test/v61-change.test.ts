@@ -283,6 +283,68 @@ describe('configuration', () => {
   }, 20_000)
 })
 
+describe('what can go wrong with a decision', () => {
+  it('applies and undoes a change once each', async () => {
+    const done = await run({ type: 'tags', key: CSV, tags: { a: '1' } })
+    await expect(apply(done.id)).rejects.toMatchObject({ code: 'state' })
+    const undo = await proposeUndo(done.id, 'human')
+    expect((await apply(undo.id)).status).toBe('applied')
+    await expect(proposeUndo(done.id, 'human')).rejects.toThrow(/already been undone/)
+    await expect(apply(done.id)).rejects.toMatchObject({ code: 'state' })
+  })
+
+  it('refuses a connection it does not know instead of using the default', async () => {
+    await expect(
+      proposeChange({
+        connectionId: 'nope',
+        bucket: LAKE,
+        intent: { type: 'folder', prefix: 'x/' },
+        actor: 'human',
+      }),
+    ).rejects.toThrow(/nope/)
+  })
+
+  it('takes only real booleans for Block Public Access', async () => {
+    const baseVersion = await version('publicAccessBlock')
+    for (const bad of ['false', 0, null]) {
+      const value = {
+        blockPublicAcls: bad,
+        ignorePublicAcls: true,
+        blockPublicPolicy: true,
+        restrictPublicBuckets: true,
+      }
+      await expect(
+        propose({ type: 'config', section: 'publicAccessBlock', value, baseVersion }),
+      ).rejects.toMatchObject({ code: 'invalid' })
+    }
+  })
+
+  it('gives every copied key its own destination', async () => {
+    for (const key of ['/same.txt', 'same.txt', 'dir/same.txt']) await put(key, key)
+    const change = await propose({
+      type: 'copy',
+      keys: ['/same.txt', 'same.txt', 'dir/same.txt'],
+      destBucket: CDN,
+      destPrefix: 'in/',
+    }).catch((err: Error) => err)
+    // Either all three land apart, or the copy is refused. Never two onto one key.
+    if (change instanceof Error) return expect(change.message).toMatch(/same/)
+    if (change.op.kind !== 'copy') throw new Error('not a copy')
+    expect(new Set(change.op.items.map((i) => i.destKey)).size).toBe(3)
+  })
+
+  it('refuses to restore a version that is not a delete marker', async () => {
+    await expect(propose({ type: 'undelete', keys: [CSV] })).rejects.toThrow()
+    expect(await exists(CSV)).toBe(true)
+  })
+
+  it('says that discarded uploads cannot come back', async () => {
+    const done = await run({ type: 'abort_multiparts', olderThanHours: 0 })
+    expect(codes(done)).toContain('data_loss')
+    await expect(proposeUndo(done.id, 'human')).rejects.toThrow()
+  })
+})
+
 describe('objects', () => {
   it('leaves alone what changed after the delete was proposed', async () => {
     await put('d/one', '1')

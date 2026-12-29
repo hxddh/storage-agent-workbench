@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -113,6 +113,60 @@ describe('access', () => {
   })
 })
 
+describe('routes', () => {
+  const root = join(import.meta.dirname, '..')
+  const shape = (path: string) => path.replace(/\$\{encodeURIComponent\([^)]*\)\}|:\w+/g, '*')
+  const served = readFileSync(join(root, 'src/web/server.ts'), 'utf8')
+  const routes = [...served.matchAll(/'(GET|POST|PUT|DELETE)',\s*'(\/api\/[^']*)'/g)].map(
+    (m) => `${m[1]} ${shape(m[2]!)}`,
+  )
+
+  it('lists none twice', () => {
+    expect(routes.length).toBeGreaterThan(40)
+    expect(new Set(routes).size).toBe(routes.length)
+  })
+
+  it('has every path the page calls', () => {
+    const known = new Set(routes.map((r) => r.split(' ')[1]))
+    const dir = join(root, 'web/src')
+    const called = readdirSync(dir, { recursive: true, encoding: 'utf8' })
+      .filter((f) => /\.tsx?$/.test(f))
+      .flatMap((f) => [
+        ...readFileSync(join(dir, f), 'utf8').matchAll(
+          /['"`](\/api\/(?:\$\{encodeURIComponent\([^)]*\)\}|[\w./-])*)/g,
+        ),
+      ])
+      .map((m) => shape(m[1]!))
+    expect(called.length).toBeGreaterThan(30)
+    expect(called.filter((path) => !known.has(path))).toEqual([])
+  })
+
+  it('refuses instance metadata addresses', async () => {
+    const { json } = await boot()
+    const connection = {
+      provider: 'minio',
+      name: 'x',
+      endpoint: 'http://169.254.169.254',
+      accessKeyId: 'a',
+      secretAccessKey: 'b',
+    }
+    for (const path of ['/api/connections/test', '/api/connections']) {
+      expect((await json('POST', path, connection)).status, path).toBe(400)
+    }
+    const probe = { ...at, origin: 'https://a.example', method: 'GET' }
+    const url = 'http://169.254.169.254/latest'
+    expect((await json('POST', '/api/cors-probe', { ...probe, url })).status).toBe(400)
+  })
+
+  it('keeps the default of a number that is left out, and rejects nonsense', async () => {
+    const { json } = await boot()
+    const list = await json('GET', `/api/objects?conn=sandbox&bucket=${LAKE}&prefix=`)
+    expect(list.status).toBe(200)
+    const bad = await json('GET', `/api/objects?conn=sandbox&bucket=${LAKE}&maxKeys=abc`)
+    expect(bad.status).toBe(400)
+  })
+})
+
 describe('changes over HTTP', () => {
   it('does a safe change at once and holds a risky one', async () => {
     const { propose, json } = await boot()
@@ -145,6 +199,33 @@ describe('changes over HTTP', () => {
       const over = await call('PUT', `/api/changes/${big.id}/content`, 'hello')
       expect(over.status).toBe(413)
       expect(await over.json()).toMatchObject({ code: 'too_large' })
+    } finally {
+      delete process.env.SAGENT_MAX_UPLOAD_BYTES
+    }
+
+    // Without a length the limit applies while the bytes arrive.
+    process.env.SAGENT_MAX_UPLOAD_BYTES = '4'
+    try {
+      const chunked = (await propose({ type: 'put', key: 'up/d.txt' })).body
+      const answer = await new Promise<string>((resolve, reject) => {
+        const req = request(
+          `${srv.url}/api/changes/${chunked.id}/content`,
+          { method: 'PUT', headers: { authorization: `Bearer ${srv.token}` } },
+          (res) => {
+            let text = ''
+            res.on('data', (part) => {
+              text += part
+            })
+            res.on('end', () => resolve(text))
+          },
+        )
+        req.on('error', reject)
+        req.write('hel')
+        req.end('lo')
+      })
+      expect(JSON.parse(answer)).toMatchObject({ status: 'failed' })
+      expect(answer).toMatch(/larger|limit/)
+      await expect(getSandboxDriver().statObject(LAKE, 'up/d.txt')).rejects.toThrow()
     } finally {
       delete process.env.SAGENT_MAX_UPLOAD_BYTES
     }
