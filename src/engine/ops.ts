@@ -760,10 +760,20 @@ export function previewRollbackSafeFix(snap: OpsSnapshot): {
       terraformHcl = `# Rollback target for "${snap.bucket}" has no CORS rules.\n# Remove resource "aws_s3_bucket_cors_configuration" "${tfName}".`
     } else {
       const blocks = prevRules
-        .map(
-          (r) =>
-            `  cors_rule {\n    allowed_origins = ${JSON.stringify(r.allowedOrigins)}\n    allowed_methods = ${JSON.stringify(r.allowedMethods)}\n    allowed_headers = ${JSON.stringify(r.allowedHeaders ?? ['*'])}\n    max_age_seconds = ${r.maxAgeSeconds ?? 3600}\n  }`,
-        )
+        .map((r) => {
+          const lines = [
+            '  cors_rule {',
+            `    allowed_origins = ${JSON.stringify(r.allowedOrigins)}`,
+            `    allowed_methods = ${JSON.stringify(r.allowedMethods)}`,
+            `    allowed_headers = ${JSON.stringify(r.allowedHeaders ?? ['*'])}`,
+          ]
+          if (Array.isArray(r.exposeHeaders) && r.exposeHeaders.length > 0) {
+            lines.push(`    expose_headers  = ${JSON.stringify(r.exposeHeaders)}`)
+          }
+          lines.push(`    max_age_seconds = ${r.maxAgeSeconds ?? 3600}`)
+          lines.push('  }')
+          return lines.join('\n')
+        })
         .join('\n')
       terraformHcl = `resource "aws_s3_bucket_cors_configuration" "${tfName}" {\n  bucket = "${snap.bucket}"\n${blocks}\n}`
     }

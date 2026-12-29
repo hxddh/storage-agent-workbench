@@ -146,6 +146,23 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
 
   const gate = opts.gate ?? new PermissionGate(mode, cwd, prompter)
 
+  const handleMutationApplied = (info: {
+    connectionId?: string
+    bucket?: string
+    kind: string
+  }) => {
+    opts.onMutationApplied?.(info)
+    onEvent?.({
+      type: 'ui_effect',
+      effect: {
+        kind: 'refresh_views',
+        connectionId: info.connectionId,
+        bucket: info.bucket,
+        reason: info.kind,
+      },
+    })
+  }
+
   const tools = buildCoreTools({
     cwd,
     gate,
@@ -153,18 +170,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     isSubagent,
     extraTools,
     onBashOutput: (callId, chunk) => onEvent?.({ type: 'tool_output', callId, chunk }),
-    onMutationApplied: (info) => {
-      opts.onMutationApplied?.(info)
-      onEvent?.({
-        type: 'ui_effect',
-        effect: {
-          kind: 'refresh_views',
-          connectionId: info.connectionId,
-          bucket: info.bucket,
-          reason: info.kind,
-        },
-      })
-    },
+    onMutationApplied: handleMutationApplied,
     onSpawnSubagent: isSubagent
       ? undefined
       : async ({ role, prompt: subPrompt, allowWrites }) => {
@@ -192,7 +198,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
               prompter,
               signal,
               workbenchContext: opts.workbenchContext,
-              onMutationApplied: opts.onMutationApplied,
+              onMutationApplied: handleMutationApplied,
               isSubagent: true,
             })
             onEvent?.({ type: 'subagent_end', role, summary: subRes.answer.slice(0, 180) })
