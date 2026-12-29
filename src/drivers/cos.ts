@@ -43,6 +43,7 @@ import type {
   ObjectVersionPage,
   PutObjectOptions,
   StorageDriver,
+  WritePrecondition,
 } from './types.js'
 
 /** The largest body one PUT Object or PUT Object - Copy request takes. */
@@ -84,6 +85,10 @@ export function resolveCosDomainOptions(endpoint: string): {
   }
 }
 
+/** COS can only refuse to replace anything, not check an ETag, and ignores this with versioning on. */
+const createOnly = (opts?: WritePrecondition): Record<string, string> =>
+  opts?.ifNoneMatch ? { 'x-cos-forbid-overwrite': 'true' } : {}
+
 export class CosStorageDriver implements StorageDriver {
   readonly id: string
   readonly provider: CloudProvider = 'cos'
@@ -110,6 +115,16 @@ export class CosStorageDriver implements StorageDriver {
       ...domainOpts,
       // Otherwise the SDK strips a leading slash and acts on a different object.
       UseRawKey: true,
+    })
+    // The SDK signs header text as UTF-8; Node would send it as latin1, or refuse to.
+    this.cos.on('before-send', (request: { headers?: Record<string, unknown> }) => {
+      // A copy, because a retry starts from the original object again.
+      request.headers = Object.fromEntries(
+        Object.entries(request.headers ?? {}).map(([k, v]) => [
+          k,
+          typeof v === 'string' ? Buffer.from(v, 'utf8').toString('latin1') : v,
+        ]),
+      )
     })
   }
 
@@ -281,7 +296,7 @@ export class CosStorageDriver implements StorageDriver {
     bucket: string,
     key: string,
     body: Buffer | Uint8Array | Readable,
-    opts?: PutObjectOptions,
+    opts?: PutObjectOptions & WritePrecondition,
   ): Promise<{ etag?: string }> {
     opts?.signal?.throwIfAborted()
     const size = body instanceof Readable ? opts?.contentLength : body.byteLength
@@ -295,7 +310,7 @@ export class CosStorageDriver implements StorageDriver {
       Key: key,
       Body: streamed ? bodyStream(body, opts) : Buffer.from(body as Uint8Array),
       ContentLength: size,
-      Headers: objectHeaders('x-cos-', opts),
+      Headers: { ...objectHeaders('x-cos-', opts), ...createOnly(opts) },
       SkipTask: true, // the SDK's upload queue runs three uploads at a time and cannot report an abort
       onProgress: (p: { loaded: number; total?: number }) => opts?.onProgress?.(p.loaded, p.total),
     })
@@ -314,13 +329,16 @@ export class CosStorageDriver implements StorageDriver {
     const dest = { ...(await this.at(destBucket)), Key: destKey }
     const { headers: head } = await this.cos.headObject(source)
     const attributes = parseObjectHeaders('x-cos-', head)
-    const headers = objectHeaders('x-cos-', {
-      ...attributes,
-      contentType: opts?.contentType ?? attributes.contentType,
-      metadata: opts?.metadata ?? attributes.metadata,
-      storageClass: opts?.storageClass,
-    })
-    if (head.expires) headers.Expires = head.expires
+    const headers: Record<string, string> = {
+      ...createOnly(opts),
+      ...objectHeaders('x-cos-', {
+        ...attributes,
+        contentType: opts?.contentType ?? attributes.contentType,
+        metadata: opts?.metadata ?? attributes.metadata,
+        storageClass: opts?.storageClass,
+        acl: opts?.acl,
+      }),
+    }
     const from = {
       // The SDK only accepts the canonical COS host here, whatever domain requests are sent to.
       CopySource: `${sourceBucket}.cos.${source.Region}.myqcloud.com/${sourceKey.split('/').map(encodeURIComponent).join('/')}`,
@@ -328,13 +346,12 @@ export class CosStorageDriver implements StorageDriver {
     }
 
     if (attributes.size <= MAX_SINGLE_BYTES) {
-      const replace = opts?.metadata !== undefined || opts?.contentType !== undefined
+      // Copying an object onto itself requires "Replaced". `headers` repeats every attribute.
       const res = await this.cos.putObjectCopy({
         ...dest,
         ...from,
-        ...(replace
-          ? { MetadataDirective: 'Replaced', Headers: headers }
-          : { StorageClass: opts?.storageClass }),
+        MetadataDirective: 'Replaced',
+        Headers: headers,
       })
       return { etag: cleanEtag(res.ETag) }
     }
@@ -464,6 +481,20 @@ export class CosStorageDriver implements StorageDriver {
     await this.cos.multipartAbort({ ...(await this.at(bucket)), Key: key, UploadId: uploadId })
   }
 
+  async getObjectAcl(bucket: string, key: string): Promise<string | null> {
+    const res = await this.cos.getObjectAcl({ ...(await this.at(bucket)), Key: key })
+    const others = (res.Grants as Array<{ Grantee?: { URI?: string; ID?: string } }>).some(
+      ({ Grantee: g }) => !g?.URI && g?.ID !== res.Owner?.ID,
+    )
+    if (others) return 'custom'
+    const header = res.headers?.['x-cos-acl'] as string | undefined
+    if (header) return header === 'default' ? null : header
+    // Without the header a private object looks the same as one that follows its bucket.
+    if (res.ACL === 'private')
+      throw new Error('COS did not say whether the object has its own ACL.')
+    return res.ACL
+  }
+
   async setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void> {
     const object = { ...(await this.at(bucket)), Key: key }
     if (Object.keys(tags).length === 0) await this.cos.deleteObjectTagging(object)
@@ -589,7 +620,7 @@ function toTagMap(tags: Array<{ Key: string; Value?: string }>): Record<string, 
   return Object.fromEntries(tags.map((t) => [t.Key, t.Value ?? '']))
 }
 
-function serializeCosLifecycleRule(r: LifecycleRuleView): Record<string, unknown> {
+export function serializeCosLifecycleRule(r: LifecycleRuleView): Record<string, unknown> {
   if (r.raw && typeof r.raw === 'object') {
     const raw = r.raw as Record<string, any>
     assertRuleMatchesRaw(r, parseCosLifecycleRules([raw])[0]!, Boolean(raw.ID))

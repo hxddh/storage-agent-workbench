@@ -106,6 +106,21 @@ test('a config fix can be undone, which asks because it widens access', async ({
   await expect.poll(async () => (await api.config(BUCKET)).publicAccessBlock).toEqual(before)
 })
 
+test('undoing a config change is shown first, even without a risk', async ({ page, api, open }) => {
+  await open()
+  const rules = async () => (await api.config(BUCKET)).lifecycleRules
+  const before = await rules()
+  await api.change(BUCKET, { type: 'fix', fix: 'add_abort_multipart_rule' })
+  const written = await rules()
+  expect(written).toHaveLength(before.length + 1)
+  await page.getByTestId('open-changes').click()
+  await rows(page).getByRole('button', { name: '撤销' }).click()
+  await expect(changeDialog(page).getByTestId('change-diff')).toContainText('-')
+  expect(await rules()).toEqual(written)
+  await page.getByTestId('change-confirm').click()
+  await expect.poll(rules).toEqual(before)
+})
+
 test('a delete in a versioned bucket can be undone from the list', async ({ page, api, open }) => {
   const before = await api.read(BUCKET, KEY)
   await api.change(BUCKET, { type: 'delete', items: [{ key: KEY }] })

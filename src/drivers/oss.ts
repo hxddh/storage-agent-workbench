@@ -49,6 +49,7 @@ import type {
   PutObjectOptions,
   RefererConfig,
   StorageDriver,
+  WritePrecondition,
 } from './types.js'
 
 const UPLOAD_PART_BYTES = 8 * 1024 * 1024
@@ -88,8 +89,19 @@ function checkKey(key: string): string {
   return key
 }
 
-async function complete(c: any, name: string, uploadId: string, parts: unknown[]) {
+/** OSS can only refuse to replace anything, not check an ETag, and ignores this with versioning on. */
+const createOnly = (opts?: WritePrecondition): Record<string, string> =>
+  opts?.ifNoneMatch ? { 'x-oss-forbid-overwrite': 'true' } : {}
+
+async function complete(
+  c: any,
+  name: string,
+  uploadId: string,
+  parts: unknown[],
+  opts?: WritePrecondition,
+) {
   const { res } = await c.completeMultipartUpload(name, uploadId, parts, {
+    headers: createOnly(opts),
     timeout: TRANSFER_TIMEOUT,
   })
   // The SDK reads the ETag from a header, but OSS documents it in the body.
@@ -127,10 +139,14 @@ export class OssStorageDriver implements StorageDriver {
       accessKeySecret: this.profile.secretAccessKey,
       ...(this.profile.sessionToken ? { stsToken: this.profile.sessionToken } : {}),
       ...(bucket ? { bucket } : {}),
+      // V1 signatures are switched off for new accounts and buckets. V4 signs the region too.
+      authorizationV4: true,
+      // Sign and send header text as UTF-8.
+      headerEncoding: 'latin1',
       secure: !this.endpoint?.startsWith('http://'),
       timeout: 60_000,
       ...agents,
-    })
+    } as OSS.Options)
   }
 
   /** OSS serves a bucket only from its own region's endpoint, and buckets can be in any region. */
@@ -308,7 +324,7 @@ export class OssStorageDriver implements StorageDriver {
     bucket: string,
     key: string,
     body: Buffer | Uint8Array | Readable,
-    opts?: PutObjectOptions,
+    opts?: PutObjectOptions & WritePrecondition,
   ): Promise<{ etag?: string }> {
     const signal = opts?.signal
     signal?.throwIfAborted()
@@ -338,10 +354,10 @@ export class OssStorageDriver implements StorageDriver {
     sender: any,
     name: string,
     body: Uint8Array | Readable,
-    opts?: PutObjectOptions,
+    opts?: PutObjectOptions & WritePrecondition,
   ): Promise<{ etag?: string }> {
     const signal = opts?.signal
-    const headers = objectHeaders('x-oss-', opts)
+    const headers = { ...objectHeaders('x-oss-', opts), ...createOnly(opts) }
     const size = body instanceof Uint8Array ? body.byteLength : opts?.contentLength
     const partSize = Math.max(UPLOAD_PART_BYTES, Math.ceil((size || 0) / 10_000))
     const chunks = chunksOf(body instanceof Uint8Array ? body : bodyStream(body, opts), partSize)
@@ -390,7 +406,7 @@ export class OssStorageDriver implements StorageDriver {
         opts?.onProgress?.(sent, size)
         return { number, etag: res.etag }
       },
-      complete: (parts) => complete(c, name, uploadId, parts),
+      complete: (parts) => complete(c, name, uploadId, parts, opts),
       abort: () => c.abortMultipartUpload(name, uploadId),
     })
   }
@@ -414,13 +430,16 @@ export class OssStorageDriver implements StorageDriver {
     const size = attributes.size
     const ifMatch = opts?.sourceIfMatch ?? attributes.etag
     const metadata = opts?.metadata ?? attributes.metadata
-    const headers = objectHeaders('x-oss-', {
-      ...attributes,
-      contentType: opts?.contentType ?? attributes.contentType,
-      metadata: undefined,
-      storageClass: opts?.storageClass,
-    })
-    if (head.expires) headers.Expires = head.expires
+    const headers: Record<string, string> = {
+      ...createOnly(opts),
+      ...objectHeaders('x-oss-', {
+        ...attributes,
+        contentType: opts?.contentType ?? attributes.contentType,
+        metadata: undefined,
+        storageClass: opts?.storageClass,
+        acl: opts?.acl,
+      }),
+    }
 
     if (size <= MAX_COPY_BYTES) {
       // Always send the attributes: copying an object onto itself drops the ones not sent.
@@ -453,7 +472,7 @@ export class OssStorageDriver implements StorageDriver {
         )
         return { number, etag: res.etag }
       },
-      complete: (parts) => complete(c, name, uploadId, parts),
+      complete: (parts) => complete(c, name, uploadId, parts, opts),
       abort: () => c.abortMultipartUpload(name, uploadId),
     })
   }
@@ -476,10 +495,8 @@ export class OssStorageDriver implements StorageDriver {
     method: 'GET' | 'PUT' = 'GET',
   ): Promise<string> {
     const c = await this.clientFor(bucket)
-    return c.signatureUrl(checkKey(key), {
-      expires: Math.max(60, Math.min(7 * 86400, expiresInSec)),
-      method,
-    })
+    const seconds = Math.max(60, Math.min(7 * 86400, expiresInSec))
+    return c.signatureUrlV4(method, seconds, undefined, checkKey(key))
   }
 
   async listObjectVersions(
@@ -531,6 +548,12 @@ export class OssStorageDriver implements StorageDriver {
   async abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void> {
     const c = await this.clientFor(bucket)
     await c.abortMultipartUpload(key, uploadId)
+  }
+
+  async getObjectAcl(bucket: string, key: string): Promise<string | null> {
+    const c = await this.clientFor(bucket)
+    const { acl } = await c.getACL(checkKey(key))
+    return acl === 'default' ? null : acl
   }
 
   async setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void> {

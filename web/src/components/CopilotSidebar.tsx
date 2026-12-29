@@ -80,6 +80,10 @@ const STOPPED: Record<string, { zh: string; en: string }> = {
     zh: '模型服务商拦截了这次回答，内容不完整。',
     en: 'The model provider blocked this answer, so it is incomplete.',
   },
+  interrupted: {
+    zh: '模型服务商没有正常结束这次回答，内容可能不完整。回复「继续」可以接着做。',
+    en: 'The model provider ended this answer abnormally, so it may be incomplete. Reply "continue" to go on.',
+  },
   cancelled: { zh: '已停止，任务没有做完。', en: 'Stopped before it was finished.' },
 }
 

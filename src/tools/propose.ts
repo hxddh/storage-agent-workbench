@@ -81,8 +81,13 @@ export async function propose(
 export function changeForModel(change: ChangeView) {
   const { op: _op, provider: _provider, updatedAt: _updated, receipt, ...rest } = change
   const { shareUrl, observed: _observed, ...safe } = receipt ?? ({} as NonNullable<typeof receipt>)
+  const lines = rest.diff.split('\n')
   return {
     ...rest,
+    diff:
+      lines.length > 100
+        ? `${lines.slice(0, 100).join('\n')}\n… ${lines.length - 100} more lines; the person sees all.`
+        : rest.diff,
     ...(receipt ? { receipt: safe } : {}),
     ...(shareUrl ? { note: 'The link was created and shown to the person.' } : {}),
   }

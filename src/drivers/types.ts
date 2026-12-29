@@ -54,6 +54,8 @@ export interface ObjectStat {
   tags: Record<string, string>
   /** The tag read failed: `tags` is empty because it is unknown, not because there are none. */
   tagsUnreadable?: boolean
+  /** The driver's own request fields that a rewrite must repeat, or they are lost: encryption, expiry. */
+  native?: Record<string, unknown>
 }
 
 export interface ObjectVersion {
@@ -178,11 +180,14 @@ export interface PutObjectOptions {
   contentLanguage?: string
   metadata?: Record<string, string>
   tags?: Record<string, string>
+  /** `ObjectStat.native` of the object being rewritten. Only valid within one connection. */
+  native?: Record<string, unknown>
+  acl?: string
   signal?: AbortSignal
   onProgress?: (loaded: number, total?: number) => void
 }
 
-/** Write preconditions. Only sent when `StorageDriver.conditionalWrites` is true. */
+/** Write preconditions. A driver sends the ones its provider documents and ignores the others. */
 export interface WritePrecondition {
   /** Destination must currently have this ETag. */
   ifMatch?: string
@@ -191,6 +196,7 @@ export interface WritePrecondition {
 }
 
 export interface CopyObjectOptions extends WritePrecondition {
+  acl?: string
   storageClass?: string
   metadata?: Record<string, string>
   contentType?: string
@@ -223,8 +229,6 @@ export interface StorageDriver {
   readonly region: string
   readonly endpoint?: string
   readonly defaultBucket?: string
-  /** True when putObject/copyObject/deleteObjects enforce `ifMatch` / `ifNoneMatch` server-side. */
-  readonly conditionalWrites?: boolean
 
   testConnection(): Promise<ConnectionTestResult>
   listBuckets(): Promise<BucketInfo[]>
@@ -274,6 +278,11 @@ export interface StorageDriver {
     opts?: { cursor?: string; maxUploads?: number },
   ): Promise<MultipartUploadPage>
   abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void>
+  /**
+   * The object's own canned ACL, `custom` when it grants access to specific accounts, or null when it
+   * has none. Rewriting an object resets it.
+   */
+  getObjectAcl(bucket: string, key: string): Promise<string | null>
   setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void>
   getBucketGovernance(bucket: string): Promise<BucketGovernance>
   /** `null` removes the configuration. */

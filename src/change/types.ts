@@ -192,6 +192,13 @@ export interface ChangeReceipt {
   error?: string
 }
 
+export interface ConnectionTarget {
+  /** Provider and endpoint, which decide what bucket a name means. */
+  place: string
+  /** Fingerprint of the access key ID. */
+  account: string
+}
+
 export interface Change {
   id: string
   createdAt: string
@@ -202,6 +209,8 @@ export interface Change {
   bucket: string
   title: string
   op: ChangeOp
+  /** The accounts it was prepared for. Not the names: a connection can be edited to point elsewhere. */
+  targets: ConnectionTarget[]
   /** Facts the approver must know that are not risks, e.g. "source listing stopped at 20,000 objects". */
   notes: string[]
   risks: Risk[]

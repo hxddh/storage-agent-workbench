@@ -2,6 +2,8 @@
  * Storage tier economics (`sagent cost`): minimum billable sizes, per-object archive overhead,
  * transition fees, minimum storage durations and payback time.
  */
+import type { CloudProvider } from '../drivers/types.js'
+
 export type StorageTier =
   | 'STANDARD'
   | 'STANDARD_IA'
@@ -236,6 +238,27 @@ export interface TransitionSimulationResult {
   warnings: string[]
 }
 
+/** Classes that bill a small object as if it had this size. Only clouds whose docs say so. */
+export function minimumBillableBytes(provider: CloudProvider, storageClass = ''): number {
+  const sc = storageClass.toUpperCase()
+  if (provider === 'aws' || provider === 'sandbox') {
+    return ['STANDARD_IA', 'ONEZONE_IA', 'GLACIER_IR'].includes(sc) ? 128 * KIB : 0
+  }
+  if (provider === 'oss') {
+    return /^(IA|ARCHIVE|COLD_?ARCHIVE|DEEP_?COLD_?ARCHIVE)$/.test(sc) ? 64 * KIB : 0
+  }
+  if (provider === 'cos') return /^(STANDARD_IA|ARCHIVE|DEEP_ARCHIVE)$/.test(sc) ? 64 * KIB : 0
+  return 0
+}
+
+/** Metadata that AWS archive classes add to every object: at the class's own rate, and at STANDARD's. */
+export function archiveOverhead(provider: CloudProvider, storageClass = '') {
+  const isAws = provider === 'aws' || provider === 'sandbox'
+  if (!isAws || !/^(GLACIER|DEEP_ARCHIVE)$/i.test(storageClass)) return { own: 0, standard: 0 }
+  const { overheadBytes, standardOverheadBytes } = TIER_PRICING.DEEP_ARCHIVE
+  return { own: overheadBytes, standard: standardOverheadBytes }
+}
+
 const GIB = 1024 ** 3
 const round2 = (n: number) => Math.round(n * 100) / 100
 
@@ -301,6 +324,16 @@ export function simulateStorageTransition(
     )
   }
 
+  const neverPaysBack =
+    input.expectedRetentionDays !== undefined &&
+    breakevenMonths !== null &&
+    breakevenMonths * 30 > input.expectedRetentionDays
+  if (neverPaysBack) {
+    warnings.push(
+      `The objects are gone after ${input.expectedRetentionDays} days, before the transition fee is paid back (${round2(breakevenMonths)} months).`,
+    )
+  }
+
   let verdict: TransitionSimulationResult['verdict'] = 'RECOMMENDED'
   if (monthlySavingsUsd <= 0) {
     verdict = 'TRAP_MORE_EXPENSIVE'
@@ -313,7 +346,7 @@ export function simulateStorageTransition(
     input.expectedRetentionDays < toSpec.minDays
   ) {
     verdict = 'EARLY_DELETION_RISK'
-  } else if (breakevenMonths !== null && breakevenMonths > 6) {
+  } else if (neverPaysBack || (breakevenMonths !== null && breakevenMonths > 6)) {
     verdict = 'LONG_PAYBACK'
   }
 

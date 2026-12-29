@@ -11,6 +11,7 @@ Every write now takes one path: propose, confirm, apply, receipt. It is shown fi
 - **`auto-edit` and `yolo` are gone.** The modes are `default` and `plan`. Everything an agent proposes waits for a person.
 - **The agent and the MCP server have no shell** and no longer write local files.
 - **Unknown command-line options are errors.** Scripts that passed ignored options will now fail.
+- `sagent setup`, `sagent storage` and `sagent doctor --live` now exit 1 when they fail.
 - `sagent audit --fail-on` exits 3 when part of the audit could not be read. It used to pass.
 - A `.sagent/mcp.json` inside a project is ignored. Add trusted servers to `~/.storage-agent/mcp.json`.
 - Running from npm or source needs Node.js 22.16 or newer.
@@ -34,6 +35,15 @@ Every write now takes one path: propose, confirm, apply, receipt. It is shown fi
 - Sync treats a folder as a folder, finishes large folders or says it did not, and copies headers and metadata.
 - Restoring finds all deleted objects, and stopping unfinished uploads leaves recent ones alone.
 - Long agent conversations keep their history when they are shortened, and a cancelled or cut-off answer says so.
+- When the answer to a write is lost, the object is checked before the receipt says whether the write happened.
+- A change is not applied when its connection was pointed at another account or address after it was shown.
+- Changing the storage class or content of an object keeps its access setting (ACL) and encryption. When the access setting cannot be repeated, the object is left alone.
+- OSS requests use V4 signatures. Chinese and other non-ASCII metadata on OSS and COS is read and written correctly.
+- Inventories of another bucket are refused. Small objects in archive classes are priced as the providers bill them.
+- SQL and previews warn about numbers such as "1,234.50" and about files that are not UTF-8.
+- Programs built from this version no longer run code from a `bunfig.toml` in the folder they are started in. Older binaries do: do not start them in a folder you do not trust.
+- Skills and `STORAGE.md` in a project cannot link to files outside it, and secrets in them are hidden from the model.
+- Each change the agent proposes in the terminal needs its own answer.
 - The installers try the new version before they replace the old one.
 
 ### Removed

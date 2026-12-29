@@ -183,7 +183,13 @@ function PreviewNotes(props: { lang: Lang; preview: ObjectPreviewResult }) {
     }
     if (p.kind === 'table' && p.badRows > 0) {
       notes.push(
-        zh ? `有 ${p.badRows} 行无法解析，没有显示。` : `${p.badRows} rows could not be parsed.`,
+        p.format === 'jsonl'
+          ? zh
+            ? `有 ${p.badRows} 行无法解析，没有显示。`
+            : `${p.badRows} rows could not be parsed and are not shown.`
+          : zh
+            ? `有 ${p.badRows} 行的列数和表头不同。`
+            : `${p.badRows} rows do not have the same number of columns as the header.`,
       )
     }
     if (p.kind === 'parquet' && p.schemaOnly) {
@@ -516,6 +522,7 @@ export function ObjectInspector(props: {
       const url = done?.receipt?.shareUrl
       if (seq !== presignSeqRef.current || !url) return
       setPresignedUrl(url)
+      setPresignTtl(expiresInSec)
       const copied = await copyToClipboard(url)
       onNotifyRef.current(
         copied
@@ -785,8 +792,6 @@ export function ObjectInspector(props: {
             value={presignTtl}
             onChange={(e) => {
               const sec = Number(e.target.value)
-              setPresignTtl(sec)
-              presignTtlRef.current = sec
               void handlePresign(sec)
             }}
             className="rounded-md border px-1.5 py-0.5 font-mono-num text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
@@ -839,7 +844,7 @@ export function ObjectInspector(props: {
           { id: 'meta' as const, label: t(props.lang, 'metadata'), icon: Tag, show: true },
           {
             id: 'versions' as const,
-            label: `${t(props.lang, 'versions')} (${versions.length})`,
+            label: `${t(props.lang, 'versions')} (${versionsNote && versions.length === 0 ? '?' : versions.length})`,
             icon: History,
             show: true,
           },
@@ -1485,6 +1490,7 @@ export function ObjectInspector(props: {
                     autoFocus
                     rows={22}
                     value={editDraft}
+                    readOnly={editSaving}
                     onChange={(e) => setEditDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {

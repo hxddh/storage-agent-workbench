@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import http from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
@@ -384,13 +384,45 @@ describe.each(clouds)('%s driver', (name, make, bucket) => {
 })
 
 describe('s3', () => {
-  it('claims conditional writes only for AWS', async () => {
-    expect(s3().conditionalWrites).toBe(true)
-    for (const p of ['r2', 'minio', 's3-compatible']) expect(s3(p).conditionalWrites).toBe(false)
-    expect(oss()).not.toHaveProperty('conditionalWrites', true)
-    expect(cos()).not.toHaveProperty('conditionalWrites', true)
-    await s3('minio').putObject('b', 'k', Buffer.from('x'), { ifMatch: 'e' })
-    expect(log[0]!.headers['if-match']).toBeUndefined()
+  it('sends each store only the write conditions it documents', async () => {
+    const sent = async (d: StorageDriver, bucket: string) => {
+      log = []
+      await d.putObject(bucket, 'k', Buffer.from('x'), { ifMatch: 'e' })
+      await d.putObject(bucket, 'k', Buffer.from('x'), { ifNoneMatch: '*' })
+      const [a, b] = log.map((r) => r.headers)
+      return [
+        a!['if-match'],
+        b!['if-none-match'] ?? b!['x-oss-forbid-overwrite'] ?? b!['x-cos-forbid-overwrite'],
+      ]
+    }
+    expect(await sent(s3(), 'b')).toEqual(['e', '*'])
+    for (const p of ['r2', 'minio']) expect(await sent(s3(p), 'b')).toEqual([undefined, '*'])
+    expect(await sent(s3('s3-compatible'), 'b')).toEqual([undefined, undefined])
+    expect(await sent(oss(), 'bkt')).toEqual([undefined, 'true'])
+    expect(await sent(cos(), 'bkt-125')).toEqual([undefined, 'true'])
+  })
+
+  it('reads every page of R2 buckets', async () => {
+    handler = (r) => {
+      const second = r.headers['cf-continuation-token'] === 'T'
+      return xml(
+        `<ListAllMyBucketsResult><Buckets><Bucket><Name>${second ? 'b' : 'a'}</Name></Bucket></Buckets></ListAllMyBucketsResult>`,
+        second ? {} : { 'cf-next-continuation-token': 'T' },
+      )
+    }
+    expect((await s3('r2').listBuckets()).map((b) => b.name)).toEqual(['a', 'b'])
+  })
+
+  it('refuses to rewrite lifecycle settings the SDK cannot see', async () => {
+    handler = (r) =>
+      r.method === 'GET'
+        ? xml(
+            '<LifecycleConfiguration><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix/></Filter><DelMarkerExpiration><Days>7</Days></DelMarkerExpiration></Rule></LifecycleConfiguration>',
+          )
+        : {}
+    const rule = { id: 'n', status: 'Enabled' as const, prefix: '', expirationDays: 1 }
+    await expect(s3('minio').putBucketLifecycle('b', [rule])).rejects.toThrow(/DelMarkerExpiration/)
+    expect(log.some((r) => r.method === 'PUT')).toBe(false)
   })
 
   it('sends preconditions on put, copy, delete and multipart completion', async () => {
@@ -791,5 +823,131 @@ describe('sandbox', () => {
     })
     await d.putBucketEncryption(b, null)
     expect((await d.getBucketGovernance(b)).encryption).toBe('None')
+  })
+})
+
+describe('rewriting an object in place', () => {
+  const head = (prefix: string): Record<string, string> => ({
+    'content-length': '5',
+    etag: '"e"',
+    'content-type': 'text/plain',
+    expires: 'Thu, 01 Jan 2032 00:00:00 GMT',
+    ...(prefix === 'x-amz-'
+      ? {
+          'x-amz-server-side-encryption': 'aws:kms',
+          'x-amz-server-side-encryption-aws-kms-key-id': 'key-1',
+        }
+      : {
+          [`${prefix}server-side-encryption`]: 'KMS',
+          [`${prefix}server-side-encryption-key-id`]: 'key-1',
+          [`${prefix}meta-name`]: Buffer.from('中文').toString('latin1'),
+        }),
+  })
+  const cases: Array<[string, () => StorageDriver, string, string]> = [
+    ['s3', s3, 'bkt', 'x-amz-'],
+    ['oss', oss, 'bkt', 'x-oss-'],
+    ['cos', cos, 'bkt-125', 'x-cos-'],
+  ]
+
+  it.each(cases)('%s keeps encryption, expiry and ACL', async (name, make, bucket, prefix) => {
+    handler = (r) =>
+      r.method === 'HEAD'
+        ? { headers: head(prefix) }
+        : r.query.has('tagging')
+          ? xml('<Tagging><TagSet/></Tagging>')
+          : xml('<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>', { etag: '"e"' })
+    const acl = name === 'oss' ? 'x-oss-object-acl' : `${prefix}acl`
+    const keyId = Object.keys(head(prefix)).find((k) => k.endsWith('key-id'))!
+
+    await make().copyObject(bucket, 'k', bucket, 'k', { storageClass: 'IA', acl: 'public-read' })
+    const copy = lastOf((r) => r.method === 'PUT').headers
+    expect(copy).toMatchObject({ [keyId]: 'key-1', [acl]: 'public-read' })
+    if (name !== 's3') {
+      expect(copy[`${prefix}metadata-directive`]).toMatch(/^REPLACED?$/i)
+      expect(copy.expires).toBe('Thu, 01 Jan 2032 00:00:00 GMT')
+    }
+
+    const { native, metadata } = await make().statObject(bucket, 'k')
+    if (name !== 's3') expect(metadata).toEqual({ name: '中文' })
+    await make().putObject(bucket, 'k', Buffer.from('x'), { native, metadata, acl: 'public-read' })
+    const put = lastOf((r) => r.method === 'PUT').headers
+    expect(put).toMatchObject({
+      [keyId]: 'key-1',
+      [acl]: 'public-read',
+      expires: 'Thu, 01 Jan 2032 00:00:00 GMT',
+    })
+    if (name !== 's3') {
+      expect(Buffer.from(String(put[`${prefix}meta-name`]), 'latin1').toString()).toBe('中文')
+    }
+  })
+
+  it('knows an own ACL from an inherited one, and grants it cannot repeat', async () => {
+    const all = 'http://acs.amazonaws.com/groups/global/AllUsers'
+    const grant = (who: string, permission: string) =>
+      `<Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="X">${who}</Grantee><Permission>${permission}</Permission></Grant>`
+    const s3Acl = (extra: string) => () =>
+      xml(
+        `<AccessControlPolicy><Owner><ID>1</ID></Owner><AccessControlList>${grant('<ID>1</ID>', 'FULL_CONTROL')}${extra}</AccessControlList></AccessControlPolicy>`,
+      )
+    handler = s3Acl('')
+    expect(await s3().getObjectAcl('b', 'k')).toBeNull()
+    await expect(cos().getObjectAcl('bkt-125', 'k')).rejects.toThrow(/did not say/)
+    handler = s3Acl(grant(`<URI>${all}</URI>`, 'READ'))
+    expect(await s3().getObjectAcl('b', 'k')).toBe('public-read')
+    handler = s3Acl(grant('<ID>2</ID>', 'READ'))
+    expect(await s3().getObjectAcl('b', 'k')).toBe('custom')
+    expect(await cos().getObjectAcl('bkt-125', 'k')).toBe('custom')
+    const ossAcl = (acl: string) => () =>
+      xml(
+        `<AccessControlPolicy><Owner><ID>1</ID><DisplayName>1</DisplayName></Owner><AccessControlList><Grant>${acl}</Grant></AccessControlList></AccessControlPolicy>`,
+      )
+    handler = ossAcl('default')
+    expect(await oss().getObjectAcl('bkt', 'k')).toBeNull()
+    handler = ossAcl('private')
+    expect(await oss().getObjectAcl('bkt', 'k')).toBe('private')
+  })
+})
+
+describe('OSS V4 signatures', () => {
+  const hmac = (key: string | Buffer, text: string) =>
+    createHmac('sha256', key).update(text).digest()
+  const sign = (canonical: string, time: string) => {
+    const day = time.slice(0, 8)
+    const scope = `${day}/cn-hangzhou/oss/aliyun_v4_request`
+    const hash = createHash('sha256').update(canonical).digest('hex')
+    const key = ['cn-hangzhou', 'oss', 'aliyun_v4_request'].reduce<Buffer>(
+      (k, part) => hmac(k, part),
+      hmac('aliyun_v4SK', day),
+    )
+    return hmac(key, `OSS4-HMAC-SHA256\n${time}\n${scope}\n${hash}`).toString('hex')
+  }
+
+  it('match the bytes on the wire, also for Chinese text', async () => {
+    await oss().putObject('bkt', 'k', Buffer.from('x'), {
+      contentType: 'text/plain',
+      metadata: { name: '中文' },
+    })
+    const { headers } = log[0]!
+    const signed = Object.keys(headers)
+      .filter((k) => k.startsWith('x-oss-') || k === 'content-type' || k === 'content-md5')
+      .sort()
+      .map((k) => `${k}:${Buffer.from(String(headers[k]), 'latin1').toString().trim()}\n`)
+      .join('')
+    const canonical = `PUT\n/bkt/k\n\n${signed}\n\nUNSIGNED-PAYLOAD`
+    expect(headers.authorization).toContain(
+      `Signature=${sign(canonical, String(headers['x-oss-date']))}`,
+    )
+  })
+
+  it('are used for links', async () => {
+    const { searchParams: q } = new URL(await oss().getPresignedUrl('bkt', 'a/b c', 600, 'PUT'))
+    const query = [...q.entries()]
+      .filter(([k]) => k !== 'x-oss-signature')
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+      .join('&')
+    const canonical = `PUT\n/bkt/a/b%20c\n${query}\n\n\nUNSIGNED-PAYLOAD`
+    expect(q.get('x-oss-expires')).toBe('600')
+    expect(q.get('x-oss-signature')).toBe(sign(canonical, q.get('x-oss-date')!))
   })
 })

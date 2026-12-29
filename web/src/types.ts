@@ -159,7 +159,6 @@ export interface SpaceAnalyticsReport {
     standardPerGbMonth: number
     iaPerGbMonth: number
     archivePerGbMonth: number
-    iaMinBillableBytes: number
   }
   coverage: SpaceCoverage
   scanMode?: SpaceScanMode

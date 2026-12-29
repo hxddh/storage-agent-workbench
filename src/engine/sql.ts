@@ -150,6 +150,8 @@ interface SqlTable {
 
 const INT_RE = /^(?:0|-?[1-9]\d*)$/
 const REAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]\d+|(?<=\.\d+)[eE]\d+)?$/
+/** "1,234.50", "$5", "12%": numbers to a reader, but not to SQLite. */
+const FORMATTED_NUMBER_RE = /^[-+]?[$¥€£]?\s?\d[\d,]*(?:\.\d+)?\s?%?$/
 const INT64_MIN = -(2n ** 63n)
 const INT64_MAX = 2n ** 63n - 1n
 
@@ -176,9 +178,12 @@ function typeCsvColumn(name: string, cells: Cell[], notes: string[]): Cell[] {
     if (values.every((v) => !INT_RE.test(v) || digitCount(v) <= 15)) {
       return cells.map((c) => (c === null ? null : Number(c)))
     }
-  } else if (values.filter(isCsvNumber).length > values.length / 2) {
+  } else if (
+    values.filter((v) => isCsvNumber(v) || FORMATTED_NUMBER_RE.test(v)).length >
+    values.length / 2
+  ) {
     notes.push(
-      `Column "${name}" is text because it holds values such as "${odd.slice(0, 40)}". Use CAST(... AS REAL) to compare it as a number.`,
+      `Column "${name}" is text because it holds values such as "${odd.slice(0, 40)}". CAST, SUM and AVG count such a value as 0 or by its first digits only. Exclude them with WHERE, or remove thousands separators with REPLACE(..., ',', ''), before CAST(... AS REAL).`,
     )
   }
   return cells

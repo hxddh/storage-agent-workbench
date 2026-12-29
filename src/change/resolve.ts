@@ -17,7 +17,7 @@ import type { ChangeOp, ConfigSection, ConfigValues, CopyItem, FixId, Intent } f
 
 export const MAX_ITEMS = 1000
 export const MAX_SYNC_OBJECTS = 20_000
-const MAX_DEST_LISTING = 200_000
+const MAX_LISTING = 200_000
 const PARALLEL_READS = 12
 
 export interface Resolved {
@@ -33,6 +33,8 @@ export interface ResolveContext {
   bucket: string
   connect: (connectionId: string) => StorageDriver
   signal?: AbortSignal
+  /** When undoing a delete: the markers it made. A later delete by someone else is left alone. */
+  ownMarkers?: ReadonlyMap<string, string>
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -198,6 +200,7 @@ async function markersToRemove(
   driver: StorageDriver,
   bucket: string,
   key: string,
+  own?: string,
 ): Promise<{ markers: string[] } | { reason: string }> {
   const mine: ObjectVersion[] = []
   let cursor: string | undefined
@@ -209,8 +212,12 @@ async function markersToRemove(
     cursor = page.truncated ? page.nextCursor : undefined
   } while (cursor)
   if (!mine.some((v) => v.isLatest && v.isDeleteMarker)) return { reason: 'is not deleted' }
+  if (own && !mine.some((v) => v.isLatest && v.versionId === own)) {
+    return { reason: 'was changed and deleted again since' }
+  }
   const real = mine.filter((v) => !v.isDeleteMarker)
   if (real.length === 0) return { reason: 'has no older version left to restore' }
+  if (own) return { markers: [own] }
   const newestReal = real.reduce((a, b) => (a.lastModified >= b.lastModified ? a : b)).lastModified
   const markers = mine.filter(
     (v) => v.isDeleteMarker && (v.isLatest || v.lastModified >= newestReal),
@@ -251,9 +258,35 @@ export function looksIdentical(
   return Boolean(src.lastModified && dst.lastModified && dst.lastModified > src.lastModified)
 }
 
-const asDir = (prefix = '') => {
-  const clean = prefix.replace(/^\/+/, '')
-  return clean && !clean.endsWith('/') ? `${clean}/` : clean
+const asDir = (prefix = '') => (prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix)
+/** Only for a destination. Dropping the slash from a source would copy other objects. */
+const asDestDir = (prefix = '') => asDir(prefix.replace(/^\/+/, ''))
+
+/**
+ * A bucket of that name, whoever owns it. Listing buckets is not proof: it can be denied, or limited
+ * to the default bucket.
+ */
+export async function assertNoSuchBucket(driver: StorageDriver, bucket: string): Promise<void> {
+  try {
+    await driver.listObjects(bucket, { maxKeys: 1 })
+  } catch (err) {
+    const kind = classifyStorageError(err)
+    if (kind === 'bucket_not_found' || kind === 'not_found') return
+    if (kind !== 'forbidden') throw err
+  }
+  throw new ChangeError(
+    'conflict',
+    `A bucket named "${bucket}" already exists. Bucket names are shared with other accounts, so it may not be yours.`,
+  )
+}
+
+/** What the copies are stored as, where that is not simply "the same". */
+function classNote(from: StorageDriver, to: StorageDriver, storageClass?: string): string[] {
+  if (storageClass) return [`The copies are stored as ${storageClass}.`]
+  if (from.provider === to.provider) return []
+  return [
+    "The copies get the destination's default storage class, because providers name them differently.",
+  ]
 }
 
 export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promise<Resolved> {
@@ -317,7 +350,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       const keys = requireKeys(intent.keys)
       const items: Array<{ key: string; markerVersionIds: string[] }> = []
       await eachLimit(keys, PARALLEL_READS, async (key) => {
-        const found = await markersToRemove(driver, bucket, key)
+        const found = await markersToRemove(driver, bucket, key, ctx.ownMarkers?.get(key))
         if ('markers' in found) items.push({ key, markerVersionIds: found.markers })
         else notes.push(`"${key}" ${found.reason}, so it is left out.`)
       })
@@ -369,8 +402,11 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       const destConnectionId = intent.destConnectionId || driver.id
       const dest = ctx.connect(destConnectionId)
       const found = await presentOnly(driver, bucket, requireKeys(intent.keys), notes)
-      const pairs = found.map((s) => ({ src: s, destKey: `${asDir(intent.destPrefix)}${s.key}` }))
-      if (dest.id === driver.id && intent.destBucket === bucket && !asDir(intent.destPrefix)) {
+      const pairs = found.map((s) => ({
+        src: s,
+        destKey: `${asDestDir(intent.destPrefix)}${s.key}`,
+      }))
+      if (dest.id === driver.id && intent.destBucket === bucket && !asDestDir(intent.destPrefix)) {
         throw new ChangeError('invalid', 'Source and destination are the same.')
       }
       const existing = await statAll(
@@ -386,7 +422,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         destEtag: existing.get(destKey) ? (existing.get(destKey)!.etag ?? '') : null,
       }))
       return {
-        title: `Copy ${plural(items.length, 'object')} from ${bucket} to ${dest.id}/${intent.destBucket}/${asDir(intent.destPrefix)}`,
+        title: `Copy ${plural(items.length, 'object')} from ${bucket} to ${dest.id}/${intent.destBucket}/${asDestDir(intent.destPrefix)}`,
         op: {
           kind: 'copy',
           items,
@@ -395,7 +431,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           storageClass: intent.storageClass,
           skipped: 0,
         },
-        notes,
+        notes: [...notes, ...classNote(driver, dest, intent.storageClass)],
         keepsVersions: await keepsVersions(dest, intent.destBucket),
       }
     }
@@ -403,19 +439,19 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
     case 'sync': {
       const dest = ctx.connect(intent.destConnectionId || driver.id)
       const srcPrefix = asDir(intent.prefix)
-      const destPrefix = asDir(intent.destPrefix)
+      const destPrefix = asDestDir(intent.destPrefix)
       const sameBucket = dest.id === driver.id && intent.destBucket === bucket
       if (sameBucket && (destPrefix.startsWith(srcPrefix) || srcPrefix.startsWith(destPrefix))) {
         throw new ChangeError('invalid', 'Source and destination overlap.')
       }
       const [src, dst] = await Promise.all([
-        listAll(driver, bucket, srcPrefix, MAX_SYNC_OBJECTS, ctx.signal),
-        listAll(dest, intent.destBucket, destPrefix, MAX_DEST_LISTING, ctx.signal),
+        listAll(driver, bucket, srcPrefix, MAX_LISTING, ctx.signal),
+        listAll(dest, intent.destBucket, destPrefix, MAX_LISTING, ctx.signal),
       ])
-      if (dst.capped) {
+      if (src.capped || dst.capped) {
         throw new ChangeError(
           'unsupported',
-          `The destination prefix holds more than ${MAX_DEST_LISTING} objects, so what would be overwritten cannot be worked out. Use a narrower prefix.`,
+          `The ${src.capped ? 'source' : 'destination'} prefix holds more than ${MAX_LISTING} objects, which is too many to compare. Use a narrower prefix.`,
         )
       }
       if (src.objects.length === 0)
@@ -423,11 +459,18 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       const there = new Map(dst.objects.map((o) => [o.key, o]))
       const items: CopyItem[] = []
       let skipped = 0
+      let assumed = 0
+      let more = false
       for (const o of src.objects) {
         const destKey = `${destPrefix}${o.key.slice(srcPrefix.length)}`
         const current = there.get(destKey)
-        if (current && looksIdentical(o, current)) skipped++
-        else {
+        if (current && looksIdentical(o, current)) {
+          skipped++
+          if (o.etag?.toLowerCase() !== current.etag?.toLowerCase()) assumed++
+        } else if (items.length >= MAX_SYNC_OBJECTS) {
+          more = true
+          break
+        } else {
           items.push({
             key: o.key,
             destKey,
@@ -437,9 +480,14 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           })
         }
       }
-      if (src.capped) {
+      if (more) {
         notes.push(
-          `PARTIAL: only the first ${MAX_SYNC_OBJECTS} source objects are covered. Run it again afterwards, or split it by prefix.`,
+          `PARTIAL: this copies the first ${MAX_SYNC_OBJECTS} objects that differ. Run it again afterwards for the rest.`,
+        )
+      }
+      if (assumed > 0) {
+        notes.push(
+          `${assumed} of the up-to-date objects were compared by size and date only, because their checksums cannot be compared.`,
         )
       }
       if (items.length === 0) {
@@ -462,7 +510,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           storageClass: intent.storageClass,
           skipped,
         },
-        notes,
+        notes: [...notes, ...classNote(driver, dest, intent.storageClass)],
         keepsVersions: await keepsVersions(dest, intent.destBucket),
       }
     }
@@ -553,10 +601,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         )
       }
       // us-east-1 answers a repeated CreateBucket with success and resets the bucket's ACL.
-      const mine = await driver.listBuckets().catch(() => [])
-      if (mine.some((b) => b.name === bucket)) {
-        throw new ChangeError('conflict', `You already have a bucket named "${bucket}".`)
-      }
+      await assertNoSuchBucket(driver, bucket)
       return {
         title: `Create bucket ${bucket} on ${driver.id}`,
         op: { kind: 'create_bucket' },

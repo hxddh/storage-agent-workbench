@@ -327,6 +327,10 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
 
   const ok = (msg: string) => console.log(`  ${c.green('✓')} ${msg}`)
   const warn = (msg: string) => console.log(`  ${c.yellow('!')} ${msg}`)
+  const failed = (msg: string) => {
+    warn(msg)
+    process.exitCode = 1
+  }
   const dim = (msg: string) => console.log(`  ${c.dim('○')} ${c.dim(msg)}`)
 
   console.log('')
@@ -360,7 +364,7 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
           `${parsed.provider}/${parsed.modelId} reachable (${res.latencyMs}ms · ${res.models.length} models)`,
         )
       } else {
-        warn(
+        failed(
           `${parsed.provider}/${parsed.modelId} check failed: ${res.error}${res.hint ? ` (${res.hint})` : ''}`,
         )
       }
@@ -385,7 +389,7 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
               : `bucket "${r.checkedBucket}"`
             ok(`${p.name} [${p.provider}/${p.region}] reachable (${r.latencyMs}ms · ${detail})`)
           } else {
-            warn(`${p.name} [${p.provider}] failed: ${r.error}${r.hint ? ` (${r.hint})` : ''}`)
+            failed(`${p.name} [${p.provider}] failed: ${r.error}${r.hint ? ` (${r.hint})` : ''}`)
           }
           continue
         }

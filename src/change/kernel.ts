@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { getDriver } from '../drivers/registry.js'
+import { connectionTarget, getDriver } from '../drivers/registry.js'
 import type { StorageDriver } from '../drivers/types.js'
 import { renderTerraform } from '../engine/hcl.js'
 import { executeChange, type PutBody } from './apply.js'
@@ -13,7 +13,7 @@ import { sectionFrom, sectionVersion } from './config.js'
 import { unifiedDiff } from './diff.js'
 import { ChangeError } from './errors.js'
 import type { TransferJob } from './jobs.js'
-import { configOp, describeError, type Resolved, resolveIntent } from './resolve.js'
+import { configOp, describeError, MAX_ITEMS, type Resolved, resolveIntent } from './resolve.js'
 import { assessRisks } from './risk.js'
 import { claimChange, getChange, insertChange, rejectPending, saveChange } from './store.js'
 import type { Actor, Change, ChangeOp, ConfigValues, Intent } from './types.js'
@@ -21,7 +21,19 @@ import type { Actor, Change, ChangeOp, ConfigValues, Intent } from './types.js'
 /** Emits `change` with every new or updated Change made by this process. */
 export const changeEvents = new EventEmitter()
 
-const DIFF_LINES = 300
+/** Everything but a large sync fits. */
+const DIFF_LINES = MAX_ITEMS
+
+/**
+ * Keys come from the cloud. Line breaks, control and text-direction characters in them could forge
+ * what the approver reads, so they are shown as codes.
+ */
+const visible = (text: string) =>
+  text.replace(
+    /[\p{Cc}\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/gu,
+    (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`,
+  )
+const visibleLines = (text: string) => text.split('\n').map(visible).join('\n')
 
 function describeOp(op: ChangeOp): string {
   if (op.kind === 'config') return unifiedDiff(op.before, op.after)
@@ -39,13 +51,33 @@ function describeOp(op: ChangeOp): string {
         : op.kind === 'abort_multiparts'
           ? op.uploads.map((u) => `- ${u.key} (started ${u.initiated ?? 'at an unknown time'})`)
           : op.kind === 'copy'
-            ? op.items.map((i) => `${i.destEtag === null ? '+' : '~'} ${i.destKey}`)
+            ? // Replaced objects first, so that a cut list never hides them.
+              [...op.items]
+                .sort((a, b) => Number(a.destEtag === null) - Number(b.destEtag === null))
+                .map((i) => `${i.destEtag === null ? '+' : '~'} ${i.destKey}`)
             : op.items.map((i) => `~ ${i.key} -> ${op.storageClass}`)
-  const shown = lines.slice(0, DIFF_LINES)
+  const shown = lines.slice(0, DIFF_LINES).map(visible)
   if (lines.length > shown.length) {
-    shown.push(`… and ${lines.length - shown.length} more; open the change to see every item.`)
+    shown.push(
+      `… and ${lines.length - shown.length} more. "sagent changes <id> --json" lists every item.`,
+    )
   }
   return shown.join('\n')
+}
+
+const targetsOf = (connectionId: string, op: ChangeOp) =>
+  [connectionId, ...(op.kind === 'copy' ? [op.destConnectionId] : [])].map(connectionTarget)
+
+/** `keyRotated`: a new access key for the same place is fine. */
+function assertSameTarget(change: Change, keyRotated = false): void {
+  const facts = (list: Change['targets']) =>
+    JSON.stringify(list.map((t) => [t.place, keyRotated || t.account]))
+  if (facts(targetsOf(change.connectionId, change.op)) !== facts(change.targets)) {
+    throw new ChangeError(
+      'conflict',
+      `The connection "${change.connectionId}" was edited and now points to a different account or endpoint than this change was made for. Nothing was written.`,
+    )
+  }
 }
 
 function record(
@@ -64,13 +96,14 @@ function record(
     connectionId: driver.id,
     provider: driver.provider,
     bucket,
-    title,
+    title: visible(title),
     op,
-    notes,
-    risks,
+    targets: targetsOf(driver.id, op),
+    notes: notes.map(visible),
+    risks: risks.map((r) => ({ ...r, message: visible(r.message) })),
     needsConfirm: actor !== 'human' || risks.length > 0,
     status: 'pending',
-    diff: describeOp(op),
+    diff: visibleLines(describeOp(op)),
     ...(op.kind === 'config'
       ? {
           terraformHcl: renderTerraform({
@@ -131,9 +164,10 @@ export async function applyChange(
     return change
   }
 
-  const run = async (onJob?: (job: TransferJob) => void): Promise<Change> => {
+  const execute = async (onJob?: (job: TransferJob) => void) => {
     try {
-      const { status, receipt } = await executeChange(change, {
+      assertSameTarget(change)
+      return await executeChange(change, {
         driver: getDriver(change.connectionId),
         bucket: change.bucket,
         connect: getDriver,
@@ -143,17 +177,10 @@ export async function applyChange(
           onJob?.(job)
         },
       })
-      const done = publish({ ...change, status, receipt })
-      if (done.undoOf && (status === 'applied' || status === 'partial')) {
-        const original = getChange(done.undoOf)
-        if (original) publishOriginal({ ...original, undoneBy: done.id })
-      }
-      return done
     } catch (err) {
       const conflict = err instanceof ChangeError && err.code === 'conflict'
-      return publish({
-        ...change,
-        status: conflict ? 'conflict' : 'failed',
+      return {
+        status: conflict ? ('conflict' as const) : ('failed' as const),
         receipt: {
           finishedAt: new Date().toISOString(),
           itemsTotal: 1,
@@ -162,13 +189,30 @@ export async function applyChange(
           problemsTotal: 0,
           error: describeError(err),
         },
-      })
+      }
     }
+  }
+  const run = async (onJob?: (job: TransferJob) => void): Promise<Change> => {
+    const { status, receipt } = await execute(onJob)
+    let done: Change
+    try {
+      done = publish({ ...change, status, receipt })
+    } catch (err) {
+      throw new Error(
+        `The result (${status}, ${receipt.itemsDone} of ${receipt.itemsTotal} written) could not be saved: ${describeError(err)}`,
+      )
+    }
+    // After a partial undo the rest can still be undone.
+    if (done.undoOf && status === 'applied') {
+      const original = getChange(done.undoOf)
+      if (original) publishOriginal({ ...original, undoneBy: done.id })
+    }
+    return done
   }
 
   if (!opts.background) return run()
-  return new Promise((resolve) => {
-    run(() => resolve(change)).then(resolve)
+  return new Promise((resolve, reject) => {
+    run(() => resolve(change)).then(resolve, reject)
   })
 }
 
@@ -188,7 +232,8 @@ export function undoBlocker(change: Change): string | undefined {
   if (change.undoneBy) return 'It has already been undone.'
   const { op, receipt } = change
   if (op.kind === 'config') {
-    return receipt?.observedVersion ? undefined : 'What was written could not be read back.'
+    if (receipt?.verified === 'verified' && receipt.observedVersion) return undefined
+    return 'Reading it back did not show what was written, so undoing could discard something else.'
   }
   if (op.kind === 'tags') return undefined
   if (op.kind === 'delete') {
@@ -205,6 +250,7 @@ export async function proposeUndo(id: string, actor: Actor): Promise<Change> {
   if (!original) throw new ChangeError('not_found', `Change "${id}" not found.`)
   const blocker = undoBlocker(original)
   if (blocker) throw new ChangeError('state', `This change cannot be undone: ${blocker}`)
+  assertSameTarget(original, true)
   const driver = getDriver(original.connectionId)
   const { op, bucket, receipt } = original
   const target = { driver, bucket, actor, undoOf: original.id }
@@ -232,7 +278,12 @@ export async function proposeUndo(id: string, actor: Actor): Promise<Change> {
           type: 'undelete',
           keys: receipt!.deleted!.flatMap((d) => (d.deleteMarkerVersionId ? [d.key] : [])),
         }
-  const resolved = await resolveIntent(intent, { driver, bucket, connect: getDriver })
+  const ownMarkers = new Map(
+    receipt?.deleted?.flatMap((d) =>
+      d.deleteMarkerVersionId ? [[d.key, d.deleteMarkerVersionId] as const] : [],
+    ),
+  )
+  const resolved = await resolveIntent(intent, { driver, bucket, connect: getDriver, ownMarkers })
   return record({ ...resolved, title }, target)
 }
 

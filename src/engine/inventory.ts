@@ -11,7 +11,7 @@ import { createGunzip } from 'node:zlib'
 import { parquetMetadataAsync, parquetReadObjects } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
 import { isNotFound } from '../drivers/errors.js'
-import type { StorageDriver } from '../drivers/types.js'
+import type { ObjectEntry, StorageDriver } from '../drivers/types.js'
 import {
   type DiscoveredInventoryRef,
   estimateSpaceApiUsd,
@@ -29,6 +29,7 @@ const COMMON_INVENTORY_PREFIXES = [
 
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 const MAX_INVENTORY_FILES = 12
+const MAX_PROBE_PAGES = 20
 const MAX_PARQUET_FILE_BYTES = 64 * 1024 * 1024
 const PARQUET_ROW_BATCH = 50_000
 const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024 // 256 MiB gunzip/stream cap (prevents gzip bomb OOM)
@@ -129,19 +130,33 @@ export async function discoverBucketInventories(
     checkAbort()
     let added = 0
     try {
-      const page = await driver.listObjects(targetBucket, {
-        prefix,
-        delimiter: '',
-        maxKeys: 200,
-      })
-      const manifests = page.objects
-        .filter((o) => !o.isFolder && /(?:^|\/)manifest\.json$/i.test(o.key))
-        .sort((a, b) => {
-          const ta = a.lastModified ? Date.parse(a.lastModified) : 0
-          const tb = b.lastModified ? Date.parse(b.lastModified) : 0
-          if (ta !== tb) return tb - ta
-          return b.key.localeCompare(a.key)
+      const all: ObjectEntry[] = []
+      let cursor: string | undefined
+      let pages = 0
+      do {
+        checkAbort()
+        const page = await driver.listObjects(targetBucket, {
+          prefix,
+          delimiter: '',
+          cursor,
+          maxKeys: 1000,
         })
+        all.push(
+          ...page.objects.filter((o) => !o.isFolder && /(?:^|\/)manifest\.json$/i.test(o.key)),
+        )
+        cursor = page.truncated ? page.nextCursor : undefined
+      } while (cursor && ++pages < MAX_PROBE_PAGES)
+      if (cursor) {
+        problems.push(
+          `${targetBucket}/${prefix} holds many objects and was not read to the end, so a newer inventory may exist.`,
+        )
+      }
+      const manifests = all.sort((a, b) => {
+        const ta = a.lastModified ? Date.parse(a.lastModified) : 0
+        const tb = b.lastModified ? Date.parse(b.lastModified) : 0
+        if (ta !== tb) return tb - ta
+        return b.key.localeCompare(a.key)
+      })
       for (const m of manifests.slice(0, 3)) {
         const segs = m.key.split('/')
         const derivedId =
@@ -479,6 +494,13 @@ export async function analyzeBucketInventory(
     getCalls++
     const rawBytes = await driver.getObjectRange(invBucket, keyClean, 0, MAX_MANIFEST_BYTES - 1)
     const parsed = parseInventoryManifestJson(Buffer.from(rawBytes).toString('utf8'))
+    // One bucket often collects the inventories of several others.
+    const source = parsed.sourceBucket?.split(':').at(-1)
+    if (source && source !== bucket) {
+      throw new InventoryValidationError(
+        `This inventory describes the bucket "${source}", not "${bucket}". Open "${source}" to analyze it.`,
+      )
+    }
     format = parsed.format
     columns = parsed.columns
     files = parsed.files

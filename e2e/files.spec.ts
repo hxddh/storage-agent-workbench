@@ -96,6 +96,18 @@ test('a new upload needs no question', async ({ page, api }) => {
   expect(await api.read('prod-datalake', 'hello.txt')).toBe('hello')
 })
 
+test('says which files of an upload failed', async ({ page, api, expectFailure }) => {
+  expectFailure(/content/)
+  let n = 0
+  await page.route('**/api/changes/*/content**', (route) =>
+    n++ === 0 ? route.abort() : route.continue(),
+  )
+  await page.locator('input[type="file"]').setInputFiles([file('u1.txt', '1'), file('u2.txt', '2')])
+  await expect(page.getByText(/已上传 1 个，1 个没有上传：u[12]\.txt/)).toBeVisible()
+  const stored = await Promise.all(['u1', 'u2'].map((u) => api.read('prod-datalake', `${u}.txt`)))
+  expect(stored.filter((v) => v !== null)).toHaveLength(1)
+})
+
 test('dropped files upload even when the browser gives no file entries', async ({ page, api }) => {
   await page.evaluate(() => {
     const dt = new DataTransfer()

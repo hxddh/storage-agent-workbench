@@ -85,7 +85,16 @@ if (!built.success) {
 }
 
 // 3. Compile standalone single-file native executable
-const compileArgs = ['build', join(stageDir, 'index.js'), '--compile', '--outfile', outfile]
+const compileArgs = [
+  'build',
+  join(stageDir, 'index.js'),
+  '--compile',
+  // Otherwise the binary runs code from a bunfig.toml, and reads .env, in whatever folder it is used.
+  '--no-compile-autoload-bunfig',
+  '--no-compile-autoload-dotenv',
+  '--outfile',
+  outfile,
+]
 const bunTarget = TARGET_MAP[targetArg]
 if (bunTarget) compileArgs.push(`--target=${bunTarget}`)
 

@@ -264,7 +264,7 @@ export function App() {
         () => {
           setToasts((prev) => prev.filter((x) => x.id !== id))
         },
-        action ? 5200 : 3400,
+        tone === 'err' ? 8000 : action ? 5200 : 3400,
       )
     },
     [],
@@ -966,42 +966,46 @@ export function App() {
                 guard(() => navigateLocation(connId, bucket, ''))
                 closeSidebarOnMobile()
               }}
-              onDeleteConn={async (connId) => {
-                try {
-                  await apiJson(`/api/connections/${encodeURIComponent(connId)}`, {
-                    method: 'DELETE',
-                  })
-                  setBucketsByConn((m) => {
-                    const next = { ...m }
-                    delete next[connId]
-                    return next
-                  })
-                  setExpandedConns((m) => {
-                    const next = { ...m }
-                    delete next[connId]
-                    return next
-                  })
-                  notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
-                  const nextState = await refreshState(false)
-                  if (connId === activeConn) {
-                    setActiveBucket('')
-                    setPrefix('')
-                    setInspectedKey(null)
-                    setSelectedKeys([])
-                    const fallback =
-                      nextState?.connections.find((c) => c.isDefault) || nextState?.connections[0]
-                    if (fallback) {
-                      userNavigatedRef.current = false
-                      setActiveConn(fallback.id)
-                      setExpandedConns((m) => ({ ...m, [fallback.id]: true }))
-                      void loadBuckets(fallback.id, true)
-                    } else {
-                      setActiveConn('')
+              onDeleteConn={(connId) => {
+                const remove = async () => {
+                  try {
+                    await apiJson(`/api/connections/${encodeURIComponent(connId)}`, {
+                      method: 'DELETE',
+                    })
+                    setBucketsByConn((m) => {
+                      const next = { ...m }
+                      delete next[connId]
+                      return next
+                    })
+                    setExpandedConns((m) => {
+                      const next = { ...m }
+                      delete next[connId]
+                      return next
+                    })
+                    notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
+                    const nextState = await refreshState(false)
+                    if (connId === activeConn) {
+                      setActiveBucket('')
+                      setPrefix('')
+                      setInspectedKey(null)
+                      setSelectedKeys([])
+                      const fallback =
+                        nextState?.connections.find((c) => c.isDefault) || nextState?.connections[0]
+                      if (fallback) {
+                        userNavigatedRef.current = false
+                        setActiveConn(fallback.id)
+                        setExpandedConns((m) => ({ ...m, [fallback.id]: true }))
+                        void loadBuckets(fallback.id, true)
+                      } else {
+                        setActiveConn('')
+                      }
                     }
+                  } catch (err) {
+                    notify(messageOf(err), 'err')
                   }
-                } catch (err) {
-                  notify(messageOf(err), 'err')
                 }
+                if (connId === activeConn) guard(() => void remove())
+                else void remove()
               }}
               onOpenConnect={(tab = 'new') => {
                 closeSidebarOnMobile()

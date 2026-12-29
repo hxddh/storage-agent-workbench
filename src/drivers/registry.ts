@@ -49,6 +49,16 @@ export function createDriverFromProfile(profile: StorageProfile): StorageDriver 
   return new S3StorageDriver(profile)
 }
 
+/** Which provider, endpoint and account a connection name stands for right now. */
+export function connectionTarget(connectionId: string): { place: string; account: string } {
+  if (connectionId === 'sandbox') return { place: 'sandbox', account: '' }
+  const { provider, endpoint, accessKeyId } = resolveStorageProfile(connectionId)
+  return {
+    place: `${provider} ${endpoint?.trim() ?? ''}`,
+    account: createHash('sha256').update(accessKeyId).digest('hex').slice(0, 16),
+  }
+}
+
 export function getDriver(connectionId?: string): StorageDriver {
   const id = (connectionId || '').trim()
   if (id === 'sandbox') return getSandboxDriver()

@@ -365,6 +365,9 @@ export function useChangeFlow(
   const background = useRef(new Set<string>())
   const latest = useRef({ lang, notify })
   latest.current = { lang, notify }
+  const shownIds = useRef<string[]>([])
+  shownIds.current = shown.map((c) => c.id)
+  const openRef = useRef<(id: string) => void>(() => {})
 
   const close = useCallback(() => {
     const settle = answer.current
@@ -382,9 +385,20 @@ export function useChangeFlow(
         if (c.status === 'applied') {
           const title = changeTitle(latest.current.lang, c)
           latest.current.notify(`${latest.current.lang === 'zh' ? '已完成' : 'Done'}: ${title}`)
-        } else setShown((cur) => (cur.length > 0 ? cur : [c]))
+        } else if (shownIds.current.length === 0) setShown([c])
+        else {
+          // Another dialog is open, so do not take its place.
+          latest.current.notify(
+            `${latest.current.lang === 'zh' ? '没有全部完成' : 'Not completed'}: ${changeTitle(latest.current.lang, c)}`,
+            'err',
+            {
+              label: latest.current.lang === 'zh' ? '查看结果' : 'Result',
+              onClick: () => openRef.current(id),
+            },
+          )
+        }
       },
-      () => {},
+      (err) => latest.current.notify(messageOf(err), 'err'),
     )
   }, [])
 
@@ -509,8 +523,11 @@ export function useChangeFlow(
               confirm: c.needsConfirm,
               onProgress: (loaded, total) => onProgress?.(i, loaded, total),
             })
-            if (done.status !== 'applied') tell(done)
-            else if (done.receipt?.warnings?.length) {
+            if (done.status !== 'applied') {
+              // One result fits in the dialog. Several would replace each other.
+              if (files.length === 1) tell(done)
+              else failed(f.key, new Error(done.receipt?.error || done.status))
+            } else if (done.receipt?.warnings?.length) {
               latest.current.notify(`${f.key}: ${done.receipt.warnings[0]}`, 'err')
             }
             results.push(done)
@@ -536,7 +553,8 @@ export function useChangeFlow(
       undo: async (id) => {
         try {
           let change = await proposeUndo(id)
-          if (!change.needsConfirm) {
+          // Like the original change, undoing it is shown before it runs.
+          if (!change.needsConfirm && !['config', 'storage_class'].includes(change.op.kind)) {
             change = await applyChange(change.id, false)
           }
           await decide(change)
@@ -545,12 +563,11 @@ export function useChangeFlow(
         }
       },
     }
+    openRef.current = api.open
     return api
   }, [reportEnd])
 
   // Keep an open dialog, and the outcome of background work, in step with the server.
-  const shownIds = useRef<string[]>([])
-  shownIds.current = shown.map((c) => c.id)
   useEffect(() => {
     const onChange = (ev: Event) => {
       const { id, status } = (ev as CustomEvent<ChangeEventDetail>).detail

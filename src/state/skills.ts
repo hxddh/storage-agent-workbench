@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EMBEDDED_SKILLS } from '../generated/assets.js'
+import { readProjectMarkdown } from '../safety/redact.js'
 import { getHomeDir } from './db.js'
 
 export interface SkillSummary {
@@ -60,6 +61,7 @@ function scanSkillDir(
   root: string,
   source: 'builtin' | 'user' | 'project',
   out: Map<string, LoadedSkill>,
+  read: (path: string) => string | null = (path) => readFileSync(path, 'utf8'),
 ): void {
   if (!existsSync(root)) return
   for (const entry of readdirSync(root, { withFileTypes: true })) {
@@ -68,7 +70,9 @@ function scanSkillDir(
     const skillMd = join(dir, 'SKILL.md')
     if (!existsSync(skillMd)) continue
     try {
-      const parsed = parseFrontmatter(readFileSync(skillMd, 'utf8'))
+      const text = read(skillMd)
+      if (text === null) continue
+      const parsed = parseFrontmatter(text)
       const name = parsed.name || entry.name
       out.set(name, {
         name,
@@ -88,7 +92,9 @@ export function discoverSkills(cwd: string): Map<string, LoadedSkill> {
   loadEmbeddedSkills(map)
   scanSkillDir(getBuiltinSkillsDir(), 'builtin', map)
   scanSkillDir(join(getHomeDir(), 'skills'), 'user', map)
-  scanSkillDir(join(cwd, '.sagent', 'skills'), 'project', map)
+  scanSkillDir(join(cwd, '.sagent', 'skills'), 'project', map, (path) =>
+    readProjectMarkdown(cwd, path),
+  )
   return map
 }
 

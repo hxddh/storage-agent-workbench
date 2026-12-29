@@ -18,7 +18,8 @@ import { type ResolvedModel, resolveLanguageModel } from './model.js'
 import { buildSystemPrompt } from './prompt.js'
 
 /** Why the turn ended. Anything but `complete` means the answer is unfinished. */
-export type StopReason = 'complete' | 'step_limit' | 'length' | 'blocked' | 'cancelled'
+export type StopReason =
+  'complete' | 'step_limit' | 'length' | 'blocked' | 'interrupted' | 'cancelled'
 
 export type AgentEvent =
   | { type: 'thinking'; delta: string }
@@ -305,6 +306,8 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
         ? 'blocked'
         : finishReason === 'tool-calls' && steps >= maxSteps
           ? 'step_limit'
-          : 'complete'
+          : finishReason === 'stop'
+            ? 'complete'
+            : 'interrupted'
   return { answer, ...totals, stopReason }
 }

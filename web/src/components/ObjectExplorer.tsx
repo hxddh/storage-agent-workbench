@@ -749,6 +749,21 @@ export function ObjectExplorer(props: {
         progress,
       )
       const done = fits.filter((_, i) => results[i]?.status === 'applied')
+      const failed = fits.filter((_, i) => results[i]?.status !== 'applied')
+      // All null means the person said no.
+      if (failed.length > 0 && results.some(Boolean)) {
+        const names = failed
+          .slice(0, 3)
+          .map((f) => f.relPath)
+          .join(', ')
+        props.onNotify(
+          props.lang === 'zh'
+            ? `已上传 ${done.length} 个，${failed.length} 个没有上传：${names}${failed.length > 3 ? ' 等' : ''}`
+            : `Uploaded ${done.length}, not uploaded ${failed.length}: ${names}${failed.length > 3 ? ', …' : ''}`,
+          'err',
+        )
+        return
+      }
       if (done.length === 0) return
       const what = done.length === 1 ? done[0]!.relPath : `${done.length}`
       props.onNotify(
@@ -1560,7 +1575,7 @@ export function ObjectExplorer(props: {
             )}
 
             {/* Single-Line Linear-Style Floating Glass Multi-Select Dock */}
-            {props.selectedKeys.length > 0 && !uploadProgress && (
+            {props.selectedKeys.length > 0 && !uploadProgress && !error && (
               <div className="pointer-events-none absolute right-0 bottom-5 left-0 z-20 flex justify-center px-4">
                 <div className="surface-glass animate-modal pointer-events-auto flex max-w-full items-center gap-2 overflow-x-auto rounded-2xl px-3.5 py-2 text-[12px] whitespace-nowrap">
                   <span className="font-mono-num font-semibold text-indigo-600 dark:text-indigo-400">

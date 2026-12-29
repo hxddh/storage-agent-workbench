@@ -20,7 +20,7 @@ import {
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ModelMessage } from 'ai'
-import { registerRuntimeSecret } from '../safety/redact.js'
+import { readProjectMarkdown, redactSecrets, registerRuntimeSecret } from '../safety/redact.js'
 import { readAmbientAwsProfile } from './ambient.js'
 import { getDb, getHomeDir, transact } from './db.js'
 
@@ -219,10 +219,11 @@ export function deleteSession(id: string): boolean {
 
 export function loadMemory(cwd: string): { globalMemory: string; projectContext: string } {
   const globalPath = join(getHomeDir(), 'MEMORY.md')
-  const projectPath = join(cwd, 'STORAGE.md')
   return {
-    globalMemory: existsSync(globalPath) ? readFileSync(globalPath, 'utf8').slice(0, 6000) : '',
-    projectContext: existsSync(projectPath) ? readFileSync(projectPath, 'utf8').slice(0, 8000) : '',
+    globalMemory: existsSync(globalPath)
+      ? redactSecrets(readFileSync(globalPath, 'utf8')).slice(0, 6000)
+      : '',
+    projectContext: (readProjectMarkdown(cwd, join(cwd, 'STORAGE.md')) ?? '').slice(0, 8000),
   }
 }
 

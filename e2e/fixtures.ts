@@ -98,6 +98,7 @@ export class Api {
     this.get<{
       policy: { Statement: Array<{ Sid?: string }> } | null
       publicAccessBlock: Record<string, boolean>
+      lifecycleRules: unknown[]
       versions: Record<string, string>
     }>('/api/governance', { bucket })
 }

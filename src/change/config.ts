@@ -4,6 +4,8 @@
  */
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { serializeCosLifecycleRule } from '../drivers/cos.js'
+import { serializeOssLifecycleRules } from '../drivers/oss.js'
 import { serializeS3LifecycleRule } from '../drivers/s3.js'
 import type {
   BucketGovernance,
@@ -298,7 +300,17 @@ export const configInput = {
 function fullyDescribed(rule: LifecycleRuleView): boolean {
   if (!rule.raw) return true
   try {
-    return sameJson(serializeS3LifecycleRule({ ...rule, raw: undefined }), rule.raw)
+    // Each provider has its own shape. Parsed XML has text for numbers and no list for one item.
+    const text = (v: unknown) =>
+      JSON.parse(JSON.stringify(v), (_k, x) =>
+        typeof x === 'number' ? String(x) : Array.isArray(x) && x.length === 1 ? x[0] : x,
+      )
+    const plain = { ...rule, raw: undefined }
+    return [
+      serializeS3LifecycleRule(plain),
+      serializeCosLifecycleRule(plain),
+      ...serializeOssLifecycleRules([plain]),
+    ].some((own) => sameJson(text(own), text(rule.raw)))
   } catch {
     return false
   }

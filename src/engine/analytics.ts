@@ -5,7 +5,12 @@
  * Bounded Version & Multipart Reads (each says how far it got), AbortSignal Cancellation, and Exact API Cost Telemetry.
  */
 import type { CloudProvider, NativeBucketStat, StorageDriver } from '../drivers/types.js'
-import { type StorageTier, TIER_PRICING } from '../storage/cost.js'
+import {
+  archiveOverhead,
+  minimumBillableBytes,
+  type StorageTier,
+  TIER_PRICING,
+} from '../storage/cost.js'
 
 export interface ProviderPricing {
   currency: 'USD' | 'CNY'
@@ -15,7 +20,6 @@ export interface ProviderPricing {
   archivePerGbMonth: number
   /** Only where we have a published price; other providers fall back to the archive price. */
   deepArchivePerGbMonth?: number
-  iaMinBillableBytes: number
 }
 
 const price = (tier: StorageTier) => TIER_PRICING[tier].gbMonthUsd
@@ -27,7 +31,6 @@ const AWS_PRICING: ProviderPricing = {
   iaPerGbMonth: price('STANDARD_IA'),
   archivePerGbMonth: price('GLACIER_IR'),
   deepArchivePerGbMonth: price('DEEP_ARCHIVE'),
-  iaMinBillableBytes: TIER_PRICING.STANDARD_IA.minBillableBytes,
 }
 
 /** Prices come from the one table in cost.ts. Self-hosted storage has no list price: rough guesses. */
@@ -39,35 +42,30 @@ const PRICING_TABLE: Record<CloudProvider, ProviderPricing> = {
     standardPerGbMonth: price('R2_STANDARD'),
     iaPerGbMonth: price('R2_IA'),
     archivePerGbMonth: price('R2_IA'),
-    iaMinBillableBytes: 0,
   },
   oss: {
     ...USD,
     standardPerGbMonth: price('OSS_STANDARD'),
     iaPerGbMonth: price('OSS_IA'),
     archivePerGbMonth: price('OSS_ARCHIVE'),
-    iaMinBillableBytes: TIER_PRICING.OSS_IA.minBillableBytes,
   },
   cos: {
     ...USD,
     standardPerGbMonth: price('COS_STANDARD'),
     iaPerGbMonth: price('COS_IA'),
     archivePerGbMonth: price('COS_ARCHIVE'),
-    iaMinBillableBytes: TIER_PRICING.COS_IA.minBillableBytes,
   },
   minio: {
     ...USD,
     standardPerGbMonth: 0.01,
     iaPerGbMonth: 0.01,
     archivePerGbMonth: 0.01,
-    iaMinBillableBytes: 0,
   },
   's3-compatible': {
     ...USD,
     standardPerGbMonth: 0.015,
     iaPerGbMonth: 0.01,
     archivePerGbMonth: 0.004,
-    iaMinBillableBytes: 128 * 1024,
   },
 }
 
@@ -315,19 +313,19 @@ export class SpaceAggregator {
   addObject(key: string, rawSize: number, storageClass?: string, lastModified?: string): void {
     const size = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0
     const sc = storageClass || 'STANDARD'
-    const minBillable =
-      isIaClass(sc) && this.pricing.iaMinBillableBytes > 0
-        ? Math.max(size, this.pricing.iaMinBillableBytes)
-        : size
-    const unit = unitPriceForClass(sc, this.pricing)
-    const usd = (minBillable / GB) * unit
+    const overhead = archiveOverhead(this.provider, sc)
+    const ownRate = Math.max(size, minimumBillableBytes(this.provider, sc)) + overhead.own
+    const minBillable = ownRate + overhead.standard
+    const usd =
+      (ownRate / GB) * unitPriceForClass(sc, this.pricing) +
+      (overhead.standard / GB) * this.pricing.standardPerGbMonth
 
     this.scannedObjects++
     this.totalBytes += size
     this.totalBillableBytes += minBillable
     this.totalUsd += usd
     if (size < 128 * 1024) this.smallObjectCount++
-    if (minBillable > size) this.smallFileIaPenaltyBytes += minBillable - size
+    if (isIaClass(sc) && minBillable > size) this.smallFileIaPenaltyBytes += minBillable - size
 
     for (const hb of this.histogram) {
       if (size >= hb.minBytes && (hb.maxBytes === null || size < hb.maxBytes)) {

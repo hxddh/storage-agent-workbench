@@ -16,6 +16,7 @@ import type {
   StorageDriver,
 } from '../drivers/types.js'
 import { APP_VERSION } from '../generated/assets.js'
+import { minimumBillableBytes } from '../storage/cost.js'
 import { normalizePolicyStatements, publicStatements } from '../storage/policy-eval.js'
 
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'info'
@@ -104,19 +105,6 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / KIB ** i).toFixed(1)} ${units[i - 1]}`
 }
 
-/** Classes that bill a small object as if it had this size. Only clouds whose docs say so. */
-function minimumBillableBytes(provider: CloudProvider, storageClass = ''): number {
-  const sc = storageClass.toUpperCase()
-  if (provider === 'aws' || provider === 'sandbox') {
-    return ['STANDARD_IA', 'ONEZONE_IA', 'GLACIER_IR'].includes(sc) ? 128 * KIB : 0
-  }
-  if (provider === 'oss') {
-    return /^(IA|ARCHIVE|COLD_?ARCHIVE|DEEP_?COLD_?ARCHIVE)$/.test(sc) ? 64 * KIB : 0
-  }
-  if (provider === 'cos') return /^(STANDARD_IA|ARCHIVE|DEEP_ARCHIVE)$/.test(sc) ? 64 * KIB : 0
-  return 0
-}
-
 /** True when the rule has no prefix, tag or size filter we know of. */
 function coversWholeBucket(rule: LifecycleRuleView): boolean {
   if (rule.prefix || rule.minObjectSizeBytes) return false
@@ -193,14 +181,28 @@ function securityFindings({ driver, gov, unreadable }: BucketFacts): Draft[] {
       ? ' The OSS Block Public Access setting is not visible to this audit.'
       : ''
   if (readable('acl') && gov.acl && /public-read|authenticated-read/i.test(gov.acl)) {
-    out.push({
-      severity: /write/i.test(gov.acl) ? 'critical' : 'high',
-      category: 'security',
-      code: 'PUBLIC_BUCKET_ACL',
-      title: `Bucket ACL is ${gov.acl}`,
-      detail: `The ACL gives access to people outside this account.${ownBlockNote}`,
-      remediation: 'Set the bucket ACL to private and share objects through a CDN or signed URLs.',
-    })
+    const ignored = isAws && bpa?.ignorePublicAcls === true
+    out.push(
+      ignored
+        ? {
+            severity: 'info',
+            category: 'security',
+            code: 'PUBLIC_ACL_IGNORED',
+            title: `Bucket ACL is ${gov.acl}, but it has no effect`,
+            detail:
+              'Block Public Access makes S3 ignore public ACLs. It would work again if that is turned off.',
+            remediation: 'Set the bucket ACL to private.',
+          }
+        : {
+            severity: /write/i.test(gov.acl) ? 'critical' : 'high',
+            category: 'security',
+            code: 'PUBLIC_BUCKET_ACL',
+            title: `Bucket ACL is ${gov.acl}`,
+            detail: `The ACL gives access to people outside this account.${ownBlockNote}`,
+            remediation:
+              'Set the bucket ACL to private and share objects through a CDN or signed URLs.',
+          },
+    )
   }
 
   if (readable('policy')) {
@@ -253,7 +255,8 @@ function securityFindings({ driver, gov, unreadable }: BucketFacts): Draft[] {
   if (readable('cors')) {
     for (const rule of gov.corsRules) {
       const writes = rule.allowedMethods.filter((m) => /^(PUT|POST|DELETE)$/i.test(m))
-      if (!rule.allowedOrigins.includes('*') || writes.length === 0) continue
+      const anySite = rule.allowedOrigins.some((o) => /^(https?:\/\/)?\*$/.test(o.trim()))
+      if (!anySite || writes.length === 0) continue
       out.push({
         severity: 'high',
         category: 'security',

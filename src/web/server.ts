@@ -265,10 +265,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       const u = new URL(origin)
       if (u.protocol === 'tauri:') return true
       if ((host === '0.0.0.0' || host === '::') && u.host === req.headers.host) return true
-      return (
-        ['127.0.0.1', 'localhost', host].includes(u.hostname) &&
-        [String(port), '5173', '1420'].includes(u.port)
-      )
+      return ['127.0.0.1', 'localhost', host].includes(u.hostname) && u.port === String(port)
     } catch {
       return false
     }

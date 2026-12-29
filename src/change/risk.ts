@@ -83,12 +83,15 @@ function configRisks(op: Extract<ChangeOp, { kind: 'config' }>): Risk[] {
           .map((r) => {
             const rule = r as LifecycleRuleView
             const scope = rule.prefix ? `under "${rule.prefix}"` : 'in the WHOLE bucket'
-            const what = rule.expirationDays
-              ? `objects ${scope} expire after ${rule.expirationDays} days`
-              : rule.noncurrentExpirationDays
+            const what = [
+              rule.expirationDays
+                ? `objects ${scope} expire after ${rule.expirationDays} days`
+                : undefined,
+              rule.noncurrentExpirationDays
                 ? `old versions ${scope} are deleted after ${rule.noncurrentExpirationDays} days`
-                : `objects or versions ${scope} are deleted automatically`
-            return `Rule "${rule.id}": ${what}.`
+                : undefined,
+            ].filter(Boolean)
+            return `Rule "${rule.id}": ${what.join(', and ') || `objects or versions ${scope} are deleted automatically`}.`
           })
           .join(' '),
       })

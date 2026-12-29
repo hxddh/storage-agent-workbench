@@ -65,15 +65,31 @@ export function objectHeaders(prefix: string, o: PutObjectOptions = {}): Record<
   if (o.storageClass) h[`${prefix}storage-class`] = o.storageClass
   for (const [k, v] of Object.entries(o.metadata || {})) h[`${prefix}meta-${k}`] = v
   if (o.tags && Object.keys(o.tags).length > 0) h[`${prefix}tagging`] = encodeTags(o.tags)
-  return h
+  if (o.acl) h[prefix === 'x-oss-' ? 'x-oss-object-acl' : `${prefix}acl`] = o.acl
+  return { ...h, ...(o.native as Record<string, string> | undefined) }
+}
+
+/** Node reads response headers as latin1, but OSS and COS send UTF-8, e.g. Chinese file names. */
+function fromWire(value: string): string
+function fromWire(value: string | undefined): string | undefined
+function fromWire(value: string | undefined): string | undefined {
+  if (!value || !/[\x80-\xff]/.test(value)) return value
+  const text = Buffer.from(value, 'latin1').toString('utf8')
+  return text.includes('\ufffd') ? value : text
 }
 
 /** The reverse of `objectHeaders`, for a HEAD response. */
 export function parseObjectHeaders(prefix: string, h: Record<string, string | undefined>) {
+  const native: Record<string, string> = {}
+  if (h.expires) native.Expires = h.expires
+  for (const [k, v] of Object.entries(h)) {
+    // Both stores drop encryption from a copy that does not ask for it again.
+    if (v && k.startsWith(`${prefix}server-side-`) && !k.includes('customer')) native[k] = v
+  }
   const metadata: Record<string, string> = {}
   for (const [k, v] of Object.entries(h)) {
     if (k.toLowerCase().startsWith(`${prefix}meta-`)) {
-      metadata[k.slice(prefix.length + 5)] = String(v)
+      metadata[k.slice(prefix.length + 5)] = fromWire(String(v))
     }
   }
   return {
@@ -83,10 +99,11 @@ export function parseObjectHeaders(prefix: string, h: Record<string, string | un
     lastModified: h['last-modified'] ? new Date(h['last-modified']).toISOString() : undefined,
     cacheControl: h['cache-control'],
     contentEncoding: h['content-encoding'],
-    contentDisposition: h['content-disposition'],
+    contentDisposition: fromWire(h['content-disposition']),
     contentLanguage: h['content-language'],
     versionId: h[`${prefix}version-id`],
     metadata,
+    native,
   }
 }
 

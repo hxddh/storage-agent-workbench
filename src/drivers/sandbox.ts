@@ -197,7 +197,6 @@ export class SandboxStorageDriver implements StorageDriver {
   readonly region = 'us-east-1'
   readonly endpoint = 'sandbox://local'
   readonly defaultBucket?: string = undefined
-  readonly conditionalWrites = true
 
   private readonly buckets = new Map<string, SandboxBucket>()
 
@@ -1101,6 +1100,10 @@ export class SandboxStorageDriver implements StorageDriver {
       throw s3Error('NoSuchUpload', 404, `No such multipart upload: ${key}`)
     }
     gov.incompleteMultiparts = kept
+  }
+
+  async getObjectAcl(): Promise<null> {
+    return null
   }
 
   async setObjectTags(

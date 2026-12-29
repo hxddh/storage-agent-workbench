@@ -235,8 +235,8 @@ describe('runAudit rules', () => {
         acl: 'public-read-write',
         lifecycleRules: [],
         versioning: 'Enabled',
-        publicAccessBlock: { ...ON, blockPublicAcls: false },
-        corsRules: [{ allowedOrigins: ['*'], allowedMethods: ['PUT'] }],
+        publicAccessBlock: { ...ON, ignorePublicAcls: false },
+        corsRules: [{ allowedOrigins: ['https://*'], allowedMethods: ['PUT'] }],
       }),
     )
     expect(found.sort()).toEqual([
@@ -248,6 +248,9 @@ describe('runAudit rules', () => {
       'PUBLIC_BUCKET_ACL',
       'VERSIONING_NO_EXPIRE',
     ])
+    expect(await codes(fakeDriver('aws', { acl: 'public-read', publicAccessBlock: ON }))).toContain(
+      'PUBLIC_ACL_IGNORED',
+    )
     expect(await codes(fakeDriver('oss'))).toEqual(['OSS_NO_REFERER'])
     expect(await codes(fakeDriver('minio', { ownership: undefined }))).toEqual([])
     expect(await codes(fakeDriver('r2', { ownership: undefined }))).toEqual([
@@ -367,6 +370,8 @@ describe('policy evaluation', () => {
       { Principal: undefined, NotPrincipal: { AWS: 'arn:aws:iam::1:user/a' }, Action: 's3:*' },
       { Principal: { AWS: 'arn:aws:iam::123456789012:root' }, Action: 's3:*', Resource: bucket },
       { Principal: ['*'], Action: ['oss:PutBucketPolicy'], Resource: ['acs:oss:*:1:b'] },
+      { Principal: { AWS: 'arn:aws:iam::123456789012:user/x' }, Action: '*', Resource: '*' },
+      { Action: 's3:*', Resource: '*', Condition: { NumericLessThan: { 's3:TlsVersion': 9 } } },
     ]) {
       expect(deny(st), JSON.stringify(st)).toBe(1)
     }
@@ -386,7 +391,7 @@ describe('policy evaluation', () => {
       { Action: 's3:*', Resource: '*', Condition: { Bool: { 'aws:SecureTransport': 'false' } } },
       { Action: 's3:*', Resource: '*', Condition: { NumericLessThan: { 's3:TlsVersion': 1.2 } } },
       { NotAction: ['s3:*BucketPolicy'], Resource: '*' },
-      { Principal: { AWS: 'arn:aws:iam::123456789012:user/x' }, Action: '*', Resource: '*' },
+      { Principal: { Service: 'logging.s3.amazonaws.com' }, Action: '*', Resource: '*' },
     ]) {
       expect(deny(st), JSON.stringify(st)).toBe(0)
     }

@@ -263,7 +263,16 @@ async function confirmAndApply(change: Change, json: boolean): Promise<void> {
   if (done.status !== 'applied') process.exitCode = 1
 }
 
-async function terminalPrompter(req: ApprovalRequest): Promise<ApprovalDecision> {
+let prompts: Promise<unknown> = Promise.resolve()
+
+/** One question at a time: tool calls run in parallel, and one "y" must never answer two of them. */
+function terminalPrompter(req: ApprovalRequest): Promise<ApprovalDecision> {
+  const next = prompts.then(() => askApproval(req))
+  prompts = next.catch(() => {})
+  return next
+}
+
+async function askApproval(req: ApprovalRequest): Promise<ApprovalDecision> {
   if (req.change) printChange(getChange(req.change.id)!, true)
   else process.stderr.write(`\n${yellow(plain(req.reason))}\n${dim(plain(req.preview))}\n`)
   const answer = await ask(
@@ -428,6 +437,11 @@ async function runQuestion(
           process.stderr.write(`Share link: ${ev.change.receipt.shareUrl}\n`)
         }
         if (values.json) return
+        // Also reaches the terminal when a long copy ends after the agent stopped waiting for it.
+        if (ev.type === 'change' && ev.change.receipt) {
+          const { status, title, receipt } = ev.change
+          process.stderr.write(`${plain(`${status}: ${receipt.error ?? title}`)}\n`)
+        }
         if (ev.type === 'tool_start') process.stderr.write(`▸ ${ev.name}\n`)
         else if (ev.type === 'tool_end') {
           process.stderr.write(`${ev.ok ? '✓' : '✗'} ${ev.name}: ${plain(ev.summary)}\n`)
@@ -445,6 +459,7 @@ async function runQuestion(
         step_limit: 'it reached the step limit',
         length: 'the reply hit the length limit',
         blocked: 'the provider stopped the reply',
+        interrupted: 'the provider ended the reply abnormally',
         cancelled: 'it was cancelled',
       }[res.stopReason]
       process.stderr.write(
@@ -569,10 +584,10 @@ async function main(): Promise<void> {
       return confirmAndApply(change, json)
     }
     case 'setup':
-      await runSetupWizard(false)
+      if (!(await runSetupWizard(false))) process.exitCode = 1
       return
     case 'storage':
-      await runStorageSetupWizard()
+      if (!(await runStorageSetupWizard())) process.exitCode = 1
       return
     case 'doctor':
       return runDoctor(cwd, values.model, Boolean(values.live))

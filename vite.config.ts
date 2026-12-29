@@ -18,6 +18,8 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:7420',
         changeOrigin: true,
+        // The server only accepts writes from its own page.
+        headers: { origin: 'http://127.0.0.1:7420' },
       },
     },
   },

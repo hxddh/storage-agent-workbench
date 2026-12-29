@@ -40,7 +40,11 @@ export function classifyStorageError(err: unknown): StorageErrorKind {
   const status = storageErrorStatus(err)
   if (code === 'NoSuchBucket') return 'bucket_not_found'
   if (/^(BucketAlreadyExists|BucketAlreadyOwnedByYou)$/.test(code)) return 'exists'
-  if (code === 'PreconditionFailed' || code === 'ConditionalRequestConflict' || status === 412) {
+  if (
+    // The last one is how OSS and COS refuse a write that must not replace anything.
+    /^(PreconditionFailed|ConditionalRequestConflict|FileAlreadyExists?)$/.test(code) ||
+    status === 412
+  ) {
     return 'precondition'
   }
   if (/^(NoSuchKey|NotFound|NoSuchVersion|NoSuchUpload)$/.test(code)) return 'not_found'

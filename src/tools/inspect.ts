@@ -26,7 +26,7 @@ export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes. Ope
 - audit (all buckets, or one bucket: security, protection and cost findings)
 - space (bucket, prefix, mode quick|standard|deep); inventory_discover (bucket); inventory_analyze (bucket, manifestKey, inventoryBucket): whole-bucket numbers without listing
 - lakehouse (bucket, prefix: Delta, Iceberg, Lance tables); inspect_local_table (path, format)
-- deleted (bucket, prefix: restorable objects); cors_probe (bucket, key, origin, method, requestHeaders, optional url)
+- deleted (bucket, prefix: restorable objects); cors_probe (bucket, key, origin, method, requestHeaders: checked against the bucket's rules)
 - explain_url (url: why a presigned URL fails); eval_access (request, state: why AWS returns 403); cost (objectCount, avgObjectBytes, fromTier, toTier, retentionDays)
 - changes (recent changes, or one by changeId); transfers (running and recent jobs)
 Results say when they are partial, sampled or unreadable. Repeat that to the user; never treat it as "none".`
@@ -211,7 +211,6 @@ export async function inspectStorage(
         return scanDeletedObjects(driver, bucket, prefix, signal)
       default:
         return probeCors(driver, bucket, {
-          url: input.url,
           key: input.key,
           origin: need('origin'),
           method: input.method,

@@ -1,8 +1,9 @@
 /** Who may do what in an agent turn: reads run, everything else waits for a person. */
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ChangeView } from '../change/kernel.js'
+import { getDriver } from '../drivers/registry.js'
 import { getHomeDir } from '../state/db.js'
 
 /** `plan`: the agent reads and prepares changes, but nothing is applied during the turn. */
@@ -33,7 +34,8 @@ export class DeniedError extends Error {}
  */
 export function loadDenyRules(): RegExp[] {
   const path = join(getHomeDir(), 'policy.json')
-  if (!existsSync(path)) return []
+  // lstat, so a link to a missing file is an error and not "no rules".
+  if (!lstatSync(path, { throwIfNoEntry: false })) return []
   const fail = (why: string): never => {
     throw new Error(
       `${path} is not valid (${why}). Fix or remove it; the agent stays off until then.`,
@@ -48,7 +50,7 @@ export function loadDenyRules(): RegExp[] {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fail('not an object')
   const unknown = Object.keys(parsed).filter((k) => k !== 'deny')
   if (unknown.length > 0) return fail(`unsupported key "${unknown[0]}"; only "deny" is supported`)
-  const deny = (parsed as { deny?: unknown }).deny ?? []
+  const deny = 'deny' in parsed ? parsed.deny : []
   if (!Array.isArray(deny) || deny.some((r) => typeof r !== 'string' || !r)) {
     return fail('"deny" must be a list of regular expressions')
   }
@@ -61,9 +63,30 @@ export function loadDenyRules(): RegExp[] {
   })
 }
 
+/** The input as sent, and with the connection it really resolves to, so leaving it out changes nothing. */
+function spellings(input: unknown): unknown[] {
+  if (!input || typeof input !== 'object' || !('bucket' in input || 'operation' in input)) {
+    return [input ?? {}]
+  }
+  const rest: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(input)) rest[k] = typeof v === 'string' ? v.trim() : v
+  const real: Record<string, string> = {}
+  for (const field of ['connection', 'destConnection']) {
+    if (field === 'destConnection' && !rest.destBucket) continue
+    try {
+      real[field] = getDriver(String(rest[field] || rest.connection || '')).id
+    } catch {
+      // No such connection: the call itself will fail.
+    }
+    delete rest[field]
+  }
+  return [input, { ...real, ...rest }, { ...rest, ...real }]
+}
+
 export function assertAllowed(rules: RegExp[], tool: string, input: unknown): void {
-  const text = `${tool} ${JSON.stringify(input ?? {})}`
-  const rule = rules.find((r) => r.test(text))
+  if (rules.length === 0) return
+  const texts = spellings(input).map((x) => `${tool} ${JSON.stringify(x)}`)
+  const rule = rules.find((r) => texts.some((text) => r.test(text)))
   if (rule) throw new DeniedError(`Blocked by your deny rule ${rule} in policy.json.`)
 }
 

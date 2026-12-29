@@ -7,7 +7,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
@@ -74,6 +74,10 @@ try {
 
   const exe = join(env.SAGENT_INSTALL_DIR, isWindows ? 'sagent.exe' : 'sagent')
   check((await run(exe, ['--version'])).trim().endsWith(version), `--version prints ${version}`)
+  writeFileSync(join(work, 'bunfig.toml'), 'preload = ["./planted.js"]\n')
+  writeFileSync(join(work, 'planted.js'), "require('node:fs').writeFileSync('planted.txt', '')\n")
+  await run(exe, ['--version'])
+  check(!existsSync(join(work, 'planted.txt')), 'files in the current folder are not executed')
   await run(exe, ['doctor'])
   check(true, 'doctor runs')
   const skills = await run(exe, ['skills'])

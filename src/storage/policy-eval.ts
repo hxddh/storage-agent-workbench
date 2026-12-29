@@ -162,26 +162,27 @@ function onlyHitsInsecureTransport(condition: unknown): boolean {
         /^(aws|acs):securetransport$|^cos:secure-transport$/.test(key)
       )
         return asList(value).every((v) => String(v).toLowerCase() === 'false')
-      return op === 'numericlessthan' && /^(s3:tlsversion|cos:tls-version)$/.test(key)
+      return (
+        op === 'numericlessthan' &&
+        /^(s3:tlsversion|cos:tls-version)$/.test(key) &&
+        // Requiring more than TLS 1.2 shuts out normal clients too.
+        asList(value).every((v) => Number(v) <= 1.2)
+      )
     })
   })
 }
 
 /**
- * Deny statements that may stop the caller from changing the bucket policy again: everyone, everyone
- * except some, or a whole AWS account is denied PutBucketPolicy. We do not know who the caller is,
- * so a Condition that excludes them still counts.
+ * Deny statements that may stop the caller from changing the bucket policy again. We do not know who
+ * the caller is, so a Deny for one named user or role counts, and so does a Condition.
  */
 export function lockoutStatements(policy: unknown): Json[] {
   return normalizePolicyStatements(policy).filter((st) => {
     if (effectOf(st) !== 'deny') return false
     const principal = element(st, 'principal')
-    const wide =
-      element(st, 'notprincipal') !== undefined ||
-      isWildcardPrincipal(principal) ||
-      (isObject(principal) &&
-        asList(principal.AWS).some((v) => /^(\d{12}|arn:[^:]+:iam::\d{12}:root)$/.test(String(v))))
-    if (!wide || !reachesBucket(st) || onlyHitsInsecureTransport(element(st, 'condition'))) {
+    const onlyServices =
+      isObject(principal) && Object.keys(principal).every((k) => k.toLowerCase() === 'service')
+    if (onlyServices || !reachesBucket(st) || onlyHitsInsecureTransport(element(st, 'condition'))) {
       return false
     }
     const notAction = element(st, 'notaction')

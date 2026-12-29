@@ -2,9 +2,9 @@
  * Keeps credentials out of model input and saved sessions: scrubs known secrets and secret-looking
  * text, and blocks reading credential files. A guard against accidents, not a sandbox.
  */
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, resolve } from 'node:path'
+import { dirname, resolve, sep } from 'node:path'
 import { getHomeDir } from '../state/db.js'
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
@@ -43,6 +43,7 @@ const CHILD_STRIPPED_ENV_KEYS: ReadonlySet<string> = new Set([
   'OPENAI_API_KEY',
   'GOOGLE_GENERATIVE_AI_API_KEY',
   'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
   'DEEPSEEK_API_KEY',
   'OPENROUTER_API_KEY',
   'SAGENT_API_KEY',
@@ -116,6 +117,8 @@ export function redactSecrets(input: string): string {
 }
 
 const PROTECTED_PATH_REGEXES: RegExp[] = [
+  // /proc/<pid>/environ and friends hold the keys this process was started with.
+  /^\/proc\//,
   /(^|[\\/])\.sagent[\\/](secrets\.json|web\.secret|config\.json|mcp\.json)$/i,
   /(^|[\\/])\.storage-agent[\\/](state\.db.*|mcp\.json|policy\.json)$/i,
   /(^|[\\/])\.aws[\\/](credentials$|config$|(sso|cli|login)[\\/])/i,
@@ -152,6 +155,23 @@ function isProtectedNormalized(path: string): boolean {
     }
   }
   return PROTECTED_PATH_REGEXES.some((re) => re.test(path))
+}
+
+/**
+ * A file a project supplies for the model to read. The project may be someone else's, so a link must
+ * not reach outside it or to anything but Markdown.
+ */
+export function readProjectMarkdown(cwd: string, path: string): string | null {
+  try {
+    const root = realpathSync(cwd)
+    const real = realpathSync(path)
+    if (!real.startsWith(root.endsWith(sep) ? root : root + sep) || !/\.md$/i.test(real))
+      return null
+    if (isProtectedCredentialPath(real)) return null
+    return redactSecrets(readFileSync(real, 'utf8'))
+  } catch {
+    return null
+  }
 }
 
 /** Resolves symlinks (`realpathSync`) so symlink escapes cannot read/write credentials. */

@@ -255,7 +255,7 @@ function significantDigits(text: string): number {
 
 /** JSON.parse, except that numbers a double would round come back as ExactNumber. */
 export function parseJsonExact(text: string): unknown {
-  if (!/\d{16}|\d\.\d{15}/.test(text)) return JSON.parse(text)
+  if (!/\d(?:\.?\d){15}/.test(text)) return JSON.parse(text)
   let marked = false
   const safe = text.replace(JSON_TOKEN_RE, (token) => {
     if (token[0] === '"') return token
@@ -384,7 +384,9 @@ export async function readTextTable(
     }
     badRows++
   }
+  let garbled = false
   const addText = (text: string) => {
+    garbled ||= text.includes('\ufffd')
     if (csv) {
       addRecords(csv.push(text))
       return
@@ -411,6 +413,11 @@ export async function readTextTable(
         warnings.push('A quote is never closed, so the last row may hold several lines.')
       }
     } else addLine(partialLine)
+  }
+  if (garbled) {
+    warnings.push(
+      'This file is not valid UTF-8 (it may be GBK), so some text is wrong and searching for it finds nothing. Convert it to UTF-8 first.',
+    )
   }
   if (source.state.damaged) {
     warnings.push('The gzip data is damaged. Only the rows before the damage are shown.')

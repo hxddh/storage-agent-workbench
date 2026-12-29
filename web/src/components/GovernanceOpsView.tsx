@@ -45,6 +45,16 @@ const SEV_BAR: Record<string, string> = {
 }
 
 const ZH_FINDINGS: Record<string, { title: string; detail: string; remediation: string }> = {
+  BPA_MISSING: {
+    title: '没有配置公共访问阻止 (Block Public Access)',
+    detail: '4 项桶级保护都没有打开，公开的 ACL 或策略可以生效。账号级别的设置不在检查范围内。',
+    remediation: '打开全部 4 项保护，除非这个桶本来就要公开。',
+  },
+  PUBLIC_ACL_IGNORED: {
+    title: '存储桶 ACL 是公开的，但现在不生效',
+    detail: '公共访问阻止让 S3 忽略公开的 ACL。如果关掉它，这个 ACL 会重新生效。',
+    remediation: '把存储桶 ACL 改为私有。',
+  },
   BPA_INCOMPLETE: {
     title: '公共访问阻止 (Block Public Access) 未全部开启',
     detail: '有保护开关没有打开，公开的 ACL 或策略可以生效。账号级别的设置不在检查范围内。',

@@ -23,18 +23,21 @@ import {
   GetBucketOwnershipControlsCommand,
   GetBucketPolicyCommand,
   GetBucketVersioningCommand,
+  GetObjectAclCommand,
   GetObjectCommand,
   GetObjectTaggingCommand,
   GetPublicAccessBlockCommand,
   type Grant,
   HeadBucketCommand,
   HeadObjectCommand,
+  type HeadObjectCommandOutput,
   type LifecycleRule,
   ListBucketInventoryConfigurationsCommand,
   ListBucketsCommand,
   ListMultipartUploadsCommand,
   ListObjectsV2Command,
   ListObjectVersionsCommand,
+  type ObjectCannedACL,
   type Permission,
   PutBucketCorsCommand,
   PutBucketEncryptionCommand,
@@ -106,8 +109,33 @@ function objectParams(opts?: PutObjectOptions) {
     ContentLanguage: opts?.contentLanguage,
     Metadata: opts?.metadata,
     Tagging: opts?.tags && Object.keys(opts.tags).length > 0 ? encodeTags(opts.tags) : undefined,
+    ACL: opts?.acl as ObjectCannedACL | undefined,
+    ...(opts?.native as ReturnType<typeof nativeFields> | undefined),
   }
 }
+
+function nativeFields(head: HeadObjectCommandOutput) {
+  const expires = head.ExpiresString ? new Date(head.ExpiresString) : undefined
+  return {
+    Expires: expires && !Number.isNaN(expires.getTime()) ? expires : undefined,
+    WebsiteRedirectLocation: head.WebsiteRedirectLocation,
+    ...(head.ServerSideEncryption?.startsWith('aws:kms')
+      ? {
+          ServerSideEncryption: head.ServerSideEncryption,
+          SSEKMSKeyId: head.SSEKMSKeyId,
+          BucketKeyEnabled: head.BucketKeyEnabled,
+        }
+      : {}),
+  }
+}
+
+/** Every element of a lifecycle configuration this SDK can write. It drops the others silently. */
+const LIFECYCLE_ELEMENTS = new Set(
+  `LifecycleConfiguration Rule ID Status Prefix Filter And Tag Key Value ObjectSizeGreaterThan
+  ObjectSizeLessThan Expiration Date Days ExpiredObjectDeleteMarker Transition StorageClass
+  NoncurrentVersionTransition NoncurrentVersionExpiration NoncurrentDays NewerNoncurrentVersions
+  AbortIncompleteMultipartUpload DaysAfterInitiation`.split(/\s+/),
+)
 
 function toReadable(body: unknown): Readable {
   if (body instanceof Readable) return body
@@ -152,11 +180,6 @@ export class S3StorageDriver implements StorageDriver {
   readonly region: string
   readonly endpoint?: string
   readonly defaultBucket?: string
-  /**
-   * AWS documents If-Match / If-None-Match for PutObject, CompleteMultipartUpload and CopyObject and
-   * ETag for DeleteObjects. No other S3-compatible store documents all of them.
-   */
-  readonly conditionalWrites: boolean
   private readonly client: S3Client
   private readonly presignIn: (region: string) => S3Client
   private readonly presignClients = new Map<string, S3Client>()
@@ -164,7 +187,6 @@ export class S3StorageDriver implements StorageDriver {
   constructor(profile: StorageProfile) {
     this.id = profile.name
     this.provider = profile.provider
-    this.conditionalWrites = profile.provider === 'aws'
     this.region = profile.region || (profile.provider === 'r2' ? 'auto' : 'us-east-1')
     this.endpoint = profile.endpoint?.trim() || undefined
     if (this.endpoint) {
@@ -229,8 +251,14 @@ export class S3StorageDriver implements StorageDriver {
     return this.provider !== 'aws' && storageErrorStatus(err) === 405
   }
 
-  private preconditions(opts?: WritePrecondition) {
-    return this.conditionalWrites ? { IfMatch: opts?.ifMatch, IfNoneMatch: opts?.ifNoneMatch } : {}
+  /**
+   * AWS documents If-Match / If-None-Match for PutObject, CompleteMultipartUpload and CopyObject. R2
+   * and MinIO document "must not exist" for uploads. Others may reject or ignore it, so none is sent.
+   */
+  private preconditions(opts?: WritePrecondition, serverCopy = false) {
+    if (this.provider === 'aws') return { IfMatch: opts?.ifMatch, IfNoneMatch: opts?.ifNoneMatch }
+    const createOnly = (this.provider === 'r2' || this.provider === 'minio') && !serverCopy
+    return createOnly ? { IfNoneMatch: opts?.ifNoneMatch } : {}
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
@@ -271,12 +299,26 @@ export class S3StorageDriver implements StorageDriver {
     const buckets: BucketInfo[] = []
     let token: string | undefined
     do {
-      const res = await this.client.send(
-        // AWS reports each bucket's region only when the request is paginated.
-        new ListBucketsCommand(
-          this.provider === 'aws' ? { MaxBuckets: 1000, ContinuationToken: token } : {},
-        ),
+      // AWS reports each bucket's region only when the request is paginated.
+      const cmd = new ListBucketsCommand(
+        this.provider === 'aws' ? { MaxBuckets: 1000, ContinuationToken: token } : {},
       )
+      let r2Next: string | undefined
+      if (this.provider === 'r2') {
+        // R2 pages with headers of its own, which the SDK does not know.
+        cmd.middlewareStack.add(
+          (next) => async (args) => {
+            const request = args.request as { headers: Record<string, string> }
+            if (token) request.headers['cf-continuation-token'] = token
+            const result = await next(args)
+            const { headers } = result.response as { headers: Record<string, string> }
+            r2Next = headers['cf-next-continuation-token']
+            return result
+          },
+          { step: 'build', name: 'r2Pages' },
+        )
+      }
+      const res = await this.client.send(cmd)
       for (const b of res.Buckets || []) {
         if (!b.Name) continue
         buckets.push({
@@ -285,7 +327,7 @@ export class S3StorageDriver implements StorageDriver {
           creationDate: b.CreationDate?.toISOString(),
         })
       }
-      token = this.provider === 'aws' ? res.ContinuationToken : undefined
+      token = this.provider === 'aws' ? res.ContinuationToken : r2Next
     } while (token)
     return buckets
   }
@@ -387,6 +429,7 @@ export class S3StorageDriver implements StorageDriver {
       metadata: head.Metadata || {},
       tags: tags || {},
       ...(tags ? {} : { tagsUnreadable: true }),
+      native: nativeFields(head),
     }
   }
 
@@ -478,25 +521,15 @@ export class S3StorageDriver implements StorageDriver {
     )
     const size = head.ContentLength ?? 0
     const inPlace = sourceBucket === destBucket && sourceKey === destKey
+    const { Expires, ...unchanged } = nativeFields(head)
     const target = {
       Bucket: destBucket,
       Key: destKey,
       StorageClass: opts?.storageClass as StorageClass | undefined,
-      // S3 never copies these two; rewriting an object in place must not drop them.
-      ...(inPlace
-        ? {
-            WebsiteRedirectLocation: head.WebsiteRedirectLocation,
-            ...(head.ServerSideEncryption?.startsWith('aws:kms')
-              ? {
-                  ServerSideEncryption: head.ServerSideEncryption,
-                  SSEKMSKeyId: head.SSEKMSKeyId,
-                  BucketKeyEnabled: head.BucketKeyEnabled,
-                }
-              : {}),
-          }
-        : {}),
+      ACL: opts?.acl as ObjectCannedACL | undefined,
+      // S3 never copies these; rewriting an object in place must not drop them.
+      ...(inPlace ? unchanged : {}),
     }
-    const expires = head.ExpiresString ? new Date(head.ExpiresString) : undefined
     const attributes = {
       ContentType: opts?.contentType ?? head.ContentType,
       Metadata: opts?.metadata ?? head.Metadata,
@@ -504,7 +537,7 @@ export class S3StorageDriver implements StorageDriver {
       ContentEncoding: head.ContentEncoding,
       ContentDisposition: head.ContentDisposition,
       ContentLanguage: head.ContentLanguage,
-      Expires: expires && !Number.isNaN(expires.getTime()) ? expires : undefined,
+      Expires,
     }
     const source = {
       CopySource: encodeCopySource(sourceBucket, sourceKey),
@@ -519,7 +552,7 @@ export class S3StorageDriver implements StorageDriver {
           ...source,
           ...(replace ? attributes : {}),
           MetadataDirective: replace ? 'REPLACE' : 'COPY',
-          ...this.preconditions(opts),
+          ...this.preconditions(opts, true),
         }),
       )
       return { etag: cleanEtag(res.CopyObjectResult?.ETag) }
@@ -572,7 +605,7 @@ export class S3StorageDriver implements StorageDriver {
               Key: it.key,
               VersionId: it.versionId,
               // S3 compares the ETag with the current version only.
-              ETag: this.conditionalWrites && !it.versionId ? it.ifMatch : undefined,
+              ETag: this.provider === 'aws' && !it.versionId ? it.ifMatch : undefined,
             })),
             Quiet: false,
           },
@@ -673,6 +706,21 @@ export class S3StorageDriver implements StorageDriver {
     await this.client.send(
       new AbortMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: uploadId }),
     )
+  }
+
+  async getObjectAcl(bucket: string, key: string): Promise<string | null> {
+    try {
+      const res = await this.client.send(new GetObjectAclCommand({ Bucket: bucket, Key: key }))
+      const grants = res.Grants ?? []
+      if (grants.some((g) => !g.Grantee?.URI && g.Grantee?.ID !== res.Owner?.ID)) return 'custom'
+      const acl = describeAcl(grants)
+      if (acl === 'private') return null
+      // The other results are combinations no canned ACL can express.
+      return /^(public-read|public-read-write|authenticated-read)$/.test(acl) ? acl : 'custom'
+    } catch (err) {
+      if (this.isUnsupported(err)) return null
+      throw err
+    }
   }
 
   async setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void> {
@@ -839,17 +887,49 @@ export class S3StorageDriver implements StorageDriver {
       await this.client.send(new DeleteBucketLifecycleCommand({ Bucket: bucket }))
       return
     }
+    const Rules = rules.map((r) => serializeS3LifecycleRule(r) as never)
+    await this.assertLifecycleUnderstood(bucket)
     await this.client.send(
       new PutBucketLifecycleConfigurationCommand({
         Bucket: bucket,
         LifecycleConfiguration: {
-          Rules: rules.map((r) => serializeS3LifecycleRule(r) as never),
+          Rules,
         },
         TransitionDefaultMinimumObjectSize: opts?.transitionMinSize as
           | TransitionDefaultMinimumObjectSize
           | undefined,
       }),
     )
+  }
+
+  /** The write replaces everything, so settings that the SDK did not show us would be deleted. */
+  private async assertLifecycleUnderstood(bucket: string): Promise<void> {
+    const cmd = new GetBucketLifecycleConfigurationCommand({ Bucket: bucket })
+    let xml = ''
+    cmd.middlewareStack.add(
+      (next) => async (args) => {
+        const result = await next(args)
+        const response = result.response as { body?: unknown }
+        const body = Buffer.from(await bodyToUint8Array(response.body))
+        xml = body.toString('utf8')
+        response.body = Readable.from([body])
+        return result
+      },
+      { step: 'deserialize', name: 'keepXml', priority: 'low' },
+    )
+    try {
+      await this.client.send(cmd)
+    } catch (err) {
+      if (storageErrorCode(err) === 'NoSuchLifecycleConfiguration') return
+      throw err
+    }
+    const names = [...xml.matchAll(/<([A-Za-z][\w.-]*)/g)].map((m) => m[1]!)
+    const unknown = [...new Set(names)].filter((n) => !LIFECYCLE_ELEMENTS.has(n))
+    if (unknown.length > 0) {
+      throw new Error(
+        `The lifecycle rules of "${bucket}" use settings this version does not know (${unknown.join(', ')}). Writing would delete them, so nothing was written.`,
+      )
+    }
   }
 
   async putBucketEncryption(bucket: string, cfg: EncryptionConfig | null): Promise<void> {

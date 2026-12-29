@@ -74,7 +74,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   let bucket: string | undefined
   let key: string | undefined
   const vhMatch =
-    /^([^.]+)\.(?:s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com|oss-[a-z0-9-]+\.aliyuncs\.com|cos\.[a-z0-9-]+\.myqcloud\.com)$/i.exec(
+    /^(.+?)\.(?:s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?|oss-[a-z0-9-]+\.aliyuncs\.com|cos\.[a-z0-9-]+\.myqcloud\.com)$/i.exec(
       u.hostname,
     )
   if (vhMatch) {
@@ -196,7 +196,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
     // Host region vs credential scope region check
     const hostRegionMatch =
       scheme === 'oss-v4'
-        ? /(?:^|\.)oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$/i.exec(u.hostname)
+        ? /(?:^|\.)oss-(?!accelerate)([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$/i.exec(u.hostname)
         : /\.s3[.-]([a-z]{2}-[a-z]+-\d)\.amazonaws\.com$/i.exec(u.hostname)
     if (hostRegionMatch && region && hostRegionMatch[1]!.toLowerCase() !== region.toLowerCase()) {
       issues.push({

@@ -1,11 +1,12 @@
 /** Carries out a frozen ChangeOp. The only module allowed to call a driver's write methods. */
+import { createHash } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
 import { classifyStorageError } from '../drivers/errors.js'
 import type { ObjectStat, StorageDriver, WritePrecondition } from '../drivers/types.js'
 import { matchesWritten, sectionFrom, sectionVersion, writeSection } from './config.js'
 import { ChangeError } from './errors.js'
 import { eachLimit, jobs, type TransferJob } from './jobs.js'
-import { describeError, statOrNull } from './resolve.js'
+import { assertNoSuchBucket, describeError, statOrNull } from './resolve.js'
 import type { Change, ChangeOp, ChangeReceipt, ChangeStatus, CopyItem } from './types.js'
 
 const PARALLEL_WRITES = 6
@@ -35,6 +36,11 @@ class Tally {
   problemsTotal = 0
   readonly warnings: string[] = []
   constructor(readonly total: number) {}
+
+  /** The same fact about many objects is said once. */
+  warn(message: string): void {
+    if (!this.warnings.includes(message)) this.warnings.push(message)
+  }
 
   problem(key: string, reason: 'conflict' | 'error', message: string): void {
     this.problemsTotal++
@@ -66,15 +72,6 @@ class Tally {
   }
 }
 
-const isPrecondition = (err: unknown) => {
-  const e = err as { name?: string; code?: string; $metadata?: { httpStatusCode?: number } }
-  return (
-    e?.name === 'PreconditionFailed' ||
-    e?.code === 'PreconditionFailed' ||
-    e?.$metadata?.httpStatusCode === 412
-  )
-}
-
 const CHANGED = 'It changed after this was proposed, so it was left alone.'
 
 async function guard(tally: Tally, key: string, fn: () => Promise<void>): Promise<void> {
@@ -82,7 +79,10 @@ async function guard(tally: Tally, key: string, fn: () => Promise<void>): Promis
     await fn()
     tally.done++
   } catch (err) {
-    if ((err instanceof ChangeError && err.code === 'conflict') || isPrecondition(err)) {
+    if (
+      (err instanceof ChangeError && err.code === 'conflict') ||
+      classifyStorageError(err) === 'precondition'
+    ) {
       tally.problem(key, 'conflict', err instanceof ChangeError ? err.message : CHANGED)
     } else tally.problem(key, 'error', describeError(err))
   }
@@ -99,11 +99,66 @@ async function checkDestination(
   if (destEtag === null ? current !== null : (current?.etag ?? '') !== destEtag || !current) {
     throw new ChangeError('conflict', CHANGED)
   }
-  if (!driver.conditionalWrites) return { condition: {}, current }
   return {
     condition: destEtag === null ? { ifNoneMatch: '*' } : destEtag ? { ifMatch: destEtag } : {},
     current,
   }
+}
+
+/**
+ * Runs one object write. A lost answer, or a retry the SDK made after one, looks like a failure or a
+ * conflict although the object was stored, so look before saying so. `ours` proves it is our write.
+ */
+async function writeObject(
+  at: { driver: StorageDriver; bucket: string; key: string; before: ObjectStat | null },
+  write: () => Promise<unknown>,
+  ours: (now: ObjectStat) => boolean,
+): Promise<void> {
+  try {
+    await write()
+  } catch (err) {
+    const kind = classifyStorageError(err)
+    if (err instanceof ChangeError || kind === 'forbidden' || kind === 'not_found') throw err
+    const now = await statOrNull(at.driver, at.bucket, at.key).catch(() => undefined)
+    if (now === undefined) {
+      throw new Error(`${describeError(err)} It is unknown whether it was written.`)
+    }
+    if (now && ours(now)) return
+    const same =
+      now?.etag === at.before?.etag &&
+      now?.lastModified === at.before?.lastModified &&
+      now?.storageClass === at.before?.storageClass
+    if (same) throw err
+    if (kind === 'precondition') throw new ChangeError('conflict', CHANGED)
+    throw new Error(
+      `${describeError(err)} The object is now different from before, but it is unknown whether this change did that. Check it.`,
+    )
+  }
+}
+
+/** A rewrite resets the object's own ACL, so it is sent again, or the rewrite is refused. */
+async function ownAcl(
+  driver: StorageDriver,
+  bucket: string,
+  key: string,
+  tally: Tally,
+): Promise<string | undefined> {
+  let acl: string | null
+  try {
+    acl = await driver.getObjectAcl(bucket, key)
+  } catch {
+    tally.warn(
+      'The access settings (ACL) of some objects could not be read. If they had their own, those are now reset.',
+    )
+    return undefined
+  }
+  if (acl === 'custom') {
+    throw new ChangeError(
+      'unsupported',
+      "It grants access to specific accounts, which rewriting it would remove. Use the provider's own tool.",
+    )
+  }
+  return acl ?? undefined
 }
 
 async function applyConfig(
@@ -182,18 +237,29 @@ async function applyDelete(
   })
   const deleted: NonNullable<ChangeReceipt['deleted']> = []
   if (ready.length > 0) {
-    const res = await driver.deleteObjects(
-      bucket,
-      ready.map((i) => ({
-        key: i.key,
-        versionId: i.versionId,
-        ...(driver.conditionalWrites && !i.versionId && i.etag ? { ifMatch: i.etag } : {}),
-      })),
-    )
+    const requested = ready.map((i) => ({
+      key: i.key,
+      versionId: i.versionId,
+      ...(!i.versionId && i.etag ? { ifMatch: i.etag } : {}),
+    }))
+    const res = await driver.deleteObjects(bucket, requested)
     tally.done = res.deleted
-    for (const i of res.items)
-      deleted.push({ key: i.key, deleteMarkerVersionId: i.deleteMarkerVersionId })
+    for (const i of res.items) {
+      // Without versioning Enabled the marker replaces the last version, so nothing can be restored.
+      const marker = i.deleteMarkerVersionId === 'null' ? undefined : i.deleteMarkerVersionId
+      deleted.push({ key: i.key, deleteMarkerVersionId: marker })
+    }
+    const versions = new Set(ready.filter((i) => i.versionId).map((i) => i.key))
     for (const e of res.errors) {
+      // A lost answer looks like a failure, so check. Exact versions are left as reported.
+      const gone =
+        !versions.has(e.key) &&
+        (await statOrNull(driver, bucket, e.key).catch(() => undefined)) === null
+      if (gone) {
+        tally.done++
+        deleted.push({ key: e.key })
+        continue
+      }
       tally.problem(e.key, /precondition/i.test(e.message) ? 'conflict' : 'error', e.message)
     }
   }
@@ -209,18 +275,24 @@ async function applyUndelete(
     guard(tally, item.key, async () => {
       // Deleting a version is permanent, so prove again that each one is a delete marker.
       const markers = new Set<string>()
+      let latest: string | undefined
       let cursor: string | undefined
       do {
         const page = await driver.listObjectVersions(bucket, { prefix: item.key, cursor })
         for (const v of page.versions) {
-          if (v.key === item.key && v.isDeleteMarker) markers.add(v.versionId)
+          if (v.key !== item.key) continue
+          if (v.isDeleteMarker) markers.add(v.versionId)
+          if (v.isLatest) latest = v.versionId
         }
         cursor =
           page.truncated && !page.versions.some((v) => v.key > item.key)
             ? page.nextCursor
             : undefined
       } while (cursor)
-      if (!item.markerVersionIds.every((id) => markers.has(id)))
+      if (
+        !item.markerVersionIds.every((id) => markers.has(id)) ||
+        !item.markerVersionIds.includes(latest ?? '')
+      )
         throw new ChangeError('conflict', CHANGED)
       const res = await driver.deleteObjects(
         bucket,
@@ -235,8 +307,16 @@ async function applyUndelete(
   return tally.outcome()
 }
 
-function limitBody(body: PutBody, onBytes: (total: number) => void): Buffer | Readable {
-  if (!(body.data instanceof Readable)) return body.data
+function limitBody(
+  body: PutBody,
+  onBytes: (total: number) => void,
+  onMd5: (hex: string) => void,
+): Buffer | Readable {
+  const md5 = createHash('md5')
+  if (!(body.data instanceof Readable)) {
+    onMd5(md5.update(body.data).digest('hex'))
+    return body.data
+  }
   let total = 0
   const source = body.data
   const counter = new Transform({
@@ -251,11 +331,13 @@ function limitBody(body: PutBody, onBytes: (total: number) => void): Buffer | Re
         )
         return
       }
+      md5.update(chunk)
       onBytes(total)
       done(null, chunk)
     },
     flush(done) {
       const short = body.length !== undefined && total !== body.length
+      if (!short) onMd5(md5.digest('hex'))
       done(
         short ? new Error(`Upload ended early: ${total} of ${body.length} bytes arrived.`) : null,
       )
@@ -291,31 +373,47 @@ async function applyPut(
     )
   }
   const keep = op.preserve && current
-  const stream = limitBody(body, (bytes) => jobs.progress(job, { bytesDone: bytes }))
+  const tally = new Tally(1)
+  const acl = keep ? await ownAcl(driver, bucket, op.key, tally) : undefined
+  let md5: string | undefined
+  const stream = limitBody(
+    body,
+    (bytes) => jobs.progress(job, { bytesDone: bytes }),
+    (hex) => {
+      md5 = hex
+    },
+  )
   try {
-    await driver.putObject(bucket, op.key, stream, {
-      ...condition,
-      signal,
-      contentLength: body.length,
-      contentType: keep ? current.contentType : op.contentType,
-      storageClass: keep ? current.storageClass : op.storageClass,
-      ...(keep
-        ? {
-            cacheControl: current.cacheControl,
-            contentEncoding: current.contentEncoding,
-            contentDisposition: current.contentDisposition,
-            contentLanguage: current.contentLanguage,
-            metadata: current.metadata,
-            tags: current.tags,
-          }
-        : {}),
-      onProgress: (loaded) => jobs.progress(job, { bytesDone: Math.max(job.bytesDone, loaded) }),
-    })
+    const put = () =>
+      driver.putObject(bucket, op.key, stream, {
+        ...condition,
+        signal,
+        contentLength: body.length,
+        contentType: keep ? current.contentType : op.contentType,
+        storageClass: keep ? current.storageClass : op.storageClass,
+        ...(keep
+          ? {
+              cacheControl: current.cacheControl,
+              contentEncoding: current.contentEncoding,
+              contentDisposition: current.contentDisposition,
+              contentLanguage: current.contentLanguage,
+              metadata: current.metadata,
+              tags: current.tags,
+              native: current.native,
+              acl,
+            }
+          : {}),
+        onProgress: (loaded) => jobs.progress(job, { bytesDone: Math.max(job.bytesDone, loaded) }),
+      })
+    await writeObject(
+      { driver, bucket, key: op.key, before: current },
+      put,
+      (now) => md5 !== undefined && now.etag?.toLowerCase() === md5,
+    )
   } finally {
     if (stream instanceof Readable && !stream.destroyed) stream.destroy()
   }
   const written = await statOrNull(driver, bucket, op.key).catch(() => undefined)
-  const tally = new Tally(1)
   tally.done = 1
   if (written === undefined)
     tally.warnings.push('Uploaded, but it could not be read back to confirm.')
@@ -342,14 +440,28 @@ async function copyOne(
       'The source object changed or was deleted after this was proposed.',
     )
   }
-  const { condition } = await checkDestination(dest, op.destBucket, item.destKey, item.destEtag)
+  const { condition, current } = await checkDestination(
+    dest,
+    op.destBucket,
+    item.destKey,
+    item.destEtag,
+  )
+  const at = { driver: dest, bucket: op.destBucket, key: item.destKey, before: current }
+  const ours = (now: ObjectStat) => now.size === source.size && now.etag === source.etag
+  // Left out, the copy would become the default class. S3 names that default only by omission.
+  const storageClass =
+    op.storageClass ??
+    (dest.provider === driver.provider && source.storageClass !== 'STANDARD'
+      ? source.storageClass
+      : undefined)
   if (dest.id === driver.id) {
-    await driver.copyObject(bucket, item.key, op.destBucket, item.destKey, {
-      ...condition,
-      sourceIfMatch: source.etag,
-      storageClass: op.storageClass,
-    })
-    return
+    const copy = () =>
+      driver.copyObject(bucket, item.key, op.destBucket, item.destKey, {
+        ...condition,
+        sourceIfMatch: source.etag,
+        storageClass,
+      })
+    return writeObject(at, copy, ours)
   }
   if (source.tagsUnreadable)
     tally.warnings.push(`${item.key}: tags could not be read and were not copied.`)
@@ -359,19 +471,21 @@ async function copyOne(
   const stop = () => stream.destroy(new Error('Cancelled by user'))
   signal.addEventListener('abort', stop, { once: true })
   try {
-    await dest.putObject(op.destBucket, item.destKey, stream, {
-      ...condition,
-      signal,
-      contentLength: source.size,
-      contentType: source.contentType,
-      cacheControl: source.cacheControl,
-      contentEncoding: source.contentEncoding,
-      contentDisposition: source.contentDisposition,
-      contentLanguage: source.contentLanguage,
-      metadata: source.metadata,
-      tags: source.tags,
-      storageClass: op.storageClass,
-    })
+    const put = () =>
+      dest.putObject(op.destBucket, item.destKey, stream, {
+        ...condition,
+        signal,
+        contentLength: source.size,
+        contentType: source.contentType,
+        cacheControl: source.cacheControl,
+        contentEncoding: source.contentEncoding,
+        contentDisposition: source.contentDisposition,
+        contentLanguage: source.contentLanguage,
+        metadata: source.metadata,
+        tags: source.tags,
+        storageClass,
+      })
+    await writeObject(at, put, ours)
   } finally {
     signal.removeEventListener('abort', stop)
     stream.destroy()
@@ -470,13 +584,28 @@ export async function executeChange(change: Change, ctx: ApplyContext): Promise<
     }
     case 'storage_class':
       return asJob(ctx, job('storage-class', `${driver.id}/${bucket}`, op.items), (j, signal) =>
-        applyBatch(op.items, j, signal, async (item) => {
-          const { condition } = await checkDestination(driver, bucket, item.key, item.etag ?? '')
-          await driver.copyObject(bucket, item.key, bucket, item.key, {
-            ...condition,
-            sourceIfMatch: item.etag,
-            storageClass: op.storageClass,
-          })
+        applyBatch(op.items, j, signal, async (item, tally) => {
+          const { condition, current } = await checkDestination(
+            driver,
+            bucket,
+            item.key,
+            item.etag ?? '',
+          )
+          const acl = await ownAcl(driver, bucket, item.key, tally)
+          const rewrite = () =>
+            driver.copyObject(bucket, item.key, bucket, item.key, {
+              ...condition,
+              sourceIfMatch: item.etag,
+              storageClass: op.storageClass,
+              acl,
+            })
+          await writeObject(
+            { driver, bucket, key: item.key, before: current },
+            rewrite,
+            (now) =>
+              now.size === item.size &&
+              now.storageClass?.toUpperCase() === op.storageClass.toUpperCase(),
+          )
         }),
       )
     case 'put':
@@ -511,6 +640,8 @@ export async function executeChange(change: Change, ctx: ApplyContext): Promise<
       })
     case 'create_bucket':
       return single(async () => {
+        // us-east-1 answers a repeated CreateBucket with success and resets the bucket's ACL.
+        await assertNoSuchBucket(driver, bucket)
         await driver.createBucket!(bucket)
         return undefined
       })
