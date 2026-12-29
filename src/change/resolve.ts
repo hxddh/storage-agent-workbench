@@ -552,6 +552,11 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           `${driver.provider} connections cannot create buckets here.`,
         )
       }
+      // us-east-1 answers a repeated CreateBucket with success and resets the bucket's ACL.
+      const mine = await driver.listBuckets().catch(() => [])
+      if (mine.some((b) => b.name === bucket)) {
+        throw new ChangeError('conflict', `You already have a bucket named "${bucket}".`)
+      }
       return {
         title: `Create bucket ${bucket} on ${driver.id}`,
         op: { kind: 'create_bucket' },
