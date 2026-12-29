@@ -475,5 +475,60 @@ describe('Layer 4: Full-Loop Agent Runtime, SSE Stream, Mid-Turn Steer, Approval
     const rbSessText = await rbSessRes.text()
     expect(rbSessText).toContain('rollback-preview')
     expect(rbSessText).toContain('\\"previewOnly\\": true')
+
+    // Regression for Codex P2: abort_stale_multiparts MUST be classified as risk='destructive'
+    let mpuStep = 0
+    const { apiFetch: mpuFetch } = await bootWithMockModel(async () => {
+      mpuStep++
+      if (mpuStep === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: 'tool-call',
+                toolCallId: 'call_mpu_abort',
+                toolName: 'propose_bucket_change',
+                input: JSON.stringify({
+                  profile: 'sandbox',
+                  bucket: 'prod-datalake',
+                  safe_fix_action: 'abort_stale_multiparts',
+                }),
+              },
+              {
+                type: 'finish',
+                finishReason: { unified: 'tool-calls', raw: undefined },
+                usage: USAGE,
+              },
+            ],
+          }),
+        }
+      }
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: 'text-start', id: 't_mpu' },
+            { type: 'text-delta', id: 't_mpu', delta: 'Aborted stale uploads.' },
+            { type: 'text-end', id: 't_mpu' },
+            { type: 'finish', finishReason: { unified: 'stop', raw: undefined }, usage: USAGE },
+          ],
+        }),
+      }
+    })
+
+    let observedRisk = ''
+    const mpuRes = await mpuFetch('/api/chat', {
+      method: 'POST',
+      body: JSON.stringify({ prompt: 'Abort stale multipart uploads on prod-datalake' }),
+    })
+    await consumeSse(mpuRes, async (ev) => {
+      if (ev.event === 'approval_request' && ev.data.id) {
+        observedRisk = String(ev.data.risk || '')
+        await mpuFetch('/api/approve', {
+          method: 'POST',
+          body: JSON.stringify({ id: ev.data.id, decision: 'deny' }),
+        })
+      }
+    })
+    expect(observedRisk).toBe('destructive')
   })
 })

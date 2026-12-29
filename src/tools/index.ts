@@ -515,9 +515,11 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
               ),
             )
           }
+          const isDestructiveFix =
+            safe_fix_action === 'abort_stale_multiparts' || safe_fix_action === 'add_abort_mpu_7d'
           await ctx.gate.check({
             tool: 'propose_bucket_change',
-            risk: 'write',
+            risk: isDestructiveFix ? 'destructive' : 'write',
             category: `safe-fix-${safe_fix_action}`,
             reason: `${snap.title} (connection: ${driver.id}, snapshot: ${snap.id})`,
             preview: `--- PREVIOUS ---\n${JSON.stringify(snap.previousState, null, 2).slice(0, 800)}\n\n--- PROPOSED ---\n${JSON.stringify(snap.proposedState, null, 2).slice(0, 800)}\n\n--- TERRAFORM EQUIVALENT ---\n${snap.terraformHcl.slice(0, 700)}`,
