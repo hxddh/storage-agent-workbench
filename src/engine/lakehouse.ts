@@ -1,22 +1,27 @@
 /**
- * Direct Cloud Lakehouse Inspector (Delta Lake, Apache Iceberg & Lance AI Datasets).
+ * Direct cloud lakehouse inspector (Delta Lake, Apache Iceberg, Lance). Read-only, bounded cost.
  *
- * Designed for TB/PB-scale production buckets:
- * - Bounded `delimiter: '/'` BFS discovery skips millions of data files in O(1) LISTs
- *   instead of flat-scanning the first 5,000 keys (zero lexicographical blind-spot).
- * - O(1) metadata-first inspection:
- *   - Delta Lake: reads `_delta_log/_last_checkpoint` first + bounded concurrent commit replay
- *   - Apache Iceberg: lists only `metadata/` + uses `current-snapshot.summary` when available
- *   - Lance: reads `latest_version_hint.json` / V2 reversed `_versions/*.manifest` via 1 Range GET
- * - Full AbortSignal cancellation & exact LIST/GET API cost telemetry.
+ * It lists folders with `delimiter: '/'` to find tables, then reads only table metadata.
+ * File and byte counts are reported only when the metadata was read completely. Otherwise the table
+ * is still returned, with `metadataComplete: false`, the reasons, and no counts.
+ * It never lists "orphan" files: that needs every retained version, which it does not read.
  */
+import { gunzipSync } from 'node:zlib'
 import { parquetMetadataAsync, parquetReadObjects } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
+import { isNotFound } from '../drivers/errors.js'
 import type { StorageDriver } from '../drivers/types.js'
-import { inspectCloudLanceTable, type LanceTableStats } from './lance.js'
+import {
+  type IncompleteReason,
+  inspectCloudLanceTable,
+  type LanceTableStats,
+  MetadataIncompleteError,
+} from './lance.js'
 
 export interface LakehouseSnapshot {
+  /** Exact ID. Iceberg IDs exceed 2^53, so this is always the original digits. */
   id: string
+  /** ISO time, or '' when the table does not record one. */
   timestamp: string
   operation: string
   summary: string
@@ -41,15 +46,17 @@ export interface LakehouseTableReport {
   tablePath: string
   tableName: string
   formatVersion?: string
-  metricsSource?: 'metadata-exact' | 'listing-scan'
+  /** False: counts are absent, and schema/history (if any) may be out of date. */
+  metadataComplete: boolean
+  incompleteReasons: IncompleteReason[]
   schema: LakehouseColumn[]
   partitions: string[]
   snapshots: LakehouseSnapshot[]
-  activeDataFiles: number
-  activeBytes: number
-  smallFilesUnder32MiB: number
-  orphanCandidates: Array<{ key: string; size: number }>
-  healthStatus: 'healthy' | 'needs-compaction' | 'orphan-risk'
+  /** Absent means unknown, never zero. */
+  activeDataFiles?: number
+  activeBytes?: number
+  smallFilesUnder32MiB?: number
+  healthStatus: 'healthy' | 'needs-compaction' | 'unknown'
   recommendations: string[]
   safeSqlCommands: string[]
   lanceStats?: LanceTableStats
@@ -68,8 +75,31 @@ export interface LakehouseInspectOptions {
   signal?: AbortSignal
 }
 
+type Format = LakehouseTableReport['format']
+
+interface Ctx {
+  driver: StorageDriver
+  bucket: string
+  signal?: AbortSignal
+  counter: { listCalls: number; getCalls: number }
+  /** Set when a folder could not be ruled out as a table within the budget. */
+  undecided: boolean
+}
+
+interface LogObject {
+  key: string
+  size: number
+  lastModified?: string
+}
+
+const MIB = 1024 * 1024
+const SMALL_FILE_BYTES = 32 * MIB
 const MAX_DELTA_CHECKPOINT_ROWS = 50_000
-const MAX_FULL_DELTA_REPLAY = 250
+const MAX_DELTA_CHECKPOINT_BYTES = 16 * MIB
+const MAX_DELTA_REPLAY_COMMITS = 250
+const MAX_DELTA_REPLAY_BYTES = 64 * MIB
+const MAX_ICEBERG_METADATA_BYTES = 32 * MIB
+const MAX_METADATA_LIST_PAGES = 10
 const COMMIT_FETCH_CONCURRENCY = 6
 
 function estimateApiUsd(listCalls: number, getCalls: number): number {
@@ -78,84 +108,104 @@ function estimateApiUsd(listCalls: number, getCalls: number): number {
   return Math.round(usd * 1_000_000) / 1_000_000
 }
 
+function checkAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error('Scan aborted')
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function toReason(err: unknown, key: string): IncompleteReason {
+  if (err instanceof MetadataIncompleteError) return { code: err.code, detail: err.message }
+  return { code: 'unreadable', detail: `${key}: ${errorText(err)}` }
+}
+
 async function mapConcurrent<T, R>(
   items: T[],
   concurrency: number,
-  fn: (item: T, idx: number) => Promise<R>,
+  fn: (item: T) => Promise<R>,
   signal?: AbortSignal,
 ): Promise<R[]> {
   const results = new Array<R>(items.length)
   let next = 0
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (true) {
-      if (signal?.aborted) throw new Error('Scan aborted')
+      checkAbort(signal)
       const idx = next++
       if (idx >= items.length) return
-      results[idx] = await fn(items[idx]!, idx)
+      results[idx] = await fn(items[idx]!)
     }
   })
   await Promise.all(workers)
   return results
 }
 
-async function readCloudText(
-  driver: StorageDriver,
-  bucket: string,
-  key: string,
-  counter: { getCalls: number },
-  maxBytes = 512 * 1024,
-): Promise<string> {
-  counter.getCalls++
-  const bytes = await driver.getObjectRange(bucket, key, 0, maxBytes - 1)
-  return Buffer.from(bytes).toString('utf8')
+async function listAll(
+  ctx: Ctx,
+  prefix: string,
+): Promise<{ objects: LogObject[]; truncated: boolean }> {
+  const objects: LogObject[] = []
+  let cursor: string | undefined
+  for (let p = 0; p < MAX_METADATA_LIST_PAGES; p++) {
+    checkAbort(ctx.signal)
+    ctx.counter.listCalls++
+    const page = await ctx.driver.listObjects(ctx.bucket, {
+      prefix,
+      delimiter: '/',
+      cursor,
+      maxKeys: 1000,
+    })
+    for (const o of page.objects) {
+      if (!o.isFolder && o.key.startsWith(prefix)) objects.push(o)
+    }
+    if (!page.truncated) return { objects, truncated: false }
+    if (!page.nextCursor) break
+    cursor = page.nextCursor
+  }
+  return { objects, truncated: true }
 }
 
-async function readDeltaCheckpointRows(
-  driver: StorageDriver,
-  bucket: string,
-  key: string,
-  size: number,
-  counter: { getCalls: number },
-): Promise<Array<Record<string, any>> | null> {
-  if (size <= 0 || size > 16 * 1024 * 1024) return null
-  try {
-    counter.getCalls++
-    const bytes = await driver.getObjectRange(bucket, key, 0, size - 1)
-    const ab = bytes.buffer.slice(
-      bytes.byteOffset,
-      bytes.byteOffset + bytes.byteLength,
-    ) as ArrayBuffer
-    const meta = await parquetMetadataAsync(ab)
-    const totalRows = Number(meta.num_rows ?? 0)
-    if (!Number.isFinite(totalRows) || totalRows > MAX_DELTA_CHECKPOINT_ROWS) {
-      return null
-    }
-    const rows = await parquetReadObjects({
-      file: ab,
-      compressors,
-      rowStart: 0,
-      rowEnd: totalRows,
-    })
-    if (rows.length < totalRows) return null
-    return rows as Array<Record<string, any>>
-  } catch {
-    return null
+/** Reads the whole object or throws. A short read is a failure, not a smaller file. */
+async function readWhole(ctx: Ctx, obj: LogObject, maxBytes: number): Promise<Uint8Array> {
+  checkAbort(ctx.signal)
+  if (obj.size > maxBytes) {
+    throw new MetadataIncompleteError(
+      'too-large',
+      `${obj.key} is ${Math.ceil(obj.size / MIB)} MiB (limit ${maxBytes / MIB} MiB)`,
+    )
   }
+  if (!(obj.size > 0)) throw new MetadataIncompleteError('unreadable', `${obj.key} is empty`)
+  ctx.counter.getCalls++
+  const bytes = await ctx.driver.getObjectRange(ctx.bucket, obj.key, 0, obj.size - 1)
+  if (bytes.byteLength !== obj.size) {
+    throw new MetadataIncompleteError(
+      'unreadable',
+      `${obj.key}: got ${bytes.byteLength} of ${obj.size} bytes`,
+    )
+  }
+  return bytes
+}
+
+/** JSON.parse that keeps integers of 16+ digits as strings, so 64-bit IDs are not rounded. */
+export function parseJsonExactInts(text: string): any {
+  return JSON.parse(
+    text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/gs, (token) =>
+      /^-?\d{16,}$/.test(token) ? `"${token}"` : token,
+    ),
+  )
 }
 
 /**
  * Parses an explicit Iceberg sequential metadata version prefix:
- * - `v12.metadata.json` -> 12
+ * - `v12.metadata.json`, `v12.gz.metadata.json` -> 12
  * - `00012-<uuid>.metadata.json` (1-6 digits before hyphen) -> 12
  * - `<uuid>.metadata.json` (e.g. `12345678-aaaa-...metadata.json`) -> -1
  */
 export function parseIcebergMetaVersion(key: string): number {
   const file = key.split('/').pop() || ''
-  const vStyle = /^v(\d+)\.metadata\.json$/i.exec(file)
-  if (vStyle) return Number(vStyle[1])
-  const seqUuidStyle = /^(\d{1,6})-[^/]+\.metadata\.json$/i.exec(file)
-  if (seqUuidStyle) return Number(seqUuidStyle[1])
-  return -1
+  const m = /^(?:v(\d+)(?:\.gz)?|(\d{1,6})-[^/]+)\.metadata\.json(?:\.gz)?$/i.exec(file)
+  return m ? Number(m[1] ?? m[2]) : -1
 }
 
 function normalizeDirPrefix(p: string): string {
@@ -172,6 +222,514 @@ function escapeSqlSingleQuote(s: string): string {
   return s.replace(/[\r\n]/g, ' ').replace(/'/g, "''")
 }
 
+function isoFromMs(val: unknown): string {
+  if (val == null || val === '') return ''
+  const ms = Number(val)
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return ''
+  return new Date(ms).toISOString()
+}
+
+function tableIdentity(bucket: string, root: string) {
+  return {
+    bucket,
+    tablePath: root || '/',
+    tableName: root.replace(/\/$/, '').split('/').pop() || bucket,
+  }
+}
+
+function unknownTable(
+  format: Format,
+  bucket: string,
+  root: string,
+  reasons: IncompleteReason[],
+): LakehouseTableReport {
+  return {
+    format,
+    ...tableIdentity(bucket, root),
+    metadataComplete: false,
+    incompleteReasons: reasons,
+    schema: [],
+    partitions: [],
+    snapshots: [],
+    healthStatus: 'unknown',
+    recommendations: [],
+    safeSqlCommands: [],
+  }
+}
+
+// ── Delta Lake ───────────────────────────────────────────────────────────────────────────────
+
+/** Table state from replaying Delta actions, following the protocol's action reconciliation. */
+class DeltaState {
+  /** Keyed by (path, deletionVector.uniqueId): a DELETE re-adds the same path with a new vector. */
+  readonly files = new Map<string, number>()
+  schema: LakehouseColumn[] = []
+  partitions: string[] = []
+  formatVersion = 'Delta'
+
+  private fileKey(action: Record<string, any>): string {
+    let path = String(action.path)
+    try {
+      path = decodeURIComponent(path)
+    } catch {
+      // keep the raw path
+    }
+    const dv = action.deletionVector
+    if (!dv?.storageType) return path
+    const offset = dv.offset == null ? '' : `@${dv.offset}`
+    return `${path}\0${dv.storageType}${dv.pathOrInlineDv}${offset}`
+  }
+
+  apply(entry: Record<string, any>): void {
+    if (entry.sidecar) {
+      throw new MetadataIncompleteError('unsupported', 'Delta V2 checkpoint with sidecar files')
+    }
+    if (entry.protocol) {
+      const { minReaderVersion, minWriterVersion, readerFeatures } = entry.protocol
+      this.formatVersion = `Delta r${minReaderVersion}/w${minWriterVersion}`
+      if (Number(minReaderVersion) > 3) {
+        throw new MetadataIncompleteError(
+          'unsupported',
+          `Delta reader version ${minReaderVersion} is newer than this tool understands`,
+        )
+      }
+      if (Array.isArray(readerFeatures) && readerFeatures.some((f) => /^catalog/i.test(f))) {
+        throw new MetadataIncompleteError(
+          'unsupported',
+          'Catalog-managed Delta table: the newest commits may exist only in the catalog',
+        )
+      }
+    }
+    if (entry.metaData) {
+      this.partitions = Array.isArray(entry.metaData.partitionColumns)
+        ? entry.metaData.partitionColumns.map(String)
+        : []
+      if (typeof entry.metaData.schemaString === 'string') {
+        const parsed = JSON.parse(entry.metaData.schemaString) as {
+          fields?: Array<{ name: string; type: unknown; nullable?: boolean }>
+        }
+        this.schema = (parsed.fields || []).map((f) => ({
+          name: f.name,
+          type: typeof f.type === 'string' ? f.type : JSON.stringify(f.type),
+          nullable: f.nullable !== false,
+        }))
+      }
+    }
+    if (entry.remove?.path) this.files.delete(this.fileKey(entry.remove))
+    if (entry.add?.path) {
+      const size = Number(entry.add.size)
+      if (entry.add.size == null || !Number.isFinite(size) || size < 0) {
+        throw new MetadataIncompleteError('unreadable', `No size recorded for ${entry.add.path}`)
+      }
+      this.files.set(this.fileKey(entry.add), size)
+    }
+  }
+}
+
+async function readDeltaCheckpoint(ctx: Ctx, files: LogObject[], state: DeltaState) {
+  for (const f of files) {
+    const bytes = await readWhole(ctx, f, MAX_DELTA_CHECKPOINT_BYTES)
+    const ab = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength,
+    ) as ArrayBuffer
+    const totalRows = Number((await parquetMetadataAsync(ab)).num_rows ?? 0)
+    if (totalRows > MAX_DELTA_CHECKPOINT_ROWS) {
+      throw new MetadataIncompleteError(
+        'too-large',
+        `${f.key} has ${totalRows} rows (limit ${MAX_DELTA_CHECKPOINT_ROWS})`,
+      )
+    }
+    const rows = await parquetReadObjects({ file: ab, compressors, rowStart: 0, rowEnd: totalRows })
+    if (rows.length !== totalRows) {
+      throw new MetadataIncompleteError(
+        'unreadable',
+        `${f.key}: decoded ${rows.length} of ${totalRows} rows`,
+      )
+    }
+    for (const row of rows) state.apply(row as Record<string, any>)
+  }
+}
+
+/** Newest checkpoint whose parts are all present. Its file list replaces all earlier commits. */
+function newestCheckpoint(
+  logObjects: LogObject[],
+  logPrefix: string,
+): { version: number; files: LogObject[] } | null {
+  const groups = new Map<string, { version: number; parts: number; files: LogObject[] }>()
+  for (const o of logObjects) {
+    const m = /^(\d+)\.checkpoint(?:\.(\d+)\.(\d+))?\.parquet$/.exec(o.key.slice(logPrefix.length))
+    if (!m) continue
+    const parts = m[3] ? Number(m[3]) : 1
+    const id = `${Number(m[1])}/${m[3] ? parts : 'single'}`
+    const group = groups.get(id) || { version: Number(m[1]), parts, files: [] }
+    group.files.push(o)
+    groups.set(id, group)
+  }
+  const complete = [...groups.values()].filter((g) => g.files.length === g.parts)
+  return complete.sort((a, b) => b.version - a.version)[0] ?? null
+}
+
+async function inspectDelta(ctx: Ctx, root: string): Promise<LakehouseTableReport | null> {
+  const logPrefix = `${root}_delta_log/`
+  const log = await listAll(ctx, logPrefix)
+  if (log.truncated) {
+    throw new MetadataIncompleteError(
+      'listing-truncated',
+      `${logPrefix} has more than ${log.objects.length} entries`,
+    )
+  }
+  const commits = log.objects
+    .filter((o) => /^\d+\.json$/.test(o.key.slice(logPrefix.length)))
+    .map((o) => ({ ...o, version: Number.parseInt(o.key.slice(logPrefix.length), 10) }))
+    .sort((a, b) => a.version - b.version)
+  const hasCheckpointFiles = log.objects.some((o) => o.key.includes('.checkpoint.'))
+  if (commits.length === 0 && !hasCheckpointFiles) return null
+
+  const reasons: IncompleteReason[] = []
+  const snapshots: LakehouseSnapshot[] = []
+  let state = new DeltaState()
+  let base: number | null = null
+
+  const checkpoint = newestCheckpoint(log.objects, logPrefix)
+  if (checkpoint) {
+    try {
+      await readDeltaCheckpoint(ctx, checkpoint.files, state)
+      base = checkpoint.version
+      snapshots.push({
+        id: `v${checkpoint.version}`,
+        timestamp: checkpoint.files[0]?.lastModified || '',
+        operation: 'CHECKPOINT',
+        summary: `${state.files.size} active file(s) at checkpoint`,
+      })
+    } catch (err) {
+      checkAbort(ctx.signal)
+      reasons.push(toReason(err, checkpoint.files[0]!.key))
+      state = new DeltaState()
+    }
+  }
+  // Without a usable checkpoint, the full history from version 0 is just as good.
+  if (base === null && commits[0]?.version === 0) base = -1
+
+  let replay = commits.filter((c) => c.version > (base ?? -1))
+  const start = base
+  const gapless = start !== null && replay.every((c, i) => c.version === start + 1 + i)
+  const replayBytes = replay.reduce((s, c) => s + c.size, 0)
+  if (
+    gapless &&
+    replay.length <= MAX_DELTA_REPLAY_COMMITS &&
+    replayBytes <= MAX_DELTA_REPLAY_BYTES
+  ) {
+    reasons.length = 0
+  } else {
+    if (gapless) {
+      reasons.push({
+        code: 'too-large',
+        detail: `${replay.length} commits (${Math.ceil(replayBytes / MIB)} MiB) to replay since the last readable checkpoint`,
+      })
+    } else if (reasons.length === 0) {
+      reasons.push(
+        hasCheckpointFiles && !checkpoint
+          ? { code: 'unsupported', detail: 'Only Delta V2 or incomplete checkpoints were found' }
+          : { code: 'history-gap', detail: 'Commits are missing from _delta_log/' },
+      )
+    }
+    // Only for the schema and recent history shown next to the "incomplete" notice.
+    replay = replay.slice(-50)
+    if (replay.reduce((s, c) => s + c.size, 0) > MAX_DELTA_REPLAY_BYTES) replay = []
+  }
+
+  const texts = await mapConcurrent(
+    replay,
+    COMMIT_FETCH_CONCURRENCY,
+    async (c): Promise<string | IncompleteReason> => {
+      try {
+        return Buffer.from(await readWhole(ctx, c, MAX_DELTA_REPLAY_BYTES)).toString('utf8')
+      } catch (err) {
+        return toReason(err, c.key)
+      }
+    },
+    ctx.signal,
+  )
+  checkAbort(ctx.signal)
+
+  for (const [i, commit] of replay.entries()) {
+    const text = texts[i]!
+    if (typeof text !== 'string') {
+      reasons.push(text)
+      continue
+    }
+    let added = 0
+    let removed = 0
+    let info: Record<string, any> = {}
+    try {
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue
+        const entry = JSON.parse(line) as Record<string, any>
+        if (entry.commitInfo) info = entry.commitInfo
+        if (entry.add?.path) added++
+        if (entry.remove?.path) removed++
+        state.apply(entry)
+      }
+    } catch (err) {
+      reasons.push(toReason(err, commit.key))
+      continue
+    }
+    snapshots.push({
+      id: `v${commit.version}`,
+      timestamp: isoFromMs(info.inCommitTimestamp ?? info.timestamp) || commit.lastModified || '',
+      operation: typeof info.operation === 'string' && info.operation ? info.operation : 'COMMIT',
+      summary: `+${added} file(s), -${removed} file(s)`,
+    })
+  }
+
+  const report: LakehouseTableReport = {
+    ...unknownTable('delta', ctx.bucket, root, reasons),
+    formatVersion: state.formatVersion,
+    schema: state.schema,
+    partitions: state.partitions,
+    snapshots: snapshots.slice(-50).reverse(),
+  }
+  if (reasons.length > 0) return report
+
+  const sizes = [...state.files.values()]
+  const smallFiles = sizes.filter((s) => s < SMALL_FILE_BYTES).length
+  const recs: string[] = []
+  if (smallFiles > 0 && smallFiles / sizes.length >= 0.5) {
+    recs.push(
+      `${smallFiles}/${sizes.length} active files are < 32 MiB — schedule OPTIMIZE compaction to reduce List/Get request costs and speed up scans.`,
+    )
+  }
+  if (recs.length === 0) recs.push('Delta table metadata and file layout look healthy.')
+  const location = escapeSqlBacktick(`s3://${ctx.bucket}/${root.replace(/\/$/, '')}`)
+  return {
+    ...report,
+    metadataComplete: true,
+    activeDataFiles: sizes.length,
+    activeBytes: sizes.reduce((s, n) => s + n, 0),
+    smallFilesUnder32MiB: smallFiles,
+    healthStatus: smallFiles > 2 ? 'needs-compaction' : 'healthy',
+    recommendations: recs,
+    safeSqlCommands: [
+      `OPTIMIZE delta.\`${location}\`;`,
+      `VACUUM delta.\`${location}\` RETAIN 168 HOURS DRY RUN;`,
+    ],
+  }
+}
+
+// ── Apache Iceberg ───────────────────────────────────────────────────────────────────────────
+
+async function readIcebergMetadata(ctx: Ctx, obj: LogObject): Promise<Record<string, any>> {
+  let bytes = await readWhole(ctx, obj, MAX_ICEBERG_METADATA_BYTES)
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    bytes = gunzipSync(bytes, { maxOutputLength: 4 * MAX_ICEBERG_METADATA_BYTES })
+  }
+  const json = parseJsonExactInts(Buffer.from(bytes).toString('utf8'))
+  if (!json || typeof json !== 'object') throw new Error('not a JSON object')
+  return json
+}
+
+/** Hadoop-catalog tables: `version-hint.text` may lag, so walk up from it to the newest version. */
+async function latestFromVersionHint(ctx: Ctx, metaPrefix: string): Promise<LogObject | null> {
+  try {
+    ctx.counter.getCalls++
+    const raw = await ctx.driver.getObjectRange(ctx.bucket, `${metaPrefix}version-hint.text`, 0, 63)
+    const hint = Buffer.from(raw).toString('utf8').trim()
+    if (!/^\d+$/.test(hint)) return null
+    let latest: LogObject | null = null
+    for (let step = 0; step < 20; step++) {
+      checkAbort(ctx.signal)
+      const key = `${metaPrefix}v${Number(hint) + step}.metadata.json`
+      ctx.counter.getCalls++
+      try {
+        const st = await ctx.driver.statObject(ctx.bucket, key)
+        latest = { key, size: st.size, lastModified: st.lastModified }
+      } catch (err) {
+        return isNotFound(err) ? latest : null
+      }
+    }
+  } catch {
+    checkAbort(ctx.signal)
+  }
+  return null
+}
+
+async function inspectIceberg(ctx: Ctx, root: string): Promise<LakehouseTableReport | null> {
+  const metaPrefix = `${root}metadata/`
+  const listing = await listAll(ctx, metaPrefix)
+  const metaFiles = listing.objects.filter((o) => /\.metadata\.json(\.gz)?$/i.test(o.key))
+
+  const reasons: IncompleteReason[] = []
+  let parsed: Record<string, any> | null = null
+  if (listing.truncated) {
+    const latest = await latestFromVersionHint(ctx, metaPrefix)
+    if (!latest) {
+      if (metaFiles.length === 0 && !listing.objects.some((o) => o.key.endsWith('.avro'))) {
+        ctx.undecided = true
+        return null
+      }
+      throw new MetadataIncompleteError(
+        'listing-truncated',
+        `${metaPrefix} has more than ${listing.objects.length} entries, so the newest metadata file is not known`,
+      )
+    }
+    parsed = await readIcebergMetadata(ctx, latest)
+  } else {
+    if (metaFiles.length === 0) return null
+    const topVersion = metaFiles.reduce((m, f) => Math.max(m, parseIcebergMetaVersion(f.key)), -1)
+    const newest = metaFiles
+      .filter((f) => parseIcebergMetaVersion(f.key) === topVersion)
+      .sort((a, b) => (b.lastModified || '').localeCompare(a.lastModified || ''))
+    if (newest.length === 1) {
+      parsed = await readIcebergMetadata(ctx, newest[0]!)
+    } else {
+      reasons.push({
+        code: 'ambiguous-latest',
+        detail: `${newest.length} metadata files could be the current one; only the catalog knows which`,
+      })
+      for (const cand of newest.slice(0, 5)) {
+        try {
+          const json = await readIcebergMetadata(ctx, cand)
+          if (
+            !parsed ||
+            Number(json['last-updated-ms'] || 0) > Number(parsed['last-updated-ms'] || 0)
+          ) {
+            parsed = json
+          }
+        } catch (err) {
+          checkAbort(ctx.signal)
+          reasons.push(toReason(err, cand.key))
+        }
+      }
+      if (!parsed) return unknownTable('iceberg', ctx.bucket, root, reasons)
+    }
+  }
+
+  const list = (v: unknown): any[] => (Array.isArray(v) ? v : [])
+  const schemas = list(parsed.schemas)
+  const curSchema =
+    schemas.find((s) => s['schema-id'] === parsed['current-schema-id']) ||
+    schemas[schemas.length - 1] ||
+    parsed.schema ||
+    {}
+  const specs = list(parsed['partition-specs'])
+  const curSpec =
+    specs.find((s) => s['spec-id'] === parsed['default-spec-id']) || specs[specs.length - 1] || {}
+
+  const rawSnaps = list(parsed.snapshots)
+  const snapshots: LakehouseSnapshot[] = rawSnaps
+    .map((s) => ({
+      id: String(s['snapshot-id']),
+      timestamp: isoFromMs(s['timestamp-ms']),
+      operation: String(s.summary?.operation || 'unknown').toUpperCase(),
+      summary: s.summary?.['total-records']
+        ? `${s.summary['total-data-files'] ?? '?'} files · ${s.summary['total-records']} rows`
+        : JSON.stringify(s.summary || {}),
+    }))
+    .reverse()
+
+  const currentId = parsed['current-snapshot-id']
+  const isEmptyTable =
+    currentId === null || Number(currentId) === -1 || (currentId === undefined && !rawSnaps.length)
+  let files: number | undefined
+  let bytes: number | undefined
+  if (isEmptyTable) {
+    files = 0
+    bytes = 0
+  } else {
+    const current = rawSnaps.find((s) => String(s['snapshot-id']) === String(currentId))
+    const total = (name: string) => {
+      const v = String(current?.summary?.[name] ?? '')
+      return /^\d+$/.test(v) ? Number(v) : undefined
+    }
+    files = total('total-data-files')
+    bytes = total('total-files-size')
+    if (files === undefined || bytes === undefined) {
+      reasons.push({
+        code: 'no-totals',
+        detail: current
+          ? 'The current snapshot does not record its file totals'
+          : 'The current snapshot is missing from the table metadata',
+      })
+    }
+  }
+
+  const report: LakehouseTableReport = {
+    ...unknownTable('iceberg', ctx.bucket, root, reasons),
+    formatVersion: `Iceberg v${parsed['format-version'] ?? '?'}`,
+    schema: list(curSchema.fields).map((f) => ({
+      name: String(f.name || ''),
+      type: typeof f.type === 'string' ? f.type : JSON.stringify(f.type),
+      nullable: !f.required,
+    })),
+    partitions: list(curSpec.fields).map((f) => `${f.name} (${f.transform})`),
+    snapshots,
+  }
+  if (reasons.length > 0 || files === undefined || bytes === undefined) return report
+
+  const needsCompaction = files > 2 && bytes / files < SMALL_FILE_BYTES
+  const recs: string[] = []
+  if (snapshots.length > 10) {
+    recs.push(
+      `Table has ${snapshots.length} retained snapshots — schedule expire_snapshots to bound metadata bloat.`,
+    )
+  }
+  if (needsCompaction) {
+    recs.push(
+      `Average active file size is under 32 MiB across ${files.toLocaleString()} files — consider Iceberg rewrite_data_files compaction.`,
+    )
+  }
+  if (recs.length === 0) recs.push('Iceberg metadata and snapshot history look healthy.')
+  const table = escapeSqlSingleQuote(report.tableName)
+  const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 19)
+  return {
+    ...report,
+    metadataComplete: true,
+    activeDataFiles: files,
+    activeBytes: bytes,
+    healthStatus: needsCompaction ? 'needs-compaction' : 'healthy',
+    recommendations: recs,
+    safeSqlCommands: [
+      `CALL system.rewrite_data_files(table => '${table}');`,
+      `CALL system.expire_snapshots(table => '${table}', older_than => TIMESTAMP '${weekAgo}');`,
+      `CALL system.remove_orphan_files(table => '${table}', dry_run => true);`,
+    ],
+  }
+}
+
+// ── Discovery ────────────────────────────────────────────────────────────────────────────────
+
+const MARKERS: Record<string, Format> = {
+  '_delta_log/': 'delta',
+  'metadata/': 'iceberg',
+  '_versions/': 'lance',
+}
+
+/** Folders that never contain tables. */
+const SKIP_FOLDERS = new Set([
+  '_inventory/',
+  '_deletions/',
+  '_indices/',
+  '_transactions/',
+  '_refs/',
+  '_blobs/',
+])
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : fallback
+  return Math.min(max, Math.max(min, n))
+}
+
+/** Table root for a metadata object key, e.g. `a/t/_delta_log/000.json` -> delta at `a/t/`. */
+function tableFromMetadataKey(key: string): { format: Format; root: string } | null {
+  const m =
+    /^((?:.*\/)?)(?:(_delta_log)\/[^/]*(?:\.json|\.checkpoint\.[^/]*)|(metadata)\/[^/]+\.metadata\.json(?:\.gz)?|(_versions)\/\d+\.manifest)$/i.exec(
+      key,
+    )
+  if (!m) return null
+  return { root: m[1] || '', format: m[2] ? 'delta' : m[3] ? 'iceberg' : 'lance' }
+}
+
 export async function inspectCloudLakehouseDetailed(
   driver: StorageDriver,
   bucket: string,
@@ -179,809 +737,122 @@ export async function inspectCloudLakehouseDetailed(
   opts?: LakehouseInspectOptions,
 ): Promise<LakehouseInspectionResult> {
   const startedAt = Date.now()
-  const rawMaxDepth = opts?.maxDepth
-  const maxDepth = Math.min(
-    5,
-    Math.max(
-      1,
-      typeof rawMaxDepth === 'number' && Number.isFinite(rawMaxDepth) ? Math.trunc(rawMaxDepth) : 3,
-    ),
-  )
-  const rawMaxList = opts?.maxListCalls
-  const maxListCalls = Math.min(
-    120,
-    Math.max(
-      5,
-      typeof rawMaxList === 'number' && Number.isFinite(rawMaxList) ? Math.trunc(rawMaxList) : 40,
-    ),
-  )
+  const maxDepth = clampInt(opts?.maxDepth, 3, 1, 5)
+  const maxDirLists = clampInt(opts?.maxListCalls, 40, 5, 120)
   const signal = opts?.signal
-  const checkAbort = () => {
-    if (signal?.aborted) throw new Error('Scan aborted')
+  const ctx: Ctx = {
+    driver,
+    bucket,
+    signal,
+    counter: { listCalls: 0, getCalls: 0 },
+    undecided: false,
+  }
+  const inspected = new Map<string, LakehouseTableReport | null>()
+
+  /** Returns whether `root` really is a table of this format. A table that fails to read still is. */
+  const inspectTable = async (format: Format, root: string): Promise<boolean> => {
+    const id = `${format}\0${root}`
+    if (!inspected.has(id)) {
+      let report: LakehouseTableReport | null
+      try {
+        report =
+          format === 'delta'
+            ? await inspectDelta(ctx, root)
+            : format === 'iceberg'
+              ? await inspectIceberg(ctx, root)
+              : await inspectCloudLanceTable(driver, bucket, root, { counter: ctx.counter, signal })
+      } catch (err) {
+        checkAbort(signal)
+        report = unknownTable(format, bucket, root, [toReason(err, root || bucket)])
+      }
+      inspected.set(id, report)
+    }
+    return inspected.get(id) !== null
   }
 
-  const counter = { listCalls: 0, getCalls: 0 }
-  const deltaRoots = new Set<string>()
-  const icebergRoots = new Set<string>()
-  const lanceRoots = new Set<string>()
-  const flatObjectsByRoot = new Map<
-    string,
-    Array<{ key: string; size: number; lastModified?: string }>
-  >()
   let scanTruncated = false
   let scannedDirs = 0
+  let dirLists = 0
+  const startDir = normalizeDirPrefix(prefix)
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: startDir, depth: 0 }]
+  const visited = new Set<string>([startDir])
 
-  // Handle user already scoped inside a table metadata subdirectory
-  const normPrefix = normalizeDirPrefix(prefix)
-  if (normPrefix.endsWith('_delta_log/')) {
-    deltaRoots.add(normPrefix.slice(0, -'_delta_log/'.length))
-  } else if (normPrefix.endsWith('metadata/')) {
-    icebergRoots.add(normPrefix.slice(0, -'metadata/'.length))
-  } else if (normPrefix.endsWith('_versions/')) {
-    lanceRoots.add(normPrefix.slice(0, -'_versions/'.length))
+  // The user may already be inside a table's metadata folder.
+  for (const [marker, format] of Object.entries(MARKERS)) {
+    if (startDir !== marker && !startDir.endsWith(`/${marker}`)) continue
+    if (await inspectTable(format, startDir.slice(0, -marker.length))) queue.length = 0
   }
 
-  // Phase 1: Bounded delimiter-first BFS directory discovery (skips millions of data files in O(1)!)
-  const queue: Array<{ dir: string; depth: number }> = [{ dir: normPrefix, depth: 0 }]
-  const visitedDirs = new Set<string>([normPrefix])
-  const skipSubdirs = new Set([
-    '_inventory/',
-    '_deletions/',
-    '_indices/',
-    '_transactions/',
-    '_refs/',
-    '_blobs/',
-  ])
-
   while (queue.length > 0) {
-    checkAbort()
-    if (counter.listCalls >= maxListCalls) {
+    checkAbort(signal)
+    if (dirLists >= maxDirLists) {
       scanTruncated = true
       break
     }
     const { dir, depth } = queue.shift()!
     scannedDirs++
-
-    let cursor: string | undefined
-    let dirPages = 0
     const childFolders: string[] = []
-    let isTableRoot = false
+    let isTable = false
+    let cursor: string | undefined
 
-    while (dirPages < 2 && counter.listCalls < maxListCalls) {
-      checkAbort()
-      dirPages++
-      counter.listCalls++
-      const page = await driver.listObjects(bucket, {
+    for (let page = 1; ; page++) {
+      checkAbort(signal)
+      dirLists++
+      ctx.counter.listCalls++
+      const res = await driver.listObjects(bucket, {
         prefix: dir,
         delimiter: '/',
         cursor,
         maxKeys: 1000,
       })
-
-      for (const f of page.folders) {
-        const fKey = f.key.endsWith('/') ? f.key : `${f.key}/`
-        const rel = fKey.slice(dir.length)
-        if (rel === '_delta_log/') {
-          deltaRoots.add(dir)
-          isTableRoot = true
-        } else if (rel === 'metadata/') {
-          icebergRoots.add(dir)
-          isTableRoot = true
-        } else if (rel === '_versions/') {
-          lanceRoots.add(dir)
-          isTableRoot = true
-        } else if (!skipSubdirs.has(rel)) {
-          childFolders.push(fKey)
-        }
+      for (const f of res.folders) {
+        const folder = f.key.endsWith('/') ? f.key : `${f.key}/`
+        const name = folder.slice(dir.length)
+        if (SKIP_FOLDERS.has(name)) continue
+        // Any folder may be called "metadata": it is a table only if the files inside say so.
+        if (MARKERS[name] && (await inspectTable(MARKERS[name], dir))) isTable = true
+        else childFolders.push(folder)
       }
-
-      // Compatibility path for mock/flat drivers that ignore delimiter='/' and return full keys in page.objects
-      for (const o of page.objects) {
-        if (o.isFolder) continue
-        const deltaIdx = o.key.indexOf('_delta_log/')
-        if (deltaIdx >= 0 && (o.key.endsWith('.json') || o.key.includes('.checkpoint.'))) {
-          const root = o.key.slice(0, deltaIdx)
-          deltaRoots.add(root)
-          const arr = flatObjectsByRoot.get(root) || []
-          arr.push(o)
-          flatObjectsByRoot.set(root, arr)
-          continue
-        }
-        const iceMatch = /^(.*)metadata\/[^/]+\.metadata\.json$/i.exec(o.key)
-        if (iceMatch) {
-          const root = iceMatch[1] || ''
-          icebergRoots.add(root)
-          const arr = flatObjectsByRoot.get(root) || []
-          arr.push(o)
-          flatObjectsByRoot.set(root, arr)
-          continue
-        }
-        const lanceMatch = /^(.*)_versions\/(?:\d+\.manifest|latest_version_hint\.json)$/i.exec(
-          o.key,
-        )
-        if (lanceMatch) {
-          const root = lanceMatch[1] || ''
-          lanceRoots.add(root)
-          const arr = flatObjectsByRoot.get(root) || []
-          arr.push(o)
-          flatObjectsByRoot.set(root, arr)
-        }
+      for (const o of res.objects) {
+        const found = o.isFolder ? null : tableFromMetadataKey(o.key)
+        if (found) await inspectTable(found.format, found.root)
       }
-
-      if (!page.truncated) break
-      if (!page.nextCursor || dirPages >= 2 || counter.listCalls >= maxListCalls) {
+      if (!res.truncated) break
+      if (!res.nextCursor || page >= 2 || dirLists >= maxDirLists) {
         scanTruncated = true
         break
       }
-      cursor = page.nextCursor
+      cursor = res.nextCursor
     }
 
-    // Do not recurse into data/ partitions of an already-discovered table root!
-    if (!isTableRoot && childFolders.length > 0) {
-      if (depth >= maxDepth) {
-        scanTruncated = true
-      } else {
-        // Prioritize folders that look like lakehouse containers (`.lance/`, `warehouse/`, `tables/`, etc.)
-        childFolders.sort((a, b) => {
-          const aHint = /\.lance\/$|warehouse\/|tables?\/|lake|delta|iceberg/i.test(a) ? 0 : 1
-          const bHint = /\.lance\/$|warehouse\/|tables?\/|lake|delta|iceberg/i.test(b) ? 0 : 1
-          return aHint - bHint || a.localeCompare(b)
-        })
-        for (const cf of childFolders) {
-          if (visitedDirs.has(cf)) continue
-          visitedDirs.add(cf)
-          queue.push({ dir: cf, depth: depth + 1 })
-        }
-      }
-    }
-  }
-
-  const reports: LakehouseTableReport[] = []
-
-  // Phase 2: Inspect Delta Lake tables (O(1) _last_checkpoint first + concurrent commit replay)
-  for (const root of deltaRoots) {
-    checkAbort()
-    const logPrefix = `${root}_delta_log/`
-    const logObjects: Array<{ key: string; size: number; lastModified?: string }> = []
-    let logListingTruncated = false
-    let logCursor: string | undefined
-
-    for (let p = 0; p < 5; p++) {
-      checkAbort()
-      counter.listCalls++
-      const page = await driver.listObjects(bucket, {
-        prefix: logPrefix,
-        delimiter: '',
-        cursor: logCursor,
-        maxKeys: 1000,
-      })
-      for (const o of page.objects) {
-        if (!o.isFolder && o.key.startsWith(logPrefix)) logObjects.push(o)
-      }
-      if (!page.truncated) {
-        logListingTruncated = false
-        break
-      }
-      logListingTruncated = true
-      if (!page.nextCursor) break
-      logCursor = page.nextCursor
-    }
-
-    const allDeltaCommits = logObjects
-      .filter((o) => /\/\d+\.json$/.test(`/${o.key}`))
-      .map((o) => ({
-        key: o.key,
-        ver: Number(o.key.slice(logPrefix.length, -'.json'.length)),
-      }))
-      .filter((c) => Number.isFinite(c.ver))
-      .sort((a, b) => a.ver - b.ver)
-
-    // Discover single-part or multi-part Parquet checkpoints in _delta_log/
-    const checkpointGroups = new Map<
-      number,
-      { expectedParts: number; files: Array<{ key: string; size: number }> }
-    >()
-    let hasUnknownCheckpoint = false
-    let hasLastCheckpointPointer = false
-    for (const o of logObjects) {
-      const base = o.key.slice(logPrefix.length)
-      if (base === '_last_checkpoint') {
-        hasLastCheckpointPointer = true
-        continue
-      }
-      if (!base.includes('.checkpoint.')) continue
-      const single = /^(\d+)\.checkpoint\.parquet$/.exec(base)
-      const multi = /^(\d+)\.checkpoint\.(\d+)\.(\d+)\.parquet$/.exec(base)
-      if (single) {
-        const ver = Number(single[1])
-        checkpointGroups.set(ver, { expectedParts: 1, files: [{ key: o.key, size: o.size }] })
-      } else if (multi) {
-        const ver = Number(multi[1])
-        const total = Number(multi[3])
-        const grp = checkpointGroups.get(ver) || { expectedParts: total, files: [] }
-        grp.files.push({ key: o.key, size: o.size })
-        checkpointGroups.set(ver, grp)
-      } else {
-        hasUnknownCheckpoint = true
-      }
-    }
-
-    // O(1) fast path: consult `_delta_log/_last_checkpoint` when present (especially on truncated logs!)
-    let hintedCheckpointVer: number | undefined
-    if (hasLastCheckpointPointer || logListingTruncated) {
-      const rawLastCp = await readCloudText(
-        driver,
-        bucket,
-        `${logPrefix}_last_checkpoint`,
-        counter,
-        64 * 1024,
-      ).catch(() => '')
-      if (rawLastCp) {
-        try {
-          const parsedCp = JSON.parse(rawLastCp) as { version?: number; parts?: number }
-          if (typeof parsedCp.version === 'number' && Number.isInteger(parsedCp.version)) {
-            hintedCheckpointVer = parsedCp.version
-            if (!checkpointGroups.has(parsedCp.version)) {
-              const padVer = String(parsedCp.version).padStart(20, '0')
-              const parts =
-                typeof parsedCp.parts === 'number' &&
-                Number.isInteger(parsedCp.parts) &&
-                parsedCp.parts > 1
-                  ? parsedCp.parts
-                  : 1
-              if (parts <= 16) {
-                const cpFiles: Array<{ key: string; size: number }> = []
-                for (let partIdx = 1; partIdx <= parts; partIdx++) {
-                  checkAbort()
-                  const cpKey =
-                    parts === 1
-                      ? `${logPrefix}${padVer}.checkpoint.parquet`
-                      : `${logPrefix}${padVer}.checkpoint.${String(partIdx).padStart(10, '0')}.${String(parts).padStart(10, '0')}.parquet`
-                  try {
-                    counter.getCalls++
-                    const st = await driver.statObject(bucket, cpKey)
-                    cpFiles.push({ key: cpKey, size: st.size })
-                  } catch {
-                    break
-                  }
-                }
-                if (cpFiles.length === parts) {
-                  checkpointGroups.set(parsedCp.version, { expectedParts: parts, files: cpFiles })
-                }
-              }
-            }
-          }
-        } catch {
-          // ignore invalid _last_checkpoint JSON
-        }
-      }
-    }
-
-    const decodeDeltaPath = (p: string) => {
-      try {
-        return decodeURIComponent(p)
-      } catch {
-        return p
-      }
-    }
-
-    const activeFiles = new Map<string, number>()
-    let schema: LakehouseColumn[] = []
-    let partitions: string[] = []
-    let formatVersion = 'Delta'
-    const snapshots: LakehouseSnapshot[] = []
-
-    const safeIsoFromMs = (val: unknown): string => {
-      const ms = Number(val)
-      if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return ''
-      return new Date(ms).toISOString()
-    }
-
-    const applyDeltaEntry = (entry: Record<string, any>) => {
-      let added = 0
-      let removed = 0
-      let commitTs = ''
-      if (entry.protocol) {
-        formatVersion = `Delta r${entry.protocol.minReaderVersion}/w${entry.protocol.minWriterVersion}`
-      }
-      if (entry.metaData) {
-        partitions = Array.isArray(entry.metaData.partitionColumns)
-          ? entry.metaData.partitionColumns.map(String)
-          : []
-        if (typeof entry.metaData.schemaString === 'string') {
-          const parsedSchema = JSON.parse(entry.metaData.schemaString) as {
-            fields?: Array<{ name: string; type: unknown; nullable?: boolean }>
-          }
-          schema = (parsedSchema.fields || []).map((f) => ({
-            name: f.name,
-            type: typeof f.type === 'string' ? f.type : JSON.stringify(f.type),
-            nullable: f.nullable !== false,
-          }))
-        }
-      }
-      if (entry.add?.path) {
-        activeFiles.set(decodeDeltaPath(String(entry.add.path)), Number(entry.add.size || 0))
-        added++
-        if (entry.add.modificationTime) {
-          commitTs = safeIsoFromMs(entry.add.modificationTime)
-        }
-      }
-      if (entry.remove?.path) {
-        activeFiles.delete(decodeDeltaPath(String(entry.remove.path)))
-        removed++
-        if (entry.remove.deletionTimestamp) {
-          commitTs = safeIsoFromMs(entry.remove.deletionTimestamp)
-        }
-      }
-      return { added, removed, commitTs }
-    }
-
-    let completeHistory = false
-    let commitsToReplay = allDeltaCommits
-    const hintedGroup =
-      hintedCheckpointVer !== undefined ? checkpointGroups.get(hintedCheckpointVer) : undefined
-    const latestCompleteCheckpointVer =
-      hintedGroup && hintedGroup.files.length === hintedGroup.expectedParts
-        ? hintedCheckpointVer
-        : [...checkpointGroups.entries()]
-            .filter(([, g]) => g.files.length === g.expectedParts)
-            .map(([v]) => v)
-            .sort((a, b) => b - a)[0]
-
-    if (latestCompleteCheckpointVer !== undefined && !hasUnknownCheckpoint) {
-      const grp = checkpointGroups.get(latestCompleteCheckpointVer)!
-      let cpOk = true
-      let cpCommitTs = ''
-      for (const f of grp.files) {
-        checkAbort()
-        const rows = await readDeltaCheckpointRows(driver, bucket, f.key, f.size, counter)
-        if (!rows) {
-          cpOk = false
-          break
-        }
-        for (const row of rows) {
-          try {
-            const res = applyDeltaEntry(row)
-            if (res.commitTs && (!cpCommitTs || res.commitTs > cpCommitTs)) {
-              cpCommitTs = res.commitTs
-            }
-          } catch {
-            // ignore malformed checkpoint row
-          }
-        }
-      }
-      if (cpOk) {
-        snapshots.push({
-          id: `v${latestCompleteCheckpointVer}`,
-          timestamp: cpCommitTs || new Date().toISOString(),
-          operation: 'CHECKPOINT',
-          summary: `${activeFiles.size} active file(s) at checkpoint`,
-        })
-        const postCp = allDeltaCommits.filter((c) => c.ver > latestCompleteCheckpointVer)
-        const isContiguous = postCp.every((c, i) => c.ver === latestCompleteCheckpointVer + 1 + i)
-        if (!logListingTruncated && postCp.length <= MAX_FULL_DELTA_REPLAY && isContiguous) {
-          commitsToReplay = postCp
-          completeHistory = true
-        } else {
-          commitsToReplay = postCp.slice(-50)
-          completeHistory = false
-        }
-      } else {
-        activeFiles.clear()
-        commitsToReplay = allDeltaCommits.slice(-50)
-        completeHistory = false
-      }
-    } else if (
-      !logListingTruncated &&
-      checkpointGroups.size === 0 &&
-      !hasUnknownCheckpoint &&
-      allDeltaCommits.length > 0 &&
-      allDeltaCommits.length <= MAX_FULL_DELTA_REPLAY &&
-      allDeltaCommits[0]!.ver === 0 &&
-      allDeltaCommits.every((c, i) => c.ver === i)
-    ) {
-      commitsToReplay = allDeltaCommits
-      completeHistory = true
-    } else {
-      commitsToReplay = allDeltaCommits.slice(-50)
-      completeHistory = false
-    }
-
-    // Fetch commit JSONs concurrently (6x faster than serial!), then apply strictly in commit order
-    const commitTexts = await mapConcurrent(
-      commitsToReplay,
-      COMMIT_FETCH_CONCURRENCY,
-      (ck) => readCloudText(driver, bucket, ck.key, counter).catch(() => ''),
-      signal,
-    )
-
-    for (let i = 0; i < commitsToReplay.length; i++) {
-      const ck = commitsToReplay[i]!
-      const text = commitTexts[i] || ''
-      let added = 0
-      let removed = 0
-      let commitTs = ''
-      for (const ln of text.split(/\r?\n/)) {
-        if (!ln.trim()) continue
-        try {
-          const res = applyDeltaEntry(JSON.parse(ln) as Record<string, any>)
-          added += res.added
-          removed += res.removed
-          if (res.commitTs) commitTs = res.commitTs
-        } catch {
-          // ignore malformed line
-        }
-      }
-      snapshots.push({
-        id: `v${ck.ver}`,
-        timestamp: commitTs || new Date().toISOString(),
-        operation: removed > 0 && added > 0 ? 'OPTIMIZE / MERGE' : added > 0 ? 'WRITE' : 'DELETE',
-        summary: `+${added} file(s), -${removed} file(s)`,
-      })
-    }
-
-    // Fail-closed bounded orphan check: only list data Parquet files on small/complete tables (<=2 pages)
-    let orphanCandidates: Array<{ key: string; size: number }> = []
-    let dataFilesCount = 0
-    let dataListingTruncated = false
-    if (completeHistory && activeFiles.size <= 1000) {
-      const dataFiles: Array<{ key: string; size: number }> = []
-      let dCursor: string | undefined
-      for (let p = 0; p < 2; p++) {
-        checkAbort()
-        counter.listCalls++
-        const page = await driver.listObjects(bucket, {
-          prefix: root,
-          delimiter: '',
-          cursor: dCursor,
-          maxKeys: 1000,
-        })
-        for (const o of page.objects) {
-          if (!o.isFolder && !o.key.startsWith(logPrefix) && o.key.endsWith('.parquet')) {
-            dataFiles.push({ key: o.key, size: o.size })
-          }
-        }
-        if (!page.truncated) {
-          dataListingTruncated = false
-          break
-        }
-        dataListingTruncated = true
-        if (!page.nextCursor) break
-        dCursor = page.nextCursor
-      }
-      dataFilesCount = dataFiles.length
-      if (!dataListingTruncated) {
-        orphanCandidates = dataFiles.filter((o) => !activeFiles.has(o.key.slice(root.length)))
-      }
-    }
-
-    let activeBytes = 0
-    let smallFiles = 0
-    for (const sz of activeFiles.values()) {
-      activeBytes += sz
-      if (sz < 32 * 1024 * 1024) smallFiles++
-    }
-
-    const tableName = root.replace(/\/$/, '').split('/').pop() || bucket
-    const recs: string[] = []
-    if (!completeHistory || dataListingTruncated) {
-      recs.push(
-        logListingTruncated || dataListingTruncated
-          ? 'Table listing exceeded fast-budget cap; orphan file detection skipped to avoid false positives and excess LIST cost (run VACUUM DRY RUN in Spark/Databricks).'
-          : `Delta log exceeds ${MAX_FULL_DELTA_REPLAY} commits without a readable checkpoint or has commit gaps; orphan file detection skipped to avoid false positives (run VACUUM DRY RUN in Spark/Databricks for full state).`,
-      )
-    }
-    if (orphanCandidates.length > 0) {
-      recs.push(
-        `Detected ${orphanCandidates.length} unreferenced Parquet file(s) outside active Delta state — run VACUUM (never raw s3 rm) after verifying retention window.`,
-      )
-    }
-    if (smallFiles > 0 && activeFiles.size > 0 && smallFiles / activeFiles.size >= 0.5) {
-      recs.push(
-        `${smallFiles}/${activeFiles.size} active files are < 32 MiB — schedule OPTIMIZE compaction to reduce List/Get request costs and speed up scans.`,
-      )
-    }
-    if (recs.length === 0) recs.push('Delta table metadata and file layout look healthy.')
-
-    reports.push({
-      format: 'delta',
-      bucket,
-      tablePath: root || '/',
-      tableName,
-      formatVersion,
-      metricsSource: completeHistory ? 'metadata-exact' : 'listing-scan',
-      schema,
-      partitions,
-      snapshots: snapshots.slice(-50).reverse(),
-      activeDataFiles: completeHistory
-        ? activeFiles.size
-        : Math.max(activeFiles.size, dataFilesCount),
-      activeBytes,
-      smallFilesUnder32MiB: smallFiles,
-      orphanCandidates,
-      healthStatus:
-        orphanCandidates.length > 0
-          ? 'orphan-risk'
-          : smallFiles > 2
-            ? 'needs-compaction'
-            : 'healthy',
-      recommendations: recs,
-      safeSqlCommands: (() => {
-        const safeLoc = escapeSqlBacktick(`s3://${bucket}/${root.replace(/\/$/, '')}`)
-        return [
-          `OPTIMIZE delta.\`${safeLoc}\`;`,
-          `VACUUM delta.\`${safeLoc}\` RETAIN 168 HOURS DRY RUN;`,
-        ]
-      })(),
-    })
-  }
-
-  // Phase 3: Inspect Apache Iceberg tables (LIST metadata/ only + O(1) snapshot summary metrics!)
-  for (const root of icebergRoots) {
-    checkAbort()
-    const metaPrefix = `${root}metadata/`
-    const metaEntries: Array<{ key: string; lastModified?: string }> = []
-    let hasVersionHint = false
-    let mCursor: string | undefined
-
-    for (let p = 0; p < 2; p++) {
-      checkAbort()
-      counter.listCalls++
-      const page = await driver.listObjects(bucket, {
-        prefix: metaPrefix,
-        delimiter: '',
-        cursor: mCursor,
-        maxKeys: 1000,
-      })
-      for (const o of page.objects) {
-        if (o.isFolder) continue
-        if (o.key === `${metaPrefix}version-hint.text`) {
-          hasVersionHint = true
-          continue
-        }
-        if (/\.metadata\.json$/i.test(o.key)) {
-          metaEntries.push({ key: o.key, lastModified: o.lastModified })
-        }
-      }
-      if (!page.truncated || !page.nextCursor) break
-      mCursor = page.nextCursor
-    }
-
-    if (metaEntries.length === 0) continue
-
-    let hintedVer: number | null = null
-    if (hasVersionHint) {
-      const hintTxt = await readCloudText(
-        driver,
-        bucket,
-        `${metaPrefix}version-hint.text`,
-        counter,
-        1024,
-      ).catch(() => '')
-      const trimmed = hintTxt.trim()
-      if (/^\d+$/.test(trimmed)) hintedVer = Number(trimmed)
-    }
-
-    const ranked = [...metaEntries].sort((a, b) => {
-      const va = parseIcebergMetaVersion(a.key)
-      const vb = parseIcebergMetaVersion(b.key)
-      if (hintedVer !== null) {
-        const aHint = va === hintedVer ? 1 : 0
-        const bHint = vb === hintedVer ? 1 : 0
-        if (aHint !== bHint) return bHint - aHint
-      }
-      if (va !== vb) return vb - va
-      const ta = a.lastModified ? Date.parse(a.lastModified) : 0
-      const tb = b.lastModified ? Date.parse(b.lastModified) : 0
-      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta
-      return b.key.localeCompare(a.key)
-    })
-
-    const topVer = parseIcebergMetaVersion(ranked[0]!.key)
-    const tiedTop = ranked
-      .filter((e) => parseIcebergMetaVersion(e.key) === topVer)
-      .slice(0, topVer === -1 ? 5 : 3)
-
-    let parsed: Record<string, any> | null = null
-    let bestUpdatedMs = -1
-    for (const cand of tiedTop) {
-      checkAbort()
-      const text = await readCloudText(driver, bucket, cand.key, counter, 4 * 1024 * 1024).catch(
-        () => '',
-      )
-      try {
-        const json = JSON.parse(text) as Record<string, any>
-        const updatedMs = Number(json['last-updated-ms'] ?? 0)
-        const lmMs = cand.lastModified ? Date.parse(cand.lastModified) : 0
-        const effectiveTs =
-          Number.isFinite(updatedMs) && updatedMs > 0 ? updatedMs : Number.isFinite(lmMs) ? lmMs : 0
-        if (!parsed || effectiveTs > bestUpdatedMs) {
-          parsed = json
-          bestUpdatedMs = effectiveTs
-        }
-      } catch {
-        // skip invalid metadata JSON
-      }
-    }
-    if (!parsed) continue
-
-    const schemas = Array.isArray(parsed.schemas) ? parsed.schemas : []
-    const curSchema =
-      schemas.find((s: any) => s['schema-id'] === parsed['current-schema-id']) ||
-      schemas[schemas.length - 1] ||
-      parsed.schema ||
-      {}
-    const schema: LakehouseColumn[] = (curSchema.fields || []).map((f: any) => ({
-      name: String(f.name || ''),
-      type: typeof f.type === 'string' ? f.type : JSON.stringify(f.type),
-      nullable: !f.required,
-    }))
-
-    const specs = Array.isArray(parsed['partition-specs']) ? parsed['partition-specs'] : []
-    const curSpec =
-      specs.find((s: any) => s['spec-id'] === parsed['default-spec-id']) ||
-      specs[specs.length - 1] ||
-      {}
-    const partitions: string[] = (curSpec.fields || []).map(
-      (f: any) => `${f.name} (${f.transform})`,
-    )
-
-    const rawSnaps = Array.isArray(parsed.snapshots) ? parsed.snapshots : []
-    const currentSnap =
-      rawSnaps.find((s: any) => s['snapshot-id'] === parsed['current-snapshot-id']) ||
-      rawSnaps[rawSnaps.length - 1]
-
-    const snapshots: LakehouseSnapshot[] = rawSnaps
-      .map((s: any) => ({
-        id: String(s['snapshot-id']),
-        timestamp: s['timestamp-ms'] ? new Date(Number(s['timestamp-ms'])).toISOString() : '',
-        operation: String(s.summary?.operation || 'append').toUpperCase(),
-        summary: s.summary?.['total-records']
-          ? `${s.summary['total-data-files'] ?? s.summary['added-data-files'] ?? '?'} files · ${s.summary['total-records']} rows`
-          : JSON.stringify(s.summary || {}),
-      }))
-      .reverse()
-
-    // O(1) PB-scale accuracy: prefer current-snapshot.summary (`total-data-files`, `total-files-size`)
-    // without scanning millions of objects under data/!
-    const rawSnapFiles = currentSnap?.summary?.['total-data-files']
-    const rawSnapBytes = currentSnap?.summary?.['total-files-size']
-    const snapTotalFiles =
-      rawSnapFiles != null && String(rawSnapFiles).trim() !== '' ? Number(rawSnapFiles) : Number.NaN
-    const snapTotalBytes =
-      rawSnapBytes != null && String(rawSnapBytes).trim() !== '' ? Number(rawSnapBytes) : Number.NaN
-    let activeDataFiles = 0
-    let activeBytes = 0
-    let smallFiles = 0
-    let metricsSource: 'metadata-exact' | 'listing-scan' = 'listing-scan'
-
-    if (
-      Number.isFinite(snapTotalFiles) &&
-      snapTotalFiles >= 0 &&
-      Number.isFinite(snapTotalBytes) &&
-      snapTotalBytes >= 0
-    ) {
-      activeDataFiles = snapTotalFiles
-      activeBytes = snapTotalBytes
-      metricsSource = 'metadata-exact'
-      // Heuristic average file size alert without paying for data/ LISTs on huge tables
-      if (snapTotalFiles > 2 && snapTotalBytes / snapTotalFiles < 32 * 1024 * 1024) {
-        smallFiles = snapTotalFiles
-      }
-    } else {
-      // Fallback: 1 bounded page under data/ (never loops through millions of files)
-      checkAbort()
-      counter.listCalls++
-      const dataPage = await driver.listObjects(bucket, {
-        prefix: `${root}data/`,
-        delimiter: '',
-        maxKeys: 1000,
-      })
-      const dataFiles = dataPage.objects.filter(
-        (o) => !o.isFolder && /\.(parquet|orc|avro)$/i.test(o.key),
-      )
-      activeDataFiles = dataFiles.length
-      activeBytes = dataFiles.reduce((s, f) => s + f.size, 0)
-      smallFiles = dataFiles.filter((f) => f.size < 32 * 1024 * 1024).length
-    }
-
-    const tableName = root.replace(/\/$/, '').split('/').pop() || bucket
-    const recs: string[] = []
-    if (snapshots.length > 10) {
-      recs.push(
-        `Table has ${snapshots.length} retained snapshots — schedule expire_snapshots to bound metadata bloat.`,
-      )
-    }
-    if (smallFiles > 0) {
-      recs.push(
-        metricsSource === 'metadata-exact'
-          ? `Average active file size is under 32 MiB across ${activeDataFiles.toLocaleString()} files — consider Iceberg rewrite_data_files compaction.`
-          : `${smallFiles} data file(s) under 32 MiB — consider Iceberg rewrite_data_files compaction.`,
-      )
-    }
-    if (recs.length === 0) recs.push('Iceberg v2 metadata and snapshot lineage look healthy.')
-
-    reports.push({
-      format: 'iceberg',
-      bucket,
-      tablePath: root || '/',
-      tableName,
-      formatVersion: `Iceberg v${parsed['format-version'] ?? 2}`,
-      metricsSource,
-      schema,
-      partitions,
-      snapshots,
-      activeDataFiles,
-      activeBytes,
-      smallFilesUnder32MiB: smallFiles,
-      orphanCandidates: [],
-      healthStatus: smallFiles > 2 ? 'needs-compaction' : 'healthy',
-      recommendations: recs,
-      safeSqlCommands: (() => {
-        const safeTbl = escapeSqlSingleQuote(tableName)
-        return [
-          `CALL system.rewrite_data_files(table => '${safeTbl}');`,
-          `CALL system.expire_snapshots(table => '${safeTbl}', older_than => TIMESTAMP '${new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 19)}');`,
-          `CALL system.remove_orphan_files(table => '${safeTbl}', dry_run => true);`,
-        ]
-      })(),
-    })
-  }
-
-  // Phase 4: Inspect Lance AI-Native Datasets (O(1) V2 manifest Range GET!)
-  for (const root of lanceRoots) {
-    checkAbort()
-    let lanceRes: Awaited<ReturnType<typeof inspectCloudLanceTable>> = null
-    try {
-      lanceRes = await inspectCloudLanceTable(driver, bucket, root, {
-        counter,
-        signal,
-        prefetchedVersions: flatObjectsByRoot.get(root),
-      })
-    } catch (err) {
-      if (signal?.aborted || (err instanceof Error && err.message === 'Scan aborted')) throw err
+    // Do not walk the data partitions of a table.
+    if (isTable || childFolders.length === 0) continue
+    if (depth >= maxDepth) {
+      scanTruncated = true
       continue
     }
-    if (!lanceRes) continue
-    reports.push({
-      format: 'lance',
-      bucket,
-      tablePath: root || '/',
-      tableName: lanceRes.tableName,
-      formatVersion: lanceRes.formatVersion,
-      metricsSource: 'metadata-exact',
-      schema: lanceRes.schema,
-      partitions: lanceRes.lanceStats.branch ? [`branch:${lanceRes.lanceStats.branch}`] : [],
-      snapshots: lanceRes.snapshots,
-      activeDataFiles: lanceRes.activeDataFiles,
-      activeBytes: lanceRes.activeBytes,
-      smallFilesUnder32MiB: lanceRes.smallFilesUnder32MiB,
-      orphanCandidates: lanceRes.orphanCandidates,
-      healthStatus: lanceRes.healthStatus,
-      recommendations: lanceRes.recommendations,
-      safeSqlCommands: lanceRes.safeSqlCommands,
-      lanceStats: lanceRes.lanceStats,
-    })
+    const looksLikeLake = (k: string) =>
+      /\.lance\/$|warehouse\/|tables?\/|lake|delta|iceberg/i.test(k) ? 0 : 1
+    childFolders.sort((a, b) => looksLikeLake(a) - looksLikeLake(b) || a.localeCompare(b))
+    for (const child of childFolders) {
+      if (visited.has(child)) continue
+      visited.add(child)
+      queue.push({ dir: child, depth: depth + 1 })
+    }
   }
 
+  const order: Format[] = ['delta', 'iceberg', 'lance']
   return {
-    tables: reports,
+    tables: [...inspected.values()]
+      .filter((t) => t !== null)
+      .sort((a, b) => order.indexOf(a.format) - order.indexOf(b.format)),
     apiCost: {
-      listCalls: counter.listCalls,
-      getCalls: counter.getCalls,
+      listCalls: ctx.counter.listCalls,
+      getCalls: ctx.counter.getCalls,
       elapsedMs: Date.now() - startedAt,
-      estimatedUsd: estimateApiUsd(counter.listCalls, counter.getCalls),
+      estimatedUsd: estimateApiUsd(ctx.counter.listCalls, ctx.counter.getCalls),
     },
     scannedDirs,
-    scanTruncated,
+    scanTruncated: scanTruncated || ctx.undecided,
   }
-}
-
-export async function inspectCloudLakehouseTables(
-  driver: StorageDriver,
-  bucket: string,
-  prefix = '',
-): Promise<LakehouseTableReport[]> {
-  const res = await inspectCloudLakehouseDetailed(driver, bucket, prefix)
-  return res.tables
 }

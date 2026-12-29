@@ -108,16 +108,16 @@ export const SpaceAnalyticsReportSchema = z.object({
     standardPerGbMonth: FiniteNonNegNumber,
     iaPerGbMonth: FiniteNonNegNumber,
     archivePerGbMonth: FiniteNonNegNumber,
+    deepArchivePerGbMonth: FiniteNonNegNumber.optional(),
     iaMinBillableBytes: FiniteNonNegNumber,
   }),
-  coverage: z.enum(['exact', 'provider-stat', 'stratified-sample', 'inventory']).optional(),
+  coverage: z.enum(['exact', 'objects-only', 'provider-stat', 'stratified-sample', 'inventory']),
   scanMode: z.enum(['quick', 'standard', 'deep', 'inventory']).optional(),
   cached: z.boolean().optional(),
   scannedObjects: z.number().int().nonnegative(),
   truncated: z.boolean(),
   sampledFolders: z.number().int().nonnegative().optional(),
   totalTopLevelFolders: z.number().int().nonnegative().optional(),
-  versionsTimedOut: z.boolean().optional(),
   apiCost: z
     .object({
       listCalls: z.number().int().nonnegative(),
@@ -184,12 +184,15 @@ export const SpaceAnalyticsReportSchema = z.object({
       estimatedMonthlyUsd: FiniteNonNegNumber,
     }),
   ),
+  // Absent numbers are unknown, not zero.
   hiddenWaste: z.object({
-    noncurrentVersionCount: z.number().int().nonnegative(),
-    noncurrentVersionBytes: FiniteNonNegNumber,
-    deleteMarkerCount: z.number().int().nonnegative(),
-    incompleteMultipartCount: z.number().int().nonnegative(),
-    estimatedMonthlyWasteUsd: FiniteNonNegNumber,
+    versionsRead: z.enum(['full', 'partial', 'unreadable']),
+    noncurrentVersionCount: z.number().int().nonnegative().optional(),
+    noncurrentVersionBytes: FiniteNonNegNumber.optional(),
+    deleteMarkerCount: z.number().int().nonnegative().optional(),
+    multipartsRead: z.enum(['full', 'partial', 'unreadable']),
+    incompleteMultipartCount: z.number().int().nonnegative().optional(),
+    noncurrentMonthlyUsd: FiniteNonNegNumber.optional(),
   }),
   topLargestObjects: z.array(
     z.object({
@@ -205,8 +208,8 @@ export const LanceIndexSummarySchema = z.object({
   name: z.string(),
   indexType: z.string(),
   columns: z.array(z.string()),
-  indexedFragments: z.number().int().nonnegative(),
-  unindexedFragments: z.number().int().nonnegative(),
+  indexedFragments: z.number().int().nonnegative().optional(),
+  unindexedFragments: z.number().int().nonnegative().optional(),
   totalFragments: z.number().int().nonnegative(),
   sizeBytes: FiniteNonNegNumber,
   datasetVersion: z.number().int().nonnegative(),
@@ -227,10 +230,9 @@ export const LanceTableStatsSchema = z.object({
   smallFragmentsUnder32MiB: z.number().int().nonnegative(),
   vectorColumns: z.array(z.string()),
   blobColumns: z.array(z.string()),
-  indices: z.array(LanceIndexSummarySchema),
-  unindexedFragments: z.number().int().nonnegative(),
+  indices: z.array(LanceIndexSummarySchema).optional(),
+  unindexedFragments: z.number().int().nonnegative().optional(),
   basePaths: z.array(z.string()),
-  usesFragmentTree: z.boolean(),
 })
 
 export const LakehouseTableSchema = z.object({
@@ -239,7 +241,21 @@ export const LakehouseTableSchema = z.object({
   tablePath: z.string(),
   tableName: z.string().min(1),
   formatVersion: z.string().optional(),
-  metricsSource: z.enum(['metadata-exact', 'listing-scan']).optional(),
+  metadataComplete: z.boolean(),
+  incompleteReasons: z.array(
+    z.object({
+      code: z.enum([
+        'listing-truncated',
+        'unreadable',
+        'too-large',
+        'history-gap',
+        'unsupported',
+        'ambiguous-latest',
+        'no-totals',
+      ]),
+      detail: z.string(),
+    }),
+  ),
   schema: z.array(
     z.object({
       name: z.string(),
@@ -256,16 +272,11 @@ export const LakehouseTableSchema = z.object({
       summary: z.string(),
     }),
   ),
-  activeDataFiles: z.number().int().nonnegative(),
-  activeBytes: FiniteNonNegNumber,
-  smallFilesUnder32MiB: z.number().int().nonnegative(),
-  orphanCandidates: z.array(
-    z.object({
-      key: z.string().min(1),
-      size: FiniteNonNegNumber,
-    }),
-  ),
-  healthStatus: z.enum(['healthy', 'needs-compaction', 'orphan-risk']),
+  // Absent numbers are unknown, not zero.
+  activeDataFiles: z.number().int().nonnegative().optional(),
+  activeBytes: FiniteNonNegNumber.optional(),
+  smallFilesUnder32MiB: z.number().int().nonnegative().optional(),
+  healthStatus: z.enum(['healthy', 'needs-compaction', 'unknown']),
   recommendations: z.array(z.string()),
   safeSqlCommands: z.array(z.string()),
   lanceStats: LanceTableStatsSchema.optional(),

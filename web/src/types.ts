@@ -113,7 +113,9 @@ export type ObjectPreviewResult =
   | { kind: 'binary'; key: string; size: number; contentType: string; hexPreview: string }
 
 export type SpaceScanMode = 'quick' | 'standard' | 'deep' | 'inventory'
-export type SpaceCoverage = 'exact' | 'provider-stat' | 'stratified-sample' | 'inventory'
+export type SpaceCoverage =
+  'exact' | 'objects-only' | 'provider-stat' | 'stratified-sample' | 'inventory'
+export type ReadState = 'full' | 'partial' | 'unreadable'
 
 export interface SpaceApiCost {
   listCalls: number
@@ -142,14 +144,13 @@ export interface SpaceAnalyticsReport {
     archivePerGbMonth: number
     iaMinBillableBytes: number
   }
-  coverage?: SpaceCoverage
+  coverage: SpaceCoverage
   scanMode?: SpaceScanMode
   cached?: boolean
   scannedObjects: number
   truncated: boolean
   sampledFolders?: number
   totalTopLevelFolders?: number
-  versionsTimedOut?: boolean
   apiCost?: SpaceApiCost
   inventorySource?: {
     manifestKey: string
@@ -191,12 +192,15 @@ export interface SpaceAnalyticsReport {
     billableBytes: number
     estimatedMonthlyUsd: number
   }>
+  /** Absent numbers are unknown, not zero. */
   hiddenWaste: {
-    noncurrentVersionCount: number
-    noncurrentVersionBytes: number
-    deleteMarkerCount: number
-    incompleteMultipartCount: number
-    estimatedMonthlyWasteUsd: number
+    versionsRead: ReadState
+    noncurrentVersionCount?: number
+    noncurrentVersionBytes?: number
+    deleteMarkerCount?: number
+    multipartsRead: ReadState
+    incompleteMultipartCount?: number
+    noncurrentMonthlyUsd?: number
   }
   topLargestObjects: Array<{
     key: string
@@ -210,8 +214,8 @@ export interface LanceIndexSummary {
   name: string
   indexType: string
   columns: string[]
-  indexedFragments: number
-  unindexedFragments: number
+  indexedFragments?: number
+  unindexedFragments?: number
   totalFragments: number
   sizeBytes: number
   datasetVersion: number
@@ -232,11 +236,19 @@ export interface LanceTableStats {
   smallFragmentsUnder32MiB: number
   vectorColumns: string[]
   blobColumns: string[]
-  indices: LanceIndexSummary[]
-  unindexedFragments: number
+  indices?: LanceIndexSummary[]
+  unindexedFragments?: number
   basePaths: string[]
-  usesFragmentTree: boolean
 }
+
+export type IncompleteCode =
+  | 'listing-truncated'
+  | 'unreadable'
+  | 'too-large'
+  | 'history-gap'
+  | 'unsupported'
+  | 'ambiguous-latest'
+  | 'no-totals'
 
 export interface LakehouseTableReport {
   format: 'delta' | 'iceberg' | 'lance'
@@ -244,15 +256,16 @@ export interface LakehouseTableReport {
   tablePath: string
   tableName: string
   formatVersion?: string
-  metricsSource?: 'metadata-exact' | 'listing-scan'
+  metadataComplete: boolean
+  incompleteReasons: Array<{ code: IncompleteCode; detail: string }>
   schema: Array<{ name: string; type: string; nullable: boolean }>
   partitions: string[]
   snapshots: Array<{ id: string; timestamp: string; operation: string; summary: string }>
-  activeDataFiles: number
-  activeBytes: number
-  smallFilesUnder32MiB: number
-  orphanCandidates: Array<{ key: string; size: number }>
-  healthStatus: 'healthy' | 'needs-compaction' | 'orphan-risk'
+  /** Absent numbers are unknown, not zero. */
+  activeDataFiles?: number
+  activeBytes?: number
+  smallFilesUnder32MiB?: number
+  healthStatus: 'healthy' | 'needs-compaction' | 'unknown'
   recommendations: string[]
   safeSqlCommands: string[]
   lanceStats?: LanceTableStats

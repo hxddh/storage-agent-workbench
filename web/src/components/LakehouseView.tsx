@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  CircleHelp,
   Copy,
   Database,
   GitCommitHorizontal,
@@ -22,6 +23,14 @@ interface LakehouseApiResponse {
   scannedDirs?: number
   scanTruncated?: boolean
   cached?: boolean
+}
+
+/** "12 active files (3 GB)", with unknown parts named as unknown. */
+function fileTotals(tbl: LakehouseTableReport, lang: Lang): string {
+  if (tbl.activeDataFiles === undefined) return t(lang, 'filesUnknown')
+  const count = `${tbl.activeDataFiles.toLocaleString()} ${lang === 'zh' ? '个活跃文件' : 'active file(s)'}`
+  const size = tbl.activeBytes === undefined ? t(lang, 'sizeUnknown') : formatBytes(tbl.activeBytes)
+  return `${count} (${size})`
 }
 
 export function LakehouseView(props: {
@@ -301,11 +310,16 @@ export function LakehouseView(props: {
               <Table2 className="h-5 w-5" />
             </div>
             <div className="text-[13.5px] font-semibold">
-              {t(props.lang, 'noLakehouse')} ({props.bucket}
+              {meta?.scanTruncated
+                ? zh
+                  ? '扫描未覆盖全部目录'
+                  : 'Not all folders were scanned'
+                : t(props.lang, 'noLakehouse')}{' '}
+              ({props.bucket}
               {props.prefix ? `/${props.prefix}` : ''})
             </div>
             <div className="max-w-lg px-4 text-xs" style={{ color: 'var(--text-muted)' }}>
-              {t(props.lang, 'noLakehouseHint')}
+              {t(props.lang, meta?.scanTruncated ? 'noLakehousePartial' : 'noLakehouseHint')}
             </div>
             {props.prefix && props.onScanWholeBucket && (
               <button
@@ -346,23 +360,20 @@ export function LakehouseView(props: {
                         <span className="flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                           <CheckCircle2 className="h-3 w-3" /> {t(props.lang, 'healthy')}
                         </span>
-                      ) : (
+                      ) : tbl.healthStatus === 'needs-compaction' ? (
                         <span className="flex items-center gap-1 rounded-full bg-amber-500/12 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                           <AlertTriangle className="h-3 w-3" />
-                          {tbl.healthStatus === 'orphan-risk'
-                            ? t(props.lang, 'orphanRisk')
-                            : t(props.lang, 'needsCompaction')}
+                          {t(props.lang, 'needsCompaction')}
                         </span>
-                      )}
-                      {tbl.metricsSource === 'metadata-exact' && (
+                      ) : (
                         <span
-                          className="rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
+                          className="flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
                           style={{
                             backgroundColor: 'var(--bg-elevated)',
-                            color: 'var(--text-muted)',
+                            color: 'var(--text-secondary)',
                           }}
                         >
-                          O(1) metadata
+                          <CircleHelp className="h-3 w-3" /> {t(props.lang, 'healthUnknown')}
                         </span>
                       )}
                     </div>
@@ -370,9 +381,7 @@ export function LakehouseView(props: {
                       className="mt-1.5 break-all font-mono-num text-[11.5px]"
                       style={{ color: 'var(--text-muted)' }}
                     >
-                      {uriScheme}://{tbl.bucket}/{tbl.tablePath} ·{' '}
-                      {tbl.activeDataFiles.toLocaleString()} {zh ? '个活跃文件' : 'active file(s)'}{' '}
-                      ({formatBytes(tbl.activeBytes)})
+                      {uriScheme}://{tbl.bucket}/{tbl.tablePath} · {fileTotals(tbl, props.lang)}
                       {tbl.partitions.length > 0
                         ? ` · ${zh ? '分区' : 'Partitions'}: ${tbl.partitions.join(', ')}`
                         : ''}
@@ -383,16 +392,22 @@ export function LakehouseView(props: {
                       type="button"
                       onClick={() => {
                         const uri = `${uriScheme}://${tbl.bucket}/${tbl.tablePath}`
+                        const known = (n: number | undefined) => n ?? (zh ? '未知' : 'unknown')
                         const lanceDetail =
                           tbl.format === 'lance' && tbl.lanceStats
                             ? zh
-                              ? `，软删除率 ${tbl.lanceStats.deletionRatioPct}%，未建索引分片 ${tbl.lanceStats.unindexedFragments} 个`
-                              : `, deletion ratio ${tbl.lanceStats.deletionRatioPct}%, ${tbl.lanceStats.unindexedFragments} unindexed fragment(s)`
+                              ? `，软删除率 ${tbl.lanceStats.deletionRatioPct}%，未建索引分片 ${known(tbl.lanceStats.unindexedFragments)} 个`
+                              : `, deletion ratio ${tbl.lanceStats.deletionRatioPct}%, unindexed fragments: ${known(tbl.lanceStats.unindexedFragments)}`
                             : ''
+                        const incomplete = tbl.metadataComplete
+                          ? ''
+                          : zh
+                            ? `元数据未能完整读取（${tbl.incompleteReasons.map((r) => r.detail).join('；')}）。`
+                            : `Its metadata could not be read completely (${tbl.incompleteReasons.map((r) => r.detail).join('; ')}). `
                         props.onAskCopilot?.(
                           zh
-                            ? `诊断数据湖表 ${tbl.tableName} (${tbl.formatVersion || tbl.format}, ${uri})：当前 ${tbl.activeDataFiles} 个活跃文件 (${formatBytes(tbl.activeBytes)})、${tbl.smallFilesUnder32MiB} 个小文件、${tbl.orphanCandidates.length} 个疑似孤儿文件${lanceDetail}。请给出零中断的压缩、清理与维护方案。`
-                            : `Diagnose ${tbl.formatVersion || tbl.format} table ${tbl.tableName} (${uri}): ${tbl.activeDataFiles} active files (${formatBytes(tbl.activeBytes)}), ${tbl.smallFilesUnder32MiB} small files, ${tbl.orphanCandidates.length} orphan candidates${lanceDetail}. Provide a safe compaction and maintenance plan.`,
+                            ? `诊断数据湖表 ${tbl.tableName} (${tbl.formatVersion || tbl.format}, ${uri})：${incomplete}${fileTotals(tbl, props.lang)}，小文件 ${known(tbl.smallFilesUnder32MiB)} 个${lanceDetail}。请给出安全的压缩与维护方案。`
+                            : `Diagnose ${tbl.formatVersion || tbl.format} table ${tbl.tableName} (${uri}): ${incomplete}${fileTotals(tbl, props.lang)}, small files: ${known(tbl.smallFilesUnder32MiB)}${lanceDetail}. Provide a safe compaction and maintenance plan.`,
                         )
                       }}
                       className="btn-ghost flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium"
@@ -403,6 +418,18 @@ export function LakehouseView(props: {
                     </button>
                   )}
                 </div>
+
+                {!tbl.metadataComplete && (
+                  <div className="space-y-1.5 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3.5 py-2.5 text-[12px] text-amber-900 dark:text-amber-200">
+                    <div className="font-semibold">{t(props.lang, 'metadataIncomplete')}</div>
+                    {tbl.incompleteReasons.slice(0, 5).map((r, i) => (
+                      <div key={i} className="break-all">
+                        {t(props.lang, `why_${r.code}`)}
+                        <span className="font-mono-num opacity-75"> · {r.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 {/* Native Lance AI-Dataset Metrics Strip */}
                 {tbl.format === 'lance' && tbl.lanceStats && (
@@ -481,44 +508,53 @@ export function LakehouseView(props: {
                         </div>
                         <div
                           className={`mt-0.5 font-mono-num text-[13px] font-semibold ${
-                            tbl.lanceStats.unindexedFragments > 0
+                            (tbl.lanceStats.unindexedFragments ?? 0) > 0
                               ? 'text-amber-600 dark:text-amber-400'
                               : ''
                           }`}
                         >
-                          {tbl.lanceStats.indices.length}{' '}
-                          {zh
-                            ? '个索引'
-                            : tbl.lanceStats.indices.length === 1
-                              ? 'index'
-                              : 'indices'}
+                          {!tbl.lanceStats.indices
+                            ? t(props.lang, 'coverageUnknown')
+                            : `${tbl.lanceStats.indices.length} ${
+                                zh
+                                  ? '个索引'
+                                  : tbl.lanceStats.indices.length === 1
+                                    ? 'index'
+                                    : 'indices'
+                              }`}
                         </div>
                         <div
                           className="font-mono-num text-[10.5px]"
                           style={{ color: 'var(--text-muted)' }}
                         >
-                          {tbl.lanceStats.indices.length === 0
+                          {!tbl.lanceStats.indices
                             ? zh
-                              ? '未建索引'
-                              : 'No indices'
-                            : tbl.lanceStats.unindexedFragments > 0
+                              ? '索引列表未能读取'
+                              : 'Index list could not be read'
+                            : tbl.lanceStats.indices.length === 0
                               ? zh
-                                ? `${tbl.lanceStats.unindexedFragments} 个分片未建索引`
-                                : `${tbl.lanceStats.unindexedFragments} unindexed frag(s)`
-                              : zh
-                                ? '全部分片已覆盖'
-                                : 'All fragments indexed'}
+                                ? '未建索引'
+                                : 'No indices'
+                              : tbl.lanceStats.unindexedFragments === undefined
+                                ? t(props.lang, 'coverageUnknown')
+                                : tbl.lanceStats.unindexedFragments > 0
+                                  ? zh
+                                    ? `${tbl.lanceStats.unindexedFragments} 个分片未建索引`
+                                    : `${tbl.lanceStats.unindexedFragments} unindexed frag(s)`
+                                  : zh
+                                    ? '全部分片已覆盖'
+                                    : 'All fragments indexed'}
                         </div>
                       </div>
                     </div>
 
-                    {tbl.lanceStats.indices.length > 0 && (
+                    {tbl.lanceStats.indices && tbl.lanceStats.indices.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 font-mono-num text-[11px]">
                         {tbl.lanceStats.indices.map((idx) => (
                           <span
                             key={idx.name}
                             className={`inline-flex max-w-full flex-wrap items-center gap-1.5 break-all rounded-lg border px-2.5 py-1 ${
-                              idx.unindexedFragments > 0
+                              idx.unindexedFragments !== 0
                                 ? 'border-amber-500/35 bg-amber-500/[0.08] text-amber-800 dark:text-amber-200'
                                 : 'border-violet-500/25 bg-violet-500/[0.07] text-violet-800 dark:text-violet-200'
                             }`}
@@ -527,8 +563,10 @@ export function LakehouseView(props: {
                             <span className="font-semibold">{idx.name}</span>
                             <span className="opacity-75">{idx.indexType}</span>
                             <span className="opacity-65">
-                              ({idx.columns.join(', ') || 'all'} · {idx.indexedFragments}/
-                              {idx.totalFragments} frags
+                              ({idx.columns.join(', ') || 'all'} ·{' '}
+                              {idx.indexedFragments === undefined
+                                ? t(props.lang, 'coverageUnknown')
+                                : `${idx.indexedFragments}/${idx.totalFragments} frags`}
                               {idx.sizeBytes > 0 ? ` · ${formatBytes(idx.sizeBytes)}` : ''})
                             </span>
                           </span>
@@ -613,7 +651,7 @@ export function LakehouseView(props: {
                               {snap.id} · {snap.operation}
                             </span>
                             <span style={{ color: 'var(--text-muted)' }}>
-                              {snap.timestamp.slice(0, 19)}
+                              {snap.timestamp.slice(0, 19) || '—'}
                             </span>
                           </div>
                           <div className="mt-0.5" style={{ color: 'var(--text-secondary)' }}>
@@ -625,66 +663,52 @@ export function LakehouseView(props: {
                   </div>
                 </div>
 
-                {/* Orphan Candidates */}
-                {tbl.orphanCandidates.length > 0 && (
+                {/* Safe Maintenance Commands */}
+                {tbl.safeSqlCommands.length > 0 && (
                   <div>
-                    <div className="mb-1.5 text-[11.5px] font-semibold text-amber-700 dark:text-amber-300">
-                      {t(props.lang, 'orphanFiles')} ({tbl.orphanCandidates.length})
+                    <div className="mb-2 text-[12px] font-semibold">
+                      {t(props.lang, 'safeMaintenanceSql')}
                     </div>
-                    <div className="flex flex-wrap gap-1.5 font-mono-num text-[11px]">
-                      {tbl.orphanCandidates.map((o) => (
-                        <span
-                          key={o.key}
-                          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-amber-800 dark:text-amber-200"
+                    <div className="space-y-1.5">
+                      {tbl.safeSqlCommands.map((sql) => (
+                        <div
+                          key={sql}
+                          className="flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2 font-mono-num text-[11.5px]"
+                          style={{
+                            borderColor: 'var(--border-subtle)',
+                            backgroundColor: 'var(--bg-canvas)',
+                          }}
                         >
-                          {o.key.split('/').pop()} ({formatBytes(o.size)})
-                        </span>
+                          <code className="truncate">{sql}</code>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void copyToClipboard(sql).then((ok) => {
+                                if (ok) {
+                                  setCopiedSql(sql)
+                                  onNotifyRef.current?.(t(props.lang, 'copied'))
+                                  setTimeout(() => setCopiedSql(null), 1500)
+                                } else {
+                                  onNotifyRef.current?.(
+                                    zh ? '剪贴板写入失败' : 'Copy failed',
+                                    'err',
+                                  )
+                                }
+                              })
+                            }}
+                            className="btn-ghost shrink-0 rounded-md p-1.5"
+                          >
+                            {copiedSql === sql ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
                       ))}
                     </div>
                   </div>
                 )}
-
-                {/* Safe Maintenance Commands */}
-                <div>
-                  <div className="mb-2 text-[12px] font-semibold">
-                    {t(props.lang, 'safeMaintenanceSql')}
-                  </div>
-                  <div className="space-y-1.5">
-                    {tbl.safeSqlCommands.map((sql) => (
-                      <div
-                        key={sql}
-                        className="flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2 font-mono-num text-[11.5px]"
-                        style={{
-                          borderColor: 'var(--border-subtle)',
-                          backgroundColor: 'var(--bg-canvas)',
-                        }}
-                      >
-                        <code className="truncate">{sql}</code>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void copyToClipboard(sql).then((ok) => {
-                              if (ok) {
-                                setCopiedSql(sql)
-                                onNotifyRef.current?.(t(props.lang, 'copied'))
-                                setTimeout(() => setCopiedSql(null), 1500)
-                              } else {
-                                onNotifyRef.current?.(zh ? '剪贴板写入失败' : 'Copy failed', 'err')
-                              }
-                            })
-                          }}
-                          className="btn-ghost shrink-0 rounded-md p-1.5"
-                        >
-                          {copiedSql === sql ? (
-                            <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
               </div>
             ))}
           </div>

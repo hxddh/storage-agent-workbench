@@ -8,17 +8,45 @@
  *
  * Supports:
  * - V1 (`_versions/{version}.manifest`) and V2 (`_versions/{u64::MAX - version:020}.manifest`)
- * - `latest_version_hint.json` fast path with upward HEAD verification
  * - Arrow/Lance nested schema, fixed-size vector embeddings, and blob columns
  * - Fragment counts, physical/deleted/logical rows, deletion bloat ratio
  * - Vector & scalar index metadata + exact Roaring Bitmap fragment coverage
- * - Multi-base paths (`base_paths[]`) awareness for fail-closed orphan detection
+ *
+ * A manifest that cannot be read completely throws `MetadataIncompleteError`; it never yields
+ * partial statistics.
  */
 import type { StorageDriver } from '../drivers/types.js'
+import type { LakehouseTableReport } from './lakehouse.js'
+
+/** Why a table's metadata is not complete. `detail` is English; the UI translates `code`. */
+export interface IncompleteReason {
+  code:
+    | 'listing-truncated'
+    | 'unreadable'
+    | 'too-large'
+    | 'history-gap'
+    | 'unsupported'
+    | 'ambiguous-latest'
+    | 'no-totals'
+  detail: string
+}
+
+export class MetadataIncompleteError extends Error {
+  constructor(
+    readonly code: IncompleteReason['code'],
+    message: string,
+  ) {
+    super(message)
+    this.name = 'MetadataIncompleteError'
+  }
+}
 
 const U64_MAX = (1n << 64n) - 1n
 const LANC_MAGIC = [0x4c, 0x41, 0x4e, 0x43] as const // "LANC"
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024 // 16 MiB fail-closed cap
+const MAX_VERSION_LIST_PAGES = 10
+const FLAG_FRAGMENT_TREE = 1n << 12n
+const HIGHEST_KNOWN_FLAG = 24n
 const INITIAL_RANGE_BYTES = 64 * 1024 // 64 KiB covers >99% of Lance manifests in 1 GET
 
 export interface LanceFieldProto {
@@ -88,15 +116,17 @@ export interface ParsedLanceManifest {
   fragments: LanceFragmentProto[]
   basePaths: LanceBasePathProto[]
   indexSectionOffset?: number
-  indices: LanceIndexMetaProto[]
+  /** Null when the manifest has an index section that could not be decoded. */
+  indices: LanceIndexMetaProto[] | null
 }
 
 export interface LanceIndexSummary {
   name: string
   indexType: string
   columns: string[]
-  indexedFragments: number
-  unindexedFragments: number
+  /** Absent when the index does not record which fragments it covers. */
+  indexedFragments?: number
+  unindexedFragments?: number
   totalFragments: number
   sizeBytes: number
   datasetVersion: number
@@ -117,10 +147,11 @@ export interface LanceTableStats {
   smallFragmentsUnder32MiB: number
   vectorColumns: string[]
   blobColumns: string[]
-  indices: LanceIndexSummary[]
-  unindexedFragments: number
+  /** Absent when the index list could not be read. */
+  indices?: LanceIndexSummary[]
+  /** Absent when the coverage of any index is unknown. */
+  unindexedFragments?: number
   basePaths: string[]
-  usesFragmentTree: boolean
 }
 
 export interface LanceInspectCounter {
@@ -759,8 +790,9 @@ export function parseLanceManifestSlice(
       error: `Malformed Lance manifest protobuf: ${err instanceof Error ? err.message : String(err)}`,
     }
   }
-  let indices: LanceIndexMetaProto[] = []
+  let indices: LanceIndexMetaProto[] | null = []
   if (core.indexSectionOffset !== undefined) {
+    indices = null
     if (core.indexSectionOffset < windowStartOffset) {
       return { ok: false, needsRangeFrom: core.indexSectionOffset }
     }
@@ -771,7 +803,7 @@ export function parseLanceManifestSlice(
         try {
           indices = decodeLanceIndexSection(buf.subarray(idxPos + 4, idxPos + 4 + idxLen))
         } catch {
-          indices = []
+          indices = null
         }
       }
     }
@@ -1047,160 +1079,134 @@ function classifyIndexType(typeUrl?: string): string {
 
 // ── High-Level Cloud Lance Table Inspector ───────────────────────────────────────────────────
 
-export interface LanceTableInspectionResult {
-  tableName: string
-  formatVersion: string
-  schema: Array<{ name: string; type: string; nullable: boolean }>
-  snapshots: Array<{ id: string; timestamp: string; operation: string; summary: string }>
-  activeDataFiles: number
-  activeBytes: number
-  smallFilesUnder32MiB: number
-  orphanCandidates: Array<{ key: string; size: number }>
-  healthStatus: 'healthy' | 'needs-compaction' | 'orphan-risk'
-  recommendations: string[]
-  safeSqlCommands: string[]
-  lanceStats: LanceTableStats
-}
-
-export async function inspectCloudLanceTable(
+/** Finds the newest manifest. Returns no entries when `_versions/` holds no manifests at all. */
+async function listLanceVersions(
   driver: StorageDriver,
   bucket: string,
-  root: string,
-  opts?: {
-    counter?: LanceInspectCounter
-    signal?: AbortSignal
-    prefetchedVersions?: Array<{ key: string; size: number; lastModified?: string }>
-  },
-): Promise<LanceTableInspectionResult | null> {
-  const counter = opts?.counter ?? { listCalls: 0, getCalls: 0 }
-  const checkAbort = () => {
-    if (opts?.signal?.aborted) throw new Error('Scan aborted')
-  }
-  const versionsPrefix = `${root}_versions/`
-
-  // 1. Discover latest manifest & recent version list via O(1) hint or single bounded LIST
-  const versionEntries: Array<{
+  versionsPrefix: string,
+  counter: LanceInspectCounter,
+  checkAbort: () => void,
+) {
+  const entries: Array<{
     key: string
     size: number
     lastModified?: string
     version: number
     scheme: 'v1' | 'v2'
   }> = []
-  let versionsTruncated = false
-  let latestVersionVerified = true
-
-  if (opts?.prefetchedVersions && opts.prefetchedVersions.length > 0) {
-    for (const o of opts.prefetchedVersions) {
-      const parsed = parseLanceManifestVersion(o.key)
-      if (parsed) versionEntries.push({ ...o, ...parsed })
-    }
-  }
-
-  if (versionEntries.length === 0) {
+  let cursor: string | undefined
+  let truncated = false
+  for (let page = 0; page < MAX_VERSION_LIST_PAGES; page++) {
     checkAbort()
-    // List _versions/ with maxKeys=50 (for V2 reversed naming, page 1 entry 0 is ALWAYS latest!)
     counter.listCalls++
-    const page = await driver.listObjects(bucket, {
+    const res = await driver.listObjects(bucket, {
       prefix: versionsPrefix,
       delimiter: '',
-      maxKeys: 50,
+      cursor,
+      maxKeys: page === 0 ? 50 : 1000,
     })
-    versionsTruncated = page.truncated
-    for (const o of page.objects) {
-      if (o.isFolder || o.key.endsWith('/latest_version_hint.json')) continue
-      const parsed = parseLanceManifestVersion(o.key)
+    for (const o of res.objects) {
+      const parsed = o.isFolder ? null : parseLanceManifestVersion(o.key)
       if (parsed) {
-        versionEntries.push({
-          key: o.key,
-          size: o.size,
-          lastModified: o.lastModified,
-          ...parsed,
-        })
+        entries.push({ key: o.key, size: o.size, lastModified: o.lastModified, ...parsed })
       }
     }
-
-    // If V1 naming + truncated (>50 versions), directly probe `latest_version_hint.json`
-    // (`'1'..'9'` sort before `'l'`, so page 1 of >50 V1 manifests never includes the hint key)
-    const looksV1 = versionEntries.length > 0 && versionEntries.every((e) => e.scheme === 'v1')
-    if (looksV1 && versionsTruncated) {
-      latestVersionVerified = false
-      try {
-        checkAbort()
-        counter.getCalls++
-        const hintBytes = await driver.getObjectRange(
-          bucket,
-          `${versionsPrefix}latest_version_hint.json`,
-          0,
-          1023,
-        )
-        const hint = JSON.parse(Buffer.from(hintBytes).toString('utf8')) as { version?: number }
-        if (
-          typeof hint.version === 'number' &&
-          Number.isInteger(hint.version) &&
-          hint.version > 0
-        ) {
-          let curVer = hint.version
-          let latestStat: { key: string; size: number; lastModified?: string } | null = null
-          let hitEnd = false
-          for (let step = 0; step < 6; step++) {
-            checkAbort()
-            const candKey = `${versionsPrefix}${curVer}.manifest`
-            try {
-              counter.getCalls++
-              const st = await driver.statObject(bucket, candKey)
-              latestStat = { key: candKey, size: st.size, lastModified: st.lastModified }
-              curVer++
-            } catch {
-              hitEnd = true
-              break
-            }
-          }
-          if (latestStat) {
-            versionEntries.push({
-              ...latestStat,
-              version: curVer - 1,
-              scheme: 'v1',
-            })
-            if (hitEnd) latestVersionVerified = true
-          }
-        }
-      } catch {
-        // fallback to listed versions with latestVersionVerified = false (disables orphan flagging)
-      }
+    truncated = res.truncated
+    if (!truncated) break
+    // V2 names sort newest first, so the first page already has the latest version.
+    // V1 names sort as text ("10" before "9"), so only the full list shows the latest.
+    if (entries.length > 0 && entries.every((e) => e.scheme === 'v2')) break
+    if (!res.nextCursor || page === MAX_VERSION_LIST_PAGES - 1) {
+      throw new MetadataIncompleteError(
+        'listing-truncated',
+        `${versionsPrefix} could not be listed to the end, so the latest version is not known`,
+      )
     }
+    cursor = res.nextCursor
   }
+  entries.sort((a, b) => b.version - a.version)
+  return { entries, truncated }
+}
 
-  if (versionEntries.length === 0) return null
-  versionEntries.sort((a, b) => b.version - a.version)
-  const latest = versionEntries[0]!
-  if (latest.size <= 0 || latest.size > MAX_MANIFEST_BYTES) return null
-
-  // 2. Fetch latest binary manifest via tail Range GET (up to 2 progressive retries if Manifest + IndexSection exceed 64 KiB)
-  checkAbort()
-  let curStart = Math.max(0, latest.size - INITIAL_RANGE_BYTES)
-  counter.getCalls++
-  let buf = await driver.getObjectRange(bucket, latest.key, curStart, latest.size - 1)
-  let parsedRes = parseLanceManifestSlice(buf, curStart)
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (parsedRes.ok || parsedRes.needsRangeFrom === undefined) break
-    const startFrom = Math.max(0, parsedRes.needsRangeFrom)
-    if (startFrom >= curStart || latest.size - startFrom > MAX_MANIFEST_BYTES) break
+/** Reads the newest manifest: the tail first, then further back if it did not fit. */
+async function readLanceManifest(
+  driver: StorageDriver,
+  bucket: string,
+  latest: { key: string; size: number },
+  counter: LanceInspectCounter,
+  checkAbort: () => void,
+): Promise<ParsedLanceManifest> {
+  if (latest.size > MAX_MANIFEST_BYTES) {
+    throw new MetadataIncompleteError('too-large', `${latest.key} is ${latest.size} bytes`)
+  }
+  let start = Math.max(0, latest.size - INITIAL_RANGE_BYTES)
+  for (let attempt = 0; attempt < 3; attempt++) {
     checkAbort()
     counter.getCalls++
-    curStart = startFrom
-    buf = await driver.getObjectRange(bucket, latest.key, curStart, latest.size - 1)
-    parsedRes = parseLanceManifestSlice(buf, curStart)
+    const buf = await driver.getObjectRange(bucket, latest.key, start, latest.size - 1)
+    const res = parseLanceManifestSlice(buf, start)
+    if (res.ok) return res.manifest
+    if (res.needsRangeFrom === undefined || res.needsRangeFrom >= start) {
+      throw new MetadataIncompleteError('unreadable', `${latest.key}: ${res.error || 'bad offset'}`)
+    }
+    start = Math.max(0, res.needsRangeFrom)
+  }
+  throw new MetadataIncompleteError('unreadable', `${latest.key}: manifest layout not understood`)
+}
+
+/**
+ * Returns null when `root` is not a Lance dataset, and throws when it is one but its latest
+ * manifest could not be found or read completely.
+ */
+export async function inspectCloudLanceTable(
+  driver: StorageDriver,
+  bucket: string,
+  root: string,
+  opts?: { counter?: LanceInspectCounter; signal?: AbortSignal },
+): Promise<LakehouseTableReport | null> {
+  const counter = opts?.counter ?? { listCalls: 0, getCalls: 0 }
+  const checkAbort = () => {
+    if (opts?.signal?.aborted) throw new Error('Scan aborted')
+  }
+  const { entries: versionEntries, truncated: versionsTruncated } = await listLanceVersions(
+    driver,
+    bucket,
+    `${root}_versions/`,
+    counter,
+    checkAbort,
+  )
+  const latest = versionEntries[0]
+  if (!latest) return null
+  const manifest = await readLanceManifest(driver, bucket, latest, counter, checkAbort)
+
+  // The format asks readers to refuse a dataset that sets a flag they do not know.
+  if (manifest.readerFeatureFlags & FLAG_FRAGMENT_TREE) {
+    throw new MetadataIncompleteError(
+      'unsupported',
+      'Fragments are stored in a fragment tree outside the manifest',
+    )
+  }
+  if (manifest.readerFeatureFlags >> (HIGHEST_KNOWN_FLAG + 1n)) {
+    throw new MetadataIncompleteError(
+      'unsupported',
+      `Unknown Lance reader flags (${manifest.readerFeatureFlags})`,
+    )
+  }
+  if (
+    manifest.fragments.some(
+      (f) => f.physicalRows === 0 || (f.deletionFile && f.deletionFile.numDeletedRows === 0),
+    )
+  ) {
+    throw new MetadataIncompleteError(
+      'no-totals',
+      'Written by an old Lance version that does not record row counts in the manifest',
+    )
   }
 
-  if (!parsedRes.ok) return null
-  const manifest = parsedRes.manifest
-
-  // 3. Reconstruct schema, fragment stats, soft-deletion bloat, and index coverage
+  // Reconstruct schema, fragment stats, soft-deletion bloat, and index coverage
   const { columns, vectorColumns, blobColumns, fieldNameById } = reconstructLanceSchema(
     manifest.fields,
   )
-  const usesFragmentTree = (manifest.readerFeatureFlags & (1n << 12n)) !== 0n
 
   let physicalRows = 0
   let deletedRows = 0
@@ -1209,8 +1215,7 @@ export async function inspectCloudLanceTable(
   let smallFilesUnder32MiB = 0
   let smallFragmentsUnder32MiB = 0
   const activeFragmentIds = new Set<number>()
-  const referencedDataPaths = new Set<string>()
-  let hasExternalBaseFiles = manifest.basePaths.length > 0
+  let sizesKnown = true
 
   for (const frag of manifest.fragments) {
     activeFragmentIds.add(frag.id)
@@ -1221,9 +1226,9 @@ export async function inspectCloudLanceTable(
       activeDataFiles++
       activeBytes += df.fileSizeBytes
       fragBytes += df.fileSizeBytes
-      if (df.fileSizeBytes > 0 && df.fileSizeBytes < 32 * 1024 * 1024) smallFilesUnder32MiB++
-      if (df.baseId !== undefined) hasExternalBaseFiles = true
-      else if (df.path) referencedDataPaths.add(df.path.replace(/^\/+/, ''))
+      if (df.fileSizeBytes === 0)
+        sizesKnown = false // the format defines 0 as "unknown"
+      else if (df.fileSizeBytes < 32 * 1024 * 1024) smallFilesUnder32MiB++
     }
     if (
       (fragBytes > 0 && fragBytes < 32 * 1024 * 1024) ||
@@ -1245,19 +1250,19 @@ export async function inspectCloudLanceTable(
       indexType: string
       fields: Set<number>
       coveredFragIds: Set<number>
-      hasBitmap: boolean
+      coverageKnown: boolean
       sizeBytes: number
       datasetVersion: number
     }
   >()
-  for (const idx of manifest.indices) {
+  for (const idx of manifest.indices ?? []) {
     const key = idx.name || `idx_${idx.fields.join('_')}`
     const grp = indexGroups.get(key) || {
       name: key,
       indexType: classifyIndexType(idx.typeUrl),
       fields: new Set<number>(),
       coveredFragIds: new Set<number>(),
-      hasBitmap: false,
+      coverageKnown: true,
       sizeBytes: 0,
       datasetVersion: idx.datasetVersion,
     }
@@ -1265,10 +1270,11 @@ export async function inspectCloudLanceTable(
       if (fid >= 0) grp.fields.add(fid)
     }
     if (idx.fragmentIds) {
-      grp.hasBitmap = true
       for (const fragId of idx.fragmentIds) {
         if (activeFragmentIds.has(fragId)) grp.coveredFragIds.add(fragId)
       }
+    } else {
+      grp.coverageKnown = false
     }
     grp.sizeBytes += idx.totalSizeBytes
     grp.datasetVersion = Math.max(grp.datasetVersion, idx.datasetVersion)
@@ -1277,61 +1283,29 @@ export async function inspectCloudLanceTable(
 
   const totalFrags = activeFragmentIds.size
   let maxUnindexedFragments = 0
+  let coverageKnown = manifest.indices !== null
   const indices: LanceIndexSummary[] = [...indexGroups.values()].map((g) => {
-    const indexed = g.hasBitmap ? g.coveredFragIds.size : totalFrags
-    const unindexed = Math.max(0, totalFrags - indexed)
+    const indexed = g.coveredFragIds.size
+    const unindexed = totalFrags - indexed
     if (!g.indexType.startsWith('System (')) {
-      maxUnindexedFragments = Math.max(maxUnindexedFragments, unindexed)
+      if (!g.coverageKnown) coverageKnown = false
+      else maxUnindexedFragments = Math.max(maxUnindexedFragments, unindexed)
     }
     return {
       name: g.name,
       indexType: g.indexType,
       columns: [...g.fields].map((fid) => fieldNameById.get(fid) || `field#${fid}`),
-      indexedFragments: indexed,
-      unindexedFragments: unindexed,
+      ...(g.coverageKnown ? { indexedFragments: indexed, unindexedFragments: unindexed } : {}),
       totalFragments: totalFrags,
       sizeBytes: g.sizeBytes,
       datasetVersion: g.datasetVersion,
     }
   })
 
-  // Optional bounded fail-closed orphan check (only when latest version is verified, <=1000 data files, no external base_paths)
-  const orphanCandidates: Array<{ key: string; size: number }> = []
-  if (
-    latestVersionVerified &&
-    !hasExternalBaseFiles &&
-    !usesFragmentTree &&
-    activeDataFiles <= 500
-  ) {
-    try {
-      checkAbort()
-      counter.listCalls++
-      const dataPage = await driver.listObjects(bucket, {
-        prefix: `${root}data/`,
-        delimiter: '',
-        maxKeys: 1000,
-      })
-      if (!dataPage.truncated) {
-        for (const o of dataPage.objects) {
-          if (o.isFolder || !o.key.endsWith('.lance')) continue
-          const rel = o.key.slice(`${root}data/`.length)
-          if (!referencedDataPaths.has(rel) && !referencedDataPaths.has(`data/${rel}`)) {
-            orphanCandidates.push({ key: o.key, size: o.size })
-          }
-        }
-      }
-    } catch {
-      // ignore orphan probe errors
-    }
-  }
-
   // Version timeline from listed manifests
   const snapshots = versionEntries.slice(0, 20).map((e, idx) => ({
     id: `v${e.version}`,
-    timestamp:
-      idx === 0 && manifest.timestampIso
-        ? manifest.timestampIso
-        : e.lastModified || new Date().toISOString(),
+    timestamp: idx === 0 && manifest.timestampIso ? manifest.timestampIso : e.lastModified || '',
     operation: idx === 0 && manifest.tag ? `TAG:${manifest.tag}` : 'COMMIT',
     summary:
       idx === 0
@@ -1344,11 +1318,6 @@ export async function inspectCloudLanceTable(
   const tableUri = `${uriScheme}://${bucket}/${root.replace(/\/$/, '')}`
 
   const recs: string[] = []
-  if (usesFragmentTree) {
-    recs.push(
-      'Dataset uses Lance Fragment Tree storage (bit 12); fragment-level row/file metrics are stored in external tree nodes.',
-    )
-  }
   if (deletionRatioPct >= 10) {
     recs.push(
       `Soft-deletion bloat is ${deletionRatioPct}% (${deletedRows.toLocaleString()} / ${physicalRows.toLocaleString()} rows) — run compact_files(materialize_deletions=True) to reclaim space and speed up vector/column scans.`,
@@ -1369,23 +1338,21 @@ export async function inspectCloudLanceTable(
       `${versionsTruncated ? '50+' : versionEntries.length} retained Lance versions detected — schedule cleanup_old_versions() to remove stale manifests & unreferenced files.`,
     )
   }
-  if (orphanCandidates.length > 0) {
+  if (!coverageKnown) {
     recs.push(
-      `Detected ${orphanCandidates.length} unreferenced .lance file(s) in data/ — run cleanup_old_versions() instead of raw object deletion.`,
+      manifest.indices === null
+        ? 'The index list in the manifest could not be read, so index coverage is unknown.'
+        : 'At least one index does not record which fragments it covers, so index coverage is unknown.',
     )
   }
   if (recs.length === 0) {
     recs.push('Lance dataset manifest, fragment layout, and index coverage look healthy.')
   }
 
-  const healthStatus: 'healthy' | 'needs-compaction' | 'orphan-risk' =
-    orphanCandidates.length > 0
-      ? 'orphan-risk'
-      : deletionRatioPct >= 10 ||
-          maxUnindexedFragments > 0 ||
-          (totalFrags >= 4 && smallFragmentsUnder32MiB / totalFrags >= 0.5)
-        ? 'needs-compaction'
-        : 'healthy'
+  const needsCompaction =
+    deletionRatioPct >= 10 ||
+    maxUnindexedFragments > 0 ||
+    (totalFrags >= 4 && smallFragmentsUnder32MiB / totalFrags >= 0.5)
 
   const fmtVer = manifest.dataFormatVersion
     ? `Lance v${manifest.dataFormatVersion}`
@@ -1403,15 +1370,19 @@ export async function inspectCloudLanceTable(
   ]
 
   return {
+    format: 'lance',
+    bucket,
+    tablePath: root || '/',
     tableName,
     formatVersion: fmtVer,
+    metadataComplete: true,
+    incompleteReasons: [],
     schema: columns,
+    partitions: manifest.branch ? [`branch:${manifest.branch}`] : [],
     snapshots,
     activeDataFiles,
-    activeBytes,
-    smallFilesUnder32MiB,
-    orphanCandidates,
-    healthStatus,
+    ...(sizesKnown ? { activeBytes, smallFilesUnder32MiB } : {}),
+    healthStatus: needsCompaction ? 'needs-compaction' : coverageKnown ? 'healthy' : 'unknown',
     recommendations: recs,
     safeSqlCommands,
     lanceStats: {
@@ -1432,10 +1403,9 @@ export async function inspectCloudLanceTable(
       smallFragmentsUnder32MiB,
       vectorColumns,
       blobColumns,
-      indices,
-      unindexedFragments: maxUnindexedFragments,
+      ...(manifest.indices ? { indices } : {}),
+      ...(coverageKnown ? { unindexedFragments: maxUnindexedFragments } : {}),
       basePaths: manifest.basePaths.map((b) => b.path).filter(Boolean),
-      usesFragmentTree,
     },
   }
 }
