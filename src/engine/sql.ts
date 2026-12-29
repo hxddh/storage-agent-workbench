@@ -149,7 +149,7 @@ interface SqlTable {
 }
 
 const INT_RE = /^(?:0|-?[1-9]\d*)$/
-const REAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]\d+|(?<=\.\d+)[eE]\d+)?$/
+const REAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/
 /** "1,234.50", "$5", "12%": numbers to a reader, but not to SQLite. */
 const FORMATTED_NUMBER_RE = /^[-+]?[$¥€£]?\s?\d[\d,]*(?:\.\d+)?\s?%?$/
 const INT64_MIN = -(2n ** 63n)

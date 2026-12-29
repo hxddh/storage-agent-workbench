@@ -278,17 +278,19 @@ export class CosStorageDriver implements StorageDriver {
   async getObjectStream(
     bucket: string,
     key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string }> {
+  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
     const object = { ...(await this.at(bucket)), Key: key }
     const { headers } = await this.cos.headObject(object)
     const pt = new PassThrough()
-    this.cos.getObject({ ...object, Output: pt }, (err: unknown) => {
+    // Ties the content to the headers above: the SDK gives the headers of a stream only at its end.
+    this.cos.getObject({ ...object, IfMatch: headers.etag, Output: pt }, (err: unknown) => {
       if (err) pt.destroy(err instanceof Error ? err : new Error(String(err)))
     })
     return {
       stream: pt,
       size: Number(headers['content-length'] || 0),
       contentType: headers['content-type'],
+      etag: cleanEtag(headers.etag),
     }
   }
 

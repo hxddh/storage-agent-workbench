@@ -2,6 +2,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runAgentTurn } from '../src/agent/loop.js'
 import { parseIntent } from '../src/change/intent.js'
@@ -196,6 +197,48 @@ describe('what the approver reads', () => {
 })
 
 describe('copy, sync and storage class', () => {
+  it('stops when the source is replaced before it is read for another connection', async () => {
+    await put('a.txt', 'old!')
+    upsertStorageProfile({
+      name: 'other',
+      provider: 'aws',
+      region: 'us-east-1',
+      accessKeyId: 'one',
+      secretAccessKey: 'secret-one',
+    })
+    const dest = getDriver('other')
+    vi.spyOn(dest, 'statObject').mockRejectedValue(
+      Object.assign(new Error('none'), { code: 'NoSuchKey' }),
+    )
+    let written = ''
+    const write = vi.spyOn(dest, 'putObject').mockImplementation(async (_b, _k, body) => {
+      for await (const chunk of body as Readable) written += chunk
+      return {}
+    })
+    const copy = async () => {
+      const change = await propose({
+        type: 'copy',
+        keys: ['a.txt'],
+        destBucket: 'b',
+        destConnectionId: 'other',
+      })
+      return applyChange(change.id, { confirmed: true })
+    }
+    expect(await copy()).toMatchObject({ status: 'applied' })
+    expect(written).toBe('old!')
+
+    write.mockClear()
+    const open = driver().getObjectStream.bind(driver())
+    vi.spyOn(driver(), 'getObjectStream').mockImplementation(async (b, k) => {
+      await put('a.txt', 'new!') // the same size, after the check
+      return open(b, k)
+    })
+    const done = await copy()
+    expect(done).toMatchObject({ status: 'conflict', receipt: { itemsDone: 0 } })
+    expect(done.receipt?.problems[0]?.message).toMatch(/source object changed/)
+    expect(write).not.toHaveBeenCalled()
+  })
+
   it('keeps the storage class unless told otherwise', async () => {
     await put('ia', 'x', CDN, { storageClass: 'STANDARD_IA' })
     await run({ type: 'copy', keys: ['ia'], destBucket: CDN, destPrefix: 'c/' }, CDN)
@@ -320,6 +363,8 @@ describe('analysis', () => {
     }
     const amounts = await sql('amt\n"1,234.50"\n2000\n', 'SELECT amt FROM data')
     expect(amounts.notes.join()).toMatch(/first digits only/)
+    const powers = await sql('v\n1e3\n2e2\n', 'SELECT MAX(v) AS top FROM data WHERE v > 500')
+    expect(powers.rows).toEqual([{ top: 1000 }])
     const gbk = await sql(
       Buffer.from([...Buffer.from('city\n'), 0xb1, 0xb1, 0xbe, 0xa9, 0x0a]),
       'SELECT * FROM data',

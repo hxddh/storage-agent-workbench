@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import type { S3Client } from '@aws-sdk/client-s3'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CosStorageDriver } from '../src/drivers/cos.js'
+import { classifyStorageError } from '../src/drivers/errors.js'
 import { OssStorageDriver } from '../src/drivers/oss.js'
 import { S3StorageDriver } from '../src/drivers/s3.js'
 import { SandboxStorageDriver } from '../src/drivers/sandbox.js'
@@ -260,6 +261,26 @@ describe.each(clouds)('%s driver', (name, make, bucket) => {
     expect(res.items.at(-1)?.key).toBe('k2000')
     expect(res.errors).toHaveLength(1001)
     expect(res.errors[0]!.key).toBe('k1')
+  })
+
+  it('says which version of the object a stream holds', async () => {
+    const read = async () => {
+      const { stream, etag } = await make().getObjectStream(bucket, 'k')
+      let text = ''
+      for await (const chunk of stream) text += chunk
+      return { text, etag }
+    }
+    handler = () => ({ headers: { etag: '"v1"', 'content-length': '5' }, body: 'hello' })
+    expect(await read()).toEqual({ text: 'hello', etag: 'v1' })
+    if (name !== 'cos') return
+    // COS reads the headers first, so the content must be tied to them.
+    expect(lastOf((r) => r.method === 'GET').headers['if-match']).toBe('"v1"')
+    handler = (r) =>
+      r.method === 'HEAD'
+        ? { headers: { etag: '"v1"', 'content-length': '5' } }
+        : fail(412, 'PreconditionFailed')
+    const err = await read().catch((e) => e)
+    expect(classifyStorageError(err)).toBe('precondition')
   })
 
   it('refuses a body that is not the announced length', async () => {
