@@ -156,15 +156,24 @@ const INT64_MIN = -(2n ** 63n)
 const INT64_MAX = 2n ** 63n - 1n
 
 const isInt64 = (v: bigint) => v >= INT64_MIN && v <= INT64_MAX
-const digitCount = (text: string) =>
+const digits = (text: string) =>
   text
     .replace(/[eE].*$/, '')
     .replace(/[-.]/g, '')
-    .replace(/^0+/, '').length
+    .replace(/^0+/, '')
+const digitCount = (text: string) => digits(text).length
+
+/** A double always holds 15 digits. It holds 16 or 17 only when they are those of a double. */
+function keepsDigits(text: string): boolean {
+  const own = digits(text)
+  return (
+    own.length <= 15 || (own.length <= 17 && digits(Number(text).toPrecision(own.length)) === own)
+  )
+}
 
 function isCsvNumber(text: string): boolean {
   if (INT_RE.test(text)) return isInt64(BigInt(text))
-  return REAL_RE.test(text) && digitCount(text) <= 17 && Number.isFinite(Number(text))
+  return REAL_RE.test(text) && Number.isFinite(Number(text)) && keepsDigits(text)
 }
 
 /** Turns a text column into numbers when, and only when, no value loses anything by it. */

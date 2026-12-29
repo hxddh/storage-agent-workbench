@@ -30,6 +30,7 @@ beforeEach(() => {
   env = freshHome()
 })
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   env.cleanup()
 })
@@ -350,8 +351,13 @@ describe('analysis', () => {
     await expect(analyzeBucketInventory(driver(), CDN, 'inventory/manifest.json')).rejects.toThrow(
       /describes the bucket "other"/,
     )
-    for (let i = 100; i < 1200; i++)
+    // The newest is the last one written, also when the clock of this machine is set back meanwhile.
+    const start = Date.now()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    for (let i = 100; i < 1200; i++) {
+      vi.setSystemTime(start + i)
       await put(`inventory/other/daily/${i}/manifest.json`, '{}', CDN)
+    }
     const found = await discoverBucketInventories(driver(), CDN)
     expect(found.map((f) => f.manifestKey)).toContain('inventory/other/daily/1199/manifest.json')
   })
@@ -365,6 +371,20 @@ describe('analysis', () => {
     expect(amounts.notes.join()).toMatch(/first digits only/)
     const powers = await sql('v\n1e3\n2e2\n', 'SELECT MAX(v) AS top FROM data WHERE v > 500')
     expect(powers.rows).toEqual([{ top: 1000 }])
+    const distinct = async (...values: string[]) =>
+      (
+        await sql(
+          `v\n${values.join('\n')}\n`,
+          'SELECT COUNT(DISTINCT v) AS n, typeof(MAX(v)) AS type FROM data',
+        )
+      ).rows[0]
+    const text = { n: 2, type: 'text' }
+    expect(await distinct('9007199254740992e0', '9007199254740993e0')).toEqual(text)
+    expect(await distinct('9007199254740992.0', '9007199254740993.0')).toEqual(text)
+    expect(await distinct('0.30000000000000004', '0.10000000000000001')).toEqual({
+      n: 2,
+      type: 'real',
+    })
     const gbk = await sql(
       Buffer.from([...Buffer.from('city\n'), 0xb1, 0xb1, 0xbe, 0xa9, 0x0a]),
       'SELECT * FROM data',
