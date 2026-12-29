@@ -596,11 +596,18 @@ export function App() {
   const hasBooted = Boolean(state)
   useEffect(() => {
     if (!hasBooted) return
+    const settledIds = new Set<string>()
     const es = new EventSource('/api/transfers/stream')
     es.addEventListener('init', (ev) => {
       try {
         const d = JSON.parse((ev as MessageEvent).data) as { jobs: TransferJob[] }
-        setTransfers(d.jobs || [])
+        const jobs = d.jobs || []
+        for (const j of jobs) {
+          if (j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled') {
+            settledIds.add(j.id)
+          }
+        }
+        setTransfers(jobs)
       } catch {
         // ignore
       }
@@ -617,6 +624,14 @@ export function App() {
           }
           return [job, ...prev].slice(0, 50)
         })
+        const isTerminal =
+          job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
+        if (isTerminal && !settledIds.has(job.id)) {
+          settledIds.add(job.id)
+          if (job.status === 'completed' || job.itemsDone > 0) {
+            setViewRefreshNonce((n) => n + 1)
+          }
+        }
       } catch {
         // ignore
       }

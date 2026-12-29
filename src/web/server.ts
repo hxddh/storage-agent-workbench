@@ -2275,10 +2275,20 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     resolveMcpReady()
   }
 
+  const onTransferSettled = (job: TransferJob) => {
+    const isTerminal =
+      job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
+    if (isTerminal && (job.status === 'completed' || job.itemsDone > 0)) {
+      invalidateInsightsCache()
+    }
+  }
+  transferManager.on('update', onTransferSettled)
+
   return {
     url: `http://${urlHost}:${actualPort}`,
     token,
     close: async () => {
+      transferManager.off('update', onTransferSettled)
       for (const closeStream of [...sseClosers]) closeStream()
       for (const { ac } of activeTurns.values()) ac.abort('shutdown')
       for (const { ac } of insightsInFlight.values()) ac.abort('shutdown')

@@ -682,6 +682,28 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           )
         }
 
+        const notifyWhenJobSettles = (
+          job: { id: string; status: string; itemsDone: number },
+          info: { connectionId?: string; bucket?: string; kind: string },
+        ) => {
+          const cb = ctx.onMutationApplied
+          if (!cb) return
+          const isTerminal = (st: string) =>
+            st === 'completed' || st === 'failed' || st === 'cancelled'
+          if (isTerminal(job.status)) {
+            if (job.status === 'completed' || job.itemsDone > 0) cb(info)
+            return
+          }
+          const onUpdate = (updated: { id: string; status: string; itemsDone: number }) => {
+            if (updated.id !== job.id || !isTerminal(updated.status)) return
+            transferManager.off('update', onUpdate)
+            if (updated.status === 'completed' || updated.itemsDone > 0) {
+              cb(info)
+            }
+          }
+          transferManager.on('update', onUpdate)
+        }
+
         if (action === 'copy') {
           if (!keys || keys.length === 0) throw new Error('keys are required for copy')
           if (!dest_bucket?.trim()) throw new Error('dest_bucket is required for copy')
@@ -702,7 +724,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
             destPrefix: dest_prefix || '',
             storageClass: storage_class,
           })
-          ctx.onMutationApplied?.({
+          notifyWhenJobSettles(job, {
             connectionId: dstConn,
             bucket: dest_bucket.trim(),
             kind: 'copy',
@@ -729,7 +751,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
             destPrefix: dest_prefix || '',
             storageClass: storage_class,
           })
-          ctx.onMutationApplied?.({
+          notifyWhenJobSettles(job, {
             connectionId: dstConn,
             bucket: dest_bucket.trim(),
             kind: 'sync',
@@ -753,7 +775,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
           keys,
           storageClass: storage_class.trim(),
         })
-        ctx.onMutationApplied?.({ connectionId: srcConn, bucket, kind: 'storage_class' })
+        notifyWhenJobSettles(job, { connectionId: srcConn, bucket, kind: 'storage_class' })
         return redactSecrets(JSON.stringify({ action, job }, null, 2))
       },
     }),
