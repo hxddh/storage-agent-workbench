@@ -165,7 +165,7 @@ export async function freezeSteps(
         : resolved,
       { driver, bucket, solves: [...(old?.step.solves ?? []), ...(req.solves ?? [])] },
     )
-    if (independent) await assertGoalsKept([step])
+    if (independent) notes.push(...(await assertGoalsKept([step])))
     if (old) old.step = step
     else frozen.push({ at: i, step })
   }
@@ -203,7 +203,7 @@ export async function freezeSteps(
 
   const steps = frozen.sort((a, b) => a.at - b.at).map((f) => f.step)
   if (steps.length === 0) throw nothingLeft(notes)
-  if (!independent) await assertGoalsKept(steps)
+  if (!independent) notes.push(...(await assertGoalsKept(steps)))
   await confirmFindings(steps, notes, signal)
   return { steps, notes, independent }
 }

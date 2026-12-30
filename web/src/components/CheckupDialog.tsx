@@ -112,8 +112,8 @@ export function CheckupDialog(props: {
         >
           <span>
             {zh
-              ? '复制的内容不含密钥、桶名和对象名。'
-              : 'The copy has no keys, bucket or object names.'}
+              ? '复制的内容不含密钥、账号、桶名、对象名和你自己的地址。'
+              : 'The copy has no keys, accounts, bucket or object names, or addresses of your own.'}
           </span>
           <button
             type="button"

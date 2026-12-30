@@ -3,6 +3,7 @@ import { sameJson } from '../change/config.js'
 import { ChangeError } from '../change/errors.js'
 import { connectionTarget } from '../drivers/registry.js'
 import type { BucketTotals } from '../drivers/types.js'
+import type { DatedReport } from '../engine/dated-folders.js'
 import { getDb, transact } from '../state/db.js'
 import type { BucketFacts } from './evaluate.js'
 import type { Goal } from './types.js'
@@ -23,12 +24,22 @@ export const keyOf = (connection: string): string => {
   return account ? `${place} ${account}` : place
 }
 
+/** Hosts of the clouds themselves. */
+export const OWN_HOSTS: Record<string, RegExp> = {
+  aws: /(^|\.)(amazonaws\.com(\.cn)?|amazonaws\.eu|api\.aws)$/i,
+  oss: /(^|\.)aliyuncs\.com$/i,
+  cos: /(^|\.)(myqcloud\.com|tencentcos\.(cn|com))$/i,
+  bos: /(^|\.)(bcebos\.com|baidubce\.com)$/i,
+}
+
 /** Equal for two connections when the same bucket name means the same bucket. */
 export function storeOf(connection: string): string {
   const place = placeOf(connection)
-  const provider = place.split(' ')[0]!
-  // These give each bucket name out once, whatever the endpoint.
-  return ['aws', 'oss', 'cos', 'bos'].includes(provider) ? provider : place
+  const [cloud = '', endpoint = ''] = place.split(' ')
+  // These give each bucket name out once, whatever the region. Any other host is a store of its own.
+  const own = OWN_HOSTS[cloud.split('-')[0]!]
+  const host = endpoint.replace(/^https?:\/\//i, '').split(/[/:]/)[0]!
+  return own && (!host || own.test(host)) ? cloud : place
 }
 
 const parse = (row: Record<string, unknown>) => JSON.parse(String(row.body))
@@ -64,6 +75,8 @@ export interface StoredFacts extends BucketFacts {
   region?: string
   settingsAt?: string
   totalsAt?: string
+  /** What a look for folders with dates in their names found. Only made when somebody asks. */
+  dated?: { at: string } & (DatedReport | { error: string })
 }
 
 /** The demo lives in the memory of one program, and so does what is known about it. */
@@ -97,7 +110,12 @@ export function loadFacts(place: string): Map<string, StoredFacts> {
 }
 
 /** Forgets the buckets that a complete listing no longer has. */
+/** Accounts whose buckets were listed by this program. One without a bucket leaves no record. */
+const listed = new Set<string>()
+export const wasListed = (place: string) => listed.has(place) || loadFacts(place).size > 0
+
 export function keepFacts(place: string, buckets: string[]): void {
+  listed.add(place)
   const now = new Set(buckets)
   for (const b of demo.keys()) if (place === 'sandbox' && !now.has(b)) demo.delete(b)
   transact((db) => {

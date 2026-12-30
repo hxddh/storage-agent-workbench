@@ -423,7 +423,7 @@ describe('s3', () => {
       ]
     }
     expect(await sent(s3(), 'b')).toEqual(['e', '*'])
-    for (const p of ['r2', 'minio']) expect(await sent(s3(p), 'b')).toEqual([undefined, '*'])
+    for (const p of ['r2', 'minio']) expect(await sent(s3(p), 'b')).toEqual(['e', '*'])
     expect(await sent(s3('s3-compatible'), 'b')).toEqual([undefined, undefined])
     expect(await sent(oss(), 'bkt')).toEqual([undefined, 'true'])
     expect(await sent(cos(), 'bkt-125')).toEqual([undefined, 'true'])

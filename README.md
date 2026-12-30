@@ -81,6 +81,10 @@ A goal is a lasting requirement. Say it in one sentence to the agent, or fill in
 - **"Met" is about the settings.** The provider runs lifecycle rules on its own schedule, and old objects can stay for some days.
 - **In CI:** `sagent goals export > goals.json`, then `sagent check --goals goals.json` exits 2 when a goal is not met and 3 when something could not be checked.
 
+### Data without a rule
+
+On the first page, **Look for it** finds folders that grow by date, such as `logs/dt=2023-12-27/`, and that no lifecycle rule and no goal covers. Set how long to keep them, and one plan writes the rules for all those buckets. It lists names of folders only, with at most 60 requests for a bucket of any size. Folders without dates in their names are only counted, and there is no size for each folder. `sagent unmanaged` prints the same list.
+
 There is no background process. The numbers are read when you open the page, and a provider without a history (OSS) gets one from the days you opened it.
 
 ## How changes work
@@ -105,13 +109,16 @@ One goal can need several steps, such as fixing every finding of a bucket. They 
 - **Governance:** suggestions about access, encryption and lifecycle rules (each can be put away), an editor for bucket settings, Terraform for the result, a CORS check and an offline explanation of failing presigned URLs.
 - **Agent:** knows the bucket, folder and selection you are looking at. It reads freely and proposes changes. Works with Anthropic, OpenAI, Google Gemini, DeepSeek, Qwen, GLM, SiliconFlow, OpenRouter, local Ollama and OpenAI-compatible endpoints.
 - **MCP:** `sagent mcp config` prints the setup for Claude Code, Cursor or Codex. They get the same read tools and the same proposals. Only a person can apply one.
+- **Model check:** `sagent doctor --live` tries your AI model with four small tasks on demo data.
 - **CI:** `sagent audit <bucket> --fail-on high` exits 2 on findings and 3 when something could not be checked.
 
 When something could not be read or was read only in part, it says so instead of showing zero or "none". Costs are estimates from dated list prices.
 
 ## Your credentials
 
-Connections, their keys and your settings are in `~/.storage-agent/state.db`, readable only by your user (`SAGENT_HOME` moves it). They are **not encrypted**. The agent has no shell and cannot write local files. The local files it can read exclude this folder and known credential files such as `~/.aws/credentials` and `~/.ssh`, and known secrets are removed from what it sees and from saved sessions.
+Connections, their keys and your settings are in `~/.storage-agent/state.db`, readable only by your user (`SAGENT_HOME` moves it). They are **not encrypted**. The agent has no shell and cannot write local files. The local files it can read exclude this folder and known credential files such as `~/.aws/credentials` and `~/.ssh`. It asks before it reads anything outside the folder you started it in. Also, known secrets are removed from what it sees and from saved sessions.
+
+Behind a proxy, set `HTTPS_PROXY` (and `NO_PROXY`). When you run from npm or source, also set `NODE_USE_ENV_PROXY=1` for BOS and the AI model.
 
 MCP servers you add in `~/.storage-agent/mcp.json` run with your permissions. A project's own MCP configuration is ignored. Tools of other servers count as writes unless you mark them as reads, and ask you first.
 
@@ -123,5 +130,6 @@ pnpm install
 pnpm lint && pnpm typecheck && pnpm test
 pnpm build          # the workbench (dist-web/) and the server (dist/)
 pnpm test:e2e       # browser tests against the build
+S3_SERVERS=~/go/bin pnpm test:servers   # against real minio and versitygw programs in that folder
 pnpm build:binary   # one self-contained binary: dist-bin/sagent
 ```

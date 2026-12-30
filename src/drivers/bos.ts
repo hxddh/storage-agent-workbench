@@ -65,7 +65,15 @@ async function request(
   try {
     json = text ? JSON.parse(text) : {}
   } catch {
-    throw new BosError('InvalidResponse', 'BOS gave an answer that is not JSON.', res.status)
+    // A gateway or the S3 side of BOS answers an error in its own form. Its status still counts.
+    const said = (tag: string) => new RegExp(`<${tag}>([^<]*)</${tag}>`, 'i').exec(text)?.[1]
+    throw res.ok
+      ? new BosError('InvalidResponse', 'BOS gave an answer that is not JSON.', res.status)
+      : new BosError(
+          said('Code') ?? String(res.status),
+          said('Message') ?? res.statusText,
+          res.status,
+        )
   }
   if (!res.ok) {
     throw new BosError(String(json.code ?? res.status), String(json.message ?? ''), res.status)

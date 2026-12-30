@@ -19,6 +19,7 @@ import {
   requireEtag,
   storageErrorCode,
 } from './errors.js'
+import { proxyAgent } from './proxy.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
@@ -136,6 +137,7 @@ export class OssStorageDriver implements StorageDriver {
   readonly getBucketTotals?: StorageDriver['getBucketTotals']
   private readonly profile: StorageProfile
   private readonly regions = new Map<string, Promise<string>>()
+  private readonly proxy = proxyAgent()
 
   constructor(profile: StorageProfile) {
     this.id = profile.name
@@ -169,6 +171,7 @@ export class OssStorageDriver implements StorageDriver {
       headerEncoding: 'latin1',
       secure: !this.endpoint?.startsWith('http://'),
       timeout: 60_000,
+      ...(this.proxy ? { httpsAgent: this.proxy } : {}),
       ...agents,
     } as OSS.Options)
     // Without this the SDK reads a web page as a result with nothing in it.
@@ -391,7 +394,7 @@ export class OssStorageDriver implements StorageDriver {
     // ali-oss cannot cancel a request, so data goes through connections that can be cut.
     const agents = {
       agent: new http.Agent({ keepAlive: true }),
-      httpsAgent: new https.Agent({ keepAlive: true }),
+      httpsAgent: proxyAgent() ?? new https.Agent({ keepAlive: true }),
     }
     const sender = this.newClient(region, bucket, agents)
     const cut = () => {
@@ -618,6 +621,16 @@ export class OssStorageDriver implements StorageDriver {
     const c = await this.clientFor(bucket)
     if (Object.keys(tags).length === 0) await c.deleteObjectTagging(checkKey(key))
     else await c.putObjectTagging(checkKey(key), tags)
+  }
+
+  async getVersioning(bucket: string): Promise<BucketGovernance['versioning']> {
+    try {
+      const { bucket: info } = await (await this.clientFor(bucket)).getBucketInfo(bucket)
+      if (!info) return 'Unknown'
+      return ['Enabled', 'Suspended'].includes(info.Versioning) ? info.Versioning : 'Disabled'
+    } catch {
+      return 'Unknown'
+    }
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {

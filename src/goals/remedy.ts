@@ -24,7 +24,7 @@ export function sectionsToChange(
 ): ConfigSection[] {
   if (goal.rule.kind === 'capacity') {
     throw unsupported(
-      'No setting limits the size of a bucket. Decide what can be deleted or moved.',
+      'No setting limits the size of a bucket. Decide what can be deleted or moved: folders that no rule looks after are listed under unmanaged data.',
     )
   }
   if (goal.rule.kind !== 'private') return ['lifecycle']
@@ -106,7 +106,7 @@ function lifecycleFor(
   const set = new RuleSet([...rules])
   const { rule } = goal
   const open = new Set(
-    lifecycleProblems(goal, exceptions, rules, versioned).problems.map((p) => p.key),
+    lifecycleProblems(goal, exceptions, rules, versioned, at.provider).problems.map((p) => p.key),
   )
   const within = (
     field: 'expirationDays' | 'noncurrentExpirationDays' | 'abortIncompleteMultipartDays',

@@ -1,4 +1,5 @@
 /** Small HTTP helpers: JSON in and out, static assets, and one mapping from errors to statuses. */
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
@@ -162,6 +163,34 @@ function diskAsset(path: string): { contentType: string; body: Buffer } | null {
   }
 }
 
+/** Allows exactly the inline scripts that are in this page. */
+export function scriptHashes(html: string): string {
+  return [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map(([, code]) => `'sha256-${createHash('sha256').update(code!).digest('base64')}'`)
+    .join(' ')
+}
+
+const pagePolicy = (html: string) =>
+  [
+    "default-src 'self'",
+    `script-src 'self' ${scriptHashes(html)}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    // The desktop shell answers its own calls under these.
+    "connect-src 'self' ipc: http://ipc.localhost",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ')
+
+/** Another local page could otherwise show this one in a frame and lead clicks astray. */
+export function protect(res: ServerResponse): void {
+  res.setHeader('x-content-type-options', 'nosniff')
+  res.setHeader('x-frame-options', 'DENY')
+}
+
 export function serveAsset(path: string, res: ServerResponse): boolean {
   const key = path === '/' ? '/index.html' : path
   const embedded = EMBEDDED_WEB_ASSETS[key]
@@ -174,6 +203,9 @@ export function serveAsset(path: string, res: ServerResponse): boolean {
   if (!asset) return false
   res.writeHead(200, {
     'content-type': asset.contentType,
+    ...(asset.contentType.startsWith('text/html')
+      ? { 'content-security-policy': pagePolicy(asset.body.toString('utf8')) }
+      : {}),
     'cache-control': key.startsWith('/assets/')
       ? 'public, max-age=31536000, immutable'
       : 'no-cache',

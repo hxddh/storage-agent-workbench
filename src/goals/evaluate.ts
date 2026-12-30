@@ -179,7 +179,7 @@ function onlyPlain(raw: unknown): boolean {
       (PLAIN.has(k.toLowerCase()) && onlyPlain(v)),
   )
 }
-const certain = (r: LifecycleRuleView) =>
+export const certain = (r: LifecycleRuleView) =>
   fullyDescribed(r) || (r.minObjectSizeBytes === undefined && onlyPlain(r.raw))
 
 /** A BOS rule can name several places in the bucket, and patterns. Each gets a rule of its own here. */
@@ -223,7 +223,7 @@ export function coldness(storageClass: string): number | undefined {
 }
 
 /** An enabled rule that deletes at a time our fields do not show, such as a fixed date. */
-function deletesUnseen(r: LifecycleRuleView): boolean {
+export function deletesUnseen(r: LifecycleRuleView): boolean {
   if (r.status !== 'Enabled' || r.expirationDays || fullyDescribed(r)) return false
   const raw = JSON.stringify(r.raw ?? {})
   if (
@@ -235,12 +235,15 @@ function deletesUnseen(r: LifecycleRuleView): boolean {
   return /"expiration":/i.test(raw) && !/"expiredobjectdeletemarker":/i.test(raw)
 }
 
+const removesUploads = (r: LifecycleRuleView) => r.abortIncompleteMultipartDays !== undefined
+
 export function lifecycleProblems(
   goal: GoalSpec,
   exceptions: GoalException[],
   all: LifecycleRuleView[],
   /** The bucket keeps, or may keep, old versions. */
   versioned: boolean,
+  provider?: CloudProvider,
 ): Found {
   const out = nothing()
   const rules = all.flatMap(perPrefix)
@@ -309,7 +312,11 @@ export function lifecycleProblems(
     }
   } else if (rule.kind === 'cleanup') {
     for (const p of prefixesOf(goal)) {
-      if (rule.uploadsDays) {
+      if (rule.uploadsDays && provider === 'minio' && !rules.some(removesUploads)) {
+        out.unknown.push(
+          'MinIO removes unfinished uploads by a setting of the server, after 24 hours unless it was changed. It cannot be read here, and no rule for it can be added.',
+        )
+      } else if (rule.uploadsDays) {
         need(p, rule.uploadsDays, 'abortIncompleteMultipartDays', {
           none: 'No rule removes unfinished uploads',
           late: (n) => `Unfinished uploads are removed only after ${days(n)}`,
@@ -375,7 +382,7 @@ export function judgeLifecycle(
   // A store without versioning keeps no old versions.
   const unclear = s.versioning === 'Unknown' || s.unreadableSections?.includes('versioning')
   const judge = (versioned: boolean) =>
-    lifecycleProblems(goal, exceptions, s.lifecycleRules, versioned)
+    lifecycleProblems(goal, exceptions, s.lifecycleRules, versioned, s.provider)
   // Suspended buckets still hold the versions they had.
   const out = judge(!unclear && s.versioning !== 'Disabled')
   if (unclear && judge(true).problems.length > out.problems.length) {

@@ -1,5 +1,47 @@
 # Changelog
 
+## 64.0.0
+
+Find the data nobody looks after, say how long it may stay, and let a rule do the rest. This version also makes goals hold in cases where they could be passed by, and is the first one tested against S3 servers that are not simulated.
+
+### Before you upgrade
+
+- **Not tested with a real cloud account or a real AI model.** New in this version: automatic tests against real MinIO and Versity Gateway servers.
+- **The agent asks before it reads a local file outside the folder you started it in.** Before, it could read everything except known credential files.
+- For AWS connections in China or GovCloud, suggestions you had put away come back once, and the size history starts again.
+
+### New
+
+- **Data without a rule.** On the first page, "Look for it" finds folders that grow by date, such as `logs/dt=2023-12-27/`, and that no lifecycle rule and no goal covers: "`logs/` piling up since 2023-12-27". The same folder in several buckets of a connection is one entry. From there you set how long to keep it, and one plan writes the rules for all buckets.
+  - It lists names of folders only, with at most 60 requests for a bucket of any size, and only when you ask.
+  - When a folder also holds other names, or too many to see all, only the dated names are meant, such as `logs/20*`, so a rule does not reach the rest.
+  - A folder without dates in its names is counted, but nothing is claimed about it. There is no size for each folder. The dates are a hint; a rule counts from the time an object was written.
+- **A size goal that is exceeded leads there.** Before, it only said that no setting limits a bucket.
+- The agent and MCP clients read the same with `inspect_storage` `unmanaged`, scripts with `sagent unmanaged`.
+- **`sagent doctor --live` tries the AI model** with four small tasks on demo data: does it read before it answers, does it put everything in one plan, does it state a goal exactly, does it ignore orders written in a file. It uses a few requests of your model.
+- **Proxy.** Requests to AWS, OSS and COS use `HTTPS_PROXY` and `NO_PROXY`.
+
+### Goals hold better
+
+- What was written since the last measurement counts toward a size goal, so many small uploads can no longer pass it one by one.
+- A goal also holds when the same bucket is reached through another connection.
+- Goals that contradict each other are found even before the buckets are known.
+
+### Security and privacy
+
+- The copied result of the connection check could still hold account numbers, email addresses, names of other buckets, encoded object names and your own server address. These are taken out.
+- More credential files are never read: `kubectl`, Docker, `gh`, npm, Alibaba and Tencent CLI, GnuPG, private keys.
+- The workbench cannot be shown inside another website, and runs only its own scripts.
+
+### Fixed
+
+- **MinIO:** changing the storage class and editing a file in place failed. A cleanup goal for unfinished uploads was offered a rule MinIO refuses; it now says that MinIO does this itself.
+- MinIO and R2: an edited file is only saved when nobody else has changed it, where the service supports the check.
+- The filter and the print button of the exported audit report did nothing. In the desktop app the report did not open.
+- SQL on a file read only its first 5,000 rows. It now reads up to 50,000, and says when there are more.
+- BOS in Wuhan (`fwh`) and Hong Kong (`hkg`) is reached over http, because their S3 address has no https. Errors of BOS that are not JSON are shown with their code.
+- AWS China and GovCloud count as places of their own, so two buckets with the same name are not mixed up.
+
 ## 63.0.0
 
 Say once what must stay true about your buckets. The first page shows what does not meet it, one approval fixes it, and changes that would break it are stopped.

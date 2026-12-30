@@ -170,8 +170,7 @@ function recordGoal(
     const clash = listGoals().find(
       (g) =>
         g.id !== after.id &&
-        (places.some((p) => contradiction(g, after, p)) ||
-          (places.length === 0 && sameJson(g.scope, after.scope) && contradiction(g, after))),
+        (contradiction(g, after) || places.some((p) => contradiction(g, after, p))),
     )
     if (clash) {
       throw new ChangeError(
@@ -292,6 +291,10 @@ export async function applyChange(
       : [{ ...proposed, op: proposed.op.kind === 'put' ? { ...proposed.op, size } : proposed.op }],
   )
   let change = claimChange(id)
+  // The size that arrived counts towards a limit until the provider measures the bucket again.
+  if (change.op.kind === 'put' && size !== undefined && body?.length !== undefined) {
+    change = { ...change, op: { ...change.op, size } }
+  }
   const publish = (next: Change) => {
     change = saveChange(next)
     // saveChange never stores a share link; this in-memory copy is how the caller receives it.
@@ -405,7 +408,7 @@ export async function proposeUndo(id: string, actor: Actor): Promise<Change> {
     return recordGoal(after, before, { actor, undoOf: original })
   }
   const { steps, notes } = await reverseUnits(unitsOf(original))
-  await assertGoalsKept(steps)
+  notes.push(...(await assertGoalsKept(steps)))
   return record(steps, { actor, notes, undoOf: original })
 }
 

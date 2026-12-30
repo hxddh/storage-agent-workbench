@@ -296,6 +296,8 @@ export interface StorageDriver {
   getObjectAcl(bucket: string, key: string): Promise<string | null>
   setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void>
   getBucketGovernance(bucket: string): Promise<BucketGovernance>
+  /** Only this one setting. `Unknown` when it cannot be read. */
+  getVersioning(bucket: string): Promise<BucketGovernance['versioning']>
   /** `null` removes the configuration. */
   putBucketPublicAccessBlock?(bucket: string, cfg: PublicAccessBlockConfig | null): Promise<void>
   putBucketPolicy?(bucket: string, policy: Record<string, unknown> | null): Promise<void>

@@ -587,6 +587,16 @@ export class CosStorageDriver implements StorageDriver {
     }
   }
 
+  async getVersioning(bucket: string): Promise<BucketGovernance['versioning']> {
+    try {
+      const res: any = await this.cos.getBucketVersioning(await this.at(bucket))
+      const status = res?.VersioningConfiguration?.Status
+      return status === 'Enabled' || status === 'Suspended' ? status : 'Disabled'
+    } catch {
+      return 'Unknown'
+    }
+  }
+
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
     const p = await this.at(bucket)
     const { unreadable, read, report } = sectionReader([

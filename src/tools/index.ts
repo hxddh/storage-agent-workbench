@@ -5,7 +5,7 @@ import { applyChange, type ChangeView, changeView, rejectChange } from '../chang
 import { getChange } from '../change/store.js'
 import type { PermissionGate } from '../safety/policy.js'
 import { listSkillSummaries, loadSkill } from '../state/skills.js'
-import { readLocalFile } from './files.js'
+import { assertReadable, folderToAllow, readLocalFile } from './files.js'
 import { INSPECT_DESCRIPTION, inspectShape, inspectStorage } from './inspect.js'
 import { toolText } from './output.js'
 import {
@@ -63,6 +63,9 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       }),
       execute: async (input) => {
         ctx.gate.assertAllowed('read_file', input)
+        assertReadable(ctx.cwd, input.path)
+        const folder = folderToAllow(ctx.cwd, input.path)
+        if (folder) await ctx.gate.askRead(folder, input.path)
         return toolText(readLocalFile({ cwd: ctx.cwd, ...input }))
       },
     }),

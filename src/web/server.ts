@@ -55,6 +55,7 @@ import { goalInput, parseGoal } from '../goals/input.js'
 import { affected, overview, refreshOverview, sizesSince } from '../goals/overview.js'
 import { exceptionsFor, goalText } from '../goals/scope.js'
 import { dismiss, getGoal, listGoals, placeOf } from '../goals/store.js'
+import { dismissCode, findUnmanaged, unmanaged } from '../goals/unmanaged.js'
 import {
   type ApprovalAnswer,
   type ApprovalRequest,
@@ -92,7 +93,9 @@ import {
   HttpError,
   openEvents,
   parseCookies,
+  protect,
   readJson,
+  scriptHashes,
   sendJson,
   serveAsset,
   withIdleLimit,
@@ -191,6 +194,7 @@ function overviewView() {
   return {
     ...rest,
     goals: goals.map(({ goal, ...g }) => ({ id: goal.id, input: goalInput(goal), ...g })),
+    unmanaged: unmanaged(),
   }
 }
 
@@ -854,12 +858,13 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       ({ params: [id], res }) => {
         const report = audits.get(id!)
         if (!report) throw new HttpError(404, 'Run the audit again to export it.')
+        const html = renderAuditHtml(report)
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
-          'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+          'content-security-policy': `default-src 'none'; script-src ${scriptHashes(html)}; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'`,
           'content-disposition': `inline; filename="storage-audit-${report.generatedAt.slice(0, 10)}.html"`,
         })
-        res.end(renderAuditHtml(report))
+        res.end(html)
         return DONE
       },
     ],
@@ -912,6 +917,37 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       async (c) => {
         const { force } = await c.json()
         void refreshOverview({ force: force === true })
+        return overviewView()
+      },
+    ],
+    [
+      'POST',
+      '/api/unmanaged/find',
+      async (c) => {
+        const { buckets } = await c.json()
+        const which = Array.isArray(buckets)
+          ? {
+              buckets: buckets.map((b) => ({
+                connection: required(b, 'connection'),
+                bucket: required(b, 'bucket'),
+              })),
+            }
+          : {}
+        void findUnmanaged(which).catch(() => undefined)
+        return overviewView()
+      },
+    ],
+    [
+      'POST',
+      '/api/unmanaged/dismiss',
+      async (c) => {
+        const { conn, prefix, buckets } = await c.json()
+        if (typeof prefix !== 'string') throw new HttpError(400, 'prefix must be text')
+        if (!Array.isArray(buckets)) throw new HttpError(400, 'buckets must be a list')
+        const place = placeOf(getDriver(optional(conn)).id)
+        for (const bucket of buckets) {
+          dismiss({ place, bucket: String(bucket), code: dismissCode(prefix) }, true)
+        }
         return overviewView()
       },
     ],
@@ -1343,6 +1379,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
   }
 
   const server = createServer((req, res) => {
+    protect(res)
     handle(req, res).catch((err) => {
       if (res.destroyed) return
       if (res.headersSent) {

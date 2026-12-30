@@ -666,7 +666,28 @@ export interface BucketRow {
   sizeError?: string
 }
 
+export interface UnmanagedFolder {
+  connection: string
+  bucket: string
+  prefix: string
+  since: string
+  until?: string
+  mixed?: boolean
+}
+export interface Unmanaged {
+  running: boolean
+  done: number
+  total: number
+  readAt?: string
+  folders: UnmanagedFolder[]
+  undated: number
+  partly: number
+  notRead: Array<{ connection: string; bucket: string; error: string }>
+  never: number
+}
+
 export interface Overview {
+  unmanaged: Unmanaged
   /** The oldest reading behind what is shown. */
   readAt?: string
   progress: {

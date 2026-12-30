@@ -281,3 +281,21 @@ test('says that an audit without findings saw only the first objects', async ({ 
   await openGovernance(page)
   await expect(page.getByTestId('audit-sampled')).toContainText('1 个桶没有看完')
 })
+
+test('the exported report opens, and its filter works', async ({ page, open }) => {
+  await open()
+  await openGovernance(page)
+  const href = await page.locator('a[href*="/report.html"]').getAttribute('href')
+  const report = await page.context().newPage()
+  const errors: string[] = []
+  report.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text())
+  })
+  await report.goto(new URL(href!, page.url()).href)
+  const shown = report.locator('article:visible, tbody tr:visible')
+  const all = await shown.count()
+  expect(all).toBeGreaterThan(0)
+  await report.getByLabel('Filter by bucket or rule').fill('no bucket has this name')
+  await expect(shown).toHaveCount(0)
+  expect(errors).toEqual([])
+})

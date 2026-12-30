@@ -87,8 +87,23 @@ function requireKeys(keys: string[]): string[] {
   return unique
 }
 
+/** Its community edition answers these reads, but refuses the writes. */
+function minioNotes(section: ConfigSection, value: unknown): string[] {
+  if (section === 'cors') {
+    return [
+      'The community edition of MinIO has no CORS rules for a bucket and will refuse this. There, CORS is a setting of the whole server.',
+    ]
+  }
+  const rules = section === 'lifecycle' ? (value as ConfigValues['lifecycle']).rules : []
+  return rules.some((r) => r.abortIncompleteMultipartDays !== undefined)
+    ? [
+        'The community edition of MinIO refuses rules that abort unfinished uploads. It aborts them itself.',
+      ]
+    : []
+}
+
 async function keepsVersions(driver: StorageDriver, bucket: string): Promise<boolean> {
-  return (await driver.getBucketGovernance(bucket)).versioning === 'Enabled'
+  return (await driver.getVersioning(bucket)) === 'Enabled'
 }
 
 async function statAll(driver: StorageDriver, bucket: string, keys: string[]) {
@@ -414,6 +429,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           throw new ChangeError('invalid', (err as Error).message)
         }
       }
+      if (driver.provider === 'minio') notes.push(...minioNotes(section, value))
       const op = configOp(section, before, value as ConfigValues[typeof section])
       let risks: Risk[] = []
       if (section === 'lifecycle') {

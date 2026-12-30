@@ -37,7 +37,7 @@ const wordsOf = (err: unknown) => redactSecrets(err instanceof Error ? err.messa
 const older = (at: string | undefined, ms: number) => !at || Date.now() - Date.parse(at) > ms
 
 /** Demo data shows up only while nothing is connected, or when a goal names it. */
-function connectionsInUse(goals: GoalSpec[]): string[] {
+export function connectionsInUse(goals: GoalSpec[]): string[] {
   const all = listConnections()
   const own = all.filter((c) => !c.builtIn).map((c) => c.id)
   // Nothing saved: the AWS credentials of this computer, or the demo when there are none.
@@ -139,11 +139,8 @@ const needsSettings = (goals: GoalSpec[], connection: string, bucket: string) =>
       !exceptionsFor(g, connection, bucket).some((e) => !e.prefix),
   )
 
-async function refreshConnection(
-  connection: string,
-  goals: GoalSpec[],
-  opts: { force: boolean; signal?: AbortSignal },
-) {
+/** The buckets of a connection. Undefined when they cannot be listed and none is known by name. */
+export async function listConnection(connection: string): Promise<StoredFacts[] | undefined> {
   const driver = getDriver(connection)
   const key = keyOf(connection)
   let listed: Array<{ name: string; region?: string }>
@@ -156,11 +153,11 @@ async function refreshConnection(
     failures.delete(connection)
   } catch (err) {
     failures.set(connection, wordsOf(err))
-    if (!driver.defaultBucket) return
+    if (!driver.defaultBucket) return undefined
     listed = [{ name: driver.defaultBucket }]
   }
   const known = loadFacts(key)
-  const all = listed.map((b): StoredFacts => {
+  return listed.map((b): StoredFacts => {
     const facts: StoredFacts = {
       ...known.get(b.name),
       place: key,
@@ -172,6 +169,17 @@ async function refreshConnection(
     if (!known.has(b.name)) saveFacts(facts)
     return facts
   })
+}
+
+async function refreshConnection(
+  connection: string,
+  goals: GoalSpec[],
+  opts: { force: boolean; signal?: AbortSignal },
+) {
+  const all = await listConnection(connection)
+  if (!all) return
+  const driver = getDriver(connection)
+  const key = keyOf(connection)
   const settings = all.filter(
     (f) =>
       needsSettings(goals, connection, f.bucket) &&
@@ -281,15 +289,15 @@ export interface Overview {
   demo: boolean
 }
 
-function storedFacts(goals: GoalSpec[]): StoredFacts[] {
-  return connectionsInUse(goals).flatMap((connection) => {
+export function storedFacts(goals: GoalSpec[], only?: string): StoredFacts[] {
+  return (only ? [only] : connectionsInUse(goals)).flatMap((connection) => {
     // Two connections can share an account. Each shows its own name.
     return [...loadFacts(keyOf(connection)).values()].map((f) => ({ ...f, connection }))
   })
 }
 
 /** One entry for a bucket that several connections reach: the one that says most. */
-function once<T extends { connection: string; bucket: string }>(
+export function once<T extends { connection: string; bucket: string }>(
   rows: T[],
   vague: (row: T) => boolean,
 ): T[] {
@@ -339,6 +347,14 @@ export function report(goal: Goal, facts = storedFacts([goal])): GoalReport {
   return { goal, text: goalText(goal), counts, buckets }
 }
 
+export const listingFailed = (connection: string, err: unknown) =>
+  void failures.set(connection, wordsOf(err))
+export const failuresOf = (connections: string[]) =>
+  connections.flatMap((connection) => {
+    const error = failures.get(connection)
+    return error ? [{ connection, error }] : []
+  })
+
 export function overview(goals = listGoals()): Overview {
   const facts = storedFacts(goals)
   const inUse = connectionsInUse(goals)
@@ -366,10 +382,7 @@ export function overview(goals = listGoals()): Overview {
         ...(f.totalsError ? { sizeError: f.totalsError } : {}),
       }
     }),
-    failures: inUse.flatMap((connection) => {
-      const error = failures.get(connection)
-      return error ? [{ connection, error }] : []
-    }),
+    failures: failuresOf(inUse),
     read: facts.length > 0 || Boolean(progress.finishedAt),
     demo: inUse.length === 1 && inUse[0] === 'sandbox',
   }

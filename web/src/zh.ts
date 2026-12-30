@@ -1265,6 +1265,29 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['The old versions stay for {} day{} more.', '旧版本还会再保留 $1 天。'],
   ['The old versions stay for {} day{} more under "{}".', '"$3" 下旧版本还会再保留 $1 天。'],
   ['No rule removes unfinished uploads.', '没有规则会清理未完成的上传。'],
+  [
+    'MinIO removes unfinished uploads by a setting of the server, after 24 hours unless it was changed. It cannot be read here, and no rule for it can be added.',
+    'MinIO 由服务器设置来清理未完成的上传，默认 24 小时后清理。这里读不到这个设置，也无法为它添加规则。',
+  ],
+  [
+    'Abort old uploads. MinIO aborts them itself after the time in stale_uploads_expiry.',
+    '中止旧的上传。MinIO 会在 stale_uploads_expiry 设定的时间后自行中止它们。',
+  ],
+  [
+    'The community edition of MinIO has no CORS rules for a bucket and will refuse this. There, CORS is a setting of the whole server.',
+    'MinIO 社区版没有桶级跨域规则，会拒绝这项变更。在社区版里，跨域是整个服务器的设置。',
+  ],
+  [
+    'The community edition of MinIO refuses rules that abort unfinished uploads. It aborts them itself.',
+    'MinIO 社区版不接受中止未完成上传的规则，它会自行中止。',
+  ],
+  [
+    'The size of "{}" is not known, so for the goal "{}" only what was written here counts.',
+    '"$1" 的容量未知，所以对于目标 "$2"，只计算在这里写入的数据。',
+  ],
+  ['The proxy {} does not answer.', '代理 $1 没有响应。'],
+  ['The proxy {} refused {} ({}).', '代理 $1 拒绝连接 $2（$3）。'],
+  ['The proxy {} failed: {}', '代理 $1 出错：$2'],
   ['No rule removes unfinished uploads under "{}".', '"$1" 下没有规则会清理未完成的上传。'],
   ['Unfinished uploads are removed only after {} day{}.', '未完成的上传要 $1 天后才清理。'],
   [
@@ -1326,8 +1349,8 @@ const TEXT: Array<[en: string, zh: string]> = [
     '生命周期规则没法单独排除一个目录。请改为只选择目标要管的目录。',
   ],
   [
-    'No setting limits the size of a bucket. Decide what can be deleted or moved.',
-    '没有哪项设置能限制桶的容量，需要你决定删除或转移哪些内容。',
+    'No setting limits the size of a bucket. Decide what can be deleted or moved: folders that no rule looks after are listed under unmanaged data.',
+    '没有哪项设置能限制桶的容量，需要你决定删除或转移哪些内容。可以先看首页“没有规则管的数据”。',
   ],
   [
     'Lifecycle rule "{}" has settings that cannot be edited here (tags, dates, version counts or provider-specific fields). Edit it in the provider console.',

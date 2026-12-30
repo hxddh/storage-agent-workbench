@@ -78,6 +78,7 @@ import {
   bosTotals,
   cloudWatchBucketTotals,
 } from './monitoring.js'
+import { proxyAgent } from './proxy.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
@@ -142,7 +143,11 @@ export function asBosProfile(profile: StorageProfile): StorageProfile {
     ...profile,
     provider: 'bos',
     region,
-    endpoint: scheme ? `${scheme}s3.${region}.bcebos.com` : bosEndpoint(region),
+    // These regions do not answer the S3 protocol over HTTPS, whatever was typed.
+    endpoint:
+      scheme && !BOS_HTTP_ONLY.includes(region)
+        ? `${scheme}s3.${region}.bcebos.com`
+        : bosEndpoint(region),
     defaultBucket: profile.defaultBucket || bucket,
   }
 }
@@ -455,6 +460,8 @@ export class S3StorageDriver implements StorageDriver {
             responseChecksumValidation: 'WHEN_REQUIRED',
           }),
     }
+    const httpsAgent = proxyAgent()
+    if (httpsAgent) config.requestHandler = { httpsAgent }
     this.client = new S3Client(config)
     this.client.middlewareStack.add(checkAnswer, {
       step: 'deserialize',
@@ -503,13 +510,19 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   /**
-   * AWS documents If-Match / If-None-Match for PutObject, CompleteMultipartUpload and CopyObject. R2
-   * and MinIO document "must not exist" for uploads. Others may reject or ignore it, so none is sent.
+   * AWS documents If-Match / If-None-Match for PutObject, CompleteMultipartUpload and CopyObject, and
+   * MinIO has both for uploads. R2 documents If-Match for PutObject only. Others may reject or ignore
+   * it, so none is sent.
    */
-  private preconditions(opts?: WritePrecondition, serverCopy = false) {
-    if (this.provider === 'aws') return { IfMatch: opts?.ifMatch, IfNoneMatch: opts?.ifNoneMatch }
-    const createOnly = (this.provider === 'r2' || this.provider === 'minio') && !serverCopy
-    return createOnly ? { IfNoneMatch: opts?.ifNoneMatch } : {}
+  private preconditions(
+    opts?: WritePrecondition,
+    how: 'put' | 'multipart' | 'copy' = 'multipart',
+  ): { IfMatch?: string; IfNoneMatch?: string } {
+    const both = { IfMatch: opts?.ifMatch, IfNoneMatch: opts?.ifNoneMatch }
+    if (this.provider === 'aws') return both
+    if (how === 'copy') return {}
+    if (this.provider === 'minio' || (this.provider === 'r2' && how === 'put')) return both
+    return this.provider === 'r2' ? { IfNoneMatch: opts?.ifNoneMatch } : {}
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
@@ -732,11 +745,16 @@ export class S3StorageDriver implements StorageDriver {
   ): Promise<{ etag?: string }> {
     const signal = opts?.signal
     signal?.throwIfAborted()
+    const known = body instanceof Readable ? opts?.contentLength : body.byteLength
     const params = {
       Bucket: bucket,
       Key: key,
       ...objectParams(opts),
-      ...this.preconditions(opts),
+      // Less than one part is sent as one PutObject.
+      ...this.preconditions(
+        opts,
+        known !== undefined && known < UPLOAD_PART_BYTES ? 'put' : 'multipart',
+      ),
     }
     if (!(body instanceof Readable) && body.byteLength <= UPLOAD_PART_BYTES) {
       const res = await this.client.send(new PutObjectCommand({ ...params, Body: body }), {
@@ -815,7 +833,7 @@ export class S3StorageDriver implements StorageDriver {
           ...source,
           ...(replace ? attributes : {}),
           MetadataDirective: replace ? 'REPLACE' : 'COPY',
-          ...this.preconditions(opts, true),
+          ...this.preconditions(opts, 'copy'),
         }),
       )
       return { etag: cleanEtag(res.CopyObjectResult?.ETag) }
@@ -975,7 +993,9 @@ export class S3StorageDriver implements StorageDriver {
     try {
       const res = await this.client.send(new GetObjectAclCommand({ Bucket: bucket, Key: key }))
       const grants = res.Grants ?? []
-      if (grants.some((g) => !g.Grantee?.URI && g.Grantee?.ID !== res.Owner?.ID)) return 'custom'
+      // MinIO has no object ACLs and answers with one grant to nobody in particular.
+      const other = (g: Grant) => !g.Grantee?.URI && (g.Grantee?.ID || '') !== (res.Owner?.ID || '')
+      if (grants.some(other)) return 'custom'
       const acl = describeAcl(grants)
       if (acl === 'private') return null
       // The other results are combinations no canned ACL can express.
@@ -996,6 +1016,15 @@ export class S3StorageDriver implements StorageDriver {
         },
       }),
     )
+  }
+
+  async getVersioning(bucket: string): Promise<BucketGovernance['versioning']> {
+    try {
+      const res = await this.client.send(new GetBucketVersioningCommand({ Bucket: bucket }))
+      return res.Status === 'Enabled' || res.Status === 'Suspended' ? res.Status : 'Disabled'
+    } catch (err) {
+      return this.isUnsupported(err) ? 'Disabled' : 'Unknown'
+    }
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
@@ -1055,7 +1084,7 @@ export class S3StorageDriver implements StorageDriver {
             maxAgeSeconds: c.MaxAgeSeconds,
           }))
         },
-        /^NoSuchCORSConfiguration$/,
+        /^No(Such)?CORSConfiguration$/,
       ),
       read('logging', () => this.client.send(new GetBucketLoggingCommand({ Bucket }))),
       read('acl', async () => {
