@@ -28,6 +28,11 @@ const intentSchema = z.discriminatedUnion('type', [
     days: z.number().int().min(1).max(3650).optional(),
   }),
   z.strictObject({
+    type: z.literal('goal'),
+    goal: z.string().min(1),
+    section: z.enum(CONFIG_SECTIONS).optional(),
+  }),
+  z.strictObject({
     type: z.literal('delete'),
     items: z.array(z.strictObject({ key: Key, versionId: z.string().min(1).optional() })).min(1),
   }),

@@ -24,6 +24,7 @@ import {
   changeEvents,
   changeView,
   proposeChange,
+  proposeGoal,
   proposePlan,
   proposeUndo,
   rejectChange,
@@ -40,6 +41,7 @@ import {
   PROVIDER_CATALOG,
 } from '../drivers/registry.js'
 import { type AuditReport, renderAuditHtml, runAudit, runDemoAudit } from '../engine/audit.js'
+import { checkConnection } from '../engine/checkup.js'
 import { probeCors } from '../engine/cors.js'
 import { scanDeletedObjects } from '../engine/deleted.js'
 import { analyzeBucketInventory, discoverBucketInventories } from '../engine/inventory.js'
@@ -49,6 +51,10 @@ import { searchBucketObjects } from '../engine/search.js'
 import { MAX_FOLDER_REQUESTS, readSpace } from '../engine/space.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { APP_VERSION } from '../generated/assets.js'
+import { goalInput, parseGoal } from '../goals/input.js'
+import { affected, overview, refreshOverview, sizesSince } from '../goals/overview.js'
+import { exceptionsFor, goalText } from '../goals/scope.js'
+import { dismiss, getGoal, listGoals, placeOf } from '../goals/store.js'
 import {
   type ApprovalAnswer,
   type ApprovalRequest,
@@ -179,6 +185,15 @@ function stepIndexes(raw: unknown): number[] | undefined {
   return raw as number[]
 }
 
+/** Goals in the flat form, which is what the form of the page fills in. */
+function overviewView() {
+  const { goals, ...rest } = overview()
+  return {
+    ...rest,
+    goals: goals.map(({ goal, ...g }) => ({ id: goal.id, input: goalInput(goal), ...g })),
+  }
+}
+
 /** Every bucket a change can write to, so that open pages reload the right ones. */
 function placesOf(
   conn: string,
@@ -188,10 +203,12 @@ function placesOf(
   const all =
     op.kind === 'plan'
       ? op.steps.flatMap((s) => placesOf(s.connectionId, s.bucket, s.op))
-      : [
-          { conn, bucket },
-          ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
-        ]
+      : op.kind === 'goal'
+        ? []
+        : [
+            { conn, bucket },
+            ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
+          ]
   return [...new Map(all.map((p) => [JSON.stringify(p), p])).values()]
 }
 
@@ -249,7 +266,7 @@ function describeWorkbench(raw: unknown): string | undefined {
     `connection: ${quoted(wb.conn || 'sandbox')}`,
     `bucket: ${quoted(wb.bucket)}`,
     `prefix: ${quoted(wb.prefix || '')}`,
-    `view: ${quoted(wb.activeTab || 'objects')}`,
+    `view: ${quoted(wb.activeTab || 'home')}`,
     ...(text(wb.inspectedKey) ? [`open object: ${quoted(wb.inspectedKey)}`] : []),
     ...(selected.length > 0
       ? [
@@ -570,6 +587,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       },
     ],
 
+    [
+      'GET',
+      '/api/connections/:id/checkup',
+      ({ params: [id], query }) => checkConnection(getDriver(id), query.get('bucket') ?? undefined),
+    ],
+
     // ── Reads ───────────────────────────────────────────────────────────────────────────
     [
       'GET',
@@ -881,6 +904,93 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       async (c) => explainPresignedUrl(required(await c.json(), 'url').trim()),
     ],
 
+    // ── Goals and all buckets ───────────────────────────────────────────────────────────
+    ['GET', '/api/overview', () => overviewView()],
+    [
+      'POST',
+      '/api/overview/refresh',
+      async (c) => {
+        const { force } = await c.json()
+        void refreshOverview({ force: force === true })
+        return overviewView()
+      },
+    ],
+    [
+      'POST',
+      '/api/goals/preview',
+      async (c) => {
+        const { goal, id, read } = await c.json()
+        const spec = parseGoal(goal)
+        const others = listGoals().filter((g) => g.id !== id)
+        // Reads what is not known about these buckets. The page asks again, without this, until that
+        // has ended.
+        if (read === true) void refreshOverview({ goals: [...others, spec] })
+        const buckets = affected(spec)
+        const unused = spec.exceptions
+          .filter(
+            (e) =>
+              !buckets.some(
+                (b) =>
+                  exceptionsFor({ ...spec, exceptions: [e] }, b.connection, b.bucket).length > 0,
+              ),
+          )
+          .map((e) => e.bucket)
+        return { text: goalText(spec), buckets, unused, running: overview([]).progress.running }
+      },
+    ],
+    [
+      'POST',
+      '/api/goals',
+      async (c) => {
+        const { goal, id, remove, from } = await c.json()
+        const change = proposeGoal({
+          id: optional(id),
+          spec: remove === true ? null : parseGoal(goal),
+          from: from ? parseGoal(from) : undefined,
+          actor: 'human',
+        })
+        return change.needsConfirm ? changeView(change) : apply(change.id, false)
+      },
+    ],
+    [
+      'POST',
+      '/api/goals/:id/fix',
+      async (c) => {
+        const goal = getGoal(c.params[0]!)
+        if (!goal) throw new HttpError(404, 'This goal does not exist any more.')
+        const { buckets } = await c.json()
+        if (!Array.isArray(buckets)) throw new HttpError(400, 'buckets must be a list')
+        const plan = await proposePlan({
+          goal: goalText(goal),
+          steps: buckets.map((b: Record<string, unknown>) => ({
+            connectionId: required(b, 'conn'),
+            bucket: required(b, 'bucket'),
+            intent: { type: 'goal' as const, goal: goal.id },
+          })),
+          actor: 'human',
+          signal: untilClosed(c.res),
+        })
+        return changeView(plan)
+      },
+    ],
+    [
+      'POST',
+      '/api/suggestions/dismiss',
+      async (c) => {
+        const body = await c.json()
+        dismiss(
+          {
+            place: placeOf(getDriver(optional(body.conn)).id),
+            bucket: required(body, 'bucket'),
+            code: required(body, 'code'),
+          },
+          body.on !== false,
+        )
+        scans.clear()
+        return { ok: true }
+      },
+    ],
+
     // ── Changes: the only way to write ──────────────────────────────────────────────────
     [
       'GET',
@@ -941,7 +1051,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       ({ params: [id] }) => {
         const change = getChange(id!)
         if (!change) throw new HttpError(404, `Change "${id}" not found.`)
-        return changeView(change, true)
+        return { ...changeView(change, true), sizes: sizesSince(change) }
       },
     ],
     [

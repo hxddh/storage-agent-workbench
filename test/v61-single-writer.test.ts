@@ -12,7 +12,9 @@ const files = (dir: string): string[] =>
 const driverMethods = [
   ...readFileSync(join(root, 'src/drivers/types.ts'), 'utf8').matchAll(/^ {2}(\w+)\??\(/gm),
 ].map((m) => m[1]!)
-const isRead = (name: string) => /^(get|list|stat|test|read|close)/.test(name)
+// `checkLifecycle` only looks at rules, and `probes` are the reads of the connection check.
+const isRead = (name: string) =>
+  /^(get|list|stat|test|read|close)/.test(name) || ['checkLifecycle', 'probes'].includes(name)
 const writes = driverMethods.filter((name) => !isRead(name))
 
 it('knows every write method of a driver', () => {
@@ -21,6 +23,7 @@ it('knows every write method of a driver', () => {
     'copyObject',
     'createBucket',
     'deleteObjects',
+    'putBucketAcl',
     'putBucketCors',
     'putBucketEncryption',
     'putBucketLifecycle',
@@ -44,6 +47,13 @@ it('imports cloud SDKs only in the drivers', () => {
   const sdk = /from '(@aws-sdk\/|ali-oss|cos-nodejs-sdk)/
   const users = files('src').filter((f) => sdk.test(readFileSync(join(root, f), 'utf8')))
   expect(users.filter((f) => !f.startsWith('src/drivers/'))).toEqual([])
+})
+
+it('uses the own API of BOS, which can write too, only in its driver', () => {
+  const users = files('src').filter((f) =>
+    /\bBosSettings\b/.test(readFileSync(join(root, f), 'utf8')),
+  )
+  expect(users.sort()).toEqual(['src/drivers/bos.ts', 'src/drivers/s3.ts'])
 })
 
 it('applies a change only from the places where a person decides', () => {

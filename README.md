@@ -4,7 +4,9 @@
 
 # Storage Agent (`sagent`)
 
-A workbench and an agent for object storage: AWS S3, Alibaba Cloud OSS (阿里云), Tencent Cloud COS (腾讯云), Cloudflare R2, MinIO / Ceph and other S3-compatible stores, through the official SDKs. Baidu BOS (百度云) is experimental. It runs on your computer and talks to your clouds directly.
+A workbench and an agent for object storage: AWS S3, Alibaba Cloud OSS (阿里云), Tencent Cloud COS (腾讯云), Cloudflare R2, MinIO / Ceph, other S3-compatible stores and Baidu BOS (百度云, experimental). It runs on your computer and talks to your clouds directly.
+
+**Say once what must stay true about your buckets. The first page shows which ones do not meet it, one approval fixes them, and changes that would break it are stopped.**
 
 **Anyone, person or agent, can read without worry. Every write takes the same path: you see it first, it does not overwrite newer data unasked, and it leaves a receipt.**
 
@@ -61,6 +63,26 @@ cp dist-bin/sagent apps/desktop/src-tauri/binaries/sagent-aarch64-apple-darwin
 
 ---
 
+## Goals
+
+A goal is a lasting requirement. Say it in one sentence to the agent, or fill in a form. It takes effect when you confirm the exact sentence. There are five kinds:
+
+| Goal | Example |
+| --- | --- |
+| Not public | No bucket is public, except `site` (our website) |
+| How long to keep | Objects under `logs/` are deleted after 30 days. Contracts are kept for at least 365 days |
+| Move to colder storage | Moved to infrequent access after 90 days |
+| Clean up | Unfinished uploads are removed after 7 days, old versions after 30 |
+| Size | One bucket holds at most 5 TiB, or grows by at most 500 GiB in 30 days |
+
+- **The first page** counts for every goal how many buckets meet it, do not, or cannot be judged, and lists all buckets with size, object count and growth. It reads settings and monitoring and never lists objects, so the size of a bucket makes no difference.
+- **Fix** puts what is needed in all those buckets into one plan. You approve once, and the buckets are checked again.
+- **A change that breaks a goal is refused**, whether you, the agent or an MCP client proposes it. Change the goal first, or add an exception with a reason. Only what goes through this tool can be stopped: "keep for at least" does not replace an object lock. Size goals are compared with the last size the provider measured.
+- **"Met" is about the settings.** The provider runs lifecycle rules on its own schedule, and old objects can stay for some days.
+- **In CI:** `sagent goals export > goals.json`, then `sagent check --goals goals.json` exits 2 when a goal is not met and 3 when something could not be checked.
+
+There is no background process. The numbers are read when you open the page, and a provider without a history (OSS) gets one from the days you opened it.
+
 ## How changes work
 
 The workbench, the agent, MCP clients and the CLI never write to your storage themselves. They propose a **change**:
@@ -68,7 +90,7 @@ The workbench, the agent, MCP clients and the CLI never write to your storage th
 1. **Propose.** The current state is read and the exact effect is worked out: which objects, which settings, a diff.
 2. **Confirm.** Everything an agent or MCP client proposes waits for you. For your own changes, the workbench asks when one can lose data, make something public, lock you out, overwrite something or change bucket settings. Nothing switches this off.
 3. **Apply.** The state is read again. If someone changed it in the meantime, the change stops instead of overwriting it. The result is read back where the provider allows it.
-4. **Receipt.** **Governance → Change history** (or `sagent changes`) shows what was done, what failed and what can be undone. Undo is itself a change, with the same checks.
+4. **Receipt.** **Changes** (or `sagent changes`) shows what was done, what failed and what can be undone. Undo is itself a change, with the same checks.
 
 A change can be undone only when the old state was kept, such as bucket settings, tags or a versioned delete. The receipt says so when it cannot.
 
@@ -78,13 +100,14 @@ One goal can need several steps, such as fixing every finding of a bucket. They 
 
 - **Files:** browse, search, upload folders, copy and sync within and across clouds, edit text in place, share links, tags, storage classes, restore deleted objects in versioned buckets.
 - **Look inside data:** Parquet, CSV, TSV and JSON Lines previews, and SQL (SQLite) on them without downloading the whole file.
+- **Connection check:** tries each read of a connection and shows what the provider answers, without keys or names, so you can send the result to someone.
 - **Insights:** size, cost and trend of a bucket from the provider's own monitoring (AWS, OSS, COS, BOS), whatever its size. For a folder you choose: what takes the space, object sizes, storage classes and the largest objects, read within a fixed number of requests. It also reads Delta Lake, Iceberg and Lance table metadata.
-- **Governance:** an audit of access, encryption and lifecycle rules, an editor for bucket settings, Terraform for the result, a CORS check and an offline explanation of failing presigned URLs.
+- **Governance:** suggestions about access, encryption and lifecycle rules (each can be put away), an editor for bucket settings, Terraform for the result, a CORS check and an offline explanation of failing presigned URLs.
 - **Agent:** knows the bucket, folder and selection you are looking at. It reads freely and proposes changes. Works with Anthropic, OpenAI, Google Gemini, DeepSeek, Qwen, GLM, SiliconFlow, OpenRouter, local Ollama and OpenAI-compatible endpoints.
 - **MCP:** `sagent mcp config` prints the setup for Claude Code, Cursor or Codex. They get the same read tools and the same proposals. Only a person can apply one.
 - **CI:** `sagent audit <bucket> --fail-on high` exits 2 on findings and 3 when something could not be checked.
 
-When something could not be read or was read only in part, it says so instead of showing zero, "none" or a score. Costs are estimates from dated list prices.
+When something could not be read or was read only in part, it says so instead of showing zero or "none". Costs are estimates from dated list prices.
 
 ## Your credentials
 

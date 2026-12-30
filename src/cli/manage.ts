@@ -25,6 +25,7 @@ import {
   verifyModelConnection,
 } from '../agent/model.js'
 import { createDriverFromProfile, listConnections, PROVIDER_CATALOG } from '../drivers/registry.js'
+import { checkConnection } from '../engine/checkup.js'
 import { APP_VERSION } from '../generated/assets.js'
 import { findLegacyHome } from '../state/db.js'
 import {
@@ -377,14 +378,16 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
       if (live) {
         const full = userCfg.storageProfiles?.find((x) => x.name === p.name)
         if (full) {
-          const r = await createDriverFromProfile(full).testConnection()
-          if (r.ok) {
-            const detail = r.buckets
-              ? `${r.buckets.length} bucket(s)`
-              : `bucket "${r.checkedBucket}"`
-            ok(`${p.name} [${p.provider}/${p.region}] reachable (${r.latencyMs}ms · ${detail})`)
-          } else {
-            failed(`${p.name} [${p.provider}] failed: ${r.error}${r.hint ? ` (${r.hint})` : ''}`)
+          const checkup = await checkConnection(createDriverFromProfile(full))
+          const broken = checkup.items.filter((i) => i.result === 'failed').length
+          const line = `${p.name} [${checkup.provider}/${checkup.region}] ${checkup.endpoint}`
+          if (broken > 0) failed(`${line}: ${broken} of ${checkup.items.length} checks failed`)
+          else ok(line)
+          for (const i of checkup.items) {
+            const mark = { ok: c.green('✓'), failed: c.red('✗') }[i.result as string] ?? c.dim('○')
+            console.log(
+              `      ${mark} ${i.what}: ${i.result === 'ok' ? c.dim(i.detail) : i.detail}`,
+            )
           }
           continue
         }
@@ -407,7 +410,9 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
   if (!live) {
     console.log('')
     console.log(
-      c.dim('Tip: run "sagent doctor --live" to test live AI & S3/R2/OSS/COS connectivity.'),
+      c.dim(
+        'Tip: run "sagent doctor --live" to try what each connection can read. The output has no keys and no bucket names.',
+      ),
     )
   }
   console.log('')

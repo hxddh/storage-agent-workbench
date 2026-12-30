@@ -817,6 +817,19 @@ export function CopilotSidebar(props: {
             `Analyze cost hotspots and security posture in ${bucketLabel}`,
           ]
     }
+    if (props.activeTab === 'home') {
+      return zh
+        ? [
+            '哪些桶增长最快？给我建议几个合适的目标',
+            '哪些桶不符合目标？列出原因，并给出一个能一次批准的方案',
+            '所有桶都不能公开，未完成的上传 7 天后清理',
+          ]
+        : [
+            'Which buckets grow fastest? Suggest goals that fit them',
+            'Which buckets miss a goal, and why? Put the fixes into one plan',
+            'No bucket may be public, and unfinished uploads go after 7 days',
+          ]
+    }
     if (props.activeTab === 'insights') {
       return zh
         ? [

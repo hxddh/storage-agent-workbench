@@ -1,0 +1,130 @@
+/** Which buckets and keys a goal is about, and the goal as one fixed sentence. */
+import type { GoalException, GoalRule, GoalSpec } from './types.js'
+
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
+function matches(pattern: string, bucket: string): boolean {
+  const source = pattern
+    .split('*')
+    .map((part) => part.replace(/[\\^$.+?()[\]{}|]/g, '\\$&'))
+    .join('.*')
+  return new RegExp(`^${source}$`, 'i').test(bucket)
+}
+
+/** Demo data is only meant when it is named. */
+export function covers(goal: GoalSpec, connection: string, bucket: string): boolean {
+  const { connections, buckets } = goal.scope
+  const byConnection =
+    connections.length > 0
+      ? connections.some((c) => same(c, connection))
+      : !same(connection, 'sandbox')
+  return byConnection && (buckets.length === 0 || buckets.some((p) => matches(p, bucket)))
+}
+
+/** The exceptions of this bucket. One without a folder leaves out the whole bucket. */
+export function exceptionsFor(goal: GoalSpec, connection: string, bucket: string): GoalException[] {
+  return goal.exceptions.filter(
+    (e) => matches(e.bucket, bucket) && (!e.connection || same(e.connection, connection)),
+  )
+}
+
+export const prefixesOf = (goal: GoalSpec): string[] =>
+  goal.scope.prefixes.length > 0 ? goal.scope.prefixes : ['']
+
+/** Some key can start with both. */
+export const overlap = (a: string, b: string) => a.startsWith(b) || b.startsWith(a)
+
+export function reachesKey(goal: GoalSpec, exceptions: GoalException[], key: string): boolean {
+  return (
+    prefixesOf(goal).some((p) => key.startsWith(p)) &&
+    !exceptions.some((e) => key.startsWith(e.prefix ?? ''))
+  )
+}
+
+const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+export function bytesText(bytes: number): string {
+  let i = 0
+  let n = bytes
+  while (n >= 1024 && i < UNITS.length - 1) {
+    n /= 1024
+    i++
+  }
+  return `${Number(n.toFixed(n < 10 ? 2 : 1))} ${UNITS[i]}`
+}
+
+/** Without rounding, so that two different goals never read the same. */
+function exactBytes(bytes: number): string {
+  for (let i = UNITS.length - 1; i > 0; i--) {
+    const n = Number((bytes / 1024 ** i).toFixed(3))
+    if (n >= 1 && Math.round(n * 1024 ** i) === bytes) return `${n} ${UNITS[i]}`
+  }
+  return `${bytes} B`
+}
+
+const days = (n: number) => `${n} day${n === 1 ? '' : 's'}`
+
+export function ruleText(rule: GoalRule): string {
+  const parts: Array<string | false | 0 | undefined> =
+    rule.kind === 'private'
+      ? ['Not public']
+      : rule.kind === 'retention'
+        ? [
+            rule.keepDays && `Kept for at least ${days(rule.keepDays)}`,
+            rule.deleteAfterDays && `Deleted after ${days(rule.deleteAfterDays)}`,
+          ]
+        : rule.kind === 'tiering'
+          ? [
+              `Moved to ${rule.to === 'archive' ? 'archive' : 'infrequent access'} after ${days(rule.afterDays)}`,
+            ]
+          : rule.kind === 'cleanup'
+            ? [
+                rule.uploadsDays && `Unfinished uploads removed after ${days(rule.uploadsDays)}`,
+                rule.oldVersionsDays && `Old versions removed after ${days(rule.oldVersionsDays)}`,
+              ]
+            : [
+                rule.maxBytes && `At most ${exactBytes(rule.maxBytes)}`,
+                rule.maxGrowthBytes &&
+                  `At most ${exactBytes(rule.maxGrowthBytes)} of growth in 30 days`,
+              ]
+  return parts.filter(Boolean).join('; ')
+}
+
+export function goalText(goal: GoalSpec): string {
+  const { connections, buckets, prefixes } = goal.scope
+  const where = [
+    buckets.length > 0 ? buckets.join(', ') : 'all buckets',
+    connections.length > 0 ? `on ${connections.join(', ')}` : '',
+    prefixes.length > 0 ? `under ${prefixes.join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const except = goal.exceptions
+    .map(
+      (e) =>
+        `${e.bucket}${e.prefix ? `/${e.prefix}` : ''}${e.connection ? ` on ${e.connection}` : ''} (${e.reason})`,
+    )
+    .join(', ')
+  return `${ruleText(goal.rule)}: ${where}${except ? `, except ${except}` : ''}`
+}
+
+/** Two goals that this bucket cannot meet at once. Exceptions count: they can keep the goals apart. */
+export function contradiction(
+  a: GoalSpec,
+  b: GoalSpec,
+  at?: { connection: string; bucket: string },
+): boolean {
+  const keep = (g: GoalSpec) => (g.rule.kind === 'retention' ? (g.rule.keepDays ?? 0) : 0)
+  const gone = (g: GoalSpec) =>
+    g.rule.kind === 'retention' ? (g.rule.deleteAfterDays ?? Infinity) : Infinity
+  if (keep(a) <= gone(b) && keep(b) <= gone(a)) return false
+  if (at && !(covers(a, at.connection, at.bucket) && covers(b, at.connection, at.bucket))) {
+    return false
+  }
+  const out = at ? [a, b].flatMap((g) => exceptionsFor(g, at.connection, at.bucket)) : []
+  return prefixesOf(a).some((p) =>
+    prefixesOf(b).some((q) => {
+      const both = p.length > q.length ? p : q
+      return overlap(p, q) && !out.some((e) => both.startsWith(e.prefix ?? ''))
+    }),
+  )
+}

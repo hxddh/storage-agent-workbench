@@ -710,6 +710,10 @@ export class OssStorageDriver implements StorageDriver {
     })
   }
 
+  async putBucketAcl(bucket: string, acl: string): Promise<void> {
+    await (await this.clientFor(bucket)).putBucketACL(bucket, acl)
+  }
+
   async putBucketReferer(bucket: string, cfg: RefererConfig | null): Promise<void> {
     const c = await this.clientFor(bucket)
     if (!cfg) {

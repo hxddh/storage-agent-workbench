@@ -4,7 +4,7 @@ import { fetchChange, messageOf, serverText } from '../api'
 import { CHANGE_EVENT, type ChangeEventDetail, useChanges } from '../changes'
 import type { Lang } from '../i18n'
 import type { AgentActionCard, ChangeView, FixCard, InsightCard, SqlCard } from '../types'
-import { ChangeBadge, ChangeBody, changeTitle } from './ChangeBody'
+import { ChangeBadge, ChangeBody, changeTitle, placeText } from './ChangeBody'
 
 function formatCell(v: unknown): string {
   if (v === null || v === undefined) return '—'
@@ -50,7 +50,7 @@ function ChangeCardView(props: { lang: Lang; changeId: string }) {
                 className="truncate font-mono-num text-[10.5px]"
                 style={{ color: 'var(--text-muted)' }}
               >
-                {change.connectionId} / {change.bucket}
+                {placeText(change)}
               </div>
             </div>
             <ChangeBadge lang={props.lang} status={change.status} />

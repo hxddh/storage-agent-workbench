@@ -190,6 +190,40 @@ describe('a person at a terminal', () => {
   })
 })
 
+describe('goals', () => {
+  const file = () => join(home, 'goals.json')
+  const save = (goals: unknown) => writeFileSync(file(), JSON.stringify(goals))
+  const demo = { connections: ['sandbox'] }
+
+  it('move as a file, and are not added twice', async () => {
+    save([{ kind: 'private', ...demo }])
+    expect((await cli('goals', 'import', file())).code).toBe(0)
+    expect((await cli('goals', 'import', file())).code).toBe(0)
+    expect(JSON.parse((await cli('goals', 'export')).stdout)).toEqual([
+      { kind: 'private', ...demo },
+    ])
+    save([{ kind: 'private', afterDays: 3 }])
+    const bad = await cli('goals', 'import', file())
+    expect(bad.code).not.toBe(0)
+    expect(bad.stderr).toContain('"afterDays" does not belong')
+  })
+
+  it('fail a check in CI when they are not met, or cannot be judged', async () => {
+    save([{ kind: 'cleanup', uploadsDays: 1, ...demo }])
+    const unmet = await cli('check', '--goals', file())
+    expect(unmet.code).toBe(2)
+    expect(unmet.stdout).toContain('sandbox/prod-datalake: No rule removes unfinished uploads.')
+    save([{ kind: 'cleanup', uploadsDays: 30, buckets: ['media-cdn-assets'], ...demo }])
+    const met = await cli('check', '--goals', file(), '--json')
+    expect(met.code).toBe(0)
+    expect(JSON.parse(met.stdout).goals[0].counts).toMatchObject({ met: 1, unmet: 0 })
+    save([{ kind: 'private', buckets: ['no-such-bucket'], ...demo }])
+    expect((await cli('check', '--goals', file())).code).toBe(3)
+    // The file was only checked, not kept.
+    expect(JSON.parse((await cli('goals', '--json')).stdout)).toEqual([])
+  })
+})
+
 describe('several processes', () => {
   it('lets exactly one of eight processes apply a change', async () => {
     const id = (await script(`${newChange}; console.log(c.id)`)).stdout.trim()
@@ -200,6 +234,15 @@ describe('several processes', () => {
     const out = await Promise.all(Array.from({ length: 8 }, () => script(claim)))
     const words = out.map((o) => o.stdout.trim()).sort()
     expect(words).toEqual([...Array(7).fill('state'), 'won'])
+  })
+
+  it('can open a new state file at the same moment', async () => {
+    const at = Date.now() + 1500
+    const open = () =>
+      script(
+        `const { getDb } = await import('$B/state/db.js'); while (Date.now() < ${at}); getDb()`,
+      )
+    await Promise.all(Array.from({ length: 10 }, open))
   })
 
   it('keeps every connection when many processes save at once', async () => {
@@ -264,6 +307,7 @@ describe('MCP', () => {
         'inspect_storage',
         'load_skill',
         'propose_change',
+        'propose_goal',
       ])
       const res = (await client.callTool({
         name: 'propose_change',
@@ -299,6 +343,54 @@ describe('MCP', () => {
         arguments: { operation: 'list', connection: 'typo', bucket: 'b' },
       })) as Result
       expect(bad.isError).toBe(true)
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('proposes goals that wait for a person, and is then stopped by them', async () => {
+    const client = await connect()
+    try {
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const r = (await client.callTool({ name, arguments: args })) as Result
+        return { failed: r.isError, text: r.content[0]!.text }
+      }
+      const proposed = JSON.parse(
+        (await call('propose_goal', { kind: 'cleanup', uploadsDays: 7, connections: ['sandbox'] }))
+          .text,
+      )
+      expect(proposed).toMatchObject({ status: 'pending' })
+      expect(JSON.parse((await cli('goals', '--json')).stdout)).toEqual([])
+      // The tool itself has no way to say yes; this is the button of the workbench.
+      await script(
+        `const { applyChange } = await import('$B/change/kernel.js'); await applyChange('${proposed.id}', { confirmed: true })`,
+      )
+      const read = JSON.parse((await call('inspect_storage', { operation: 'goals' })).text)
+      expect(read.goals[0].counts.unmet).toBeGreaterThan(0)
+      const { versions } = JSON.parse(
+        (
+          await call('inspect_storage', {
+            operation: 'bucket_config',
+            connection: 'sandbox',
+            bucket: 'media-cdn-assets',
+          })
+        ).text,
+      )
+      const stopped = await call('propose_change', {
+        goal: 'Tidy up',
+        steps: [
+          {
+            type: 'config',
+            connection: 'sandbox',
+            bucket: 'media-cdn-assets',
+            section: 'lifecycle',
+            value: { rules: [] },
+            baseVersion: versions.lifecycle,
+          },
+        ],
+      })
+      expect(stopped.failed).toBe(true)
+      expect(stopped.text).toContain('This breaks the goal')
     } finally {
       await client.close()
     }

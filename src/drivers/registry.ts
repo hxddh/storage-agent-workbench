@@ -19,7 +19,7 @@ import {
 } from '../state/files.js'
 import { CosStorageDriver, resolveCosEndpoint } from './cos.js'
 import { OssStorageDriver, ossRegionOfHost } from './oss.js'
-import { S3StorageDriver } from './s3.js'
+import { asBosProfile, S3StorageDriver } from './s3.js'
 import { SandboxStorageDriver } from './sandbox.js'
 import type { DiscoveredConnection, StorageDriver } from './types.js'
 
@@ -46,7 +46,7 @@ export function clearDriverCache(connectionId?: string): void {
 export function createDriverFromProfile(profile: StorageProfile): StorageDriver {
   if (profile.provider === 'oss') return new OssStorageDriver(profile)
   if (profile.provider === 'cos') return new CosStorageDriver(profile)
-  return new S3StorageDriver(profile)
+  return new S3StorageDriver(asBosProfile(profile))
 }
 
 /** Which provider, endpoint and account a connection name stands for right now. */
@@ -365,7 +365,7 @@ export function listConnections(): ConnectionInfo[] {
   const saved = cfg.storageProfiles ?? []
   const fallback = cfg.defaultStorageProfile?.toLowerCase() ?? saved[0]?.name.toLowerCase()
   return [
-    ...saved.map((p) => ({
+    ...saved.map(asBosProfile).map((p) => ({
       id: p.name,
       name: p.name,
       provider: p.provider,

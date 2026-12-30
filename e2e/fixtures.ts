@@ -190,6 +190,11 @@ export const test = base.extend<Fixtures>({
         if (!localStorage.getItem('sagent.lang')) localStorage.setItem('sagent.lang', l)
       }, lang)
       await page.goto(`/?token=${TOKEN}`)
+      const files = page.locator('nav').getByRole('button', { name: /^(文件|Files)/ })
+      await expect(page.locator('main header')).toBeVisible()
+      // On a phone the list of views is folded away.
+      if (!(await files.isVisible())) await page.locator('main header button').first().click()
+      await files.click()
       await expect(row(page, 'events')).toBeVisible()
     })
   },

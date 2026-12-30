@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { bosRuleFromFields } from '../drivers/bos.js'
 import { serializeCosLifecycleRule } from '../drivers/cos.js'
 import { serializeOssLifecycleRules } from '../drivers/oss.js'
 import { serializeS3LifecycleRule } from '../drivers/s3.js'
@@ -133,6 +134,7 @@ const canonical: { [S in ConfigSection]: (v: ConfigValues[S]) => Json } = {
       bucketKeyEnabled: v.bucketKeyEnabled || undefined,
     }),
   referer: (v) => v && stable({ ...v, referers: asSet(v.referers) }),
+  acl: stable,
 }
 
 export function sectionVersion<S extends ConfigSection>(
@@ -182,6 +184,7 @@ export function sectionFrom<S extends ConfigSection>(
       `The current ${section} of "${gov.bucket}" could not be read, so it cannot be changed safely: it may contain settings that would be lost.`,
     )
   }
+  if (section === 'acl' && gov.aclHasMore) assertStandardAcl('custom')
   const all: ConfigValues = {
     policy: gov.policy ?? null,
     cors: gov.corsRules,
@@ -196,6 +199,7 @@ export function sectionFrom<S extends ConfigSection>(
             bucketKeyEnabled: gov.encryptionBucketKey,
           },
     referer: gov.referer ?? null,
+    acl: gov.acl ?? 'private',
   }
   return all[section]
 }
@@ -214,6 +218,7 @@ export function canWriteSection(driver: StorageDriver, section: ConfigSection): 
       publicAccessBlock: driver.putBucketPublicAccessBlock,
       encryption: driver.putBucketEncryption,
       referer: driver.putBucketReferer,
+      acl: driver.putBucketAcl,
     }[section],
   )
 }
@@ -224,7 +229,8 @@ export async function readBucket(driver: StorageDriver, bucket: string): Promise
   for (const section of CONFIG_SECTIONS) {
     const unknown =
       gov.unreadableSections?.includes(section) || gov.unsupportedSections?.includes(section)
-    if (unknown || !canWriteSection(driver, section)) continue
+    const mixed = section === 'acl' && gov.aclHasMore
+    if (unknown || mixed || !canWriteSection(driver, section)) continue
     versions[section] = sectionVersion(section, sectionFrom(gov, section))
   }
   return { ...gov, versions }
@@ -248,6 +254,7 @@ export async function writeSection<S extends ConfigSection>(
   else if (section === 'publicAccessBlock') await driver.putBucketPublicAccessBlock!(bucket, v)
   else if (section === 'encryption') await driver.putBucketEncryption!(bucket, v)
   else if (section === 'referer') await driver.putBucketReferer!(bucket, v)
+  else if (section === 'acl') await driver.putBucketAcl!(bucket, v)
   else {
     const lc = value as ConfigValues['lifecycle']
     await driver.putBucketLifecycle!(bucket, lc.rules, { transitionMinSize: lc.transitionMinSize })
@@ -307,10 +314,11 @@ export const configInput = {
   referer: z
     .strictObject({ allowEmpty: z.boolean(), referers: z.array(z.string().min(1)) })
     .nullable(),
+  acl: z.enum(['private', 'public-read', 'public-read-write', 'authenticated-read']),
 } satisfies Record<ConfigSection, z.ZodType>
 
 /** True when our fields say everything the provider's own rule says. */
-function fullyDescribed(rule: LifecycleRuleView): boolean {
+export function fullyDescribed(rule: LifecycleRuleView): boolean {
   if (!rule.raw) return true
   try {
     // Each provider has its own shape. Parsed XML has text for numbers and no list for one item.
@@ -319,6 +327,10 @@ function fullyDescribed(rule: LifecycleRuleView): boolean {
         typeof x === 'number' ? String(x) : Array.isArray(x) && x.length === 1 ? x[0] : x,
       )
     const plain = { ...rule, raw: undefined }
+    // BOS names its bucket in each rule and refuses what it cannot express.
+    if (Array.isArray((rule.raw as { resource?: unknown }).resource)) {
+      return sameJson(text(bosRuleFromFields(rule)), text(rule.raw))
+    }
     return [
       serializeS3LifecycleRule(plain),
       serializeCosLifecycleRule(plain),
@@ -336,6 +348,15 @@ function withDays(rule: LifecycleRuleView): LifecycleRuleView {
   return rule
 }
 
+/** Writing a standard ACL drops every other grant, and we do not know which those are. */
+export function assertStandardAcl(current: string): void {
+  if (configInput.acl.safeParse(current).success) return
+  throw new ChangeError(
+    'unsupported',
+    'The bucket ACL has grants of its own, which would be lost. Edit it in the provider console.',
+  )
+}
+
 /** Turn a caller's edited section into the exact value to write, keeping what the caller cannot see. */
 export function parseSection<S extends ConfigSection>(
   section: S,
@@ -350,6 +371,7 @@ export function parseSection<S extends ConfigSection>(
       `Invalid ${section}: ${issue?.path.join('.') || 'value'}: ${issue?.message ?? 'not valid'}`,
     )
   }
+  if (section === 'acl') assertStandardAcl(String(current))
   if (section !== 'lifecycle') return parsed.data as ConfigValues[S]
   const cur = current as ConfigValues['lifecycle']
   const seen = new Set<string>()

@@ -653,6 +653,13 @@ export class CosStorageDriver implements StorageDriver {
           : 'Disabled',
       encryption: unreadable.has('encryption') ? 'Unknown' : parseCosEncryptionAlgorithm(enc),
       acl: acl?.ACL,
+      aclHasMore: Boolean(
+        acl?.GrantFullControl ||
+          acl?.GrantRead ||
+          acl?.GrantWrite ||
+          acl?.GrantReadAcp ||
+          acl?.GrantWriteAcp,
+      ),
       policy,
       lifecycleRules: parseCosLifecycleRules(lc?.Rules || []),
       corsRules,
@@ -660,6 +667,10 @@ export class CosStorageDriver implements StorageDriver {
       incompleteMultipartsTruncated: mpu?.truncated,
       ...report(),
     }
+  }
+
+  async putBucketAcl(bucket: string, acl: string): Promise<void> {
+    await this.cos.putBucketAcl({ ...(await this.at(bucket)), ACL: acl })
   }
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {

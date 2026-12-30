@@ -1,0 +1,242 @@
+/**
+ * Stops a change that would break a goal. It is asked twice for every change, when it is proposed and
+ * again before it is applied, because a goal can be added in between.
+ */
+import { ChangeError } from '../change/errors.js'
+import { eachLimit } from '../change/jobs.js'
+import type { ConfigSection, ConfigValues, PlanStep, SingleOp } from '../change/types.js'
+import { getDriver, listConnections } from '../drivers/registry.js'
+import type { BucketGovernance, CloudProvider } from '../drivers/types.js'
+import { growthOf, judgeAccess, judgeLifecycle, perPrefix } from './evaluate.js'
+import { covers, exceptionsFor, goalText, reachesKey } from './scope.js'
+import { factsOf, historyOf, keyOf, listGoals, placeOf, storeOf } from './store.js'
+import type { Goal, GoalException, Problem } from './types.js'
+
+const DAY = 86_400_000
+
+interface Judged {
+  problems: Problem[]
+  early?: Problem[]
+  unknown: string[]
+}
+
+/** The settings with one section as a change has it. */
+function withSection(
+  gov: BucketGovernance,
+  section: ConfigSection,
+  value: unknown,
+): BucketGovernance {
+  const known = {
+    ...gov,
+    unreadableSections: gov.unreadableSections?.filter((s) => s !== section),
+  }
+  if (section === 'policy') return { ...known, policy: value as ConfigValues['policy'] }
+  if (section === 'acl') return { ...known, acl: value as string }
+  if (section === 'publicAccessBlock') {
+    return { ...known, publicAccessBlock: value as ConfigValues['publicAccessBlock'] }
+  }
+  if (section === 'lifecycle') {
+    return { ...known, lifecycleRules: (value as ConfigValues['lifecycle']).rules }
+  }
+  return gov
+}
+
+/** Everything the first pattern reaches is also reached by the second. */
+const within = (a: string, b: string) =>
+  a === b || (/^[^*?$]*\*$/.test(b) && a.startsWith(b.slice(0, -1)))
+
+/** Only what gets worse counts: a change may improve a bucket that does not meet the goal yet. */
+function worse(before: Judged, after: Judged): string | undefined {
+  const had = [...before.problems, ...(before.early ?? [])]
+  const known = (p: Problem) =>
+    had.some(
+      (q) =>
+        q.key === p.key &&
+        (q.size ?? 0) >= (p.size ?? 0) &&
+        (p.reach ?? ['*']).every((r) => (q.reach ?? ['*']).some((old) => within(r, old))),
+    )
+  const problem = [...after.problems, ...(after.early ?? [])].find((p) => !known(p))
+  if (problem) return problem.message
+  const clean = before.problems.length === 0 && before.unknown.length === 0
+  return clean ? after.unknown[0] : undefined
+}
+
+/** Objects that would be gone although they must be kept for longer. */
+function tooYoung(items: Array<{ key: string; lastModified?: string }>, keepDays: number) {
+  const young = items.filter(
+    (i) => !(Date.now() - Date.parse(i.lastModified ?? '') >= keepDays * DAY),
+  )
+  return young.length > 0
+    ? `${young.length} of the objects ${young.length === 1 ? 'is' : 'are'} younger than ${keepDays} days, for example ${young[0]!.key}.`
+    : undefined
+}
+
+/** The bucket that an op writes to. A copy writes to its destination. */
+const writtenPlace = (s: Pick<PlanStep, 'connectionId' | 'bucket' | 'op'>) =>
+  s.op.kind === 'copy'
+    ? { connection: s.op.destConnectionId, bucket: s.op.destBucket }
+    : { connection: s.connectionId, bucket: s.bucket }
+
+type Step = Pick<PlanStep, 'connectionId' | 'bucket' | 'provider' | 'op' | 'risks'>
+interface At {
+  connection: string
+  bucket: string
+}
+
+/**
+ * The exceptions of a goal for this bucket, or undefined when the goal is not about it. The same
+ * bucket can be reached through another connection than the one the goal names.
+ */
+function exceptionsAt(goal: Goal, at: At): GoalException[] | undefined {
+  const store = storeOf(at.connection)
+  const names = [
+    at.connection,
+    ...listConnections()
+      .map((c) => c.id)
+      .filter((id) => id !== at.connection && storeOf(id) === store),
+  ].filter(
+    (id) =>
+      id === at.connection ||
+      goal.scope.buckets.includes(at.bucket) ||
+      keyOf(id) === keyOf(at.connection) ||
+      factsOf(keyOf(id), at.bucket),
+  )
+  if (!names.some((id) => covers(goal, id, at.bucket))) return undefined
+  const found = names.flatMap((id) => exceptionsFor(goal, id, at.bucket))
+  return found.some((e) => !e.prefix) ? undefined : found
+}
+
+const SECTIONS: Partial<Record<Goal['rule']['kind'], ConfigSection[]>> = {
+  private: ['policy', 'acl', 'publicAccessBlock'],
+  retention: ['lifecycle'],
+  tiering: ['lifecycle'],
+  cleanup: ['lifecycle'],
+}
+const replaces = (op: SingleOp) =>
+  op.kind === 'copy'
+    ? op.items.some((i) => i.destEtag !== null)
+    : op.kind === 'put' && op.destEtag !== null
+
+/** Other settings of the bucket decide what this step means. */
+const needsSettings = (goal: Goal, { op }: Step) =>
+  op.kind === 'config'
+    ? Boolean(SECTIONS[goal.rule.kind]?.includes(op.section))
+    : goal.rule.kind === 'retention' && Boolean(goal.rule.keepDays) && replaces(op)
+
+function breaks(
+  goal: Goal,
+  exceptions: GoalException[],
+  step: Step,
+  gov: BucketGovernance | undefined,
+  /** What this and the earlier steps add to the bucket. */
+  added: number,
+): string | undefined {
+  const { op } = step
+  const { rule } = goal
+  const at = writtenPlace(step)
+  if (op.kind === 'config') {
+    if (!gov || !needsSettings(goal, step)) return undefined
+    const judge = (value: unknown): Judged => {
+      const now = withSection(gov, op.section, value)
+      const place = { bucket: at.bucket, provider: step.provider as CloudProvider }
+      return rule.kind === 'private'
+        ? judgeAccess(goal, exceptions, place, now)
+        : judgeLifecycle(goal, exceptions, now)
+    }
+    return worse(judge(op.before), judge(op.after))
+  }
+  if (rule.kind === 'retention' && rule.keepDays) {
+    const keep = rule.keepDays
+    const inScope = (key: string) => reachesKey(goal, exceptions, key)
+    if (op.kind === 'delete') {
+      return tooYoung(
+        op.items.filter((i) => !i.marker && inScope(i.key)),
+        keep,
+      )
+    }
+    // Replacing an object destroys it at once, or later when a rule removes its old version early.
+    const gone = (key: string) =>
+      step.risks.some((r) => r.code === 'overwrite') ||
+      gov?.lifecycleRules
+        .flatMap(perPrefix)
+        .some(
+          (r) =>
+            r.status === 'Enabled' &&
+            (r.noncurrentExpirationDays ?? keep) < keep &&
+            key.startsWith(r.prefix ?? ''),
+        )
+    const replaced =
+      op.kind === 'copy'
+        ? op.items.map((i) => ({ ...i, key: i.destKey }))
+        : op.kind === 'put'
+          ? [op]
+          : []
+    return tooYoung(
+      replaced
+        .filter((i) => i.destEtag !== null && inScope(i.key) && gone(i.key))
+        .map((i) => ({ key: i.key, lastModified: i.destModified })),
+      keep,
+    )
+  }
+  if (rule.kind === 'capacity' && added > 0) {
+    // A provider reports no size for an empty bucket.
+    const history = historyOf(placeOf(at.connection), at.bucket)
+    if (rule.maxBytes && (history.at(-1)?.bytes ?? 0) + added > rule.maxBytes) {
+      return 'The bucket would become larger than that.'
+    }
+    if (rule.maxGrowthBytes && (growthOf(history)?.bytes ?? 0) + added > rule.maxGrowthBytes) {
+      return 'The bucket would grow by more than that.'
+    }
+  }
+  return undefined
+}
+
+/** An old version of a replaced object still takes its space. */
+function addedBytes({ op, risks }: Step): number {
+  const freed = (i: { destSize?: number }) =>
+    risks.some((r) => r.code === 'overwrite') ? (i.destSize ?? 0) : 0
+  if (op.kind === 'copy') return op.items.reduce((n, i) => n + i.size - freed(i), 0)
+  return op.kind === 'put' ? (op.size ?? 0) - freed(op) : 0
+}
+
+export async function assertGoalsKept(steps: Step[]): Promise<void> {
+  const goals = listGoals()
+  if (goals.length === 0) return
+  // A bucket is the same one through every connection that reaches it.
+  const asked = steps.flatMap((step) => {
+    const at = writtenPlace(step)
+    const about = goals.flatMap((goal) => {
+      const exceptions = exceptionsAt(goal, at)
+      return exceptions ? [{ goal, exceptions }] : []
+    })
+    return about.length > 0
+      ? [{ step, at, id: JSON.stringify([storeOf(at.connection), at.bucket]), about }]
+      : []
+  })
+  const places = new Map(
+    asked
+      .filter(({ step, about }) => about.some(({ goal }) => needsSettings(goal, step)))
+      .map(({ id, at }) => [id, at]),
+  )
+  const settings = new Map<string, BucketGovernance>()
+  await eachLimit([...places], 6, async ([id, at]) => {
+    settings.set(id, await getDriver(at.connection).getBucketGovernance(at.bucket))
+  })
+  const added = new Map<string, number>()
+  for (const { step, id, about } of asked) {
+    added.set(id, (added.get(id) ?? 0) + addedBytes(step))
+    const gov = settings.get(id)
+    for (const { goal, exceptions } of about) {
+      const why = breaks(goal, exceptions, step, gov, added.get(id)!)
+      if (!why) continue
+      throw new ChangeError(
+        'goal',
+        `This breaks the goal "${goalText(goal)}". ${why} Change the goal first, or add an exception to it.`,
+      )
+    }
+    // The next step meets the bucket as this one leaves it.
+    if (gov && step.op.kind === 'config') {
+      settings.set(id, withSection(gov, step.op.section, step.op.after))
+    }
+  }
+}

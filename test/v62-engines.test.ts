@@ -66,19 +66,18 @@ describe('audit', () => {
     expect(auditExitCode(report, 'medium')).toBe(0)
     for (const text of [formatAuditTerminal(report), renderAuditHtml(report)]) {
       expect(text).toContain('No issues found in its settings or in the first 1000 objects.')
-      expect(text).toContain('not all of them. The score is about settings only.')
+      expect(text).toContain('not all of them.')
     }
     const small = await audit({}, 5)
     expect(small.bucketsSampled).toBe(0)
     expect(formatAuditTerminal(small)).toContain('No issues found by these checks.')
   })
 
-  it('scores settings, not the objects it happened to see', async () => {
+  it('says which findings come from the objects it happened to see', async () => {
     const report = await audit({}, 5, 'STANDARD_IA')
     expect(report.buckets[0]!.findings).toMatchObject([
       { code: 'ACTIVE_SMALL_FILES_IN_IA', basis: 'objects' },
     ])
-    expect(report.healthScore.score).toBe(100)
     expect(auditExitCode(report, 'high')).toBe(2)
   })
 

@@ -1,5 +1,5 @@
 /**
- * Local state in one SQLite file (0600): connections with their secrets, settings, and the change
+ * Local state in one SQLite file (0600): connections with their secrets, settings, goals and the change
  * queue shared by the workbench, the CLI and the MCP server. Sessions stay as JSONL files.
  *
  * A damaged file is an error, never an empty configuration: nothing here recreates or resets it.
@@ -9,7 +9,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 
-const SCHEMA_VERSION = 61
+const SCHEMA_VERSION = 63
+const BUSY_MS = 8000
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS connection (
@@ -25,6 +26,20 @@ CREATE TABLE IF NOT EXISTS change (
   body TEXT NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS change_created ON change (created_at DESC);
+CREATE TABLE IF NOT EXISTS goal (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS bucket_fact (
+  place TEXT NOT NULL, bucket TEXT NOT NULL, body TEXT NOT NULL,
+  PRIMARY KEY (place, bucket)
+) STRICT;
+CREATE TABLE IF NOT EXISTS bucket_total (
+  place TEXT NOT NULL, bucket TEXT NOT NULL, day TEXT NOT NULL,
+  bytes INTEGER NOT NULL, objects INTEGER,
+  PRIMARY KEY (place, bucket, day)
+) STRICT;
+CREATE TABLE IF NOT EXISTS dismissal (
+  place TEXT NOT NULL, bucket TEXT NOT NULL, code TEXT NOT NULL,
+  PRIMARY KEY (place, bucket, code)
+) STRICT;
 `
 
 export class StateError extends Error {
@@ -62,6 +77,23 @@ function loadSqlite(): typeof import('node:sqlite') {
   }
 }
 
+/**
+ * Several programs can open a new file at the same moment. For this switch alone SQLite reports
+ * "locked" at once instead of waiting for busy_timeout.
+ */
+function switchToWal(db: DatabaseSync): void {
+  const until = Date.now() + BUSY_MS
+  for (;;) {
+    try {
+      db.exec('PRAGMA journal_mode = WAL')
+      return
+    } catch (err) {
+      if (!/locked|busy/i.test(String(err)) || Date.now() > until) throw err
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+    }
+  }
+}
+
 let open: { path: string; db: DatabaseSync } | null = null
 
 export function getDb(): DatabaseSync {
@@ -74,7 +106,7 @@ export function getDb(): DatabaseSync {
   const { DatabaseSync } = loadSqlite()
   const db = new DatabaseSync(path)
   try {
-    db.exec('PRAGMA busy_timeout = 8000')
+    db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`)
     const version = Number(
       (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
     )
@@ -84,7 +116,7 @@ export function getDb(): DatabaseSync {
       )
     }
     if (version < SCHEMA_VERSION) {
-      db.exec('PRAGMA journal_mode = WAL')
+      switchToWal(db)
       db.exec(`BEGIN IMMEDIATE; ${SCHEMA} PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT;`)
     }
   } catch (err) {

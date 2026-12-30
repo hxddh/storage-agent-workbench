@@ -6,6 +6,7 @@ import {
   Database,
   FolderOpen,
   History,
+  House,
   Languages,
   Moon,
   PanelLeftClose,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Stethoscope,
   Sun,
   Trash2,
 } from 'lucide-react'
@@ -33,6 +35,10 @@ const PROVIDER_BADGE: Record<string, { label: string; cls: string }> = {
   cos: {
     label: 'COS',
     cls: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/20',
+  },
+  bos: {
+    label: 'BOS',
+    cls: 'bg-blue-500/12 text-blue-700 dark:text-blue-300 border-blue-500/20',
   },
   r2: {
     label: 'R2',
@@ -83,6 +89,7 @@ export function Sidebar(props: {
   onOpenChanges: () => void
   onToggleConn: (connId: string) => void
   onRefreshConn: (connId: string) => void
+  onCheckConn: (connId: string) => void
   onCreateBucket: (connId: string, name: string) => Promise<boolean>
   onSelectBucket: (connId: string, bucket: string) => void
   onDeleteConn: (connId: string) => void
@@ -110,9 +117,10 @@ export function Sidebar(props: {
   }
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: typeof FolderOpen; kbd: string }> = [
-    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen, kbd: '⌘1' },
-    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3, kbd: '⌘2' },
-    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck, kbd: '⌘3' },
+    { id: 'home', label: t(props.lang, 'home'), icon: House, kbd: '⌘1' },
+    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen, kbd: '⌘2' },
+    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3, kbd: '⌘3' },
+    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck, kbd: '⌘4' },
   ]
 
   return (
@@ -159,7 +167,7 @@ export function Sidebar(props: {
         </kbd>
       </button>
 
-      {/* Primary 3-Pillar Workspace Navigation */}
+      {/* Primary Workspace Navigation */}
       <nav className="mt-3.5 space-y-0.5">
         {navItems.map((item) => {
           const Icon = item.icon
@@ -272,6 +280,16 @@ export function Sidebar(props: {
                         >
                           <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
                         </button>
+                        {!conn.builtIn && (
+                          <button
+                            type="button"
+                            onClick={() => props.onCheckConn(conn.id)}
+                            title={props.lang === 'zh' ? '连接体检' : 'Check this connection'}
+                            className="btn-ghost rounded-md p-1"
+                          >
+                            <Stethoscope className="h-3 w-3" />
+                          </button>
+                        )}
                       </>
                     )}
                     {!conn.builtIn &&

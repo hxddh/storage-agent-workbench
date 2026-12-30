@@ -7,7 +7,7 @@
  * - REAL Delta Lake (`_delta_log/*.json`) & Apache Iceberg (`metadata/*.metadata.json`) cloud tables
  * - REAL object versions + Delete Markers for testing Time-Travel Undelete live
  * - REAL mutable Governance state (BPA, Policy, Lifecycle, CORS, Encryption, Multiparts) so
- *   1-Click Safe Fixes & Rollbacks genuinely change live bucket state & Health Score!
+ *   1-Click Safe Fixes & Rollbacks change the state of the demo bucket.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
@@ -1176,6 +1176,10 @@ export class SandboxStorageDriver implements StorageDriver {
     cfg: PublicAccessBlockConfig | null,
   ): Promise<void> {
     this.getBucket(bucketName).governance.publicAccessBlock = cfg && { ...cfg }
+  }
+
+  async putBucketAcl(bucketName: string, acl: string): Promise<void> {
+    this.getBucket(bucketName).governance.acl = acl
   }
 
   async putBucketPolicy(bucketName: string, policy: Record<string, unknown> | null): Promise<void> {

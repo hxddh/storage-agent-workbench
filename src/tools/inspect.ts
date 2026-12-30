@@ -18,6 +18,8 @@ import type { SpaceReport } from '../engine/space-types.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
+import { goalInput } from '../goals/input.js'
+import { overview, refreshOverview } from '../goals/overview.js'
 import { type StorageTier, simulateStorageTransition } from '../storage/cost.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
 import { MAX_CHARS } from './output.js'
@@ -28,6 +30,8 @@ export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes. Ope
 - preview (bucket, key: text, CSV, JSON, Parquet rows); sql (bucket, key, sql: SQLite SELECT over table "data")
 - bucket_config (bucket: policy, CORS, lifecycle, public access, encryption... and the "versions" needed to change a section)
 - audit (all buckets, or one bucket: security, protection and cost findings)
+- goals: every goal of the person, and which buckets meet it. Read this before you judge or change a bucket
+- overview: every bucket of every connection with size, objects and growth, largest growth first
 - space (bucket): whole-bucket size, cost and trend from the provider's monitoring, at any size. With prefix, also exact numbers for that folder within a fixed number of requests
 - inventory_discover (bucket); inventory_analyze (bucket, manifestKey, inventoryBucket): numbers from the provider's inventory files
 - lakehouse (bucket, prefix: Delta, Iceberg, Lance tables); inspect_local_table (path, format)
@@ -45,6 +49,8 @@ const OPERATIONS = [
   'sql',
   'bucket_config',
   'audit',
+  'goals',
+  'overview',
   'space',
   'inventory_discover',
   'inventory_analyze',
@@ -200,6 +206,37 @@ export async function inspectStorage(
           status,
         })),
       }
+    }
+  }
+
+  if (input.operation === 'goals' || input.operation === 'overview') {
+    await refreshOverview()
+    const now = overview()
+    const mine = (b: { connection: string; bucket: string }) =>
+      (!input.connection || b.connection.toLowerCase() === input.connection.toLowerCase()) &&
+      (!input.bucket || b.bucket === input.bucket)
+    const limit = input.limit ?? 100
+    const cut = <T>(list: T[]) => ({
+      buckets: list.slice(0, limit),
+      ...(list.length > limit ? { bucketsNotShown: list.length - limit } : {}),
+    })
+    const shared = { failures: now.failures, ...(now.demo ? { demo: true } : {}) }
+    if (input.operation === 'overview') {
+      const rows = now.buckets
+        .filter(mine)
+        .sort((a, b) => (b.growth?.bytes ?? -Infinity) - (a.growth?.bytes ?? -Infinity))
+      return { ...shared, ...cut(rows) }
+    }
+    return {
+      ...shared,
+      goals: now.goals.map((g) => ({
+        goalId: g.goal.id,
+        goal: g.text,
+        input: goalInput(g.goal),
+        counts: g.counts,
+        // Those that meet it are only counted.
+        ...cut(g.buckets.filter((b) => mine(b) && (input.bucket || b.status !== 'met'))),
+      })),
     }
   }
 

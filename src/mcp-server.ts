@@ -12,7 +12,15 @@ import { redactSecrets } from './safety/redact.js'
 import { skillText } from './tools/index.js'
 import { INSPECT_DESCRIPTION, inspectShape, inspectStorage } from './tools/inspect.js'
 import { toolText } from './tools/output.js'
-import { changeForModel, PROPOSE_DESCRIPTION, propose, proposeShape } from './tools/propose.js'
+import {
+  changeForModel,
+  PROPOSE_DESCRIPTION,
+  PROPOSE_GOAL_DESCRIPTION,
+  propose,
+  proposeGoalFrom,
+  proposeGoalShape,
+  proposeShape,
+} from './tools/propose.js'
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean }
 
@@ -59,6 +67,24 @@ export function createMcpServer(cwd: string): McpServer {
         return toolText({
           ...changeForModel(change),
           next: `Not applied. A person must approve it in the workbench under Changes, or in a terminal with: sagent apply ${change.id}. Then call inspect_storage with operation=changes, changeId=${change.id}, waitSeconds=50 to wait for the decision and the result; call it again while it is still pending.${demo ? ' This is demo data, which exists only inside this program, so it cannot be approved elsewhere: tell the user it is an example.' : ''}`,
+        })
+      }),
+  )
+
+  server.registerTool(
+    'propose_goal',
+    {
+      description: PROPOSE_GOAL_DESCRIPTION,
+      inputSchema: proposeGoalShape,
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    (input) =>
+      reply(() => {
+        assertAllowed(deny, 'propose_goal', input)
+        const change = proposeGoalFrom(input, 'mcp')
+        return toolText({
+          ...changeForModel(change),
+          next: `Not in effect. A person must confirm it in the workbench under Changes, or in a terminal with: sagent apply ${change.id}. Then call inspect_storage with operation=changes, changeId=${change.id}, waitSeconds=50 to wait for the decision.`,
         })
       }),
   )

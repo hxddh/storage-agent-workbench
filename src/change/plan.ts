@@ -1,6 +1,12 @@
 /** Several changes for one goal: prepared together, run in order, checked at the end. */
 import { getDriver } from '../drivers/registry.js'
 import { runAudit } from '../engine/audit.js'
+import { evaluate } from '../goals/evaluate.js'
+import { assertGoalsKept } from '../goals/guard.js'
+import { rereadBuckets } from '../goals/overview.js'
+import { sectionsToChange } from '../goals/remedy.js'
+import { covers, ruleText } from '../goals/scope.js'
+import { getGoal, storeOf } from '../goals/store.js'
 import { executeOp, type Outcome } from './apply.js'
 import { sectionFrom, sectionVersion } from './config.js'
 import { ChangeError } from './errors.js'
@@ -19,12 +25,14 @@ import type {
 } from './types.js'
 
 export const MAX_STEPS = 20
+/** Meeting one goal in many buckets is the same few steps again and again. */
+export const MAX_GOAL_STEPS = 100
 
 export interface StepRequest {
   connectionId?: string
   bucket: string
   intent: Intent
-  /** Audit finding codes this step should clear. */
+  /** Audit finding codes and goals this step should clear. */
   solves?: string[]
 }
 
@@ -37,75 +45,139 @@ export type Unit = Pick<
 /** A plain change, or each step of a plan. */
 export function unitsOf(change: Change): Unit[] {
   const { op } = change
+  if (op.kind === 'goal') return []
   return op.kind === 'plan' ? op.steps : [{ ...change, op }]
 }
 
 const nothingLeft = (notes: string[]) =>
-  new ChangeError('noop', notes.join(' ') || 'Nothing to change.')
+  new ChangeError('noop', notes.join('\n') || 'Nothing to change.')
+
+/** What each goal needs in its bucket. A bucket that needs nothing, or that nothing here can help, is noted. */
+async function expandGoals(
+  requests: StepRequest[],
+  notes: string[],
+  signal?: AbortSignal,
+): Promise<StepRequest[]> {
+  const out: StepRequest[][] = requests.map((r) => [r])
+  await eachLimit(requests, 4, async (req, i) => {
+    const { intent } = req
+    if (intent.type !== 'goal') return
+    signal?.throwIfAborted()
+    const goal = getGoal(intent.goal)
+    if (!goal) throw new ChangeError('not_found', `There is no goal "${intent.goal}".`)
+    const driver = getDriver(req.connectionId)
+    const bucket = req.bucket.trim()
+    const place = { connection: driver.id, bucket, provider: driver.provider }
+    const skip = (why: string) => {
+      notes.push(`Left out for "${bucket}": ${why}`)
+      out[i] = []
+    }
+    if (!covers(goal, driver.id, bucket)) return skip('The goal is not about this bucket.')
+    try {
+      const gov = await driver.getBucketGovernance(bucket)
+      const verdict = evaluate(goal, { ...place, settings: gov })
+      if (verdict.status === 'met' || verdict.status === 'exempt') return skip('It meets the goal.')
+      if (verdict.status === 'unknown') return skip(verdict.unknown.join(' '))
+      const sections = sectionsToChange(goal, place, gov)
+      if (sections.length === 0) return skip('There is nothing here that could change this.')
+      out[i] = sections.map((section) => ({
+        ...req,
+        intent: { ...intent, section },
+        solves: [...(req.solves ?? []), goal.id],
+      }))
+    } catch (err) {
+      if (signal?.aborted) throw err
+      skip(describeError(err))
+    }
+  })
+  return out.flat()
+}
 
 /**
  * Freezes each step against the current state. Fixes of one bucket section are merged into one step:
  * each is a full replacement of that section, so separate writes would conflict with each other.
  */
 export async function freezeSteps(
-  requests: StepRequest[],
+  asked: StepRequest[],
   signal?: AbortSignal,
-): Promise<{ steps: PlanStep[]; notes: string[] }> {
-  if (requests.length === 0) throw new ChangeError('invalid', 'A plan needs at least one step.')
-  if (requests.length > MAX_STEPS) {
+): Promise<{ steps: PlanStep[]; notes: string[]; independent: boolean }> {
+  if (asked.length === 0) throw new ChangeError('invalid', 'A plan needs at least one step.')
+  const independent = asked.every((r) => r.intent.type === 'goal')
+  const max = independent ? MAX_GOAL_STEPS : MAX_STEPS
+  if (asked.length > max) {
     throw new ChangeError(
       'invalid',
-      `A plan can have ${MAX_STEPS} steps, not ${requests.length}. Split it into two goals.`,
+      `A plan can have ${max} steps, not ${asked.length}. Split it into two goals.`,
     )
   }
-  const steps: PlanStep[] = []
   const notes: string[] = []
-  const many = requests.length > 1
-  for (const [i, req] of requests.entries()) {
-    try {
-      const { intent } = req
-      const bucket = req.bucket.trim()
-      if (!bucket) throw new ChangeError('invalid', 'A bucket is required.')
-      if (many && (intent.type === 'put' || intent.type === 'share')) {
-        throw new ChangeError('invalid', `"${intent.type}" cannot be part of a plan.`)
-      }
-      const driver = getDriver(req.connectionId)
-      const sameSection = (section: string) =>
-        steps.findIndex(
-          (s) =>
-            s.connectionId === driver.id &&
-            s.bucket === bucket &&
-            s.op.kind === 'config' &&
-            s.op.section === section,
-        )
-      const resolved = await resolveIntent(intent, {
-        driver,
-        bucket,
-        connect: getDriver,
-        signal,
-        planned: (section) => {
-          const op = steps[sameSection(section)]?.op
-          return op?.kind === 'config' ? { value: op.after } : undefined
-        },
-      })
-      const { op } = resolved
-      const at = op.kind === 'config' ? sameSection(op.section) : -1
-      const old = steps[at]
-      if (old) {
-        steps[at] = freeze(
-          {
+  // Two connections can reach the same bucket. The second fix would only meet a conflict.
+  const seen = new Set<string>()
+  const distinct = asked.filter((r) => {
+    if (r.intent.type !== 'goal') return true
+    const id = JSON.stringify([
+      storeOf(getDriver(r.connectionId).id),
+      r.bucket.trim(),
+      r.intent.goal,
+    ])
+    return !seen.has(id) && Boolean(seen.add(id))
+  })
+  const requests = await expandGoals(distinct, notes, signal)
+  if (requests.length === 0) throw nothingLeft(notes)
+  const many = asked.length > 1 || requests.length > 1
+  const frozen: Array<{ at: number; step: PlanStep }> = []
+
+  const freezeOne = async (req: StepRequest, i: number) => {
+    const { intent } = req
+    const bucket = req.bucket.trim()
+    if (!bucket) throw new ChangeError('invalid', 'A bucket is required.')
+    if (many && (intent.type === 'put' || intent.type === 'share')) {
+      throw new ChangeError('invalid', `"${intent.type}" cannot be part of a plan.`)
+    }
+    const driver = getDriver(req.connectionId)
+    const sameSection = (section: string) =>
+      frozen.find(
+        ({ step: s }) =>
+          s.connectionId === driver.id &&
+          s.bucket === bucket &&
+          s.op.kind === 'config' &&
+          s.op.section === section,
+      )
+    const resolved = await resolveIntent(intent, {
+      driver,
+      bucket,
+      connect: getDriver,
+      signal,
+      planned: (section) => {
+        const op = sameSection(section)?.step.op
+        return op?.kind === 'config' ? { value: op.after } : undefined
+      },
+    })
+    const { op } = resolved
+    const old = op.kind === 'config' ? sameSection(op.section) : undefined
+    const step = freeze(
+      old
+        ? {
             ...resolved,
-            title: `${old.title}; ${resolved.title}`,
-            notes: [...new Set([...old.notes, ...resolved.notes])],
-          },
-          { driver, bucket, solves: [...(old.solves ?? []), ...(req.solves ?? [])] },
-        )
-      } else steps.push(freeze(resolved, { driver, bucket, solves: req.solves }))
+            title: `${old.step.title}; ${resolved.title}`,
+            notes: [...new Set([...old.step.notes, ...resolved.notes])],
+          }
+        : resolved,
+      { driver, bucket, solves: [...(old?.step.solves ?? []), ...(req.solves ?? [])] },
+    )
+    if (independent) await assertGoalsKept([step])
+    if (old) old.step = step
+    else frozen.push({ at: i, step })
+  }
+
+  const run = async (req: StepRequest, i: number) => {
+    try {
+      await freezeOne(req, i)
     } catch (err) {
       if (!many || signal?.aborted) throw err
-      if (err instanceof ChangeError && err.code === 'noop') {
-        notes.push(`Left out for "${req.bucket}": ${err.message}`)
-        continue
+      if (independent || (err instanceof ChangeError && err.code === 'noop')) {
+        notes.push(`Left out for "${req.bucket}": ${describeError(err)}`)
+        return
       }
       const hint =
         i > 0 && err instanceof ChangeError && err.code === 'not_found'
@@ -117,20 +189,39 @@ export async function freezeSteps(
       )
     }
   }
+  if (independent) {
+    // Steps for one bucket build on each other, different buckets do not.
+    const groups = new Map<string, number[]>()
+    for (const [i, r] of requests.entries()) {
+      const key = JSON.stringify([getDriver(r.connectionId).id, r.bucket.trim()])
+      groups.set(key, [...(groups.get(key) ?? []), i])
+    }
+    await eachLimit([...groups.values()], 4, async (group) => {
+      for (const i of group) await run(requests[i]!, i)
+    })
+  } else for (const [i, req] of requests.entries()) await run(req, i)
+
+  const steps = frozen.sort((a, b) => a.at - b.at).map((f) => f.step)
   if (steps.length === 0) throw nothingLeft(notes)
+  if (!independent) await assertGoalsKept(steps)
   await confirmFindings(steps, notes, signal)
-  return { steps, notes }
+  return { steps, notes, independent }
 }
 
 const placeOf = (u: { connectionId: string; bucket: string }) =>
   JSON.stringify([u.connectionId, u.bucket])
+
+/** `solves` holds audit finding codes and IDs of goals. */
+const isGoal = (code: string) => code.startsWith('goal_')
 
 /** One bucket audit per bucket that any unit names findings for. */
 async function auditPlaces(
   units: Array<Pick<Unit, 'connectionId' | 'bucket' | 'solves'>>,
   signal?: AbortSignal,
 ) {
-  const places = new Map(units.filter((u) => u.solves?.length).map((u) => [placeOf(u), u]))
+  const places = new Map(
+    units.filter((u) => u.solves?.some((c) => !isGoal(c))).map((u) => [placeOf(u), u]),
+  )
   type Audited = Awaited<ReturnType<typeof runAudit>>['buckets'][number]
   const found = new Map<string, Audited>()
   await eachLimit([...places], 4, async ([place, { connectionId, bucket }]) => {
@@ -151,8 +242,8 @@ async function confirmFindings(steps: PlanStep[], notes: string[], signal?: Abor
     if (!step.solves) continue
     const codes = new Set(audited.get(placeOf(step))?.findings.map((f) => f.code))
     const asked = [...new Set(step.solves)]
-    step.solves = asked.filter((c) => codes.has(c))
-    const missing = asked.filter((c) => !codes.has(c))
+    step.solves = asked.filter((c) => isGoal(c) || codes.has(c))
+    const missing = asked.filter((c) => !isGoal(c) && !codes.has(c))
     if (missing.length > 0) {
       notes.push(
         `The audit of "${step.bucket}" does not show ${missing.join(', ')} now, so that will not be checked afterwards.`,
@@ -175,9 +266,28 @@ const FOUND_IN: Record<string, string[]> = {
 /** Audits the buckets again and says for each finding whether it is gone. Never throws. */
 export async function checkGoals(units: Unit[]): Promise<GoalCheck[]> {
   const audited = await auditPlaces(units)
+  const read = await rereadBuckets(
+    [
+      ...new Map(units.filter((u) => u.solves?.some(isGoal)).map((u) => [placeOf(u), u])).values(),
+    ].map((u) => ({ connection: u.connectionId, bucket: u.bucket })),
+  ).catch(() => [])
   return units.flatMap((u) =>
     (u.solves ?? []).map((code): GoalCheck => {
       const base = { connectionId: u.connectionId, bucket: u.bucket, code }
+      if (isGoal(code)) {
+        const goal = getGoal(code)
+        const facts = read.find((f) => f.connection === u.connectionId && f.bucket === u.bucket)
+        if (!goal || !facts) {
+          return { ...base, result: 'unknown', message: 'The bucket could not be checked again.' }
+        }
+        const { status, problems, unknown } = evaluate(goal, facts)
+        const name = ruleText(goal.rule)
+        if (status === 'unmet') {
+          return { ...base, result: 'open', message: problems.map((p) => p.message).join(' ') }
+        }
+        if (status === 'unknown') return { ...base, result: 'unknown', message: unknown.join(' ') }
+        return { ...base, result: 'solved', message: `The bucket now meets the goal "${name}".` }
+      }
       const now = audited.get(placeOf(u))
       if (!now || now.status === 'failed') {
         return { ...base, result: 'unknown', message: 'The bucket could not be audited again.' }
@@ -239,12 +349,13 @@ export async function runUnit(
   }
 }
 
-/** Runs the steps in order and stops at the first one that did not fully work. */
+/** Runs the steps in order. Unless they are independent, the first that did not fully work is the last. */
 export async function runSteps(
   changeId: string,
   steps: PlanStep[],
   publish: (steps: PlanStep[]) => void,
   onJob: (job: TransferJob) => void,
+  independent = false,
 ): Promise<Outcome> {
   let now = steps
   const set = (i: number, patch: Partial<PlanStep>) => {
@@ -252,6 +363,7 @@ export async function runSteps(
     publish(now)
   }
   const active = steps.flatMap((s, i) => (s.status === 'dropped' ? [] : [i]))
+  const failed: string[] = []
   let stopped: { index: number; why: string; status: Outcome['status'] } | undefined
   for (const [n, i] of active.entries()) {
     if (stopped) {
@@ -265,7 +377,9 @@ export async function runSteps(
     const unproven =
       (receipt.verified && receipt.verified !== 'verified') ||
       (now[i]!.op.kind === 'copy' && receipt.warnings?.length)
-    if (status !== 'applied') stopped = { index: i, why: receipt.error ?? status, status }
+    if (independent) {
+      if (status !== 'applied') failed.push(`Step ${i + 1}: ${receipt.error ?? status}`)
+    } else if (status !== 'applied') stopped = { index: i, why: receipt.error ?? status, status }
     else if (n < active.length - 1 && (cancelled || unproven)) {
       const why = cancelled ? 'Cancelled by user.' : (receipt.warnings?.[0] ?? 'Not confirmed.')
       stopped = { index: i, why, status }
@@ -282,7 +396,11 @@ export async function runSteps(
     problems: [],
     problemsTotal: 0,
     ...(warnings.length > 0 ? { warnings } : {}),
-    ...(stopped ? { error: `Stopped at step ${stopped.index + 1}: ${stopped.why}` } : {}),
+    ...(stopped
+      ? { error: `Stopped at step ${stopped.index + 1}: ${stopped.why}` }
+      : failed.length > 0
+        ? { error: failed.join(' ') }
+        : {}),
   }
   const status =
     done === active.length

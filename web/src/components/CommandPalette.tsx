@@ -48,16 +48,23 @@ export function CommandPaletteModal(props: {
     run: () => void
   }> = [
     {
+      id: 'tab-home',
+      label: zh ? '首页：目标与所有桶' : 'Home: Goals and All Buckets',
+      kbd: '⌘1',
+      group: zh ? '视图' : 'Views',
+      run: () => props.onSelectTab('home'),
+    },
+    {
       id: 'tab-objects',
       label: zh ? '文件浏览 (Files)' : 'Switch to Files',
-      kbd: '⌘1',
+      kbd: '⌘2',
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('objects'),
     },
     {
       id: 'tab-analytics',
       label: zh ? '洞察：空间与成本热图' : 'Insights: Space & Cost Treemap',
-      kbd: '⌘2',
+      kbd: '⌘3',
       group: zh ? '视图' : 'Views',
       run: () => {
         props.onOpenInsightsMode('space')
@@ -76,7 +83,7 @@ export function CommandPaletteModal(props: {
     {
       id: 'tab-gov',
       label: zh ? '治理：安全与成本体检' : 'Guard: Security & Cost Audit',
-      kbd: '⌘3',
+      kbd: '⌘4',
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('governance'),
     },

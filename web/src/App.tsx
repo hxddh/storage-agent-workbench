@@ -9,10 +9,12 @@ import {
   useChangeFlow,
 } from './changes'
 import { BrandMark } from './components/BrandMark'
+import { CheckupDialog } from './components/CheckupDialog'
 import { CommandPaletteModal } from './components/CommandPalette'
 import { CopilotSidebar } from './components/CopilotSidebar'
 import { Dialog } from './components/Dialog'
 import { GovernanceOpsView } from './components/GovernanceOpsView'
+import { HomeView } from './components/HomeView'
 import {
   ConnectCloudModal,
   CopySyncModal,
@@ -182,11 +184,13 @@ interface Place {
   prefix: string
   tab: ActiveTab
 }
+/** In the order of the shortcuts. */
+const TABS: ActiveTab[] = ['home', 'objects', 'insights', 'governance']
 function lastPlace(): Place | null {
   try {
     const p = JSON.parse(sessionStorage.getItem(PLACE_KEY) || 'null')
     const ok = [p?.conn, p?.bucket, p?.prefix].every((v) => typeof v === 'string') && p.bucket
-    return ok && ['objects', 'insights', 'governance'].includes(p.tab) ? p : null
+    return ok && TABS.includes(p.tab) ? p : null
   } catch {
     return null
   }
@@ -211,7 +215,8 @@ export function App() {
   const [prefix, setPrefix] = useState('')
   const [inspectedKey, setInspectedKey] = useState<string | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
-  const [activeTab, setActiveTab] = useState<ActiveTab>('objects')
+  const [checkupConn, setCheckupConn] = useState('')
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home')
   const [insightsMode, setInsightsMode] = useState<{
     mode: 'space' | 'lakehouse'
     nonce: number
@@ -306,6 +311,8 @@ export function App() {
     userNavigatedRef.current = true
     setActiveConn(connId)
     setActiveBucket(bucketName)
+    // The other pages show the new bucket. The first page is about all of them.
+    if (bucketName) setActiveTab((tab) => (tab === 'home' ? 'objects' : tab))
     setPrefix(nextPrefix)
     setInspectedKey(null)
     setExternalInspect(null)
@@ -448,11 +455,10 @@ export function App() {
           setModelModalOpen(true)
           return
         }
-        if (['1', '2', '3'].includes(e.key)) {
+        if (['1', '2', '3', '4'].includes(e.key)) {
           if (!isBlockingModalOpen() && !isTypingTarget(e.target as HTMLElement | null)) {
             e.preventDefault()
-            const tab = e.key === '1' ? 'objects' : e.key === '2' ? 'insights' : 'governance'
-            guard(() => setActiveTab(tab))
+            guard(() => setActiveTab(TABS[Number(e.key) - 1]!))
           }
           return
         }
@@ -505,6 +511,7 @@ export function App() {
         if (!isBlockingModalOpen()) setCopilotOpen((v) => !v)
       } else if (
         action === 'tab:objects' ||
+        action === 'tab:home' ||
         action === 'tab:insights' ||
         action === 'tab:governance'
       ) {
@@ -968,7 +975,7 @@ export function App() {
               loadingConn={loadingConn}
               expandedConns={expandedConns}
               activeConn={activeConn}
-              activeBucket={activeBucket}
+              activeBucket={activeTab === 'home' ? '' : activeBucket}
               activeTransferCount={activeJobs.length}
               totalTransferSpeed={totalSpeed}
               totalTransfers={transfers.length}
@@ -1002,6 +1009,7 @@ export function App() {
                 if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
               }}
               onRefreshConn={(id) => void loadBuckets(id)}
+              onCheckConn={setCheckupConn}
               onCreateBucket={async (connId, name) => {
                 const done = await changes.api.run({
                   conn: connId,
@@ -1074,7 +1082,28 @@ export function App() {
           }`}
         >
           <main className="workspace-sheet flex min-w-0 flex-1 flex-col overflow-hidden">
-            {!activeBucket ? (
+            {activeTab === 'home' ? (
+              <HomeView
+                lang={lang}
+                connections={state.connections}
+                canAsk={Boolean(state.configured)}
+                headerLeading={headerLeading}
+                headerTrailing={copilotTrigger}
+                onOpenBucket={(conn, name) =>
+                  guard(() => {
+                    navigateLocation(conn, name)
+                    setExpandedConns((m) => ({ ...m, [conn]: true }))
+                    if (!bucketsByConn[conn]) void loadBuckets(conn)
+                  })
+                }
+                onAskCopilot={(p) => {
+                  setCopilotOpen(true)
+                  setQueuedPrompt(p)
+                }}
+                onConnect={() => setConnectModal({ open: true, tab: 'new' })}
+                onNotify={notify}
+              />
+            ) : !activeBucket ? (
               <div className="flex h-full flex-col">
                 <div
                   data-tauri-drag-region="deep"
@@ -1227,6 +1256,15 @@ export function App() {
           }}
           onNotify={notify}
         />
+
+        {checkupConn && (
+          <CheckupDialog
+            lang={lang}
+            conn={checkupConn}
+            bucket={checkupConn === activeConn ? activeBucket || undefined : undefined}
+            onClose={() => setCheckupConn('')}
+          />
+        )}
 
         <ModelSetupModal
           lang={lang}
