@@ -164,6 +164,46 @@ describe('release configuration', () => {
     expect(new Set(cli)).toEqual(new Set(['@tauri-apps/cli@2.13.1']))
   })
 
+  it.skipIf(process.platform === 'win32').each([
+    ['a dry run', { ref: 'heads/main' }, { tag: '', latest: 'false' }],
+    [
+      'publishing from main',
+      { ref: 'heads/main', publish: true },
+      { tag: 'v9.1.0', latest: 'true' },
+    ],
+    ['publishing from a branch', { ref: 'heads/x', publish: true }, null],
+    ['publishing what exists', { ref: 'heads/main', publish: true, version: '9.0.0' }, null],
+    ['a tag', { ref: 'tags/v9.0.0' }, { tag: 'v9.0.0', latest: 'true' }],
+    ['a tag for an older version', { ref: 'tags/v8.0.1' }, { tag: 'v8.0.1', latest: 'false' }],
+    ['a pre-release tag', { ref: 'tags/v9.1.0-rc.1' }, { tag: 'v9.1.0-rc.1', latest: 'false' }],
+  ] as Array<
+    [string, { ref: string; publish?: boolean; version?: string }, Record<string, string> | null]
+  >)('decides what to publish for %s', (_, { ref, publish = false, version = '9.1.0' }, want) => {
+    const step = /id: channel\n[\s\S]*?run: \|\n((?: {10}.*\n)+)/.exec(release)![1]!
+    const git = ['v8.0.1', 'v9.0.0', ...(ref.startsWith('tags/') ? [ref.slice(5)] : [])]
+      .map((t) => `echo "0 refs/tags/${t}"`)
+      .join('\n')
+    writeExec(join(dir, 'git'), `#!/bin/sh\n${git}\n`)
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ version }))
+    writeFileSync(join(dir, 'out'), '')
+    const run = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', step], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH}`,
+        GITHUB_OUTPUT: join(dir, 'out'),
+        GITHUB_REF: `refs/${ref}`,
+        GITHUB_REF_TYPE: ref.startsWith('tags/') ? 'tag' : 'branch',
+        GITHUB_REF_NAME: ref.replace(/^\w+\//, ''),
+        PUBLISH: String(publish),
+      },
+    })
+    expect(run.status).toBe(want ? 0 : 1)
+    if (!want) return
+    const out = readFileSync(join(dir, 'out'), 'utf8').trim().split('\n')
+    expect(Object.fromEntries(out.map((l) => l.split('=')))).toEqual(want)
+  })
+
   it('publishes nothing until every binary has been built and run', () => {
     const needs = /needs: \[(.*)\]/.exec(job('github-release'))?.[1] ?? ''
     for (const dep of ['verify-and-build-linux-win', 'smoke', 'build-macos-arm64']) {
