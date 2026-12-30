@@ -17,8 +17,8 @@ import {
   type StorageProfile,
   upsertStorageProfile,
 } from '../state/files.js'
-import { CosStorageDriver } from './cos.js'
-import { OssStorageDriver } from './oss.js'
+import { CosStorageDriver, resolveCosEndpoint } from './cos.js'
+import { OssStorageDriver, ossRegionOfHost } from './oss.js'
 import { S3StorageDriver } from './s3.js'
 import { SandboxStorageDriver } from './sandbox.js'
 import type { DiscoveredConnection, StorageDriver } from './types.js'
@@ -112,12 +112,37 @@ function parseIniSections(text: string): Record<string, Record<string, string>> 
       const k = line.slice(0, eq).trim()
       const v = line
         .slice(eq + 1)
+        .replace(/\s[#;].*$/, '') // a comment at the end of the line
         .trim()
         .replace(/^["']|["']$/g, '')
       out[cur]![k] = v
     }
   }
   return out
+}
+
+/**
+ * Where an imported OSS or COS connection points. The public endpoint of a region says no more than
+ * the region, and without it buckets in every region work. Others, e.g. internal ones, are kept.
+ */
+function placeOf(
+  provider: 'oss' | 'cos',
+  rawEndpoint: string | undefined,
+  configured: string | undefined,
+): { region: string; endpoint?: string; note: string } {
+  const endpoint = rawEndpoint?.trim()
+  const fromHost =
+    endpoint &&
+    (provider === 'oss' ? ossRegionOfHost(endpoint) : resolveCosEndpoint(endpoint).region)
+  const region = fromHost || configured || (provider === 'oss' ? 'oss-cn-hangzhou' : 'ap-guangzhou')
+  const url = endpoint && (endpoint.includes('://') ? endpoint : `https://${endpoint}`)
+  const plain =
+    provider === 'oss' ? `https://${region}.aliyuncs.com` : `https://cos.${region}.myqcloud.com`
+  return {
+    region,
+    endpoint: url && url.replace(/\/+$/, '').toLowerCase() !== plain ? url : undefined,
+    note: fromHost || configured ? '' : ` (names no region: ${region} is assumed)`,
+  }
 }
 
 /**
@@ -135,7 +160,7 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
       suggestedName: 'aws-env',
       provider: 'aws',
       region: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1',
-      endpoint: process.env.AWS_ENDPOINT_URL || undefined,
+      endpoint: process.env.AWS_ENDPOINT_URL_S3 || process.env.AWS_ENDPOINT_URL || undefined,
       accessKeyId: process.env.AWS_ACCESS_KEY_ID,
       secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
       sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
@@ -179,18 +204,16 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
       const secs = parseIniSections(readFileSync(ossPath, 'utf8'))
       const c = secs.Credentials || secs.default || Object.values(secs)[0]
       if (c?.accessKeyID && c?.accessKeySecret) {
-        const ep = c.endpoint || ''
-        const regionMatch = /(oss-[a-z0-9-]+)/i.exec(ep)
+        const { note, ...place } = placeOf('oss', c.endpoint, c.region)
         found.push({
           source: 'ossutil',
           suggestedName: 'aliyun-oss',
           provider: 'oss',
-          region: regionMatch?.[1] || 'oss-cn-hangzhou',
-          endpoint: ep ? (ep.startsWith('http') ? ep : `https://${ep}`) : undefined,
+          ...place,
           accessKeyId: c.accessKeyID,
           secretAccessKey: c.accessKeySecret,
           sessionToken: c.stsToken || undefined,
-          detail: '~/.ossutilconfig',
+          detail: `~/.ossutilconfig${note}`,
         })
       }
     } catch {
@@ -203,18 +226,22 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
   if (existsSync(cosPath)) {
     try {
       const text = readFileSync(cosPath, 'utf8')
-      const secretId = /secretid:\s*["']?([^\s"']+)["']?/i.exec(text)?.[1]
-      const secretKey = /secretkey:\s*["']?([^\s"']+)["']?/i.exec(text)?.[1]
-      const region = /region:\s*["']?([^\s"']+)["']?/i.exec(text)?.[1] || 'ap-guangzhou'
+      const read = (name: string) =>
+        new RegExp(`^[\\s-]*${name}:[ \\t]*["']?([^\\s"']+)`, 'im').exec(text)?.[1]
+      const secretId = read('secretid')
+      const secretKey = read('secretkey')
+      // The CLI keeps the place per bucket, usually only as an endpoint.
+      const { note, ...place } = placeOf('cos', read('endpoint'), read('region'))
       if (secretId && secretKey) {
         found.push({
           source: 'cos-cli',
           suggestedName: 'tencent-cos',
           provider: 'cos',
-          region,
+          ...place,
           accessKeyId: secretId,
           secretAccessKey: secretKey,
-          detail: '~/.cos.yaml',
+          sessionToken: read('sessiontoken'),
+          detail: `~/.cos.yaml${note}`,
         })
       }
     } catch {
@@ -227,7 +254,10 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
   if (existsSync(mcPath)) {
     try {
       const parsed = JSON.parse(readFileSync(mcPath, 'utf8')) as {
-        aliases?: Record<string, { url?: string; accessKey?: string; secretKey?: string }>
+        aliases?: Record<
+          string,
+          { url?: string; accessKey?: string; secretKey?: string; sessionToken?: string }
+        >
       }
       for (const [alias, info] of Object.entries(parsed.aliases || {})) {
         if (!info.url || !info.accessKey || !info.secretKey) continue
@@ -240,6 +270,7 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
           endpoint: info.url,
           accessKeyId: info.accessKey,
           secretAccessKey: info.secretKey,
+          sessionToken: info.sessionToken || undefined,
           forcePathStyle: true,
           detail: `~/.mc/config.json [${alias}]`,
         })
@@ -257,30 +288,39 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
       for (const [remote, kv] of Object.entries(secs)) {
         if (kv.type !== 's3' || !kv.access_key_id || !kv.secret_access_key) continue
         const pLower = (kv.provider || '').toLowerCase()
-        const provider: DiscoveredConnection['provider'] = pLower.includes('cloudflare')
-          ? 'r2'
-          : pLower.includes('alibaba')
-            ? 'oss'
-            : pLower.includes('tencent')
-              ? 'cos'
-              : pLower.includes('minio')
-                ? 'minio'
-                : kv.endpoint
-                  ? 's3-compatible'
-                  : 'aws'
+        const bosRegion = /(?:^|[./])s3\.([a-z0-9]+)\.bcebos\.com/i.exec(kv.endpoint || '')?.[1]
+        const provider: DiscoveredConnection['provider'] = bosRegion
+          ? 'bos'
+          : pLower.includes('cloudflare')
+            ? 'r2'
+            : pLower.includes('alibaba')
+              ? 'oss'
+              : pLower.includes('tencent')
+                ? 'cos'
+                : pLower.includes('minio')
+                  ? 'minio'
+                  : kv.endpoint
+                    ? 's3-compatible'
+                    : 'aws'
+        const { note = '', ...place } =
+          provider === 'oss' || provider === 'cos'
+            ? placeOf(provider, kv.endpoint, kv.region)
+            : {
+                region: bosRegion || kv.region || (provider === 'r2' ? 'auto' : 'us-east-1'),
+                endpoint:
+                  kv.endpoint && !kv.endpoint.includes('://')
+                    ? `https://${kv.endpoint}`
+                    : kv.endpoint || undefined,
+              }
         found.push({
           source: 'rclone',
           suggestedName: `rclone-${remote}`,
           provider,
-          region: kv.region || (provider === 'r2' ? 'auto' : 'us-east-1'),
-          endpoint: kv.endpoint
-            ? kv.endpoint.startsWith('http')
-              ? kv.endpoint
-              : `https://${kv.endpoint}`
-            : undefined,
+          ...place,
           accessKeyId: kv.access_key_id,
           secretAccessKey: kv.secret_access_key,
-          detail: `rclone.conf [${remote}]`,
+          sessionToken: kv.session_token || undefined,
+          detail: `rclone.conf [${remote}]${note}`,
         })
       }
     } catch {
@@ -415,6 +455,16 @@ export const PROVIDER_CATALOG = [
     regions: ['us-east-1'],
     endpointPlaceholder: 'http://127.0.0.1:9000',
     requiresEndpoint: true,
+  },
+  {
+    id: 'bos',
+    label: 'Baidu BOS (experimental)',
+    badge: 'BOS',
+    defaultRegion: 'bj',
+    // fwh and hkg are HTTP only: https://cloud.baidu.com/doc/BOS/s/xjwvyq9l4
+    regions: ['bj', 'gz', 'su', 'bd', 'fwh', 'hkg'],
+    endpointPlaceholder: 'https://s3.bj.bcebos.com (fwh and hkg: http://)',
+    requiresEndpoint: false,
   },
   {
     id: 's3-compatible',

@@ -8,7 +8,7 @@ import { describeModelError } from './agent/model.js'
 import { readBucket } from './change/config.js'
 import { applyChange, changeView, proposeUndo, rejectChange } from './change/kernel.js'
 import { getChange, listChanges } from './change/store.js'
-import type { Change } from './change/types.js'
+import type { Change, ChangeReceipt } from './change/types.js'
 import {
   openBrowserUrl,
   printMcpConfig,
@@ -67,8 +67,9 @@ Read:
 
 Changes (proposed by the agent, an MCP client or the workbench):
   sagent changes [id]                   List changes, or show one in full
-  sagent apply <id> | reject <id> | undo <id>
-                                        Decide on one. Applying needs a person at a terminal
+  sagent apply <id> [--drop 2,3] | reject <id> | undo <id>
+                                        Decide on one. Applying needs a person at a terminal;
+                                        --drop leaves out steps of a plan
 
 Set up:
   sagent setup | storage | doctor [--live] | skills | update | uninstall
@@ -107,6 +108,7 @@ const OPTIONS = {
   from: { type: 'string' },
   to: { type: 'string' },
   days: { type: 'string' },
+  drop: { type: 'string' },
 } as const
 type Flag = keyof typeof OPTIONS
 
@@ -121,7 +123,7 @@ const COMMANDS: Record<string, { flags: Flag[]; args: number }> = {
   'eval-access': { flags: ['input'], args: 0 },
   'inspect-table': { flags: ['format', 'dir', 'retention-days'], args: 0 },
   changes: { flags: ['json', 'limit'], args: 1 },
-  apply: { flags: ['json'], args: 1 },
+  apply: { flags: ['json', 'drop'], args: 1 },
   reject: { flags: ['json'], args: 1 },
   undo: { flags: ['json'], args: 1 },
   setup: { flags: [], args: 0 },
@@ -155,7 +157,12 @@ function parseCommandLine(argv: string[]) {
       }
     }
     // A single unquoted word is far more likely a mistyped command than a question.
-    if (command === 'ask' && positionals.length === 1 && !/[\s:?？\u0080-\uffff]/.test(first!)) {
+    if (
+      command === 'ask' &&
+      !values.resume &&
+      positionals.length === 1 &&
+      !/[\s:?？\u0080-\uffff]/.test(first!)
+    ) {
       throw new UsageError(`Unknown command "${first}". Put a question in quotes.`)
     }
     if (command !== 'ask' && args.length > spec.args) {
@@ -170,6 +177,14 @@ function number(raw: string | undefined, flag: string, min: number): number | un
   const n = Number(raw)
   if (raw.trim() === '' || !Number.isFinite(n) || n < min) {
     throw new UsageError(`--${flag} must be a number of at least ${min}, not "${raw}".`)
+  }
+  return n
+}
+
+const limitOf = (raw: string | undefined): number | undefined => {
+  const n = number(raw, 'limit', 1)
+  if (n !== undefined && !Number.isInteger(n)) {
+    throw new UsageError(`--limit must be a whole number, not "${raw}".`)
   }
   return n
 }
@@ -191,22 +206,77 @@ function plain(s: string): string {
   return out
 }
 
-function printChange(change: Change, full: boolean): void {
-  const out = (s: string) => process.stderr.write(`${s}\n`)
-  out('')
-  out(yellow(plain(change.title)))
-  out(
-    `  ${change.id}  ${change.connectionId}/${plain(change.bucket)}  by ${change.actor}  [${change.status}]`,
-  )
-  for (const risk of change.risks) out(red(`  ! ${plain(risk.message)}`))
-  for (const note of change.notes) out(dim(`  ${plain(note)}`))
-  const lines = plain(change.diff).split('\n')
+/** The places a change writes to, each once. */
+function placesOf(change: Change): string[] {
+  const units = change.op.kind === 'plan' ? change.op.steps : [change]
+  return [...new Set(units.map((u) => `${u.connectionId}/${u.bucket}`))]
+}
+
+/** Where a change writes, on one line. */
+function whereOf(change: Change): string {
+  const places = placesOf(change)
+  return places.length > 3 ? `${places.length} buckets` : places.join(', ')
+}
+
+function printDiff(diff: string, id: string, indent: string, full: boolean): void {
+  const lines = plain(diff).split('\n')
   const shown = full ? lines : lines.slice(0, 60)
   for (const line of shown) {
-    out(`  ${line.startsWith('+') ? green(line) : line.startsWith('-') ? red(line) : dim(line)}`)
+    const paint = line.startsWith('+') ? green : line.startsWith('-') ? red : dim
+    process.stderr.write(`${indent}${paint(line)}\n`)
   }
   if (shown.length < lines.length) {
-    out(yellow(`  … ${lines.length - shown.length} more lines: sagent changes ${change.id}`))
+    const more = `… ${lines.length - shown.length} more lines: sagent changes ${id}`
+    process.stderr.write(`${indent}${yellow(more)}\n`)
+  }
+}
+
+function printChange(change: Change, full: boolean, drop: number[] = []): void {
+  const out = (s: string) => process.stderr.write(`${s}\n`)
+  const { op } = change
+  out('')
+  out(yellow(plain(change.goal ?? change.title)))
+  out(`  ${change.id}  ${plain(whereOf(change))}  by ${change.actor}  [${change.status}]`)
+  if (change.goal && change.goal !== change.title) out(`  ${plain(change.title)}`)
+  if (change.reason) out(dim(`  Why: ${plain(change.reason).replaceAll('\n', '\n  ')}`))
+  if (op.kind !== 'plan') {
+    for (const risk of change.risks) out(red(`  ! ${plain(risk.message)}`))
+    for (const note of change.notes) out(dim(`  ${plain(note)}`))
+    printDiff(change.diff, change.id, '  ', full)
+    printChecks(change.receipt)
+    return
+  }
+  const kept = op.steps.map((step, i) => ({ step, i })).filter(({ i }) => !drop.includes(i))
+  for (const { step, i } of kept) {
+    for (const risk of step.risks) out(red(`  ! Step ${i + 1}: ${plain(risk.message)}`))
+  }
+  for (const note of change.notes) out(dim(`  ${plain(note)}`))
+  for (const [i, step] of op.steps.entries()) {
+    out('')
+    const state = drop.includes(i) ? 'left out' : step.status
+    out(
+      `  ${i + 1}. ${plain(step.title)}  ${dim(`${step.connectionId}/${plain(step.bucket)}`)}${state === 'pending' ? '' : `  [${state}]`}`,
+    )
+    if (drop.includes(i)) continue
+    if (step.permanent) out(yellow(`     Cannot be undone: ${plain(step.permanent)}`))
+    for (const note of step.notes) out(dim(`     ${plain(note)}`))
+    if (step.receipt?.error) out(red(`     ${plain(step.receipt.error)}`))
+    printDiff(step.diff, change.id, '     ', full)
+  }
+  printChecks(change.receipt)
+}
+
+/** Whether the problems it was made for are gone. */
+function printChecks(receipt: ChangeReceipt | undefined): void {
+  const marks = {
+    solved: green('✓ solved'),
+    open: red('✗ still open'),
+    unknown: yellow('? unknown'),
+  }
+  for (const c of receipt?.checks ?? []) {
+    process.stderr.write(
+      `  ${marks[c.result]}: ${c.code} in ${plain(c.bucket)}: ${plain(c.message)}\n`,
+    )
   }
 }
 
@@ -219,58 +289,109 @@ async function ask(question: string): Promise<string> {
   }
 }
 
+function reportDetails(r: ChangeReceipt | undefined, indent = '  '): void {
+  if (!r) return
+  if (r.itemsTotal > 1) console.log(`${indent}${r.itemsDone} of ${r.itemsTotal} items`)
+  for (const w of r.warnings ?? []) console.log(`${indent}! ${plain(w)}`)
+  for (const p of r.problems.slice(0, 20)) {
+    console.log(`${indent}${p.reason}: ${plain(p.key)}: ${plain(p.message)}`)
+  }
+  if (r.problemsTotal > 20) console.log(`${indent}… ${r.problemsTotal - 20} more problems`)
+  if (r.shareUrl) console.log(`${indent}${r.shareUrl}`)
+}
+
 function report(change: Change): void {
-  const { receipt: r } = change
+  const { receipt: r, op } = change
   if (change.status === 'applied') {
     const checked = r?.verified === 'verified' ? ', read back and confirmed' : ''
-    console.log(`✓ Applied${checked}: ${plain(change.title)} (${change.id})`)
+    console.log(`✓ Applied${checked}: ${plain(change.goal ?? change.title)} (${change.id})`)
   } else {
     console.error(`✗ ${change.status}: ${plain(r?.error ?? change.title)}`)
-    process.exitCode = 1
   }
-  if (r && r.itemsTotal > 1) console.log(`  ${r.itemsDone} of ${r.itemsTotal} items`)
-  for (const w of r?.warnings ?? []) console.log(`  ! ${plain(w)}`)
-  for (const p of r?.problems.slice(0, 20) ?? []) {
-    console.log(`  ${p.reason}: ${plain(p.key)}: ${plain(p.message)}`)
+  if (op.kind === 'plan') {
+    for (const [i, step] of op.steps.entries()) {
+      const mark = { applied: '✓', dropped: '-', skipped: '-' }[step.status as string] ?? '✗'
+      const why = step.receipt?.error ? `: ${plain(step.receipt.error)}` : ''
+      const state = { dropped: 'left out', skipped: 'not run' }[step.status as string]
+      console.log(`  ${mark} ${i + 1}. ${plain(step.title)} [${state ?? step.status}]${why}`)
+      reportDetails(step.receipt, '     ')
+    }
+  } else reportDetails(r)
+  printChecks(r)
+}
+
+/** "2,3" as the person counts them, to indexes. */
+function parseDrop(raw: string | undefined, change: Change): number[] {
+  if (raw === undefined) return []
+  if (change.op.kind !== 'plan') throw new UsageError('--drop is only for a plan with steps.')
+  const total = change.op.steps.length
+  const numbers = raw.split(',').map((s) => (s.trim() ? Number(s) : Number.NaN))
+  if (numbers.some((n) => !Number.isInteger(n) || n < 1 || n > total)) {
+    throw new UsageError(`--drop takes step numbers from 1 to ${total}, such as 2,3.`)
   }
-  if (r?.shareUrl) console.log(`  ${r.shareUrl}`)
+  const drop = [...new Set(numbers.map((n) => n - 1))]
+  if (drop.length === total) {
+    throw new UsageError(`That leaves no step. To decline it: sagent reject ${change.id}`)
+  }
+  return drop
 }
 
 /** Shows the change and asks. There is no flag to skip this: scripts and agents must not approve. */
-async function confirmAndApply(change: Change, json: boolean): Promise<void> {
+async function confirmAndApply(change: Change, json: boolean, dropped?: string): Promise<void> {
+  const drop = parseDrop(dropped, change)
   if (change.op.kind === 'put') {
     throw new UsageError(
       'An upload can only be finished in the workbench window that has the file.',
     )
   }
-  printChange(change, true)
+  printChange(change, true, drop)
   if (!process.stdin.isTTY || !process.stderr.isTTY) {
     throw new UsageError('Applying a change needs a person at an interactive terminal.')
   }
-  const strong = change.risks.some((r) => r.code !== 'overwrite')
-  const word = strong ? change.bucket.toLowerCase() : 'y'
+  const kept = change.op.kind === 'plan' ? change.op.steps.filter((_, i) => !drop.includes(i)) : []
+  const risks = change.op.kind === 'plan' ? kept.flatMap((s) => s.risks) : change.risks
+  const strong = risks.some((r) => r.code !== 'overwrite')
+  const buckets = new Set(kept.length > 0 ? kept.map((s) => s.bucket) : [change.bucket])
+  const name = buckets.size === 1 ? [...buckets][0]!.toLowerCase() : 'apply'
+  const word = strong ? name : 'y'
   const answer = await ask(
-    strong ? `\nType the bucket name to apply this: ` : '\nApply this change? [y/N]: ',
+    !strong
+      ? '\nApply this change? [y/N]: '
+      : buckets.size === 1
+        ? '\nType the bucket name to apply this: '
+        : `\nThis changes ${buckets.size} buckets. Type "apply" to apply it: `,
   )
   if (answer !== word && !(word === 'y' && answer === 'yes')) {
     console.error('Not applied. It stays pending; "sagent reject" removes it.')
     process.exitCode = 1
     return
   }
-  const done = await applyChange(change.id, { confirmed: true })
+  const done = await applyChange(change.id, { confirmed: true, drop })
   if (json) print(changeView(done, true))
   else report(done)
   if (done.status !== 'applied') process.exitCode = 1
 }
 
-let prompts: Promise<unknown> = Promise.resolve()
+let prompts: Promise<ApprovalDecision> = Promise.resolve('dismissed')
 
-/** One question at a time: tool calls run in parallel, and one "y" must never answer two of them. */
-function terminalPrompter(req: ApprovalRequest): Promise<ApprovalDecision> {
-  const next = prompts.then(() => askApproval(req))
-  prompts = next.catch(() => {})
-  return next
-}
+/**
+ * One question at a time: tool calls run in parallel, and one "y" must never answer two of them.
+ * Ctrl-C at a question stops the turn, and the change stays pending.
+ */
+const terminalPrompter =
+  (abort: AbortController) =>
+  (req: ApprovalRequest): Promise<ApprovalDecision> => {
+    prompts = prompts.then(async () => {
+      if (abort.signal.aborted) return 'dismissed'
+      try {
+        return await askApproval(req)
+      } catch {
+        abort.abort(new Error('Interrupted'))
+        return 'dismissed'
+      }
+    })
+    return prompts
+  }
 
 async function askApproval(req: ApprovalRequest): Promise<ApprovalDecision> {
   if (req.change) printChange(getChange(req.change.id)!, true)
@@ -283,7 +404,7 @@ async function askApproval(req: ApprovalRequest): Promise<ApprovalDecision> {
 }
 
 function splitTarget(target = ''): { bucket: string; key: string } {
-  const clean = target.replace(/^(s3|oss|cos):\/\//i, '')
+  const clean = target.replace(/^(s3|oss|cos|bos):\/\//i, '')
   const slash = clean.indexOf('/')
   return slash < 0
     ? { bucket: clean, key: '' }
@@ -331,7 +452,7 @@ async function runS3(
     const page = await driver.listObjects(bucket, {
       prefix: key,
       delimiter: '/',
-      maxKeys: Math.min(1000, number(values.limit, 'limit', 1) ?? 1000),
+      maxKeys: Math.min(1000, limitOf(values.limit) ?? 1000),
     })
     if (values.json) return print(page)
     for (const f of page.folders)
@@ -347,7 +468,7 @@ async function runS3(
   if (action === 'stat')
     return print(await driver.statObject(need(bucket, 'bucket/key'), need(key, 'bucket/key')))
   if (action === 'head') {
-    const maxRows = Math.min(1000, number(values.limit, 'limit', 1) ?? 20)
+    const maxRows = Math.min(1000, limitOf(values.limit) ?? 20)
     return print(
       await previewObject(driver, need(bucket, 'bucket/key'), need(key, 'bucket/key'), { maxRows }),
     )
@@ -416,10 +537,10 @@ async function runQuestion(
   if (values.resume && !resumed) throw new UsageError(`Session "${values.resume}" not found.`)
   const session = resumed ?? createSession(cwd, prompt.slice(0, 60), values.model)
   const interactive = process.stdin.isTTY && process.stderr.isTTY && !values.json
-  const gate = new PermissionGate(mode, interactive ? terminalPrompter : undefined)
+  const abort = new AbortController()
+  const gate = new PermissionGate(mode, interactive ? terminalPrompter(abort) : undefined)
   const mcp = await connectMcpServers(cwd, () => gate)
   for (const p of mcp.problems) process.stderr.write(`${yellow('!')} ${p}\n`)
-  const abort = new AbortController()
   process.once('SIGINT', () => abort.abort(new Error('Interrupted')))
   let wrote = false
   try {
@@ -441,6 +562,7 @@ async function runQuestion(
         if (ev.type === 'change' && ev.change.receipt) {
           const { status, title, receipt } = ev.change
           process.stderr.write(`${plain(`${status}: ${receipt.error ?? title}`)}\n`)
+          printChecks(receipt)
         }
         if (ev.type === 'tool_start') process.stderr.write(`▸ ${ev.name}\n`)
         else if (ev.type === 'tool_end') {
@@ -556,12 +678,12 @@ async function main(): Promise<void> {
         else printChange(change, true)
         return
       }
-      const found = listChanges({ limit: number(values.limit, 'limit', 1) ?? 40 })
+      const found = listChanges({ limit: limitOf(values.limit) ?? 40 })
       if (json) return print(found.map((x) => changeView(x)))
       if (found.length === 0) console.log('No changes yet.')
       for (const x of found) {
         console.log(
-          `${x.id}  ${x.createdAt.slice(0, 16)}  ${x.status.padEnd(11)} ${x.connectionId}/${plain(x.bucket)}  ${plain(x.title)}`,
+          `${x.id}  ${x.createdAt.slice(0, 16)}  ${x.status.padEnd(11)} ${plain(whereOf(x))}  ${plain(x.title)}`,
         )
       }
       return
@@ -581,7 +703,7 @@ async function main(): Promise<void> {
       if (change.status !== 'pending') {
         throw new UsageError(`This change is already ${change.status}.`)
       }
-      return confirmAndApply(change, json)
+      return confirmAndApply(change, json, values.drop)
     }
     case 'setup':
       if (!(await runSetupWizard(false))) process.exitCode = 1

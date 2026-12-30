@@ -28,7 +28,15 @@ import {
   X,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { apiJson, copyToClipboard, messageOf, qs, searchObjects, triggerSafeDownload } from '../api'
+import {
+  apiJson,
+  copyToClipboard,
+  messageOf,
+  qs,
+  searchObjects,
+  serverText,
+  triggerSafeDownload,
+} from '../api'
 import { useChanges } from '../changes'
 import { guard } from '../dirty'
 import { formatBytes, formatTimeAgo, type Lang, t } from '../i18n'
@@ -105,8 +113,9 @@ function classBadge(sc?: string) {
   )
 }
 
-function getStorageClassOptions(provider?: string): string[] {
+export function getStorageClassOptions(provider?: string): string[] {
   if (provider === 'oss') return ['Standard', 'IA', 'Archive', 'ColdArchive']
+  if (provider === 'bos') return ['STANDARD', 'STANDARD_IA']
   if (provider === 'cos') return ['STANDARD', 'STANDARD_IA', 'ARCHIVE', 'DEEP_ARCHIVE']
   return ['STANDARD', 'STANDARD_IA', 'GLACIER_IR', 'DEEP_ARCHIVE']
 }
@@ -115,7 +124,7 @@ function getStorageClassOptions(provider?: string): string[] {
 // capturing all entries synchronously before any await so Chromium/Safari never invalidate DataTransferItemList.
 export async function collectDroppedFiles(
   dt: DataTransfer,
-): Promise<Array<{ file: File; relPath: string }>> {
+): Promise<{ entries: Array<{ file: File; relPath: string }>; unreadable: string[] }> {
   const fromFilesList = () =>
     Array.from(dt.files || []).map((file) => ({
       file,
@@ -125,7 +134,7 @@ export async function collectDroppedFiles(
   const items = dt.items ? Array.from(dt.items) : []
   const hasEntries = items.some((it) => typeof (it as any).webkitGetAsEntry === 'function')
   if (!hasEntries) {
-    return fromFilesList()
+    return { entries: fromFilesList(), unreadable: [] }
   }
 
   // Synchronously capture all entries and fallback File handles before yielding to the microtask queue
@@ -143,7 +152,9 @@ export async function collectDroppedFiles(
   }
 
   const out: Array<{ file: File; relPath: string }> = [...directFiles]
+  const unreadable: string[] = []
   const walk = async (entry: any, basePath: string): Promise<void> => {
+    const path = basePath ? `${basePath}/${entry.name}` : entry.name
     if (entry.isFile) {
       const file = await new Promise<File | null>((resolve) =>
         entry.file(
@@ -151,19 +162,22 @@ export async function collectDroppedFiles(
           () => resolve(null),
         ),
       )
-      if (file) out.push({ file, relPath: basePath ? `${basePath}/${file.name}` : file.name })
+      if (file) out.push({ file, relPath: path })
+      else unreadable.push(path)
     } else if (entry.isDirectory) {
       const reader = entry.createReader()
-      const nextBase = basePath ? `${basePath}/${entry.name}` : entry.name
       while (true) {
         const batch = await new Promise<any[]>((resolve) =>
           reader.readEntries(
             (res: any[]) => resolve(res || []),
-            () => resolve([]),
+            () => {
+              unreadable.push(`${path}/`)
+              resolve([])
+            },
           ),
         )
         if (batch.length === 0) break
-        for (const child of batch) await walk(child, nextBase)
+        for (const child of batch) await walk(child, path)
       }
     }
   }
@@ -171,7 +185,7 @@ export async function collectDroppedFiles(
   for (const entry of syncEntries) {
     await walk(entry, '')
   }
-  return out.length > 0 ? out : fallbackFiles
+  return { entries: out.length + unreadable.length > 0 ? out : fallbackFiles, unreadable }
 }
 
 export function ObjectExplorer(props: {
@@ -201,6 +215,7 @@ export function ObjectExplorer(props: {
   onAskCopilot: (prompt: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
+  const zh = props.lang === 'zh'
   const [page, setPage] = useState<ListPage | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -212,6 +227,7 @@ export function ObjectExplorer(props: {
     objects: ObjectEntry[]
     scanned: number
     truncated: boolean
+    coverage: string
   } | null>(null)
   const [searching, setSearching] = useState(false)
 
@@ -359,7 +375,7 @@ export function ObjectExplorer(props: {
 
   /** Reads the same view again: what was loaded and searched stays on screen. */
   const reload = async () => {
-    if (recursiveMode && searchState) return runRecursiveSearch(filter)
+    if (searchState) return runRecursiveSearch(filter)
     if (!page) return loadList()
     const seq = ++listSeqRef.current
     const loaded = page.folders.length + page.objects.length
@@ -426,6 +442,24 @@ export function ObjectExplorer(props: {
     }
   }
 
+  /** Forgets the results, and an answer that is still on its way. */
+  const dropSearch = () => {
+    searchSeqRef.current += 1
+    setSearching(false)
+    setSearchState(null)
+  }
+  /** Results belong to the text they were searched with. */
+  const changeFilter = (text: string) => {
+    setFilter(text)
+    if (searchState || searching) dropSearch()
+  }
+  const toggleRecursive = () => {
+    const next = !recursiveMode
+    setRecursiveMode(next)
+    if (next && filter.trim()) void runRecursiveSearch(filter)
+    else dropSearch()
+  }
+
   const runRecursiveSearch = async (query: string) => {
     const clean = query.trim()
     if (!clean || !props.bucket) return
@@ -452,6 +486,7 @@ export function ObjectExplorer(props: {
         objects: res.objects || [],
         scanned: res.scanned ?? 0,
         truncated: Boolean(res.truncated),
+        coverage: res.coverage ?? '',
       })
     } catch (err) {
       if (searchSeqRef.current === seq) {
@@ -534,9 +569,10 @@ export function ObjectExplorer(props: {
   }
 
   const rows = useMemo<ObjectEntry[]>(() => {
-    const baseFolders = recursiveMode && searchState ? [] : page?.folders || []
-    const baseObjects = recursiveMode && searchState ? searchState.objects : page?.objects || []
-    const q = !recursiveMode ? filter.trim().toLowerCase() : ''
+    const baseFolders = searchState ? [] : page?.folders || []
+    const baseObjects = searchState ? searchState.objects : page?.objects || []
+    // Until Enter starts a search of the whole bucket, this filters what is loaded.
+    const q = searchState ? '' : filter.trim().toLowerCase()
 
     const filtFolders = q
       ? baseFolders.filter((it) => it.name.toLowerCase().includes(q))
@@ -557,7 +593,7 @@ export function ObjectExplorer(props: {
     })
 
     return [...sortedFolders, ...sortedObjects]
-  }, [page, filter, recursiveMode, searchState, sortKey, sortDir])
+  }, [page, filter, searchState, sortKey, sortDir])
 
   // What cannot be seen is not selected, so no batch action can touch it.
   const { selectedKeys, onSelectedKeysChange } = props
@@ -713,8 +749,16 @@ export function ObjectExplorer(props: {
     rowVirtualizer,
   ])
 
+  const uploadingRef = useRef(false)
   const uploadEntries = async (entries: Array<{ file: File; relPath: string }>) => {
-    if (entries.length === 0 || !props.bucket || uploadProgress) return
+    if (entries.length === 0 || !props.bucket) return
+    if (uploadingRef.current) {
+      props.onNotify(
+        zh ? '上一批还没有上传完，请稍后再试' : 'The last upload has not finished yet',
+        'err',
+      )
+      return
+    }
     const { conn, bucket, prefix } = props
     const maxBytes = props.maxUploadBytes
     const fits = entries.filter(({ file, relPath }) => {
@@ -737,6 +781,7 @@ export function ObjectExplorer(props: {
         loadedBytes,
         totalBytes,
       })
+    uploadingRef.current = true
     try {
       const results = await changes.upload(
         fits.map(({ file, relPath }) => ({
@@ -772,6 +817,7 @@ export function ObjectExplorer(props: {
           : `Uploaded ${what}${done.length > 1 ? ' objects' : ''}`,
       )
     } finally {
+      uploadingRef.current = false
       setUploadProgress(null)
     }
   }
@@ -808,7 +854,6 @@ export function ObjectExplorer(props: {
   // Empty segments are real: "a//b/" is not "a/b/".
   const segments = props.prefix.split('/').slice(0, -1)
   const selectedSet = useMemo(() => new Set(props.selectedKeys), [props.selectedKeys])
-  const zh = props.lang === 'zh'
 
   const toggleSelect = (key: string) => {
     const next = new Set(props.selectedKeys)
@@ -841,10 +886,19 @@ export function ObjectExplorer(props: {
         e.preventDefault()
         setDragOver(false)
         void collectDroppedFiles(e.dataTransfer)
-          .then((entries) => {
+          .then(({ entries, unreadable }) => {
+            if (unreadable.length > 0) {
+              const names = unreadable.slice(0, 3).join(', ') + (unreadable.length > 3 ? ', …' : '')
+              props.onNotify(
+                zh
+                  ? `${unreadable.length} 项无法读取，没有上传：${names}`
+                  : `Could not read ${unreadable.length}, not uploaded: ${names}`,
+                'err',
+              )
+            }
             if (entries.length > 0) void uploadEntries(entries)
           })
-          .catch(() => {})
+          .catch((err) => props.onNotify(messageOf(err), 'err'))
       }}
     >
       {/* Frosted Drag Overlay */}
@@ -902,7 +956,12 @@ export function ObjectExplorer(props: {
               {page.folders.length + page.objects.length}
             </span>
           )}
-          {recursiveMode && searchState && (
+          {recursiveMode && !searchState && !searching && filter.trim() && (
+            <span className="ml-1.5 hidden shrink-0 text-[11px] text-indigo-600 sm:inline dark:text-indigo-300">
+              {zh ? '按回车搜索' : 'Press Enter to search'}
+            </span>
+          )}
+          {searchState && (
             <span className="ml-1.5 hidden shrink-0 items-center gap-1.5 sm:inline-flex">
               <span
                 className="font-mono-num text-[11px]"
@@ -989,10 +1048,7 @@ export function ObjectExplorer(props: {
               value={filter}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setSearchFocused(false)}
-              onChange={(e) => {
-                setFilter(e.target.value)
-                if (!e.target.value.trim()) setSearchState(null)
-              }}
+              onChange={(e) => changeFilter(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && recursiveMode && !e.nativeEvent.isComposing) {
                   void runRecursiveSearch(filter)
@@ -1014,12 +1070,7 @@ export function ObjectExplorer(props: {
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 title={zh ? '切换全桶递归搜索' : 'Toggle recursive search'}
-                onClick={() => {
-                  const next = !recursiveMode
-                  setRecursiveMode(next)
-                  if (next && filter.trim()) void runRecursiveSearch(filter)
-                  if (!next) setSearchState(null)
-                }}
+                onClick={toggleRecursive}
                 className={`flex items-center gap-1 border-l px-2 py-1 text-[11px] font-medium transition ${
                   recursiveMode
                     ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
@@ -1150,7 +1201,7 @@ export function ObjectExplorer(props: {
       </header>
 
       {/* Expandable Compact Search Bar (<lg) */}
-      {(mobileSearchOpen || (recursiveMode && Boolean(searchState))) && (
+      {(mobileSearchOpen || searchState) && (
         <div
           className="flex flex-wrap items-center gap-2 border-b px-3 py-2 lg:hidden"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
@@ -1166,10 +1217,7 @@ export function ObjectExplorer(props: {
             <input
               ref={mobileSearchInputRef}
               value={filter}
-              onChange={(e) => {
-                setFilter(e.target.value)
-                if (!e.target.value.trim()) setSearchState(null)
-              }}
+              onChange={(e) => changeFilter(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && recursiveMode && !e.nativeEvent.isComposing) {
                   void runRecursiveSearch(filter)
@@ -1188,12 +1236,7 @@ export function ObjectExplorer(props: {
             />
             <button
               type="button"
-              onClick={() => {
-                const next = !recursiveMode
-                setRecursiveMode(next)
-                if (next && filter.trim()) void runRecursiveSearch(filter)
-                if (!next) setSearchState(null)
-              }}
+              onClick={toggleRecursive}
               className={`flex shrink-0 items-center gap-1 border-l px-2.5 py-1.5 text-[11px] font-medium transition ${
                 recursiveMode
                   ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
@@ -1205,7 +1248,7 @@ export function ObjectExplorer(props: {
               {t(props.lang, 'allBucket')}
             </button>
           </div>
-          {recursiveMode && searchState && (
+          {searchState && (
             <div className="flex w-full items-center gap-1.5 text-[11px]">
               <span
                 className="rounded-full px-2 py-0.5 font-mono-num"
@@ -1222,6 +1265,16 @@ export function ObjectExplorer(props: {
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {searchState?.truncated && searchState.coverage && (
+        <div
+          data-testid="search-coverage"
+          className="break-words border-b px-4 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-300"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          {serverText(searchState.coverage)}
         </div>
       )}
 
@@ -1353,9 +1406,13 @@ export function ObjectExplorer(props: {
                   >
                     <Folder className="h-9 w-9 opacity-25" />
                     <div>
-                      {searchState || filter.trim()
-                        ? t(props.lang, 'noSearchMatch')
-                        : t(props.lang, 'emptyPrefix')}
+                      {recursiveMode && !searchState && filter.trim()
+                        ? zh
+                          ? '已载入的对象里没有匹配，按回车搜索整个桶。'
+                          : 'No match in what is loaded. Press Enter to search the whole bucket.'
+                        : searchState || filter.trim()
+                          ? t(props.lang, 'noSearchMatch')
+                          : t(props.lang, 'emptyPrefix')}
                     </div>
                   </div>
                 ) : (
@@ -1697,6 +1754,7 @@ export function ObjectExplorer(props: {
             onClose={closeInspector}
             onAskCopilot={props.onAskCopilot}
             onNotify={props.onNotify}
+            refreshNonce={props.refreshNonce}
           />
         )}
       </div>

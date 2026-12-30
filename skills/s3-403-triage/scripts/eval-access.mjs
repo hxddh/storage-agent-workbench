@@ -440,6 +440,42 @@ function evalPolicy(raw, label, ctx, action, resource, hasPrincipal) {
   return out
 }
 
+/** Policies attached at one level of the organization: any of them can allow, any can deny. */
+function mergePolicies(evs) {
+  return {
+    allow: or3(evs.map((e) => e.allow)),
+    deny: or3(evs.map((e) => e.deny)),
+    allowSid: evs.find((e) => e.allow)?.allowSid,
+    denySid: evs.find((e) => e.deny)?.denySid,
+  }
+}
+
+/**
+ * Every level of the organization (root, each OU, the account) must allow the action. Levels are
+ * given as a list of lists. A flat list does not say which policies share a level, so the result
+ * is unknown when that matters.
+ */
+function evalScps(raw, label, ctx, action, resource) {
+  const evaluate = (policy) => evalPolicy(policy, label, ctx, action, resource, false)
+  if (!Array.isArray(raw)) return [evaluate(raw)]
+  if (raw.some(Array.isArray)) return raw.map((level) => mergePolicies(toArr(level).map(evaluate)))
+  const merged = mergePolicies(raw.map(evaluate))
+  // A policy that only denies is never alone on its level, or that level would block everything.
+  const allowing = raw.filter((p) => readPolicy(p, label, ctx)?.some((st) => st?.Effect === 'Allow'))
+  const everyOne = and3(allowing.map((p) => evaluate(p).allow))
+  if (merged.allow && everyOne !== true) {
+    ctx.unknown('Which SCPs are attached to the same level. Give state.scpPolicy as a list of levels, each a list of policies.')
+    merged.allow = null
+  }
+  return [merged]
+}
+
+/** The ARN partition of the bucket. Anonymous and service callers have no ARN of their own. */
+function partitionOf(req, state) {
+  const text = [req.principalArn, req.accessPointArn, req.kmsKeyArn, JSON.stringify(state.bucketPolicy ?? '')].join(' ')
+  return /arn:(aws[a-z-]*):/.exec(text)?.[1] ?? 'aws'
+}
+
 // ---------------------------------------------------------------------------------------------
 // ACLs
 // ---------------------------------------------------------------------------------------------
@@ -496,7 +532,7 @@ function decide(req, state, ctx, optimistic) {
   const isCrossAccount = !isAnonymous && !isService && req.principalAccountId !== owner
   const { action } = req
   const isBucketAction = BUCKET_ACTION_RE.test(action)
-  const bucketArn = `arn:${arnInfo.partition}:s3:::${req.bucket}`
+  const bucketArn = `arn:${partitionOf(req, state)}:s3:::${req.bucket}`
   const resourceArn = req.key && !isBucketAction ? `${bucketArn}/${req.key}` : bucketArn
 
   let explicitDeny = null
@@ -540,9 +576,11 @@ function decide(req, state, ctx, optimistic) {
       }
       continue
     }
-    // Several SCPs are levels of the organization, and each level must allow the action.
-    for (const policy of field === 'scpPolicy' ? toArr(state[field]) : [state[field]]) {
-      const ev = evalPolicy(policy, label, ctx, action, resourceArn, hasPrincipal)
+    const evaluated =
+      field === 'scpPolicy'
+        ? evalScps(state[field], label, ctx, action, resourceArn)
+        : [evalPolicy(state[field], label, ctx, action, resourceArn, hasPrincipal)]
+    for (const ev of evaluated) {
       // Within one account a grant to the exact user or session is not limited by an implicit
       // deny in a boundary, and a grant to the exact session not by one in a session policy.
       const exempt =

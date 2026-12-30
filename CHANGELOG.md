@@ -1,5 +1,60 @@
 # Changelog
 
+## 62.0.0
+
+State a goal, look at one plan, approve once. The steps run in order, stop at the first failure, and the result is checked. This version also fixes the problems found in a full search of v61.
+
+### Before you upgrade
+
+- **Not yet tested against real clouds or a real AI model.** As with v61, tests use simulated services and a scripted model. Try it on a test bucket first.
+- **Check COS connections made with v61.** With an endpoint that names a bucket (`https://media-125….cos….myqcloud.com`) or a custom domain, v61 sent every request to that bucket, whatever bucket was shown, including deletes. v62 refuses such an endpoint for other buckets.
+- **Check which AI service has your key.** After switching the AI provider, v61 could send the key of the old provider to the new one. If you switched providers, replace that key.
+- Keys saved for a custom AI address must be entered once more, and the browser needs the login link once more.
+- `quick`, `standard` and `deep` are gone, together with every number that was estimated from a sample.
+- The MCP tool `propose_change` takes a `goal` and a list of `steps`.
+
+### New
+
+- **Plans.** Up to 20 steps for one goal, approved once. You can take steps out before you approve. After a failure the remaining steps do not run, and the steps that were done can be undone together. The audit findings a plan was meant to clear are checked again afterwards.
+- **Totals from cloud monitoring** for AWS, OSS and COS: size, object count, storage classes and trend of a bucket of any size, without listing it. Without the permission for it, the total shows as unknown.
+- **Folders read exactly.** The heat map, object sizes, storage classes and largest objects are read for the folder you choose, within 1,000 requests. If that is not enough, the numbers say "at least".
+- **What a lifecycle rule would do** is shown before you approve it: which objects match now, what moving them costs, and a warning when a prefix matches nothing.
+- **Baidu BOS** as an experimental connection type, through its S3-compatible interface.
+- MCP clients can wait for your decision on a change.
+
+### Fixed
+
+- An import from rclone, ossutil or COSCMD keeps the region and session token of the connection instead of assuming a region.
+- An address that answers with a web page is an error. It used to be shown as a working connection with an empty bucket.
+- Secrets inside files the agent reads are hidden from the model and from saved conversations in more cases, including text inside quoted strings.
+- On Linux without `xdg-open`, `sagent` starts and shows its address instead of exiting.
+- Uploads that take longer than five minutes are no longer cut off. An upload ends only when no data arrives for two minutes.
+- When two operations need an answer at the same time, both confirmations are shown.
+- When the page is closed before you answer, the change stays pending instead of counting as refused.
+- When the answer to a delete, tag or new-bucket request is lost, the result is checked, and a delete in a versioned bucket can still be undone.
+- Removing the last lifecycle rule is confirmed as done and can be undone. Rules with a fixed date can stay when another rule is edited.
+- Restoring a single deleted object no longer reads everything below its name.
+- A demo change can no longer be reported as applied by another program, where it changed nothing.
+- An archived object says that it must be restored first, instead of "access denied".
+- Object names, metadata and file names in Chinese and other scripts are kept in both directions.
+- Files named like a folder are listed. Only empty folder markers are hidden.
+- A public or shared bucket ACL shows as custom instead of private.
+- The audit separates bucket settings, which are read in full, from object findings, which come from the first objects only. A score covers the settings.
+- Inventory files over 64 MiB are read in parts instead of being skipped, and files that could not be read are listed with the reason.
+- The Delta table status and its advice follow the same rule.
+- Prices for One Zone-IA, Glacier and R2 are corrected. A class without a known price shows no amount instead of zero.
+- The offline 403 check handles service control policies on several levels, and policies of the China and GovCloud partitions.
+- The offline check of presigned URLs finds missing signatures and tokens and more kinds of addresses.
+- Very long agent conversations continue after older results are left out, instead of failing.
+- Two workbenches on one computer no longer log each other out, and the workbench can be reached through port forwarding.
+- The text in the settings no longer says that keys are encrypted. They are not.
+
+### Limits
+
+- BOS: bucket settings can be read in part, but CORS and lifecycle rules cannot be changed. Its monitoring needs an account that may read Cloud Monitor.
+- R2, MinIO and other stores report no whole-bucket totals. Read a folder, or use an inventory where there is one.
+- OSS objects with `.` or `..` as a folder in their name cannot be opened or deleted here.
+
 ## 61.0.0
 
 Every write now takes one path: propose, confirm, apply, receipt. It is shown first, stops if someone changed the data in the meantime, and is recorded.

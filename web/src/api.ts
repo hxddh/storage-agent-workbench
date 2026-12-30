@@ -90,6 +90,8 @@ export interface SearchObjectsResponse {
   q: string
   scanned: number
   truncated: boolean
+  /** What was searched, as a sentence. */
+  coverage: string
   objects: ObjectEntry[]
 }
 
@@ -151,12 +153,13 @@ export async function triggerSafeDownload(
   try {
     const res = await fetch(url, { method: 'HEAD', credentials: 'same-origin' })
     if (!res.ok) {
-      const msg =
+      const msg = serverText(
         res.status === 404
           ? 'Object not found (404)'
           : res.status === 403
             ? 'Access denied (403)'
-            : `Download failed (HTTP ${res.status})`
+            : `Download failed (HTTP ${res.status})`,
+      )
       opts?.onError?.(msg)
       return false
     }
@@ -169,7 +172,7 @@ export async function triggerSafeDownload(
     a.remove()
     return true
   } catch (err) {
-    opts?.onError?.(err instanceof Error ? err.message : String(err))
+    opts?.onError?.(messageOf(err))
     return false
   }
 }
@@ -186,11 +189,23 @@ export interface ChangeRequest {
 export const proposeChange = (req: ChangeRequest, apply = false) =>
   post<ChangeView>('/api/changes', { ...req, apply })
 
+/** Several changes for one goal, decided on together. */
+export interface PlanRequest {
+  goal: string
+  reason?: string
+  steps: Array<ChangeRequest & { solves?: string[] }>
+}
+
+export const proposePlan = (plan: PlanRequest) => post<ChangeView>('/api/changes', plan)
+
 export const fetchChange = (id: string) =>
   apiJson<ChangeView>(`/api/changes/${encodeURIComponent(id)}`)
 
-export const applyChange = (id: string, confirm: boolean) =>
-  post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/apply`, { confirm })
+export const applyChange = (id: string, confirm: boolean, drop: number[] = []) =>
+  post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/apply`, {
+    confirm,
+    ...(drop.length > 0 ? { drop } : {}),
+  })
 
 export const rejectChange = (id: string) =>
   post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/reject`)

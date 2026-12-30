@@ -20,7 +20,11 @@ import { type Step, scriptedModel } from './helpers/model.js'
 const LAKE = 'prod-datalake'
 const KEY = 'reports/storage-cost-summary.csv'
 const SANDBOX = { connection: 'sandbox', bucket: LAKE }
-const deleteCall = { tool: 'propose_change', input: { type: 'delete', ...SANDBOX, keys: [KEY] } }
+const propose = (step: object) => ({
+  tool: 'propose_change',
+  input: { goal: 'g', steps: [{ ...SANDBOX, ...step }] },
+})
+const deleteCall = propose({ type: 'delete', keys: [KEY] })
 
 let env: ReturnType<typeof freshHome>
 beforeEach(() => {
@@ -92,10 +96,7 @@ describe('writes by the agent', () => {
   })
 
   it('asks for every change again, even after "allow for this session"', async () => {
-    const folder = (prefix: string) => ({
-      tool: 'propose_change',
-      input: { type: 'folder', ...SANDBOX, prefix },
-    })
+    const folder = (prefix: string) => propose({ type: 'folder', prefix })
     const { asked } = await turn([{ calls: [folder('a/')] }, { calls: [folder('b/')] }], {
       answer: () => 'allow-session',
     })
@@ -121,12 +122,7 @@ describe('writes by the agent', () => {
     const { events, seen, session } = await turn(
       [
         {
-          calls: [
-            {
-              tool: 'propose_change',
-              input: { type: 'share', ...SANDBOX, key: KEY, expiresInSec: 600 },
-            },
-          ],
+          calls: [propose({ type: 'share', key: KEY, expiresInSec: 600 })],
         },
       ],
       { answer: () => 'allow-once' },
@@ -141,14 +137,9 @@ describe('writes by the agent', () => {
 
   it('cannot upload content or skip the base version', async () => {
     const { events } = await turn([
-      { calls: [{ tool: 'propose_change', input: { type: 'put', ...SANDBOX, key: 'x' } }] },
+      { calls: [propose({ type: 'put', key: 'x' })] },
       {
-        calls: [
-          {
-            tool: 'propose_change',
-            input: { type: 'config', ...SANDBOX, section: 'cors', value: [] },
-          },
-        ],
+        calls: [propose({ type: 'config', section: 'cors', value: [] })],
       },
     ])
     expect(listChanges()).toEqual([])

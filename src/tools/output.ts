@@ -1,7 +1,7 @@
 /** Turns a result into JSON text a model can take in, saying exactly what was left out. */
-import { redactSecrets } from '../safety/redact.js'
+import { redactSecrets, redactValue } from '../safety/redact.js'
 
-const MAX_CHARS = 30_000
+export const MAX_CHARS = 30_000
 const MAX_STRING = 8_000
 
 type Node = Record<string, unknown> | unknown[]
@@ -23,7 +23,8 @@ function clipStrings(node: unknown): void {
 }
 
 export function toolText(value: unknown): string {
-  const plain = JSON.parse(JSON.stringify(value ?? null)) as unknown
+  // Before serialising: afterwards the quotes inside a string are escaped and secrets look different.
+  const plain = redactValue(JSON.parse(JSON.stringify(value ?? null)))
   let text = JSON.stringify(plain, null, 1)
   if (text.length > MAX_CHARS && plain && typeof plain === 'object') {
     const root = { result: plain } as { result: unknown }

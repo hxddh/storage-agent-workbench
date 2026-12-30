@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { formatCostTerminal, simulateStorageTransition } from '../src/storage/cost.js'
+import {
+  archiveOverhead,
+  formatCostTerminal,
+  simulateStorageTransition,
+} from '../src/storage/cost.js'
 
 const KIB = 1024
 const MIB = 1024 * KIB
@@ -44,4 +48,11 @@ describe('moving objects to a colder tier', () => {
     expect(good.breakevenMonths).toBeGreaterThan(0)
     expect(good.breakevenMonths).toBeLessThan(1)
   })
+})
+
+it('adds 40 KiB of metadata per object in the AWS archive classes only', () => {
+  for (const name of ['GLACIER', 'DEEP_ARCHIVE'])
+    expect(archiveOverhead('aws', name)).toEqual({ own: 32 * KIB, standard: 8 * KIB })
+  expect(archiveOverhead('aws', 'GLACIER_IR')).toEqual({ own: 0, standard: 0 })
+  expect(archiveOverhead('oss', 'Archive')).toEqual({ own: 0, standard: 0 })
 })

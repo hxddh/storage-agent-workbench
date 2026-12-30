@@ -10,7 +10,10 @@ import { getHomeDir } from '../state/db.js'
 export type SafetyMode = 'default' | 'plan'
 export const SAFETY_MODES = ['default', 'plan'] as const satisfies readonly SafetyMode[]
 
-export type ApprovalDecision = 'allow-once' | 'allow-session' | 'deny'
+/** `dismissed`: nobody answered, because the page went away or the turn was cancelled. */
+export type ApprovalDecision = 'allow-once' | 'allow-session' | 'deny' | 'dismissed'
+/** `drop`: plan steps the person took out, by index. */
+export type ApprovalAnswer = ApprovalDecision | { decision: ApprovalDecision; drop?: number[] }
 
 export interface ApprovalRequest {
   id: string
@@ -23,7 +26,7 @@ export interface ApprovalRequest {
   change?: ChangeView
 }
 
-export type ApprovalPrompter = (req: ApprovalRequest) => Promise<ApprovalDecision>
+export type ApprovalPrompter = (req: ApprovalRequest) => Promise<ApprovalAnswer>
 
 export class DeniedError extends Error {}
 
@@ -85,7 +88,10 @@ function spellings(input: unknown): unknown[] {
 
 export function assertAllowed(rules: RegExp[], tool: string, input: unknown): void {
   if (rules.length === 0) return
-  const texts = spellings(input).map((x) => `${tool} ${JSON.stringify(x)}`)
+  // Each step of a plan is judged alone, as if it had been proposed alone. The goal is only prose.
+  const steps = tool === 'propose_change' && (input as { steps?: unknown } | null)?.steps
+  const parts = Array.isArray(steps) ? steps : [input]
+  const texts = parts.flatMap(spellings).map((x) => `${tool} ${JSON.stringify(x)}`)
   const rule = rules.find((r) => texts.some((text) => r.test(text)))
   if (rule) throw new DeniedError(`Blocked by your deny rule ${rule} in policy.json.`)
 }
@@ -104,10 +110,12 @@ export class PermissionGate {
     assertAllowed(this.deny, tool, input)
   }
 
-  /** Ask a person about one cloud change. `later`: nobody can be asked now, so it stays pending. */
-  async askChange(change: ChangeView): Promise<'yes' | 'no' | 'later'> {
-    if (this.mode === 'plan' || !this.prompter) return 'later'
-    const decision = await this.prompter({
+  /** Ask a person about one cloud change. `later`: nobody can answer now, so it stays pending. */
+  async askChange(
+    change: ChangeView,
+  ): Promise<{ answer: 'yes' | 'no' | 'later'; drop?: number[] }> {
+    if (this.mode === 'plan' || !this.prompter) return { answer: 'later' }
+    const { decision, drop } = await this.ask({
       id: `ap_${randomUUID()}`,
       tool: 'propose_change',
       reason: change.title,
@@ -115,7 +123,15 @@ export class PermissionGate {
       sessionGrant: false,
       change,
     })
-    return decision === 'deny' ? 'no' : 'yes'
+    if (decision === 'dismissed') return { answer: 'later' }
+    return decision === 'deny' ? { answer: 'no' } : { answer: 'yes', drop }
+  }
+
+  private async ask(
+    req: ApprovalRequest,
+  ): Promise<{ decision: ApprovalDecision; drop?: number[] }> {
+    const answer = await this.prompter!(req)
+    return typeof answer === 'string' ? { decision: answer } : answer
   }
 
   /** Ask before an external MCP tool that is not declared read-only. */
@@ -129,7 +145,7 @@ export class PermissionGate {
         `${req.reason}: this needs a person's approval, and nobody can be asked.`,
       )
     }
-    const decision = await this.prompter({
+    const { decision } = await this.ask({
       id: `ap_${randomUUID()}`,
       tool: req.tool,
       reason: req.reason,
@@ -137,6 +153,7 @@ export class PermissionGate {
       sessionGrant: !req.destructive,
     })
     if (decision === 'deny') throw new DeniedError(`The user declined: ${req.reason}`)
+    if (decision === 'dismissed') throw new DeniedError(`Nobody answered: ${req.reason}`)
     if (decision === 'allow-session' && !req.destructive) this.granted.add(req.tool)
   }
 }

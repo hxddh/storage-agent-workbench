@@ -2,7 +2,7 @@
 import type { CorsRule, LifecycleRuleView, StorageDriver } from '../drivers/types.js'
 import { lockoutStatements, publicStatements } from '../storage/policy-eval.js'
 import { canonicalStatement, policyStatements, stable } from './config.js'
-import type { ChangeOp, ConfigValues, Risk } from './types.js'
+import type { ConfigValues, Risk, SingleOp } from './types.js'
 
 const keyOf = (v: unknown) => JSON.stringify(stable(v))
 const added = (before: unknown[], after: unknown[], key: (v: unknown) => string) => {
@@ -21,7 +21,7 @@ function removesData(rule: LifecycleRuleView): boolean {
 
 const openWrites = (r: unknown) => (r as CorsRule).allowedOrigins.some((o) => o.includes('*'))
 
-function configRisks(op: Extract<ChangeOp, { kind: 'config' }>): Risk[] {
+function configRisks(op: Extract<SingleOp, { kind: 'config' }>): Risk[] {
   const risks: Risk[] = []
   if (op.section === 'policy') {
     const before = op.before as ConfigValues['policy']
@@ -119,7 +119,7 @@ function configRisks(op: Extract<ChangeOp, { kind: 'config' }>): Risk[] {
 
 /** `keepsVersions`: the bucket that is written to has versioning Enabled (unknown counts as no). */
 export function assessRisks(
-  op: ChangeOp,
+  op: SingleOp,
   ctx: { driver: StorageDriver; keepsVersions: boolean },
 ): Risk[] {
   if (op.kind === 'config') return configRisks(op)

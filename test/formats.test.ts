@@ -3,7 +3,6 @@ import { parquetWriteBuffer } from 'hyparquet-writer'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { S3StorageDriver } from '../src/drivers/s3.js'
 import { SandboxStorageDriver } from '../src/drivers/sandbox.js'
-import { analyzeBucketSpace } from '../src/engine/analytics.js'
 import { renderTerraform } from '../src/engine/hcl.js'
 import { inspectCloudLakehouseDetailed, parseIcebergMetaVersion } from '../src/engine/lakehouse.js'
 import {
@@ -16,6 +15,7 @@ import {
   parseLanceManifestVersion,
 } from '../src/engine/lance.js'
 import { previewObject } from '../src/engine/preview.js'
+import { readSpace } from '../src/engine/space.js'
 import { queryCloudObjectSql } from '../src/engine/sql.js'
 import { bucketOf, type Files } from './helpers/bucket.js'
 import { type S3Server, startS3Server } from './helpers/s3-server.js'
@@ -88,9 +88,9 @@ describe('Parquet over HTTP', () => {
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(file)
   })
 
-  it('is counted by the space report', async () => {
-    const report = await analyzeBucketSpace(driver, 'files', { mode: 'deep' })
-    expect(report).toMatchObject({ scannedObjects: 1, totalBytes: file.length })
+  it('is counted by the folder report', async () => {
+    const { folder } = await readSpace(driver, 'files', { folder: true })
+    expect(folder).toMatchObject({ state: 'complete', objectCount: 1, bytes: file.length })
     expect((await driver.testConnection()).ok).toBe(true)
   })
 })

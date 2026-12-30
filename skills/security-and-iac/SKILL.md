@@ -8,7 +8,7 @@ description: Review bucket security (public access, policies, encryption, TLS, O
 ## Live buckets
 1. `inspect_storage` operation `audit`. An incomplete audit has grade `?`: list what was not read and do not call the bucket safe.
 2. `bucket_config` for the exact policy, CORS and encryption behind each finding.
-3. Fix with `propose_change`. Before you close public access, ask whether the bucket serves a website or a CDN.
+3. Fix with one `propose_change` plan that has a step for each finding, with its code in `solves`. Before you close public access, ask whether the bucket serves a website or a CDN.
 
 A public finding means the configuration allows public access. Account-level Block Public Access (AWS), the OSS equivalent and R2 public domains are not visible to you.
 

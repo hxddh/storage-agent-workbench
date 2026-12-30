@@ -1,10 +1,13 @@
 /** The one way the agent and MCP clients can ask for a cloud write. */
 import { z } from 'zod'
 import { INTENT_TYPES, parseIntent } from '../change/intent.js'
-import { type ChangeView, changeView, proposeChange } from '../change/kernel.js'
-import { type Actor, CONFIG_SECTIONS, FIX_IDS } from '../change/types.js'
+import { type ChangeView, changeView, proposePlan } from '../change/kernel.js'
+import { MAX_STEPS, type StepRequest } from '../change/plan.js'
+import { type Actor, type ChangeReceipt, CONFIG_SECTIONS, FIX_IDS } from '../change/types.js'
 
-export const PROPOSE_DESCRIPTION = `Propose one change to cloud storage. This reads the current state and prepares an exact diff; nothing is written until a person approves it. type:
+export const PROPOSE_DESCRIPTION = `Propose what reaches the user's goal, as one plan the person approves once. This reads the current state and prepares exact diffs; nothing is written until then.
+goal: what will be true afterwards, in the user's words. reason: what you found that makes this necessary. steps: 1-20 changes, run in order; the run stops at the first step that fails. All steps are prepared against how things are now, so a step cannot use the result of an earlier one. solves: audit finding codes of that bucket that the step clears; they are checked again after the run. Fixes of the same bucket section are merged.
+Each step has a type:
 - fix (fix, optional days, corsRule): enable_bpa, remove_public_policy, enable_encryption, add_abort_multipart_rule, add_noncurrent_expiration_rule, add_cors_rule
 - config (section, value, baseVersion): replace one whole section. Read it first with bucket_config and pass versions[section] as baseVersion.
   policy: policy JSON or null | cors: rule[] | lifecycle: {rules:[{id,status,prefix,transitions,expirationDays,...}]}, always the complete list | publicAccessBlock: 4 booleans or null | encryption: {algorithm,kmsKeyId} or null | referer: {allowEmpty,referers} or null
@@ -15,7 +18,7 @@ If the target changed since you read it you get a conflict: read again and propo
 
 const TYPES = INTENT_TYPES.filter((t) => t !== 'put') as [string, ...string[]]
 
-export const proposeShape = {
+const stepShape = {
   type: z.enum(TYPES),
   connection: z.string().optional(),
   bucket: z.string().min(1),
@@ -45,17 +48,20 @@ export const proposeShape = {
   tags: z.record(z.string(), z.string()).optional(),
   expiresInSec: z.number().int().optional(),
   method: z.enum(['GET', 'PUT']).optional(),
+  solves: z.array(z.string()).optional().describe('Audit finding codes, e.g. BPA_MISSING'),
+}
+
+export const proposeShape = {
+  goal: z.string().min(1),
+  reason: z.string().optional(),
+  steps: z.array(z.object(stepShape)).min(1).max(MAX_STEPS),
 }
 
 const proposeSchema = z.object(proposeShape)
 export type ProposeInput = z.infer<typeof proposeSchema>
 
-export async function propose(
-  input: ProposeInput,
-  actor: Actor,
-  signal?: AbortSignal,
-): Promise<ChangeView> {
-  const { connection, bucket, destConnection, ...rest } = input
+function stepRequest(input: ProposeInput['steps'][number]): StepRequest {
+  const { connection, bucket, destConnection, solves, ...rest } = input
   const raw: Record<string, unknown> = { ...rest }
   if (destConnection) raw.destConnectionId = destConnection
   if (input.type === 'delete' && !input.items && input.keys) {
@@ -67,28 +73,61 @@ export async function propose(
     if (raw[k] === undefined || (raw[k] === null && !(k === 'value' && input.type === 'config')))
       delete raw[k]
   }
-  const change = await proposeChange({
-    connectionId: connection,
-    bucket,
-    intent: parseIntent(raw),
-    actor,
-    signal,
-  })
-  return changeView(change)
+  return { connectionId: connection, bucket, intent: parseIntent(raw), solves }
 }
+
+export async function propose(
+  input: ProposeInput,
+  actor: Actor,
+  signal?: AbortSignal,
+): Promise<ChangeView> {
+  const { goal, reason } = input
+  const steps = input.steps.map(stepRequest)
+  return changeView(await proposePlan({ goal, reason, steps, actor, signal }))
+}
+
+function withoutLink(receipt: ChangeReceipt | undefined) {
+  if (!receipt) return {}
+  const { shareUrl: _link, observed: _observed, ...safe } = receipt
+  return { receipt: safe }
+}
+
+const MAX_DIFF_LINES = 100
 
 /** The part of a change a model needs: no 1,000-item lists, no Terraform unless there is some. */
 export function changeForModel(change: ChangeView) {
-  const { op: _op, provider: _provider, updatedAt: _updated, receipt, ...rest } = change
-  const { shareUrl, observed: _observed, ...safe } = receipt ?? ({} as NonNullable<typeof receipt>)
+  const {
+    op,
+    provider: _provider,
+    updatedAt: _updated,
+    targets: _targets,
+    receipt,
+    ...rest
+  } = change
   const lines = rest.diff.split('\n')
   return {
     ...rest,
     diff:
-      lines.length > 100
-        ? `${lines.slice(0, 100).join('\n')}\n… ${lines.length - 100} more lines; the person sees all.`
+      lines.length > MAX_DIFF_LINES
+        ? `${lines.slice(0, MAX_DIFF_LINES).join('\n')}\n… ${lines.length - MAX_DIFF_LINES} more lines; the person sees all.`
         : rest.diff,
-    ...(receipt ? { receipt: safe } : {}),
-    ...(shareUrl ? { note: 'The link was created and shown to the person.' } : {}),
+    ...(op.kind === 'plan'
+      ? {
+          steps: op.steps.map(
+            ({ connectionId, bucket, title, status, solves, notes, receipt }, i) => ({
+              step: i + 1,
+              connectionId,
+              bucket,
+              title,
+              status,
+              solves,
+              notes,
+              ...withoutLink(receipt),
+            }),
+          ),
+        }
+      : {}),
+    ...withoutLink(receipt),
+    ...(receipt?.shareUrl ? { note: 'The link was created and shown to the person.' } : {}),
   }
 }

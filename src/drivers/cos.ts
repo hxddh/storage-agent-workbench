@@ -3,11 +3,22 @@
  * Supports native COS regions/AppIDs, ACL, Policy, CORS, Lifecycle, Versioning,
  * Multipart uploads, Range reads, and Presigned URLs.
  */
-import { PassThrough, Readable } from 'node:stream'
+import { PassThrough, pipeline, Readable } from 'node:stream'
 import COS from 'cos-nodejs-sdk-v5'
+// @ts-expect-error The package has no types for this file.
+import cosUtil from 'cos-nodejs-sdk-v5/sdk/util.js'
 import { assertSafeCosEndpoint } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
-import { classifyStorageError } from './errors.js'
+import {
+  classifyStorageError,
+  explainError,
+  isNotAStore,
+  isStoreAnswer,
+  isWebPage,
+  notAStore,
+  requireEtag,
+} from './errors.js'
+import { tencentBucketTotals } from './monitoring.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
@@ -18,6 +29,7 @@ import {
   deleteInBatches,
   encodeMarkers,
   encodeTags,
+  isFolderMarker,
   objectHeaders,
   parseObjectHeaders,
   runMultipart,
@@ -49,39 +61,37 @@ import type {
 /** The largest body one PUT Object or PUT Object - Copy request takes. */
 const MAX_SINGLE_BYTES = 5 * 1024 ** 3
 
-const COS_REGIONAL_SERVICE_HOST_RE =
+const REGIONAL_HOST =
   /^(?:(?:cos|cos-internal|cos-dualstack)\.[a-z0-9.-]+\.(?:myqcloud\.com|tencentcos\.cn)|(?:cn-south|cn-south-2|cn-north|cn-east|cn-southwest|sg)\.myqcloud\.com)(?::\d+)?$/i
+const GLOBAL_HOST = /^service\.cos\.(?:myqcloud\.com|tencentcos\.cn)(?::\d+)?$/i
 
-const COS_GLOBAL_SERVICE_HOST_RE = /^service\.cos\.(?:myqcloud\.com|tencentcos\.cn)(?::\d+)?$/i
-
-export function resolveCosDomainOptions(endpoint: string): {
+export interface CosEndpoint {
   Domain?: string
   Protocol?: 'http:' | 'https:'
-} {
-  const trimmed = endpoint.trim()
-  if (!trimmed) return {}
-  const protoMatch = /^(https?):\/\//i.exec(trimmed)
-  const protocol: 'http:' | 'https:' =
-    protoMatch?.[1]?.toLowerCase() === 'http' ? 'http:' : 'https:'
-  const hostCandidate = trimmed.replace(/^https?:\/\//i, '').split('/')[0] || ''
+  /** The endpoint is the address of one bucket, whatever its name is. */
+  fixed?: boolean
+  /** The bucket named in the endpoint. */
+  bucket?: string
+  /** The only region the endpoint serves. */
+  region?: string
+}
 
-  // Preserve explicit COS SDK host templates such as {Bucket}.cos.custom.internal
-  if (/\{\{?(?:Bucket|Region|AppId)\}\}?/i.test(hostCandidate)) {
-    return { Domain: hostCandidate, Protocol: protocol }
-  }
-
-  try {
-    const u = new URL(protoMatch ? trimmed : `https://${trimmed}`)
-    if (COS_GLOBAL_SERVICE_HOST_RE.test(u.host)) {
-      return { Protocol: u.protocol === 'http:' ? 'http:' : 'https:' }
-    }
-    const domain = COS_REGIONAL_SERVICE_HOST_RE.test(u.host) ? `{Bucket}.${u.host}` : u.host
-    return {
-      Domain: domain,
-      Protocol: u.protocol === 'http:' ? 'http:' : 'https:',
-    }
-  } catch {
-    return { Domain: hostCandidate || trimmed, Protocol: protocol }
+export function resolveCosEndpoint(endpoint: string): CosEndpoint {
+  const [, scheme, host] = /^(?:(https?):\/\/)?([^/]*)/i.exec(endpoint.trim())!
+  if (!host) return {}
+  const Protocol = scheme?.toLowerCase() === 'http' ? 'http:' : 'https:'
+  if (/\{\{?Bucket\}\}?/i.test(host)) return { Domain: host, Protocol }
+  if (GLOBAL_HOST.test(host)) return { Protocol }
+  // The console shows the address of a bucket. Used as it is, it would serve that bucket under any name.
+  const named = /^([a-z0-9-]+-\d+)\.(.+)$/i.exec(host)
+  const service = named && REGIONAL_HOST.test(named[2]!) ? named[2]! : host
+  if (!REGIONAL_HOST.test(service)) return { Domain: host, Protocol, fixed: true }
+  const region = /^cos(?:-internal|-dualstack)?\.([a-z0-9-]+)\./i.exec(service)?.[1]?.toLowerCase()
+  return {
+    Domain: `{Bucket}.${service}`,
+    Protocol,
+    ...(service === host ? {} : { bucket: named![1]!.toLowerCase() }),
+    ...(region && region !== 'accelerate' ? { region } : {}),
   }
 }
 
@@ -89,35 +99,79 @@ export function resolveCosDomainOptions(endpoint: string): {
 const createOnly = (opts?: WritePrecondition): Record<string, string> =>
   opts?.ifNoneMatch ? { 'x-cos-forbid-overwrite': 'true' } : {}
 
+/**
+ * The SDK reads an empty body or a web page as a result with nothing in it, and crashes the process on
+ * plain text. It parses a body right before it calls back, so `answer` belongs to that call.
+ */
+let answer: 'store' | 'web page' | 'other' = 'other'
+const parseResBody: (body: string) => unknown = cosUtil.parseResBody
+cosUtil.parseResBody = (body: string) => {
+  answer = isStoreAnswer(body) ? 'store' : isWebPage(body) ? 'web page' : 'other'
+  return answer === 'store' ? parseResBody(body) : {}
+}
+
+/** The bodies of these are not parsed, or are the content of an object. */
+const UNPARSED = /^(getBucketPolicy|getObject)$/
+const NEEDS_BODY =
+  /^(get|list|multipart(List|Init|Complete)|deleteMultiple|putObjectCopy|uploadPartCopy)/
+
+/** The SDK's methods, except that an answer that is not from an object store is an error. */
+function checked(cos: any): any {
+  return new Proxy(cos, {
+    get: (target, name) => {
+      const method = target[name]
+      if (typeof method !== 'function') return method
+      return (params: unknown, callback?: unknown) => {
+        if (callback) return method.call(target, params, callback)
+        return new Promise((resolve, reject) => {
+          method.call(target, params, (err: unknown, data: unknown) => {
+            const wrong = NEEDS_BODY.test(String(name)) ? answer !== 'store' : answer === 'web page'
+            if (err) reject(explainError(err))
+            else if (wrong && !UNPARSED.test(String(name))) reject(notAStore())
+            else resolve(data)
+          })
+        })
+      }
+    },
+  })
+}
+
 export class CosStorageDriver implements StorageDriver {
   readonly id: string
   readonly provider: CloudProvider = 'cos'
   readonly region: string
   readonly endpoint?: string
   readonly defaultBucket?: string
+  readonly getBucketTotals?: StorageDriver['getBucketTotals']
   private readonly cos: any
+  private readonly target: CosEndpoint
   private readonly regions = new Map<string, string>()
   private regionsLoaded?: Promise<void>
 
   constructor(profile: StorageProfile) {
     this.id = profile.name
-    this.region = profile.region || 'ap-guangzhou'
     this.endpoint = profile.endpoint?.trim() || undefined
-    this.defaultBucket = profile.defaultBucket?.trim() || undefined
+    this.target = this.endpoint ? resolveCosEndpoint(this.endpoint) : {}
+    this.region = this.target.region || profile.region || 'ap-guangzhou'
+    this.defaultBucket = profile.defaultBucket?.trim() || this.target.bucket
     if (this.endpoint) {
       assertSafeCosEndpoint(this.endpoint, this.region, this.defaultBucket)
     }
-    const domainOpts = this.endpoint ? resolveCosDomainOptions(this.endpoint) : {}
-    this.cos = new COS({
+    if (!this.endpoint || /\.(myqcloud\.com|tencentcos\.cn)(?:[:/]|$)/i.test(this.endpoint)) {
+      this.getBucketTotals = (bucket, signal) => tencentBucketTotals(profile, bucket, { signal })
+    }
+    const { Domain, Protocol } = this.target
+    const cos = new COS({
       SecretId: profile.accessKeyId,
       SecretKey: profile.secretAccessKey,
       ...(profile.sessionToken ? { SecurityToken: profile.sessionToken } : {}),
-      ...domainOpts,
+      Domain,
+      Protocol,
       // Otherwise the SDK strips a leading slash and acts on a different object.
       UseRawKey: true,
     })
     // The SDK signs header text as UTF-8; Node would send it as latin1, or refuse to.
-    this.cos.on('before-send', (request: { headers?: Record<string, unknown> }) => {
+    cos.on('before-send' as never, (request: { headers?: Record<string, unknown> }) => {
       // A copy, because a retry starts from the original object again.
       request.headers = Object.fromEntries(
         Object.entries(request.headers ?? {}).map(([k, v]) => [
@@ -126,6 +180,7 @@ export class CosStorageDriver implements StorageDriver {
         ]),
       )
     })
+    this.cos = checked(cos)
   }
 
   /** COS serves a bucket only from its own region's endpoint, and buckets can be in any region. */
@@ -145,7 +200,18 @@ export class CosStorageDriver implements StorageDriver {
   }
 
   private async at(bucket: string): Promise<{ Bucket: string; Region: string }> {
+    this.assertServed(bucket)
     return { Bucket: bucket, Region: await this.regionOf(bucket) }
+  }
+
+  /** An address of one bucket would accept requests for any other and run them on that bucket. */
+  private assertServed(bucket: string | undefined): asserts bucket is string {
+    if (!this.target.fixed || (bucket && bucket === this.defaultBucket)) return
+    throw new Error(
+      this.defaultBucket
+        ? `The endpoint ${this.target.Domain} serves only the bucket "${this.defaultBucket}", not "${bucket}".`
+        : `The endpoint ${this.target.Domain} is the address of one bucket. Set the Default Bucket to its name.`,
+    )
   }
 
   async testConnection(): Promise<ConnectionTestResult> {
@@ -153,6 +219,10 @@ export class CosStorageDriver implements StorageDriver {
     try {
       if (this.defaultBucket) {
         await this.cos.headBucket(await this.at(this.defaultBucket))
+        // Any web server can answer HEAD with 200. Not being allowed to list is fine here.
+        await this.listObjects(this.defaultBucket, { maxKeys: 1 }).catch((err) => {
+          if (isNotAStore(err)) throw err
+        })
         return {
           ok: true,
           latencyMs: Date.now() - start,
@@ -165,9 +235,9 @@ export class CosStorageDriver implements StorageDriver {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       let hint: string | undefined
-      if (/AccessDenied|403/i.test(msg)) {
+      if (classifyStorageError(err) === 'forbidden' && !this.defaultBucket) {
         hint =
-          '腾讯云 SecretId/SecretKey 无 GetService 权限，请填写完整 Bucket 名称（含 -AppID，如 mybucket-1250000000）。'
+          'If the key is right, it may lack cos:GetService. Set the Default Bucket to the full name of a bucket, e.g. mybucket-1250000000.'
       }
       return { ok: false, latencyMs: Date.now() - start, error: msg, hint }
     }
@@ -177,7 +247,10 @@ export class CosStorageDriver implements StorageDriver {
     if (this.defaultBucket) {
       return [{ name: this.defaultBucket, region: await this.regionOf(this.defaultBucket) }]
     }
-    return this.listAllBuckets()
+    this.assertServed(undefined)
+    const { region } = this.target
+    // The endpoint of one region answers "no such bucket" for the buckets of the others.
+    return (await this.listAllBuckets()).filter((b) => !region || b.region === region)
   }
 
   private async listAllBuckets(): Promise<BucketInfo[]> {
@@ -198,6 +271,7 @@ export class CosStorageDriver implements StorageDriver {
   }
 
   async createBucket(name: string): Promise<void> {
+    this.assertServed(name)
     await this.cos.putBucket({ Bucket: name, Region: this.region })
     this.regions.set(name, this.region)
   }
@@ -222,7 +296,7 @@ export class CosStorageDriver implements StorageDriver {
     })
 
     const objects: ObjectEntry[] = (res.Contents || [])
-      .filter((o: { Key: string }) => o.Key !== prefix)
+      .filter((o: any) => !isFolderMarker(o.Key, Number(o.Size || 0), prefix))
       .map((o: any) => ({
         key: o.Key,
         name: o.Key.slice(prefix.length) || o.Key.split('/').pop() || o.Key,
@@ -251,6 +325,7 @@ export class CosStorageDriver implements StorageDriver {
       this.cos.headObject(object),
       this.cos.getObjectTagging(object).catch(() => null),
     ])
+    requireEtag(head.headers.etag)
     return {
       key,
       ...parseObjectHeaders('x-cos-', head.headers),
@@ -271,6 +346,7 @@ export class CosStorageDriver implements StorageDriver {
       Key: key,
       Range: `bytes=${Math.max(0, start)}-${Math.max(start, endInclusive)}`,
     })
+    requireEtag(res.headers?.etag)
     const buf = Buffer.isBuffer(res.Body) ? res.Body : Buffer.from(String(res.Body || ''))
     return new Uint8Array(buf)
   }
@@ -281,13 +357,16 @@ export class CosStorageDriver implements StorageDriver {
   ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
     const object = { ...(await this.at(bucket)), Key: key }
     const { headers } = await this.cos.headObject(object)
-    const pt = new PassThrough()
+    requireEtag(headers.etag)
+    // The SDK stops the download only when its own end of the pipeline fails.
+    const received = new PassThrough()
+    const stream = pipeline(received, new PassThrough(), () => {})
     // Ties the content to the headers above: the SDK gives the headers of a stream only at its end.
-    this.cos.getObject({ ...object, IfMatch: headers.etag, Output: pt }, (err: unknown) => {
-      if (err) pt.destroy(err instanceof Error ? err : new Error(String(err)))
+    this.cos.getObject({ ...object, IfMatch: headers.etag, Output: received }, (err: unknown) => {
+      if (err) received.destroy(explainError(err) as Error)
     })
     return {
-      stream: pt,
+      stream,
       size: Number(headers['content-length'] || 0),
       contentType: headers['content-type'],
       etag: cleanEtag(headers.etag),
@@ -317,7 +396,7 @@ export class CosStorageDriver implements StorageDriver {
       onProgress: (p: { loaded: number; total?: number }) => opts?.onProgress?.(p.loaded, p.total),
     })
     const res = await untilAborted<{ ETag: string }>(upload, opts?.signal)
-    return { etag: cleanEtag(res.ETag) }
+    return { etag: cleanEtag(requireEtag(res.ETag)) }
   }
 
   async copyObject(
@@ -510,7 +589,12 @@ export class CosStorageDriver implements StorageDriver {
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
     const p = await this.at(bucket)
-    const { unreadable, read } = sectionReader()
+    const { unreadable, read, report } = sectionReader([
+      'publicAccessBlock',
+      'ownership',
+      'referer',
+      'logging',
+    ])
     const [acl, policy, cors, lc, ver, enc, mpu] = await Promise.all([
       read<any>('acl', () => this.cos.getBucketAcl(p)),
       read(
@@ -574,7 +658,7 @@ export class CosStorageDriver implements StorageDriver {
       corsRules,
       incompleteMultiparts: mpu?.uploads || [],
       incompleteMultipartsTruncated: mpu?.truncated,
-      ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
+      ...report(),
     }
   }
 

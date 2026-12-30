@@ -5,6 +5,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
+import { getDriver } from './drivers/registry.js'
 import { APP_VERSION } from './generated/assets.js'
 import { assertAllowed, loadDenyRules } from './safety/policy.js'
 import { redactSecrets } from './safety/redact.js'
@@ -54,9 +55,10 @@ export function createMcpServer(cwd: string): McpServer {
       reply(async () => {
         assertAllowed(deny, 'propose_change', input)
         const change = await propose(input, 'mcp', signal)
+        const demo = input.steps.some((s) => getDriver(s.connection).id === 'sandbox')
         return toolText({
           ...changeForModel(change),
-          next: `Not applied. A person must approve it in the workbench under Changes, or in a terminal with: sagent apply ${change.id}. Read the outcome later with inspect_storage operation=changes changeId=${change.id}.`,
+          next: `Not applied. A person must approve it in the workbench under Changes, or in a terminal with: sagent apply ${change.id}. Then call inspect_storage with operation=changes, changeId=${change.id}, waitSeconds=50 to wait for the decision and the result; call it again while it is still pending.${demo ? ' This is demo data, which exists only inside this program, so it cannot be approved elsewhere: tell the user it is an example.' : ''}`,
         })
       }),
   )

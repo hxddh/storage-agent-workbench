@@ -43,7 +43,8 @@ export function isLikelyPresignedUrl(text: string): boolean {
 function parseAmzDate(raw: string): Date | null {
   const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(raw.trim())
   if (!m) return null
-  return new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`)
+  const date = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`)
+  return Number.isNaN(date.getTime()) ? null : date
 }
 
 function formatDuration(secAbs: number): string {
@@ -55,6 +56,33 @@ function formatDuration(secAbs: number): string {
   if (h < 24) return `${h}h ${m % 60}m`
   const d = Math.floor(h / 24)
   return `${d}d ${h % 24}h`
+}
+
+const MISSING_SIGNATURE: PresignedIssue = {
+  severity: 'critical',
+  code: 'MISSING_SIGNATURE',
+  message: 'Signature query parameter is missing.',
+  fix: 'Ensure the full URL was not truncated by a terminal/chat wrap.',
+}
+const MISSING_TOKEN: PresignedIssue = {
+  severity: 'critical',
+  code: 'MISSING_STS_SECURITY_TOKEN',
+  message: 'The URL was signed with a temporary key, but the security token parameter is missing.',
+  fix: 'Sign with the session token of the temporary credentials.',
+}
+
+/** Like decodeURIComponent, but a stray "%" stays as it is instead of failing. */
+function decodePath(path: string): string {
+  try {
+    return decodeURIComponent(path)
+  } catch {
+    return path
+  }
+}
+
+/** Undefined for a time no Date can hold, which counts as a missing expiry. */
+function toIso(ms: number): string | undefined {
+  return Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : undefined
 }
 
 export function explainPresignedUrl(rawUrl: string, now = new Date()): PresignedDiagnosis {
@@ -74,16 +102,16 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   let bucket: string | undefined
   let key: string | undefined
   const vhMatch =
-    /^(.+?)\.(?:s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?|oss-[a-z0-9-]+\.aliyuncs\.com|cos\.[a-z0-9-]+\.myqcloud\.com)$/i.exec(
+    /^(.+?)\.(?:s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?|oss-[a-z0-9-]+\.aliyuncs\.com|cos\.[a-z0-9-]+\.(?:myqcloud\.com|tencentcos\.cn)|storage\.googleapis\.com|[0-9a-f]{32}(?:\.[a-z]+)?\.r2\.cloudflarestorage\.com)$/i.exec(
       u.hostname,
     )
   if (vhMatch) {
     bucket = vhMatch[1]
-    key = decodeURIComponent(u.pathname.replace(/^\/+/, ''))
+    key = decodePath(u.pathname.replace(/^\/+/, ''))
   } else {
     const parts = u.pathname.replace(/^\/+/, '').split('/')
     bucket = parts[0] || undefined
-    key = parts.length > 1 ? decodeURIComponent(parts.slice(1).join('/')) : undefined
+    key = parts.length > 1 ? decodePath(parts.slice(1).join('/')) : undefined
   }
 
   let scheme: PresignedDiagnosis['scheme'] = 'unknown'
@@ -92,7 +120,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   else if (getCI('q-sign-algorithm')) scheme = 'cos'
   else if (getCI('x-oss-signature-version')) scheme = 'oss-v4'
   else if (getCI('OSSAccessKeyId')) scheme = 'oss'
-  else if (getCI('AWSAccessKeyId') && getCI('Signature')) scheme = 'aws-sigv2'
+  else if (getCI('AWSAccessKeyId')) scheme = 'aws-sigv2'
 
   let region: string | undefined
   let service: string | undefined
@@ -159,7 +187,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
           })
         }
         const expMs = parsedDate.getTime() + expSec * 1000
-        expiresAt = new Date(expMs).toISOString()
+        expiresAt = toIso(expMs)
         const deltaSec = (expMs - now.getTime()) / 1000
         if (deltaSec <= 0) {
           status = 'expired'
@@ -185,12 +213,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
       .filter(Boolean)
 
     if (isTemporaryStsKey && !hasSecurityToken) {
-      issues.push({
-        severity: 'critical',
-        code: 'MISSING_STS_SECURITY_TOKEN',
-        message: `The URL was signed with a temporary key, but ${p}Security-Token is missing.`,
-        fix: 'Sign with the session token of the temporary credentials.',
-      })
+      issues.push(MISSING_TOKEN)
     }
 
     // Host region vs credential scope region check
@@ -208,17 +231,15 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
     }
 
     if (!getCI(`${p}Signature`)) {
-      issues.push({
-        severity: 'critical',
-        code: 'MISSING_SIGNATURE',
-        message: 'Signature query parameter is missing.',
-        fix: 'Ensure the full URL was not truncated by a terminal/chat wrap.',
-      })
+      issues.push(MISSING_SIGNATURE)
     }
   } else if (scheme === 'aws-sigv2' || scheme === 'oss') {
-    const expUnix = Number(getCI('Expires'))
-    if (Number.isFinite(expUnix)) {
-      expiresAt = new Date(expUnix * 1000).toISOString()
+    const ak = getCI(scheme === 'oss' ? 'OSSAccessKeyId' : 'AWSAccessKeyId') || ''
+    accessKeyPrefix = ak.length > 8 ? `${ak.slice(0, 4)}...${ak.slice(-4)}` : ak || undefined
+    isTemporaryStsKey = /^(ASIA|STS\.)/i.test(ak)
+    const expUnix = Number(getCI('Expires') || Number.NaN)
+    expiresAt = toIso(expUnix * 1000)
+    if (expiresAt) {
       const deltaSec = expUnix - now.getTime() / 1000
       if (deltaSec <= 0) {
         status = 'expired'
@@ -234,6 +255,8 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
         humanTimeDelta = `valid for ${formatDuration(deltaSec)}`
       }
     }
+    if (isTemporaryStsKey && !hasSecurityToken) issues.push(MISSING_TOKEN)
+    if (!getCI('Signature')) issues.push(MISSING_SIGNATURE)
     if (scheme === 'aws-sigv2') {
       issues.push({
         severity: 'warning',
@@ -246,7 +269,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
     const ak = getCI('q-ak') || ''
     accessKeyPrefix = ak.length > 8 ? `${ak.slice(0, 4)}...${ak.slice(-4)}` : ak || undefined
     isTemporaryStsKey = hasSecurityToken
-    region = /\.cos\.([a-z0-9-]+)\.myqcloud\.com$/i.exec(u.hostname)?.[1]
+    region = /\.cos\.([a-z0-9-]+)\.(?:myqcloud\.com|tencentcos\.cn)$/i.exec(u.hostname)?.[1]
     signedHeaders = (getCI('q-header-list') || '')
       .split(';')
       .map((h) => h.trim().toLowerCase())
@@ -286,12 +309,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
       }
     }
     if (!getCI('q-signature')) {
-      issues.push({
-        severity: 'critical',
-        code: 'MISSING_SIGNATURE',
-        message: 'Signature query parameter is missing.',
-        fix: 'Ensure the full URL was not truncated by a terminal/chat wrap.',
-      })
+      issues.push(MISSING_SIGNATURE)
     }
   } else if (scheme === 'unknown') {
     issues.push({

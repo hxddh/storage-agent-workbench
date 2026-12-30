@@ -13,8 +13,8 @@ import {
 import { listSkillSummaries } from '../state/skills.js'
 import { buildCoreTools } from '../tools/index.js'
 import { type AgentActionCard, cardsFromToolResult } from './cards.js'
-import { modelMessages, summariseIfLong, trimToolResults } from './context.js'
-import { type ResolvedModel, resolveLanguageModel } from './model.js'
+import { modelMessages, sizeOf, summariseIfLong, TRIM_ABOVE, trimToolResults } from './context.js'
+import { isContextLengthError, type ResolvedModel, resolveLanguageModel } from './model.js'
 import { buildSystemPrompt } from './prompt.js'
 
 /** Why the turn ended. Anything but `complete` means the answer is unfinished. */
@@ -197,6 +197,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   const inputs = new Map<string, unknown>()
   const totals = { inputTokens: 0, outputTokens: 0 }
   let finishReason = ''
+  let trimAbove = TRIM_ABOVE
 
   const consume = async () => {
     const result = streamText({
@@ -204,7 +205,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
       system,
       messages: modelMessages(session),
       tools,
-      stopWhen: stepCountIs(maxSteps),
+      stopWhen: stepCountIs(maxSteps - steps),
       abortSignal: signal,
       providerOptions: resolved.providerOptions,
       onError: () => {},
@@ -234,7 +235,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
               '[System guard] You made the same tool call 3 times. Change approach, or say what you have verified so far.',
           })
         }
-        const trimmed = trimToolResults(messages)
+        const trimmed = trimToolResults(messages, trimAbove)
         return extra.length > 0 || trimmed !== messages
           ? { messages: [...trimmed, ...extra] }
           : undefined
@@ -291,6 +292,20 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     await consume()
   } catch (err) {
     streamError ??= err
+  }
+  if (isContextLengthError(streamError) && open.messages().length === 0 && !signal?.aborted) {
+    // The limit differs by model and is only known once it is hit. Finished steps are kept.
+    trimAbove = Math.floor(sizeOf(modelMessages(session)) * 0.6)
+    onEvent?.({
+      type: 'notice',
+      message: 'The conversation is longer than this model can read. Older results were left out.',
+    })
+    streamError = undefined
+    try {
+      await consume()
+    } catch (err) {
+      streamError ??= err
+    }
   }
   const unfinished = open.messages()
   for (const m of unfinished) remember(m)

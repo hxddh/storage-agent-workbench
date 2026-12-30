@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { type S3Server, startS3Server } from './helpers/s3-server.js'
 
 const run = promisify(execFile)
 const root = resolve(import.meta.dirname, '..')
@@ -86,8 +87,14 @@ describe('command line', () => {
     ['a removed mode', ['--mode', 'yolo']],
     ['an unknown flag', ['apply', 'chg_x', '--yes']],
     ['a bad port', ['--port', '8o80']],
+    ['a limit that is no whole number', ['changes', '--limit', '1.5']],
   ])('refuses %s with exit code 64', async (_name, args) => {
     expect((await cli(...args)).code).toBe(64)
+  })
+
+  it('accepts the command it prints to continue a session', async () => {
+    const res = await cli('--resume', 's_unknown', 'continue')
+    expect(res.stderr).toMatch(/Session "s_unknown" not found/)
   })
 
   it('uses exit code 2 for findings', async () => {
@@ -104,6 +111,82 @@ describe('command line', () => {
     expect(JSON.parse((await cli('changes', id, '--json')).stdout).status).toBe('pending')
     expect((await cli('reject', id)).code).toBe(0)
     expect(JSON.parse((await cli('changes', '--json')).stdout)[0].status).toBe('rejected')
+  })
+})
+
+describe('a person at a terminal', () => {
+  /** Runs the CLI as if at a terminal and types each answer when its question appears. */
+  async function typed(args: string[], answers: Array<[question: string, answer: string]>) {
+    const tty = 'data:text/javascript,process.stdin.isTTY=true;process.stderr.isTTY=true'
+    const child = spawn(process.execPath, ['--import', tty, main, ...args], {
+      env: env(),
+      cwd: home,
+    })
+    children.push(child)
+    let text = ''
+    const read = (d: Buffer) => {
+      text += d
+      if (answers[0] && text.includes(answers[0][0])) child.stdin.write(`${answers.shift()![1]}\n`)
+    }
+    child.stdout.on('data', read)
+    child.stderr.on('data', read)
+    const code = await new Promise<number | null>((r) => child.once('close', r))
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: terminal colours
+    return { code, text: text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '') }
+  }
+  let s3: S3Server
+  beforeEach(async () => {
+    s3 = await startS3Server()
+    for (const name of ['b1', 'b2']) s3.buckets.set(name, new Map())
+    await script(`
+      const { upsertStorageProfile } = await import('$B/state/files.js')
+      upsertStorageProfile({ name: 'local', provider: 'minio', region: 'us-east-1', endpoint: '${s3.endpoint}', accessKeyId: 'a', secretAccessKey: 's', forcePathStyle: true })`)
+  })
+  afterEach(() => s3.close())
+  const newPlan = async (...steps: Array<[bucket: string, intent: object]>) => {
+    const list = steps.map(([bucket, intent]) => ({ connectionId: 'local', bucket, intent }))
+    const { stdout } = await script(`
+      const { proposePlan } = await import('$B/change/kernel.js')
+      const c = await proposePlan({ goal: 'Tidy up', reason: 'Seen in the audit', actor: 'mcp', steps: ${JSON.stringify(list)} })
+      console.log(c.id)`)
+    return stdout.trim()
+  }
+  const folder = (prefix: string) => ({ type: 'folder', prefix })
+  const expire = { type: 'fix', fix: 'add_noncurrent_expiration_rule', days: 30 }
+
+  it('sees numbered steps with the risks first, and can leave some out', async () => {
+    const id = await newPlan(['b1', folder('a/')], ['b1', expire], ['b1', folder('b/')])
+    const shown = (await cli('changes', id)).stderr
+    expect(shown).toMatch(/Tidy up[\s\S]*Why: Seen in the audit[\s\S]*! Step 2:[\s\S]*\n {2}1\. /)
+    for (const bad of ['0', '4', 'x', '1,2,3']) {
+      expect((await cli('apply', id, '--drop', bad)).code).toBe(64)
+    }
+    // Without the rule no risk is left, so a plain yes is enough.
+    const done = await typed(['apply', id, '--drop', '2'], [['Apply this change?', 'y']])
+    expect(done.text).toMatch(/- 2\. .*\[left out\]/)
+    expect(done.text).toMatch(/✓ 3\. .*\[applied\]/)
+    expect(done.code).toBe(0)
+    expect([...s3.buckets.get('b1')!.keys()]).toEqual(['a/', 'b/'])
+  })
+
+  it('types the bucket name for a risky plan, or "apply" for several buckets', async () => {
+    const one = await newPlan(['b1', expire], ['b1', folder('a/')])
+    expect((await typed(['apply', one], [['Type the bucket name', 'y']])).code).toBe(1)
+    expect(s3.buckets.get('b1')!.size).toBe(0)
+    const two = await newPlan(['b2', folder('a/')], ['b1', expire])
+    await typed(['apply', two], [['Type "apply"', 'apply']])
+    expect(s3.buckets.get('b2')!.size).toBe(1)
+  })
+
+  it('gets a failing exit code when the plan stopped halfway', async () => {
+    const id = await newPlan(['b1', folder('a/')], ['b1', expire])
+    s3.settings.set(
+      'b1?lifecycle',
+      '<LifecycleConfiguration><Rule><ID>new</ID><Status>Enabled</Status><Filter><Prefix>x/</Prefix></Filter><Expiration><Days>9</Days></Expiration></Rule></LifecycleConfiguration>',
+    )
+    const done = await typed(['apply', id], [['Type the bucket name', 'b1']])
+    expect(done.text).toMatch(/✗ partial[\s\S]*✓ 1\. [\s\S]*✗ 2\. .*\[conflict\]/)
+    expect(done.code).toBe(1)
   })
 })
 
@@ -185,10 +268,15 @@ describe('MCP', () => {
       const res = (await client.callTool({
         name: 'propose_change',
         arguments: {
-          type: 'delete',
-          connection: 'sandbox',
-          bucket: 'prod-datalake',
-          keys: ['reports/storage-cost-summary.csv'],
+          goal: 'Remove an old report',
+          steps: [
+            {
+              type: 'delete',
+              connection: 'sandbox',
+              bucket: 'prod-datalake',
+              keys: ['reports/storage-cost-summary.csv'],
+            },
+          ],
         },
       })) as Result
       const change = JSON.parse(res.content[0]!.text)
@@ -199,6 +287,13 @@ describe('MCP', () => {
         id: change.id,
         status: 'pending',
       })
+      // It can wait for the decision instead of asking again and again.
+      const waiting = client.callTool({
+        name: 'inspect_storage',
+        arguments: { operation: 'changes', changeId: change.id, waitSeconds: 20 },
+      }) as Promise<Result>
+      expect((await cli('reject', change.id)).code).toBe(0)
+      expect(JSON.parse((await waiting).content[0]!.text)).toMatchObject({ status: 'rejected' })
       const bad = (await client.callTool({
         name: 'inspect_storage',
         arguments: { operation: 'list', connection: 'typo', bucket: 'b' },
@@ -245,7 +340,11 @@ describe('MCP', () => {
     mkdirSync(join(home, 'state'), { recursive: true })
     writeFileSync(
       join(home, 'state', 'mcp.json'),
-      JSON.stringify({ mcpServers: { x: { command: process.execPath, args: [server] } } }),
+      JSON.stringify({
+        mcpServers: Object.fromEntries(
+          ['x', '监控', '账单'].map((n) => [n, { command: process.execPath, args: [server] }]),
+        ),
+      }),
     )
     const { stdout } = await script(`
       const { connectMcpServers } = await import('$B/tools/mcp.js')
@@ -259,7 +358,8 @@ describe('MCP', () => {
       const nobody = [await call('reads'), await call('quiet')]
       gate = new PermissionGate('plan', async () => 'allow-once')
       const plan = [await call('reads'), await call('quiet')]
-      console.log(JSON.stringify({ asked, first, nobody, plan }))
+      const reads = Object.keys(mcp.tools).filter((n) => n.includes('reads')).length
+      console.log(JSON.stringify({ asked, first, nobody, plan, reads }))
       await mcp.close()`)
     expect(JSON.parse(stdout)).toEqual({
       asked: [
@@ -270,6 +370,8 @@ describe('MCP', () => {
       first: ['ran', 'ran', 'ran', 'ran', 'ran'],
       nobody: ['ran', 'refused'],
       plan: ['ran', 'refused'],
+      // Names that only differ in letters the model API does not allow stay apart.
+      reads: 3,
     })
   })
 })

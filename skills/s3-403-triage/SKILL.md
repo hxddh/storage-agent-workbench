@@ -35,6 +35,7 @@ aws s3api get-object-acl --bucket BUCKET --key KEY
 Call `eval_access` with:
 - `request`: `action`, `bucket`, `key`, `principalArn`, `kmsKeyArn` for KMS-encrypted objects, and `context` for condition keys you know (for example `aws:SourceIp`).
 - `state`: `bucketOwnerAccountId`, `bucketPolicy`, `bucketBpa`, `accountBpa`, `ownershipControls`, `bucketAcl`, `objectAcl`, `identityPolicy`, `permissionBoundary`, `sessionPolicy`, `scpPolicy`, `vpcePolicy`, `kmsKeyPolicy`.
+- `scpPolicy` is a list of organization levels (root, each OU, the account), and each level is the list of policies attached to it: `[[rootPolicy], [ouPolicy1, ouPolicy2]]`. Every level must allow the action.
 
 For each layer: leave it out if you do not have it (not checked), give `null` if you read it and there is none. Never guess. The verdict is `INDETERMINATE` when a missing layer could change it; name that layer to the user and ask for it. An ALLOW result holds only for the layers you gave.
 

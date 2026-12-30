@@ -12,6 +12,8 @@ export interface FixCard {
   connectionId: string
   bucket: string
   fix: FixId
+  /** The audit finding it clears, for the `solves` of a plan step. */
+  code: string
   title: string
   severity: string
 }
@@ -100,6 +102,7 @@ export function cardsFromToolResult(
         connectionId: at.connectionId,
         bucket: str(f.bucket),
         fix: f.fix as FixId,
+        code: str(f.code),
         title: str(f.title),
         severity: str(f.severity),
       }))

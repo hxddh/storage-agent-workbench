@@ -156,6 +156,8 @@ export function matchesWritten<S extends ConfigSection>(
   const w = wrote as ConfigValues['lifecycle']
   const r = read as ConfigValues['lifecycle']
   if (w.rules.length !== r.rules.length) return false
+  // The size default belongs to a configuration, and without rules there is none.
+  if (w.rules.length === 0) return true
   if (w.transitionMinSize && w.transitionMinSize !== r.transitionMinSize) return false
   const byId = new Map(r.rules.map((x) => [x.id, x]))
   return w.rules.every((rule) => {
@@ -171,6 +173,9 @@ export function sectionFrom<S extends ConfigSection>(
   gov: BucketGovernance,
   section: S,
 ): ConfigValues[S] {
+  if (gov.unsupportedSections?.includes(section)) {
+    throw new ChangeError('unsupported', `This storage does not offer ${section} settings.`)
+  }
   if (gov.unreadableSections?.includes(section)) {
     throw new ChangeError(
       'unreadable',
@@ -217,7 +222,9 @@ export async function readBucket(driver: StorageDriver, bucket: string): Promise
   const gov = await driver.getBucketGovernance(bucket)
   const versions: BucketView['versions'] = {}
   for (const section of CONFIG_SECTIONS) {
-    if (gov.unreadableSections?.includes(section) || !canWriteSection(driver, section)) continue
+    const unknown =
+      gov.unreadableSections?.includes(section) || gov.unsupportedSections?.includes(section)
+    if (unknown || !canWriteSection(driver, section)) continue
     versions[section] = sectionVersion(section, sectionFrom(gov, section))
   }
   return { ...gov, versions }
@@ -255,7 +262,13 @@ const LifecycleRule = z.strictObject({
   prefix: z.string(),
   minObjectSizeBytes: z.number().int().min(0).optional(),
   transitions: z
-    .array(z.strictObject({ days: z.number().int().min(0), storageClass: z.string().min(1) }))
+    .array(
+      // Without days it is a dated transition, which only an unchanged existing rule may have.
+      z.strictObject({
+        days: z.number().int().min(0).optional(),
+        storageClass: z.string().min(1),
+      }),
+    )
     .optional(),
   expirationDays: Days.optional(),
   noncurrentExpirationDays: Days.optional(),
@@ -316,6 +329,13 @@ function fullyDescribed(rule: LifecycleRuleView): boolean {
   }
 }
 
+function withDays(rule: LifecycleRuleView): LifecycleRuleView {
+  if (rule.transitions?.some((t) => t.days === undefined)) {
+    throw new ChangeError('invalid', `Lifecycle rule "${rule.id}": every transition needs days.`)
+  }
+  return rule
+}
+
 /** Turn a caller's edited section into the exact value to write, keeping what the caller cannot see. */
 export function parseSection<S extends ConfigSection>(
   section: S,
@@ -338,7 +358,7 @@ export function parseSection<S extends ConfigSection>(
       throw new ChangeError('invalid', `Duplicate lifecycle rule ID "${rule.id}".`)
     seen.add(rule.id)
     const existing = cur.rules.find((r) => r.id === rule.id)
-    if (!existing) return rule
+    if (!existing) return withDays(rule)
     if (sameJson(lifecycleFields(existing), lifecycleFields(rule))) return existing
     if (!fullyDescribed(existing)) {
       throw new ChangeError(
@@ -346,7 +366,10 @@ export function parseSection<S extends ConfigSection>(
         `Lifecycle rule "${rule.id}" has settings that cannot be edited here (tags, dates, version counts or provider-specific fields) and would be lost. Edit it in the provider console, or remove it and add a new rule with another ID.`,
       )
     }
-    return rule
+    return withDays(rule)
   })
-  return { rules, transitionMinSize: cur.transitionMinSize } as ConfigValues[S]
+  return {
+    rules,
+    ...(rules.length > 0 ? { transitionMinSize: cur.transitionMinSize } : {}),
+  } as ConfigValues[S]
 }

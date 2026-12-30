@@ -1,4 +1,5 @@
-export type CloudProvider = 'aws' | 'oss' | 'cos' | 'r2' | 'minio' | 's3-compatible' | 'sandbox'
+export type CloudProvider =
+  'aws' | 'oss' | 'cos' | 'r2' | 'minio' | 'bos' | 's3-compatible' | 'sandbox'
 
 export interface ConnectionSummary {
   id: string
@@ -129,16 +130,80 @@ export type ObjectPreviewResult =
   | (PreviewBase & EditableText & { kind: 'text'; language: string; truncated: boolean })
   | (PreviewBase & { kind: 'binary'; contentType: string; hexPreview: string })
 
-export type SpaceScanMode = 'quick' | 'standard' | 'deep' | 'inventory'
-export type SpaceCoverage =
-  'exact' | 'objects-only' | 'provider-stat' | 'stratified-sample' | 'inventory'
-export type ReadState = 'full' | 'partial' | 'unreadable'
+/** `stopped`: the request budget ran out, so the numbers are lower bounds. */
+export type ReadState = 'complete' | 'stopped' | 'unreadable'
 
-export interface SpaceApiCost {
-  listCalls: number
-  getCalls: number
+export interface ClassCost {
+  storageClass: string
+  bytes: number
+  objectCount?: number
+  /** Absent when this class has no list price here. */
+  monthlyUsd?: number
+}
+
+export interface FolderUsage {
+  prefix: string
+  name: string
+  isFolder: boolean
+  bytes: number
+  objectCount: number
+  smallUnder128KiB: number
+  monthlyUsd?: number
+  state: ReadState
+}
+
+export interface FolderReport {
+  prefix: string
+  state: ReadState
+  reason?: string
+  requests: number
+  requestBudget: number
   elapsedMs: number
-  estimatedUsd: number
+  objectCount: number
+  bytes: number
+  monthlyUsd?: number
+  classes: ClassCost[]
+  /** Biggest first; the rest is summed in one "(other)" entry. */
+  folders: FolderUsage[]
+  sizes: Array<{ label: string; count: number; bytes: number }>
+  largest: Array<{ key: string; size: number; storageClass: string; lastModified?: string }>
+  smallUnder128KiB: number
+  minimumSizeExtraBytes: number
+  /** Absent numbers are unknown, not zero. */
+  oldVersions: {
+    state: ReadState
+    count?: number
+    bytes?: number
+    monthlyUsd?: number
+    deleteMarkers?: number
+  }
+  unfinishedUploads: { state: ReadState; count?: number }
+}
+
+/** What the provider's own monitoring says about the whole bucket. */
+export interface BucketTotals {
+  source: string
+  asOf: string
+  totalBytes: number
+  objectCount?: number
+  classes: Array<{ storageClass: string; bytes: number; objectCount?: number }>
+  /** One point per day, oldest first. */
+  trend: Array<{ date: string; bytes: number; objectCount?: number }>
+  notes: string[]
+}
+
+/** A bucket inventory file, read as if it were a listing. */
+export interface InventoryReport extends Omit<FolderReport, 'requestBudget'> {
+  bucket: string
+  provider: CloudProvider
+  source: {
+    manifestKey: string
+    format: string
+    filesProcessed: number
+    totalFiles: number
+    rowsProcessed: number
+    skippedFiles: Array<{ key: string; reason: string }>
+  }
 }
 
 export interface DiscoveredInventoryRef {
@@ -149,83 +214,13 @@ export interface DiscoveredInventoryRef {
   source: 'bucket-config' | 'prefix-probe'
 }
 
-export interface SpaceAnalyticsReport {
+export interface SpaceReport {
   bucket: string
-  prefix: string
   provider: CloudProvider
-  pricing: {
-    currency: string
-    symbol: string
-    standardPerGbMonth: number
-    iaPerGbMonth: number
-    archivePerGbMonth: number
-  }
-  coverage: SpaceCoverage
-  scanMode?: SpaceScanMode
-  cached?: boolean
-  scannedObjects: number
-  truncated: boolean
-  sampledFolders?: number
-  totalTopLevelFolders?: number
-  apiCost?: SpaceApiCost
-  inventorySource?: {
-    manifestKey: string
-    format: string
-    filesProcessed: number
-    totalFiles: number
-    rowsProcessed: number
-    truncated: boolean
-  }
-  discoveredInventories?: DiscoveredInventoryRef[]
-  /** Places an inventory could be in that were not readable. */
-  inventoryProblems?: string[]
-  totalBytes: number
-  totalBillableBytes: number
-  estimatedMonthlyUsd: number
-  smallObjectCount: number
-  smallFileIaPenaltyBytes: number
-  smallFileIaWasteUsd: number
-  treemap: Array<{
-    prefix: string
-    name: string
-    isFolder: boolean
-    bytes: number
-    billableBytes: number
-    objectCount: number
-    smallUnder128KiB: number
-    estimatedMonthlyUsd: number
-    sharePct: number
-  }>
-  sizeHistogram: Array<{
-    label: string
-    minBytes: number
-    maxBytes: number | null
-    count: number
-    bytes: number
-  }>
-  storageClasses: Array<{
-    storageClass: string
-    count: number
-    bytes: number
-    billableBytes: number
-    estimatedMonthlyUsd: number
-  }>
-  /** Absent numbers are unknown, not zero. */
-  hiddenWaste: {
-    versionsRead: ReadState
-    noncurrentVersionCount?: number
-    noncurrentVersionBytes?: number
-    deleteMarkerCount?: number
-    multipartsRead: ReadState
-    incompleteMultipartCount?: number
-    noncurrentMonthlyUsd?: number
-  }
-  topLargestObjects: Array<{
-    key: string
-    size: number
-    storageClass: string
-    lastModified?: string
-  }>
+  totals:
+    | { state: 'known'; totals: BucketTotals; classes: ClassCost[]; monthlyUsd?: number }
+    | { state: 'unknown'; reason: string }
+  folder?: FolderReport
 }
 
 export interface LanceIndexSummary {
@@ -312,6 +307,9 @@ export interface AuditReport {
   reportId: string
   generatedAt: string
   bucketsScanned: number
+  /** Buckets that hold more objects than were looked at. */
+  bucketsSampled: number
+  /** Every setting was read. Says nothing about how many objects were looked at. */
   complete: boolean
   incompleteReasons: string[]
   summary: Record<AuditFinding['severity'], number>
@@ -326,6 +324,8 @@ export interface AuditReport {
     status: 'scanned' | 'partial' | 'failed'
     error?: string
     unreadable: string[]
+    /** Settings this provider does not have. */
+    unsupported: string[]
     findings: AuditFinding[]
   }>
 }
@@ -362,6 +362,8 @@ export interface BucketView {
   corsRules: CorsRule[]
   /** Sections that could not be read. Their value above is a placeholder. */
   unreadableSections?: string[]
+  /** Settings this storage does not have. */
+  unsupportedSections?: string[]
   /** Only sections that were read and can be changed have a version. */
   versions: Partial<Record<ConfigSection, string>>
 }
@@ -438,6 +440,8 @@ export type ChangeOp = {
     | 'create_bucket'
     | 'share'
     | 'put'
+    | 'plan'
+  steps?: PlanStep[]
   section?: ConfigSection
   key?: string
   prefix?: string
@@ -447,6 +451,33 @@ export type ChangeOp = {
   expiresInSec?: number
 }
 
+export type RiskCode = 'data_loss' | 'public_access' | 'lockout' | 'overwrite' | 'cost'
+
+export interface PlanStep {
+  connectionId: string
+  bucket: string
+  title: string
+  op: ChangeOp
+  itemsTotal?: number
+  notes: string[]
+  risks: Array<{ code: RiskCode; message: string }>
+  diff: string
+  terraformHcl?: string
+  status:
+    | 'pending'
+    | 'applying'
+    | 'applied'
+    | 'partial'
+    | 'conflict'
+    | 'failed'
+    | 'dropped'
+    | 'skipped'
+  receipt?: ChangeView['receipt']
+  solves?: string[]
+  /** Why it cannot be undone, if known before it runs. */
+  permanent?: string
+}
+
 export interface ChangeView {
   id: string
   createdAt: string
@@ -454,10 +485,13 @@ export interface ChangeView {
   connectionId: string
   bucket: string
   title: string
+  /** The proposer's words. */
+  goal?: string
+  reason?: string
   op: ChangeOp
   itemsTotal?: number
   notes: string[]
-  risks: Array<{ code: 'data_loss' | 'public_access' | 'lockout' | 'overwrite'; message: string }>
+  risks: Array<{ code: RiskCode; message: string }>
   needsConfirm: boolean
   status: ChangeStatus
   diff: string
@@ -477,6 +511,13 @@ export interface ChangeView {
     shareUrl?: string
     warnings?: string[]
     error?: string
+    checks?: Array<{
+      connectionId: string
+      bucket: string
+      code: string
+      result: 'solved' | 'open' | 'unknown'
+      message: string
+    }>
   }
 }
 
@@ -505,6 +546,16 @@ export interface WorkbenchState {
   mode: 'default' | 'plan'
   model: string | null
   configured: boolean
+  /** What is in effect, so the form starts from it. Never the key itself. */
+  modelSettings?: {
+    provider: ModelPreset['provider']
+    model: string
+    /** Empty: the standard address of the provider. */
+    baseUrl: string
+    keySource: 'env' | 'saved' | null
+  } | null
+  /** `<provider>` or `<provider> <origin>` for every saved key. */
+  savedKeys?: string[]
   autoUpdateCheck?: boolean
   updateCheckDisabledByEnv?: boolean
   maxUploadBytes?: number
@@ -527,6 +578,8 @@ export interface FixCard {
   connectionId: string
   bucket: string
   fix: FixId
+  /** The audit finding it clears. */
+  code: string
   title: string
   severity: string
 }

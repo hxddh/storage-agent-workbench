@@ -158,6 +158,58 @@ test('a failed model test shows the hint', async ({ page, open }) => {
   await expect(dialog(page).getByText('HTTP 401 — Check the key')).toBeVisible()
 })
 
+test('the model form shows the real settings and asks for a key for a new address', async ({
+  page,
+  open,
+}) => {
+  await patchJson(page, '**/api/state', (state) => {
+    state.modelSettings = {
+      provider: 'compatible',
+      model: 'my-model',
+      baseUrl: 'https://one.example.com/v1',
+      keySource: 'saved',
+    }
+    state.savedKeys = ['compatible https://one.example.com']
+  })
+  await open()
+  await page.keyboard.press('ControlOrMeta+Comma')
+  await expect(dialog(page).getByPlaceholder('模型 ID')).toHaveValue('my-model')
+  const address = dialog(page).getByPlaceholder(/Base URL/)
+  await expect(address).toHaveValue('https://one.example.com/v1')
+  const save = dialog(page).getByRole('button', { name: /保存/ }).last()
+  await expect(save).toBeEnabled()
+  await address.fill('https://two.example.com/v1')
+  await expect(dialog(page).getByTestId('model-needs-key')).toBeVisible()
+  await expect(save).toBeDisabled()
+  await dialog(page).locator('input[type="password"]').fill('another-key')
+  await expect(save).toBeEnabled()
+})
+
+test('BOS is marked as experimental, and its HTTP regions as such', async ({ page, open }) => {
+  await open()
+  await page.keyboard.press('ControlOrMeta+n')
+  await dialog(page).getByPlaceholder('连接名称').fill('mine')
+  await dialog(page).getByRole('button', { name: /BOS/ }).click()
+  // A name that was typed stays.
+  await expect(dialog(page).getByPlaceholder('连接名称')).toHaveValue('mine')
+  await expect(dialog(page).getByText(/试验性支持/)).toBeVisible()
+  await expect(dialog(page).getByTestId('http-only')).toHaveCount(0)
+  await dialog(page).locator('input[list="region-suggestions"]').fill('fwh')
+  await expect(dialog(page).getByTestId('http-only')).toBeVisible()
+})
+
+test('a reload comes back to the same folder and view', async ({ page, open }) => {
+  await open()
+  await browse(page, 'reports')
+  await expect(row(page, 'storage-cost-summary.csv')).toBeVisible()
+  await page.reload()
+  await expect(row(page, 'storage-cost-summary.csv')).toBeVisible()
+  await page.locator('nav').getByRole('button', { name: '治理' }).click()
+  await expect(page.getByText('存储健康评分')).toBeVisible()
+  await page.reload()
+  await expect(page.getByText('存储健康评分')).toBeVisible()
+})
+
 test('looks for updates only when asked', async ({ page, open }) => {
   let checks = 0
   await page.route('**/api/update-check**', (route) => {

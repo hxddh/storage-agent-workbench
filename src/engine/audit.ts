@@ -31,6 +31,8 @@ export interface AuditFinding {
   remediation: string
   /** Set only when this driver can write the section the fix changes. */
   fix?: FixId
+  /** Set when it rests on the listed objects, not on a setting. `detail` says on which ones. */
+  basis?: 'objects'
 }
 
 export interface AuditedBucket {
@@ -40,6 +42,8 @@ export interface AuditedBucket {
   error?: string
   /** Governance sections, plus `objects` / `versions` when a sample could not be listed. */
   unreadable: string[]
+  /** Settings this provider does not have or does not report. Neither unread nor safe. */
+  unsupported: string[]
   /** Objects looked at, in key order from the start of the bucket. Not a random sample. */
   sampledObjects: number
   sampledBytes: number
@@ -55,6 +59,7 @@ export interface AuditedBucket {
   findings: AuditFinding[]
 }
 
+/** About settings only. Findings with `basis: 'objects'` are listed but do not change it. */
 export interface HealthScore {
   /** null when the audit is incomplete: there is no honest number to show. */
   score: number | null
@@ -74,6 +79,9 @@ export interface AuditReport {
   bucketsTotal: number
   /** Buckets where at least something could be read. */
   bucketsScanned: number
+  /** Buckets that hold more objects than were looked at. Independent of `complete`. */
+  bucketsSampled: number
+  /** Every setting of every bucket was read. Says nothing about how many objects were looked at. */
   complete: boolean
   incompleteReasons: string[]
   summary: Record<FindingSeverity, number>
@@ -124,7 +132,10 @@ function ruleCoverage(
 interface BucketFacts {
   driver: StorageDriver
   gov: BucketGovernance
+  /** Not read, so nothing can be said about it. */
   unreadable: Set<string>
+  /** The provider has no such setting to read. */
+  unsupported: Set<string>
   objects: ObjectEntry[]
   objectsTruncated: boolean
   versions: ObjectVersion[]
@@ -133,10 +144,10 @@ interface BucketFacts {
 
 type Draft = Omit<AuditFinding, 'bucket'>
 
-function securityFindings({ driver, gov, unreadable }: BucketFacts): Draft[] {
+function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts): Draft[] {
   const out: Draft[] = []
   const isAws = driver.provider === 'aws' || driver.provider === 'sandbox'
-  const readable = (section: string) => !unreadable.has(section)
+  const readable = (section: string) => !unreadable.has(section) && !unsupported.has(section)
   const bpa = gov.publicAccessBlock
   const accountNote =
     ' Account-level Block Public Access is not visible to this audit; if it is on, it still protects the bucket.'
@@ -203,6 +214,19 @@ function securityFindings({ driver, gov, unreadable }: BucketFacts): Draft[] {
               'Set the bucket ACL to private and share objects through a CDN or signed URLs.',
           },
     )
+  }
+
+  if (readable('acl') && gov.acl === 'custom') {
+    out.push({
+      severity: 'medium',
+      category: 'security',
+      code: 'CUSTOM_BUCKET_ACL',
+      title: 'Bucket ACL grants access to other accounts or groups',
+      detail:
+        'The ACL holds grants beyond the owner that match none of the standard ACLs. This audit does not list them.',
+      remediation:
+        'Check who is named in the bucket ACL. Set it to private and use a bucket policy if they still need access.',
+    })
   }
 
   if (readable('policy')) {
@@ -283,9 +307,10 @@ function securityFindings({ driver, gov, unreadable }: BucketFacts): Draft[] {
 }
 
 function lifecycleFindings(facts: BucketFacts, now: number): Draft[] {
-  const { driver, gov, unreadable, versions, versionsTruncated } = facts
+  const { driver, gov, unreadable, unsupported, versions, versionsTruncated } = facts
   const out: Draft[] = []
-  const lifecycleReadable = !unreadable.has('lifecycle')
+  const readable = (section: string) => !unreadable.has(section) && !unsupported.has(section)
+  const lifecycleReadable = readable('lifecycle')
   const canFix = lifecycleReadable && Boolean(driver.putBucketLifecycle)
   const rules = lifecycleReadable ? gov.lifecycleRules : []
 
@@ -326,7 +351,7 @@ function lifecycleFindings(facts: BucketFacts, now: number): Draft[] {
     })
   }
 
-  if (!unreadable.has('multiparts')) {
+  if (readable('multiparts')) {
     const uploads = gov.incompleteMultiparts
     const count = `${uploads.length}${gov.incompleteMultipartsTruncated ? '+' : ''}`
     // An upload without a start time counts as old: we cannot show that it is in progress.
@@ -365,7 +390,7 @@ function lifecycleFindings(facts: BucketFacts, now: number): Draft[] {
     }
   }
 
-  if (!unreadable.has('versioning') && gov.versioning !== 'Disabled') {
+  if (readable('versioning') && gov.versioning !== 'Disabled') {
     const noncurrent = versions.filter((v) => !v.isLatest && !v.isDeleteMarker)
     const markers = versions.filter((v) => v.isDeleteMarker).length
     const coverage = lifecycleReadable ? ruleCoverage(rules, 'noncurrentExpirationDays') : undefined
@@ -400,6 +425,7 @@ function lifecycleFindings(facts: BucketFacts, now: number): Draft[] {
         title: 'Most listed entries are old versions or delete markers',
         detail: `They do not show in normal listings. ${sample}`,
         remediation: 'Check that the noncurrent expiration period is as short as you need.',
+        basis: 'objects',
       })
     }
   }
@@ -428,6 +454,7 @@ function sampleFindings({ driver, objects, objectsTruncated }: BucketFacts): Dra
       title: `${plural(small.length, 'small object')} billed above actual size in cold storage classes`,
       detail: `In ${scope}, these hold ${formatBytes(actual)} but are billed as ${formatBytes(billed)} because of the minimum billable size.`,
       remediation: 'Keep small files in the standard class, or combine them into larger files.',
+      basis: 'objects',
     })
   }
 
@@ -444,9 +471,9 @@ function sampleFindings({ driver, objects, objectsTruncated }: BucketFacts): Dra
       category: 'lakehouse',
       code: 'LAKEHOUSE_TABLE_DETECTED',
       title: `Table data found (${[...formats].join(', ')})`,
-      detail:
-        'Files under a table prefix may be referenced by table metadata. Deleting them directly can break the table.',
+      detail: `Seen in ${scope}. Files under a table prefix may be referenced by table metadata. Deleting them directly can break the table.`,
       remediation: "Clean up with the table engine's own compaction and expiration commands.",
+      basis: 'objects',
     })
   }
   return out
@@ -475,6 +502,7 @@ function failedBucket(bucket: string, err: unknown): AuditedBucket {
     status: 'failed',
     error,
     unreadable: [],
+    unsupported: [],
     sampledObjects: 0,
     sampledBytes: 0,
     smallUnder128KiB: 0,
@@ -509,11 +537,13 @@ async function auditBucket(
     sampleObjects(driver, bucket, sampleLimit).catch(() => undefined),
   ])
   const unreadable = new Set<string>(gov.unreadableSections ?? [])
+  const unsupported = new Set<string>(gov.unsupportedSections ?? [])
   if (gov.versioning === 'Unknown') unreadable.add('versioning')
   if (gov.encryption === 'Unknown') unreadable.add('encryption')
   // OSS and COS buckets always have an ACL, so a missing one was not read.
   if ((driver.provider === 'oss' || driver.provider === 'cos') && !gov.acl) unreadable.add('acl')
   if (gov.policy && normalizePolicyStatements(gov.policy).length === 0) unreadable.add('policy')
+  for (const section of unsupported) unreadable.delete(section)
 
   const sample = sampled ?? { objects: [], truncated: false }
   if (!sampled) unreadable.add('objects')
@@ -534,6 +564,7 @@ async function auditBucket(
     driver,
     gov,
     unreadable,
+    unsupported,
     objects: sample.objects,
     objectsTruncated: sample.truncated,
     versions: versionPage.versions,
@@ -555,11 +586,13 @@ async function auditBucket(
     })
   }
 
-  const shown = (section: string, value: string) => (unreadable.has(section) ? 'Unknown' : value)
+  const shown = (section: string, value: string) =>
+    unsupported.has(section) ? 'Not supported' : unreadable.has(section) ? 'Unknown' : value
   return {
     bucket,
     status: unreadable.size > 0 ? 'partial' : 'scanned',
     unreadable: [...unreadable],
+    unsupported: [...unsupported],
     sampledObjects: sample.objects.length,
     sampledBytes: sample.objects.reduce((s, o) => s + o.size, 0),
     smallUnder128KiB: sample.objects.filter((o) => !o.isFolder && o.size < 128 * KIB).length,
@@ -635,10 +668,14 @@ export async function runAudit(
     region: driver.region,
     bucketsTotal: names.length,
     bucketsScanned: buckets.filter((b) => b.status !== 'failed').length,
+    bucketsSampled: buckets.filter((b) => b.sampleTruncated).length,
     complete,
     incompleteReasons: reasons,
     summary,
-    healthScore: healthScore(summary, complete),
+    healthScore: healthScore(
+      buckets.flatMap((b) => b.findings),
+      complete,
+    ),
     buckets,
   }
 }
@@ -648,8 +685,10 @@ export async function runDemoAudit(): Promise<AuditReport> {
   return { ...(await runAudit(new SandboxStorageDriver())), demo: true }
 }
 
-function healthScore(summary: AuditReport['summary'], complete: boolean): HealthScore {
+function healthScore(findings: AuditFinding[], complete: boolean): HealthScore {
   if (!complete) return { score: null, grade: '?', projectedScore: null }
+  const summary = { critical: 0, high: 0, medium: 0, info: 0 }
+  for (const f of findings) if (f.basis !== 'objects') summary[f.severity]++
   const score = Math.max(0, 100 - summary.critical * 20 - summary.high * 8 - summary.medium * 3)
   const grade = score >= 90 ? 'A' : score >= 80 ? 'B' : score >= 70 ? 'C' : score >= 55 ? 'D' : 'F'
   return { score, grade, projectedScore: Math.max(0, 100 - summary.medium * 3) }
@@ -665,7 +704,10 @@ export function parseFailOn(value: string): FailOnLevel {
   return level
 }
 
-/** Exit status for `--fail-on`: 2 = findings at or above the level, 3 = audit incomplete, 0 = pass. */
+/**
+ * Exit status for `--fail-on`: 2 = findings at or above the level, 3 = some settings were not read,
+ * 0 = every setting was read and passed. 0 does not mean that every object was looked at.
+ */
 export function auditExitCode(report: AuditReport, failOn: FailOnLevel): 0 | 2 | 3 {
   const counted = FAIL_ON_LEVELS.slice(0, FAIL_ON_LEVELS.indexOf(failOn) + 1)
   // The coverage finding itself is not a reason to say "findings"; it is reported as incomplete.
@@ -682,8 +724,18 @@ function sampleText(b: AuditedBucket): string {
     : `${plural(b.sampledObjects, 'object')}, ${formatBytes(b.sampledBytes)}`
 }
 
-const SAMPLE_NOTE =
-  'Sampled buckets were read from the start in key order only. Use S3 Inventory or Storage Lens for whole-bucket totals.'
+const passText = (b: AuditedBucket) =>
+  b.sampleTruncated
+    ? `No issues found in its settings or in the first ${b.sampledObjects} objects.`
+    : 'No issues found by these checks.'
+
+const unsupportedText = (b: AuditedBucket) =>
+  b.unsupported.length > 0 ? `Not supported by this provider: ${b.unsupported.join(', ')}` : ''
+
+const sampleNote = (report: AuditReport) =>
+  report.bucketsSampled > 0
+    ? `Settings and objects are separate: in ${plural(report.bucketsSampled, 'bucket')} only the first objects in key order were looked at, not all of them. The score is about settings only.`
+    : ''
 const DEMO_NOTE = 'Demo: built-in sample data, not your storage.'
 
 export function formatAuditTerminal(report: AuditReport): string {
@@ -704,8 +756,8 @@ export function formatAuditTerminal(report: AuditReport): string {
   const { score, grade, projectedScore } = report.healthScore
   const health =
     score === null || projectedScore === null
-      ? yellow('Health: ? (audit incomplete, no score)')
-      : `${(score >= 80 ? green : score >= 55 ? yellow : red)(`Health: ${score}/100 (${grade})`)}${
+      ? yellow('Settings health: ? (audit incomplete, no score)')
+      : `${(score >= 80 ? green : score >= 55 ? yellow : red)(`Settings health: ${score}/100 (${grade})`)}${
           projectedScore > score ? dim(`, ${projectedScore} after critical and high fixes`) : ''
         }`
   const lines = [
@@ -725,7 +777,8 @@ export function formatAuditTerminal(report: AuditReport): string {
         ? bold(clean(b.bucket))
         : `${bold(clean(b.bucket))}  ${dim(`${sampleText(b)}, encryption ${clean(b.encryption)}, versioning ${b.versioning}`)}`,
     )
-    if (b.findings.length === 0) lines.push(`  ${green('No issues found by these checks.')}`)
+    if (b.unsupported.length > 0) lines.push(`  ${dim(clean(unsupportedText(b)))}`)
+    if (b.findings.length === 0) lines.push(`  ${green(passText(b))}`)
     for (const f of b.findings) {
       lines.push(
         `  ${severityColor[f.severity](f.severity.toUpperCase().padEnd(8))} ${bold(clean(f.title))}`,
@@ -735,7 +788,7 @@ export function formatAuditTerminal(report: AuditReport): string {
     }
     lines.push('')
   }
-  if (report.buckets.some((b) => b.sampleTruncated)) lines.push(dim(SAMPLE_NOTE))
+  if (report.bucketsSampled > 0) lines.push(dim(sampleNote(report)))
   return lines.join('\n')
 }
 
@@ -804,14 +857,14 @@ export function renderAuditHtml(report: AuditReport): string {
       ? 'The audit is incomplete'
       : projectedScore > score
         ? `${projectedScore} after critical and high fixes`
-        : 'Health score'
+        : 'Settings health score'
 
   const rows = report.buckets
     .flatMap((b) => {
-      const name = `<td><code>${esc(b.bucket)}</code><div class="sub">${esc(b.status === 'failed' ? 'not read' : sampleText(b))}</div></td>`
+      const name = `<td><code>${esc(b.bucket)}</code><div class="sub">${esc(b.status === 'failed' ? 'not read' : sampleText(b))}</div>${b.unsupported.length > 0 ? `<div class="sub">${esc(unsupportedText(b))}</div>` : ''}</td>`
       if (b.findings.length === 0) {
         return [
-          `<tr data-sev="pass">${name}<td class="sev pass">PASS</td><td>No issues found by these checks.</td><td></td></tr>`,
+          `<tr data-sev="pass">${name}<td class="sev pass">PASS</td><td>${esc(passText(b))}</td><td></td></tr>`,
         ]
       }
       return b.findings.map((f) => {
@@ -862,7 +915,7 @@ export function renderAuditHtml(report: AuditReport): string {
     <thead><tr><th>Bucket</th><th>Severity</th><th>Finding</th><th>What to do</th></tr></thead>
     <tbody id="rows">${rows}</tbody>
   </table>
-  <p class="sub">${report.buckets.some((b) => b.sampleTruncated) ? `${SAMPLE_NOTE} ` : ''}This file was generated locally and contains no credentials.</p>
+  <p class="sub">${esc(sampleNote(report))} This file was generated locally and contains no credentials.</p>
 </div>
 <script>${REPORT_JS}
 </script>

@@ -15,10 +15,18 @@ import { gzipSync } from 'node:zlib'
 import { parquetWriteBuffer } from 'hyparquet-writer'
 import { encodeSampleLanceManifest, formatLanceV2ManifestName } from '../engine/lance.js'
 import { validateBucketName } from '../safety/url.js'
-import { bodyStream, clamp, cleanEtag, decodeMarkers, encodeMarkers } from './shared.js'
+import {
+  bodyStream,
+  clamp,
+  cleanEtag,
+  decodeMarkers,
+  encodeMarkers,
+  isFolderMarker,
+} from './shared.js'
 import type {
   BucketGovernance,
   BucketInfo,
+  BucketTotals,
   CloudProvider,
   ConnectionTestResult,
   CopyObjectOptions,
@@ -865,6 +873,49 @@ export class SandboxStorageDriver implements StorageDriver {
     })
   }
 
+  /** What a provider's monitoring would report: old versions and delete markers included. */
+  async getBucketTotals(bucketName: string): Promise<BucketTotals> {
+    const versions = [...this.getBucket(bucketName).objects.values()].flat()
+    // Demo files have old dates, so the trend shows them being added.
+    const classes = new Map<string, { bytes: number; objectCount: number }>()
+    const added = new Map<string, { bytes: number; objectCount: number }>()
+    for (const v of versions) {
+      for (const [map, key] of [
+        [classes, v.storageClass],
+        [added, v.lastModified.slice(0, 10)],
+      ] as const) {
+        const sum = map.get(key) ?? { bytes: 0, objectCount: 0 }
+        map.set(key, { bytes: sum.bytes + v.size, objectCount: sum.objectCount + 1 })
+      }
+    }
+    const trend: BucketTotals['trend'] = []
+    let bytes = 0
+    let objectCount = 0
+    const today = Date.now()
+    const start = new Date(today - 89 * 86_400_000).toISOString().slice(0, 10)
+    for (const [date, day] of added) {
+      if (date < start) {
+        bytes += day.bytes
+        objectCount += day.objectCount
+      }
+    }
+    for (let i = 89; i >= 0; i--) {
+      const date = new Date(today - i * 86_400_000).toISOString().slice(0, 10)
+      bytes += added.get(date)?.bytes ?? 0
+      objectCount += added.get(date)?.objectCount ?? 0
+      trend.push({ date, bytes, objectCount })
+    }
+    return {
+      source: 'Sandbox demo data',
+      asOf: new Date(today).toISOString(),
+      totalBytes: versions.reduce((n, v) => n + v.size, 0),
+      objectCount: versions.length,
+      classes: [...classes].map(([storageClass, sum]) => ({ storageClass, ...sum })),
+      trend,
+      notes: ['Includes old versions.'],
+    }
+  }
+
   async listObjects(
     bucketName: string,
     opts?: { prefix?: string; delimiter?: string; cursor?: string; maxKeys?: number },
@@ -877,7 +928,8 @@ export class SandboxStorageDriver implements StorageDriver {
     const entries = new Map<string, ObjectEntry>()
     for (const key of b.objects.keys()) {
       const latest = this.current(b, key)
-      if (!latest || !key.startsWith(prefix) || key === prefix) continue
+      if (!latest || !key.startsWith(prefix)) continue
+      if (isFolderMarker(key, latest.size, prefix)) continue
       const rest = key.slice(prefix.length)
       const cut = delimiter ? rest.indexOf(delimiter) : -1
       if (cut >= 0) {
@@ -888,7 +940,7 @@ export class SandboxStorageDriver implements StorageDriver {
       }
       entries.set(key, {
         key,
-        name: rest,
+        name: rest || key.split('/').pop() || key,
         isFolder: key.endsWith('/') && latest.size === 0,
         size: latest.size,
         lastModified: latest.lastModified,

@@ -1,23 +1,18 @@
 /**
  * Offline Bucket Inventory Analyzer (AWS S3 Inventory / Aliyun OSS Inventory / Tencent COS Inventory).
  *
- * Enables ZERO full-bucket LIST analytics on 10M–1B+ object buckets by streaming
- * Inventory `manifest.json` + `.csv.gz` / `.csv` / `.parquet` data files directly
- * into the same streaming O(1) `SpaceAggregator` used by Space Lens.
+ * Reads `manifest.json` and its `.csv.gz`, `.csv` or `.parquet` data files into the same totals as
+ * a folder listing, without listing the bucket. Files that were not read are named in the report.
  */
 import { createInterface } from 'node:readline'
 import { type Readable, Transform } from 'node:stream'
 import { createGunzip } from 'node:zlib'
 import { parquetMetadataAsync, parquetReadObjects } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
-import { isNotFound } from '../drivers/errors.js'
+import { classifyStorageError, isNotFound } from '../drivers/errors.js'
 import type { ObjectEntry, StorageDriver } from '../drivers/types.js'
-import {
-  type DiscoveredInventoryRef,
-  estimateSpaceApiUsd,
-  SpaceAggregator,
-  type SpaceAnalyticsReport,
-} from './analytics.js'
+import { UsageTotals } from './space.js'
+import type { FolderReport } from './space-types.js'
 
 const COMMON_INVENTORY_PREFIXES = [
   '_inventory/',
@@ -30,11 +25,34 @@ const COMMON_INVENTORY_PREFIXES = [
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 const MAX_INVENTORY_FILES = 12
 const MAX_PROBE_PAGES = 20
-const MAX_PARQUET_FILE_BYTES = 64 * 1024 * 1024
-const PARQUET_ROW_BATCH = 50_000
+/** Only the needed columns of one row group are in memory at a time. */
+const MAX_ROW_GROUP_BYTES = 128 * 1024 * 1024
 const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024 // 256 MiB gunzip/stream cap (prevents gzip bomb OOM)
 const MAX_LINE_BYTES = 1024 * 1024 // 1 MiB single-line cap (prevents newline-free OOM)
 const DEFAULT_MAX_ROWS = 500_000
+
+export interface DiscoveredInventoryRef {
+  id: string
+  bucket: string
+  manifestKey: string
+  format?: string
+  source: 'bucket-config' | 'prefix-probe'
+}
+
+/** The same numbers as a folder read. `stopped`: some rows or files were not read. */
+export interface InventoryReport extends Omit<FolderReport, 'requestBudget'> {
+  bucket: string
+  provider: StorageDriver['provider']
+  source: {
+    manifestKey: string
+    format: string
+    filesProcessed: number
+    totalFiles: number
+    rowsProcessed: number
+    /** Data files that were left out, wholly or from some row on. */
+    skippedFiles: Array<{ key: string; reason: string }>
+  }
+}
 
 /** Thrown for malformed or unsupported user-supplied inventory manifests/files (maps to HTTP 400). */
 export class InventoryValidationError extends Error {
@@ -449,15 +467,14 @@ export interface AnalyzeInventoryOptions {
 
 /**
  * Streams an offline S3/OSS/COS Inventory manifest (`manifest.json`) or direct
- * `.csv` / `.csv.gz` / `.parquet` inventory file into a full `SpaceAnalyticsReport`
- * with ZERO full-bucket LIST calls!
+ * `.csv` / `.csv.gz` / `.parquet` inventory file into totals per folder, class and size.
  */
 export async function analyzeBucketInventory(
   driver: StorageDriver,
   bucket: string,
   manifestOrFileKey: string,
   opts?: AnalyzeInventoryOptions,
-): Promise<SpaceAnalyticsReport> {
+): Promise<InventoryReport> {
   const startedAt = Date.now()
   const invBucket = opts?.inventoryBucket || bucket
   const prefix = opts?.prefix ?? ''
@@ -480,7 +497,7 @@ export async function analyzeBucketInventory(
     if (signal?.aborted) throw new Error('Scan aborted')
   }
 
-  let getCalls = 0
+  let requests = 0
   const keyClean = manifestOrFileKey.replace(/^\/+/, '')
   if (!keyClean) {
     throw new InventoryValidationError('Inventory key is required.')
@@ -491,7 +508,7 @@ export async function analyzeBucketInventory(
 
   if (keyClean.toLowerCase().endsWith('.json')) {
     checkAbort()
-    getCalls++
+    requests++
     const rawBytes = await driver.getObjectRange(invBucket, keyClean, 0, MAX_MANIFEST_BYTES - 1)
     const parsed = parseInventoryManifestJson(Buffer.from(rawBytes).toString('utf8'))
     // One bucket often collects the inventories of several others.
@@ -524,11 +541,14 @@ export async function analyzeBucketInventory(
     files = [{ key: keyClean }]
   }
 
-  const agg = new SpaceAggregator(bucket, prefix, driver.provider)
+  const usage = new UsageTotals(prefix, driver.provider)
   let rowsProcessed = 0
   let filesProcessed = 0
-  let truncated = false
   let allFilesHaveVersions = true
+  /** Why the numbers are not complete. */
+  const reasons = new Set<string>()
+  const rowLimit = `Only the first ${maxRows.toLocaleString('en-US')} rows were read.`
+  const skippedFiles: InventoryReport['source']['skippedFiles'] = []
 
   const ingestRecord = (rec: {
     key: string
@@ -541,26 +561,22 @@ export async function analyzeBucketInventory(
     if (!rec.key) return
     if (prefix && !rec.key.startsWith(prefix)) return
     if (rec.isDeleteMarker) {
-      agg.addDeleteMarker()
+      usage.old.deleteMarkers++
       return
     }
     if (!rec.isLatest) {
-      agg.addNoncurrentVersion(rec.size, rec.storageClass)
+      usage.addOldVersion(rec.size, rec.storageClass)
       return
     }
-    agg.addObject(rec.key, rec.size, rec.storageClass, rec.lastModified)
+    usage.addObject(rec.key, rec.size, rec.storageClass, rec.lastModified)
   }
 
   const filesToProcess = files.slice(0, maxFiles)
-  if (files.length > filesToProcess.length) truncated = true
+  if (files.length > filesToProcess.length) {
+    reasons.add(`Only the first ${filesToProcess.length} of ${files.length} data files were read.`)
+  }
 
-  for (const file of filesToProcess) {
-    checkAbort()
-    if (rowsProcessed >= maxRows) {
-      truncated = true
-      break
-    }
-
+  const readFile = async (file: { key: string; size?: number }) => {
     if (file.key.toLowerCase().endsWith('.orc')) {
       throw new InventoryValidationError(
         'ORC inventory format is not supported directly; configure CSV or Parquet inventory output.',
@@ -568,45 +584,56 @@ export async function analyzeBucketInventory(
     }
 
     if (format === 'PARQUET' || file.key.toLowerCase().endsWith('.parquet')) {
-      let st: { size: number }
-      if (file.size) {
-        st = { size: file.size }
-      } else {
-        getCalls++
-        st = await driver.statObject(invBucket, file.key)
+      let size = file.size
+      if (!size) {
+        requests++
+        size = (await driver.statObject(invBucket, file.key)).size
       }
-      if (st.size <= 0 || st.size > MAX_PARQUET_FILE_BYTES) {
-        truncated = true
-        continue
+      if (size <= 0) throw new Error('it is empty')
+      const byteLength = size
+      const source = {
+        byteLength,
+        slice: async (start: number, end = byteLength) => {
+          checkAbort()
+          requests++
+          const bytes = await driver.getObjectRange(invBucket, file.key, start, end - 1)
+          if (bytes.byteLength !== end - start) {
+            throw new Error('its size is not what the manifest says')
+          }
+          return bytes.slice().buffer as ArrayBuffer
+        },
       }
-      getCalls++
-      const bytes = await driver.getObjectRange(invBucket, file.key, 0, st.size - 1)
-      const ab = bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength,
-      ) as ArrayBuffer
-      const meta = await parquetMetadataAsync(ab)
-      const colNames = meta.schema.filter((c) => !c.num_children).map((c) => c.name)
+      const metadata = await parquetMetadataAsync(source)
+      const colNames = metadata.schema.filter((c) => !c.num_children).map((c) => c.name)
       const cm = resolveColumnMap(colNames)
       if (cm.isLatestIdx < 0) allFilesHaveVersions = false
       const cell = (row: Record<string, unknown>, idx: number) =>
         idx >= 0 ? row[colNames[idx]!] : undefined
-      const totalFileRows = Number(meta.num_rows ?? 0)
-      const budgetLeft = maxRows - rowsProcessed
-      const toRead = Math.min(totalFileRows, budgetLeft)
-      if (totalFileRows > budgetLeft) truncated = true
+      const columns = Object.values(cm).flatMap((idx) => (idx >= 0 ? [colNames[idx]!] : []))
 
-      // Read Parquet rows in bounded 50k batches to keep peak heap flat and remain abortable
-      for (let rowStart = 0; rowStart < toRead; rowStart += PARQUET_ROW_BATCH) {
+      let groupStart = 0
+      for (const group of metadata.row_groups) {
         checkAbort()
-        const rowEnd = Math.min(toRead, rowStart + PARQUET_ROW_BATCH)
+        const count = Number(group.num_rows)
+        const take = Math.min(count, maxRows - rowsProcessed)
+        if (take < count) reasons.add(rowLimit)
+        if (take === 0) break
+        const bytes = group.columns
+          .filter((c) => columns.includes(c.meta_data?.path_in_schema[0] ?? ''))
+          .reduce((sum, c) => sum + Number(c.meta_data?.total_compressed_size ?? 0), 0)
+        if (bytes > MAX_ROW_GROUP_BYTES) {
+          throw new Error(
+            `from row ${groupStart + 1} on it needs ${Math.ceil(bytes / 1024 ** 2)} MiB at once, over the limit of ${MAX_ROW_GROUP_BYTES / 1024 ** 2} MiB`,
+          )
+        }
         const rows = (await parquetReadObjects({
-          file: ab,
+          file: source,
+          metadata,
+          columns,
           compressors,
-          rowStart,
-          rowEnd,
+          rowStart: groupStart,
+          rowEnd: groupStart + take,
         })) as Array<Record<string, unknown>>
-
         for (const row of rows) {
           const lmVal = cell(row, cm.lastModIdx)
           const scVal = cell(row, cm.classIdx)
@@ -622,11 +649,11 @@ export async function analyzeBucketInventory(
           })
           rowsProcessed++
         }
+        groupStart += count
       }
-      filesProcessed++
     } else {
       // Streaming CSV or CSV.GZ (O(1) memory via readline + bounded gunzip/line guard!)
-      getCalls++
+      requests++
       const { stream } = await driver.getObjectStream(invBucket, file.key)
       const isGzip = file.key.toLowerCase().endsWith('.gz')
       const gunzip = isGzip ? createGunzip() : null
@@ -709,7 +736,7 @@ export async function analyzeBucketInventory(
           }
           // Only mark truncated when an actual extra data row exceeds maxRows (exact maxRows stays exact!)
           if (rowsProcessed >= maxRows) {
-            truncated = true
+            reasons.add(rowLimit)
             break
           }
           const cm = colMap!
@@ -737,31 +764,59 @@ export async function analyzeBucketInventory(
         teardown()
       }
       if (!colMap || colMap.isLatestIdx < 0) allFilesHaveVersions = false
-      filesProcessed++
     }
   }
 
-  return agg.finalize({
-    coverage: 'inventory',
-    scanMode: 'inventory',
-    truncated,
-    versionsRead:
-      !allFilesHaveVersions || filesProcessed === 0 ? 'unreadable' : truncated ? 'partial' : 'full',
-    // Inventories do not list incomplete uploads.
-    multiparts: { read: 'unreadable', count: 0 },
-    inventorySource: {
+  let firstError: unknown
+  for (const file of filesToProcess) {
+    checkAbort()
+    if (rowsProcessed >= maxRows) {
+      reasons.add(rowLimit)
+      break
+    }
+    try {
+      await readFile(file)
+      filesProcessed++
+    } catch (err) {
+      // These say that the inventory as a whole is not usable.
+      if (signal?.aborted || err instanceof InventoryValidationError) throw err
+      firstError ??= err
+      skippedFiles.push({ key: file.key, reason: err instanceof Error ? err.message : String(err) })
+    }
+  }
+  if (filesProcessed === 0 && rowsProcessed === 0) {
+    const [first] = skippedFiles
+    // Keep the class of a storage error, so that "access denied" is still shown as that.
+    if (skippedFiles.length === 1 && classifyStorageError(firstError) !== 'other') throw firstError
+    throw new InventoryValidationError(
+      `None of the ${filesToProcess.length} inventory data files could be read. ${first?.key}: ${first?.reason}`,
+    )
+  }
+  if (skippedFiles.length > 0) {
+    reasons.add(
+      `${skippedFiles.length} of ${files.length} data files could not be read to the end. ${skippedFiles[0]!.key}: ${skippedFiles[0]!.reason.replace(/\.$/, '')}.`,
+    )
+  }
+
+  const state = reasons.size > 0 ? 'stopped' : 'complete'
+  return {
+    bucket,
+    provider: driver.provider,
+    prefix,
+    state,
+    ...(reasons.size > 0 ? { reason: [...reasons].join(' ') } : {}),
+    requests,
+    elapsedMs: Date.now() - startedAt,
+    ...usage.report(state, allFilesHaveVersions ? state : 'unreadable'),
+    // Inventories do not list unfinished uploads.
+    unfinishedUploads: { state: 'unreadable' },
+    source: {
       manifestKey: keyClean,
       format,
       filesProcessed,
       totalFiles: files.length,
       rowsProcessed,
-      truncated,
+      skippedFiles,
     },
-    apiCost: {
-      listCalls: 0,
-      getCalls,
-      elapsedMs: Date.now() - startedAt,
-      estimatedUsd: estimateSpaceApiUsd(0, getCalls),
-    },
-  })
+  }
 }

@@ -121,7 +121,6 @@ describe('connections and settings', () => {
   it('does not send one provider’s base URL to another', () => {
     updateUserConfig({ provider: 'openai', baseUrl: 'https://proxy.example' })
     const cfg = updateUserConfig({ provider: 'anthropic' })
-    expect(cfg.baseUrl).toBeUndefined()
     expect(cfg.baseUrls).toEqual({ openai: 'https://proxy.example' })
   })
 

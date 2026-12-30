@@ -3,7 +3,7 @@
  * English for the CLI, agents and MCP clients too. `test/v61-zh.test.ts` fails when one is missing.
  *
  * `{}` stands for a name or number, `{*}` for text that is translated itself, `{,}` for a list of
- * such texts. `$1`, `$2`… put them into the Chinese sentence.
+ * such texts, `{;}` for one joined by semicolons. `$1`, `$2`… put them into the Chinese sentence.
  */
 const TEXT: Array<[en: string, zh: string]> = [
   // Words that fill the gaps.
@@ -27,6 +27,53 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['rejected', '已拒绝'],
   ['expired', '已过期'],
   ['interrupted', '已中断'],
+
+  // Parts of a plan, and what a lifecycle rule would do. Before the sentences they contain.
+  ['Left out for "{}": {*}', '"$1" 有一步已略过：$2'],
+  ['Step {}, {}: {*}', '第 $1 步（$2）：$3'],
+  ['Step {}: {*}', '第 $1 步：$2'],
+  ['Step {} must be an object', '第 $1 步的格式不对'],
+  ['Stopped at step {}: {*}', '停在第 $1 步：$2'],
+  ['Undo: {*}', '撤销：$1'],
+  ['{} changes', '$1 个变更'],
+  ['Not undone: {}. {*}', '没有撤销：$1。$2'],
+  ['{*} This covers the whole bucket.', '$1这会影响整个桶。'],
+  ['{*} moves objects to {} after {} days: {;}.', '$1 会在 $3 天后把对象转为 $2：$4。'],
+  ['{*} moves objects to {}: {;}.', '$1 会把对象转为 $2：$3。'],
+  [
+    '{*} deletes objects {} days after moving them to {}, but {} days are billed.',
+    '$1 在对象转为 $3 的 $2 天后就删除它们，但至少按 $4 天计费。',
+  ],
+  ['{*} applies to at least {} object{} {*} ({*}).', '$1 至少影响$4的 $2 个对象（$5）。'],
+  [
+    '{*} applies to at most {} object{} {*} ({*}, old versions included).',
+    '$1 最多影响$4的 $2 个对象（$5，含旧版本）。',
+  ],
+  ['{*} applies to {} object{} {*} ({*}).', '$1 影响$4的 $2 个对象（$5）。'],
+  [
+    '{*}: nothing in the bucket starts with "{}" now. Check the prefix for a typo.',
+    '$1：现在桶里没有以 "$2" 开头的对象，请检查前缀是否写错。',
+  ],
+  [
+    '{*}: the prefix "{}" is plain text, not a folder. It matches {*}. End it with "/" to match one folder only.',
+    '$1：前缀 "$2" 是普通文字，不是目录，它会匹配 $3。如果只想匹配一个目录，请以 "/" 结尾。',
+  ],
+  ['{*}: what it applies to could not be checked: {*}', '$1：没能查出它会影响哪些对象：$2'],
+  ['Rule "{}"', '规则 "$1"'],
+  ['{*} before its tag filter', '$1、还没按标签筛选'],
+  ['in the whole bucket', '整个桶里'],
+  ['listed now', '刚刚列出'],
+  ['one-time request fee of at most {} ({*})', '一次性请求费最多 $1（$2）'],
+  ['request fee {*}, so at least {} if all of them move', '请求费为$1，如果全部转换至少 $2'],
+  ['request fee {*}', '请求费为$1'],
+  ['{} per 1,000 objects, an unverified estimate', '每 1,000 个对象 $1（估算，未核实）'],
+  ['{} per 1,000 objects', '每 1,000 个对象 $1'],
+  ['the total is not known', '总费用未知'],
+  ['its request fee is not known here', '这里不知道它的请求费'],
+  ['every object is billed for at least {} days', '每个对象至少按 $1 天计费'],
+  ['objects under {} KiB are billed as that size', '不足 $1 KiB 的对象按这个大小计费'],
+  ['{} KiB of metadata is added to each', '每个对象多出 $1 KiB 元数据'],
+  ['objects must be restored before they can be read', '读取前必须先恢复'],
 
   // Risks
   ['The new policy lets anyone access this bucket.', '新策略允许任何人访问这个桶。'],
@@ -816,7 +863,264 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['Blocked model base URL.', '这个模型地址不允许使用。'],
   ['Failed to fetch', '连不上本地服务'],
 
+  // Plans
+  ['A plan needs a goal.', '计划要有一个目标。'],
+  ['Nothing to change.', '没有需要修改的内容。'],
+  ['A plan needs at least one step.', '计划至少要有一步。'],
+  [
+    'A plan can have {} steps, not {}. Split it into two goals.',
+    '一个计划最多 $1 步，现在有 $2 步。请分成两个目标。',
+  ],
+  ['"{}" cannot be part of a plan.', '"$1" 不能放进计划里。'],
+  [
+    'These steps cannot be taken out: at least one must stay.',
+    '不能去掉这些步骤：至少要保留一步。',
+  ],
+  ['None of its steps can be undone.', '它的步骤都不能撤销。'],
+  [
+    '{*} Every step is prepared against how things are now, before any step has run.',
+    '$1每一步都是按现在的状态准备的，那时还没有执行任何一步。',
+  ],
+  [
+    'An earlier step already changes the {*} of "{}". Put the complete new {} in one step.',
+    '前面已有一步在修改 "$2" 的$1。请把完整的新内容放在同一步里。',
+  ],
+  [
+    'The audit of "{}" does not show {} now, so that will not be checked afterwards.',
+    '"$1" 的体检现在没有发现 $2，所以执行后不会检查它。',
+  ],
+  ['The bucket could not be audited again.', '没能重新体检这个桶。'],
+  ['Not everything could be read: {,}.', '有内容没能读取：$1。'],
+  ['A new audit no longer finds it.', '重新体检后已经没有这个问题。'],
+  [
+    '{*}. The new rule works on its own schedule, so check again in some days.',
+    '$1。新规则按自己的周期生效，请过几天再检查。',
+  ],
+  [
+    'The delete markers are not known. Look under deleted objects to restore them.',
+    '不知道对应的删除标记。请到“已删除对象”里恢复。',
+  ],
+  [
+    'The answer to some deletes was lost, so they cannot be undone from here. Look under deleted objects to restore them.',
+    '有些删除没有收到结果，所以不能在这里撤销。请到“已删除对象”里恢复。',
+  ],
+  [
+    'The expiry date or website redirect of some objects was not copied: another connection may not support it.',
+    '有些对象的过期时间或网站跳转没有拷贝：另一个连接可能不支持。',
+  ],
+  ['Lifecycle rule "{}": every transition needs days.', '生命周期规则 "$1"：每个转换都要写天数。'],
+  ['None of these versions exist.', '这些版本都不存在。'],
+  ['{} version{} no longer exist and are left out.', '有 $1 个版本已经不存在，已略过。'],
+  [
+    '{} of these {} delete marker{}. Removing the latest one makes the deleted object visible again: {}',
+    '其中 $1 个是删除标记。去掉最新的那个，被删除的对象会重新出现：$4',
+  ],
+  ['{} empty folder marker{} at the source are not copied.', '来源里的 $1 个空目录标记不会拷贝。'],
+  [
+    'This connection uses temporary credentials. The link stops working when they expire, even if that is sooner.',
+    '这个连接用的是临时凭证。凭证过期后链接就会失效，即使还没到链接的有效期。',
+  ],
+  ['Not confirmed.', '没有得到确认。'],
+  ['Cancelled by user.', '已取消。'],
+
+  [
+    'Demo data exists only inside the program that proposed this, so it can only be applied there. Nothing was written.',
+    '演示数据只存在于提议它的那个程序里，所以只能在那里执行。没有写入任何内容。',
+  ],
+  ['The objects are deleted permanently.', '这些对象会被永久删除。'],
+  ['This storage does not offer {*} settings.', '这种存储不提供$1这项设置。'],
+  [
+    'This storage does not report CORS rules. Give the address of an object to test it directly.',
+    '这种存储读不到 CORS 规则。请填写一个对象的地址，直接测试。',
+  ],
+
+  // Reading a bucket
+  ['Bucket ACL grants access to other accounts or groups', '桶 ACL 把访问权限给了其他账号或用户组'],
+  [
+    'The ACL holds grants beyond the owner that match none of the standard ACLs. This audit does not list them.',
+    '除了所有者，ACL 里还有其他授权，不属于任何标准 ACL。这次体检没有逐条列出。',
+  ],
+  [
+    'Check who is named in the bucket ACL. Set it to private and use a bucket policy if they still need access.',
+    '请查看桶 ACL 里有哪些人。把它设为私有，如果他们仍需访问，改用桶策略。',
+  ],
+  [
+    'Seen in {*}. Files under a table prefix may be referenced by table metadata. Deleting them directly can break the table.',
+    '在$1中发现。表目录下的文件可能被表元数据引用，直接删除会损坏表。',
+  ],
+  ['its size is not what the manifest says', '它的大小和清单里写的不一样'],
+  [
+    'from row {} on it needs {} MiB at once, over the limit of {} MiB',
+    '从第 $1 行开始，一次要读 $2 MiB，超过 $3 MiB 的上限',
+  ],
+  [
+    'None of the {} inventory data files could be read. {}: {*}',
+    '清单的 $1 个数据文件都没能读取。$2：$3',
+  ],
+  [
+    '{} of {} data files could not be read to the end. {}: {*}.',
+    '$2 个数据文件中有 $1 个没能读完。$3：$4',
+  ],
+  ['Only the first {} of {} data files were read.', '只读了 $2 个数据文件中的前 $1 个。'],
+  ['Only the first {} rows were read.', '只读了前 $1 行。'],
+  ['Search aborted', '搜索已停止'],
+  ['Scan aborted', '扫描已停止'],
+  ['All {} objects {*} were searched.', '$2的 $1 个对象都搜过了。'],
+  [
+    'Not found in the part that was searched: {} objects {*}, up to the key "{}". Later keys were not looked at. Search inside a folder to go further.',
+    '已搜的部分里没有找到：$2搜了 $1 个对象，到 "$3" 为止，后面的还没搜。进入子目录可以搜得更远。',
+  ],
+  [
+    'Only part was searched: {} objects {*}, up to the key "{}". Later keys were not looked at. Search inside a folder to go further.',
+    '只搜了一部分：$2搜了 $1 个对象，到 "$3" 为止，后面的还没搜。进入子目录可以搜得更远。',
+  ],
+  ['in the bucket', '桶里'],
+  ['No answer in time', '没有及时得到回答'],
+  ['This storage does not report whole-bucket totals.', '这种存储不提供整个桶的总量。'],
+  [
+    'Stopped after {} seconds. Open a subfolder to read it in full.',
+    '读了 $1 秒后停止。进入子目录可以读完整。',
+  ],
+  [
+    'Stopped after {} requests. Open a subfolder to read it in full.',
+    '用了 $1 次请求后停止。进入子目录可以读完整。',
+  ],
+  ['{} of {} folders could not be read to the end: {*}', '$2 个目录中有 $1 个没能读完：$3'],
+  [
+    'The storage said there is more, but not how to continue.',
+    '存储说还有更多内容，但没有给出继续读取的位置。',
+  ],
+  [
+    'This file is not UTF-8 text: it holds many zero bytes. It may be UTF-16 without a byte order mark. Convert it to UTF-8 first.',
+    '这个文件不是 UTF-8 文本：里面有很多零字节，可能是没有字节序标记的 UTF-16。请先转成 UTF-8。',
+  ],
+
+  // Totals from the clouds
+  [
+    '{} refused the request. Allow {} for this key to see bucket totals.',
+    '$1 拒绝了请求。给这个密钥加上 $2 权限，就能看到桶的总量。',
+  ],
+  [
+    '{} has no storage numbers for this bucket. An empty bucket has none, and a new one gets them after a day or two.',
+    '$1 没有这个桶的容量数据。空桶没有数据，新建的桶要过一两天才有。',
+  ],
+  ['{} did not answer within 10 seconds.', '$1 在 10 秒内没有回答。'],
+  ['{} cannot be reached: {}', '连不上 $1：$2'],
+  ['{} gave an answer that is not JSON (status {}).', '$1 返回的不是 JSON（状态码 $2）。'],
+  ['OSS has not measured this bucket yet.', 'OSS 还没有统计这个桶。'],
+  ['OSS returned no bucket info.', 'OSS 没有返回桶的信息。'],
+  [
+    'OSS keeps no history of these numbers, and they can be more than an hour old.',
+    'OSS 不保留这些数字的历史，数字可能是一个多小时前的。',
+  ],
+  ['The parts of unfinished uploads hold {} bytes.', '未完成上传的分片占 $1 字节。'],
+  ['Includes old versions.', '包含旧版本。'],
+  ['BOS did not say which account owns this bucket.', 'BOS 没有说明这个桶属于哪个账号。'],
+  [
+    'Object names with "." or ".." as a folder are not supported for OSS: {}',
+    'OSS 不支持以 "." 或 ".." 作为目录的对象名：$1',
+  ],
+  [
+    'OSS truncated the bucket list but returned no next marker.',
+    'OSS 的桶列表没有列完，但没有给出继续的位置。',
+  ],
+  [
+    'The listing is truncated but the provider returned no next marker.',
+    '列表没有列完，但存储没有给出继续的位置。',
+  ],
+  [
+    'The upload body is not the announced {} bytes; nothing was stored.',
+    '上传的内容不是声明的 $1 字节，没有写入任何内容。',
+  ],
+  [
+    'The endpoint {} serves only the bucket "{}", not "{}".',
+    '地址 $1 只用于桶 "$2"，不能访问 "$3"。',
+  ],
+  [
+    'The endpoint {} is the address of one bucket. Set the Default Bucket to its name.',
+    '地址 $1 是某一个桶的地址。请把默认桶设为它的名字。',
+  ],
+  ['COS did not say whether the object has its own ACL.', 'COS 没有说明这个对象是否有自己的 ACL。'],
+  ['Unreadable COS bucket policy.', '无法读取 COS 桶策略。'],
+  [
+    'The endpoint answered, but not as an object store. Check the endpoint address and port.',
+    '这个地址有回应，但不是对象存储。请检查地址和端口。',
+  ],
+  [
+    'The object is archived. Restore it first, then read it again.',
+    '这个对象已归档。请先恢复，再读取。',
+  ],
+  ['Not found: this object or bucket does not exist.', '找不到：这个对象或桶不存在。'],
+  [
+    'Access denied. Check the access key, the secret and their permissions here.',
+    '没有权限。请检查 access key、secret 以及它们在这里的权限。',
+  ],
+  [
+    'The store refused the request. Check the region, and that temporary credentials have not expired.',
+    '存储拒绝了请求。请检查地域，以及临时凭证是否过期。',
+  ],
+  [
+    'The bucket is in another region or needs another endpoint.',
+    '这个桶在别的地域，或需要用别的地址。',
+  ],
+  ['The store answered with status {} and no reason.', '存储返回状态码 $1，没有说明原因。'],
+  ['Object not found (404)', '找不到这个对象 (404)'],
+  ['Access denied (403)', '没有权限 (403)'],
+  ['Download failed (HTTP {})', '下载失败 (HTTP $1)'],
+
+  // Testing a connection
+  ['{*} (names no region: {} is assumed)', '$1（没有写地域，按 $2 处理）'],
+  [
+    'If the key is right, it may lack {}. Set a Default Bucket name in the connection settings.',
+    '如果密钥没错，可能是缺少 $1 权限。请在连接设置里填写默认桶名。',
+  ],
+  [
+    'If the key is right, it may lack {}. Set the Default Bucket to the full name of a bucket, e.g. {}.',
+    '如果密钥没错，可能是缺少 $1 权限。请把默认桶设为桶的完整名称，例如 $2。',
+  ],
+  [
+    'Check the AccessKey ID, its secret and the region (e.g. oss-cn-hangzhou).',
+    '请检查 AccessKey ID、secret 和地域（例如 oss-cn-hangzhou）。',
+  ],
+  [
+    'Secret Access Key or Region/Endpoint mismatch — verify credentials and path-style setting.',
+    'Secret Access Key、地域或地址不匹配，请检查密钥和 path-style 设置。',
+  ],
+  [
+    'Network/Endpoint unreachable — verify Endpoint URL and protocol (http:// vs https://).',
+    '连不上这个地址，请检查地址和协议（http:// 或 https://）。',
+  ],
+  [
+    'BOS offers this region over HTTP only: the secret key is never sent, but object data is not encrypted on the way.',
+    'BOS 的这个地域只支持 HTTP：密钥不会被发送，但对象内容在传输中没有加密。',
+  ],
+  ['Active AWS_ACCESS_KEY_ID environment variables', '环境变量 AWS_ACCESS_KEY_ID'],
+  [
+    'The URL was signed with a temporary key, but the security token parameter is missing.',
+    '这个链接是用临时密钥签名的，但缺少安全令牌参数。',
+  ],
+  ['Sign with the session token of the temporary credentials.', '签名时请带上临时凭证的会话令牌。'],
+
+  // The agent
+  ['Nobody answered: {*}', '没有人回答：$1'],
+  ['Earlier messages were summarised for the model.', '较早的对话已压缩成摘要发给模型。'],
+  ['Earlier messages could not be summarised: {*}', '较早的对话没能压缩：$1'],
+  ['Request body too large', '请求内容太大'],
+  ['Invalid JSON request body', '请求内容不是有效的 JSON'],
+  ['Request body must be a JSON object', '请求内容必须是一个 JSON 对象'],
+  [
+    'The conversation is longer than this model can read ({}). Start a new conversation, or pick a model with a larger context.',
+    '对话太长，超过了这个模型能读的长度（$1）。请开始新对话，或换一个上下文更大的模型。',
+  ],
+  [
+    'The conversation is longer than this model can read. Older results were left out.',
+    '对话太长，这个模型读不下，已略去较早的结果。',
+  ],
+  ['The upload was given up: no data arrived for {} seconds.', '上传已放弃：$1 秒内没有收到数据。'],
+
   // These fit many sentences, so they come last.
+  ['{} and {} more', '$1，以及另外 $2 个'],
+  ['{} and more', '$1 等'],
   ['This change {*}.', '这个变更$1。'],
   ['{*}, and {*}', '$1；$2'],
 ]
@@ -825,7 +1129,7 @@ let rules: Array<{ match: RegExp; kinds: string[]; zh: string }> | undefined
 const compile = () =>
   TEXT.map(([en, zh]) => {
     const kinds: string[] = []
-    const source = en.replace(/\{([*,]?)\}|[\\^$.*+?()[\]{}|]/g, (part, kind) => {
+    const source = en.replace(/\{([*,;]?)\}|[\\^$.*+?()[\]{}|]/g, (part, kind) => {
       if (kind === undefined) return `\\${part}`
       kinds.push(kind)
       return '([\\s\\S]*?)'
@@ -843,8 +1147,11 @@ export function toChinese(text: string): string {
       const value = found[Number(n)] ?? ''
       const kind = kinds[Number(n) - 1]
       if (kind === '*') return toChinese(value)
-      return kind === ',' ? value.split(', ').map(toChinese).join('、') : value
+      if (kind === ',') return value.split(', ').map(toChinese).join('、')
+      return kind === ';' ? value.split('; ').map(toChinese).join('；') : value
     })
   }
-  return text
+  // Reasons are often put together from several sentences.
+  const sentences = text.split(/(?<=\.) (?=[A-Z"\d])/)
+  return sentences.length > 1 ? sentences.map(toChinese).join('') : text
 }

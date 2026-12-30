@@ -5,6 +5,17 @@ import { useEffect, useRef } from 'react'
 const dirty = new Map<string, () => void>()
 let ask: () => Promise<boolean> = async () => true
 
+let uploads = 0
+/** Closing the page during `work` would cut it off, so the browser asks first. */
+export async function holdPage<T>(work: () => Promise<T>): Promise<T> {
+  uploads += 1
+  try {
+    return await work()
+  } finally {
+    uploads -= 1
+  }
+}
+
 /** The app installs its own dialog: native confirm() does not exist in every desktop web view. */
 export function setDiscardPrompt(prompt: () => Promise<boolean>): void {
   ask = prompt
@@ -41,6 +52,6 @@ export function guard(go: () => void): void {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('beforeunload', (e) => {
-    if (dirty.size > 0) e.preventDefault()
+    if (dirty.size > 0 || uploads > 0) e.preventDefault()
   })
 }

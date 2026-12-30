@@ -5,7 +5,7 @@ import { jobs } from '../change/jobs.js'
 import { changeView } from '../change/kernel.js'
 import { getChange, listChanges } from '../change/store.js'
 import { getDriver } from '../drivers/registry.js'
-import { analyzeBucketSpace } from '../engine/analytics.js'
+import type { StorageDriver } from '../drivers/types.js'
 import { runAudit } from '../engine/audit.js'
 import { probeCors } from '../engine/cors.js'
 import { scanDeletedObjects } from '../engine/deleted.js'
@@ -13,23 +13,28 @@ import { analyzeBucketInventory, discoverBucketInventories } from '../engine/inv
 import { inspectCloudLakehouseDetailed } from '../engine/lakehouse.js'
 import { previewObject } from '../engine/preview.js'
 import { searchBucketObjects } from '../engine/search.js'
+import { readSpace } from '../engine/space.js'
+import type { SpaceReport } from '../engine/space-types.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import { type StorageTier, simulateStorageTransition } from '../storage/cost.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
+import { MAX_CHARS } from './output.js'
+import { changeForModel } from './propose.js'
 
 export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes. Operations:
 - list_buckets; list (bucket, prefix: one folder level, or recursive=true); search (bucket, query, prefix); stat (bucket, key: metadata, tags, versions)
 - preview (bucket, key: text, CSV, JSON, Parquet rows); sql (bucket, key, sql: SQLite SELECT over table "data")
 - bucket_config (bucket: policy, CORS, lifecycle, public access, encryption... and the "versions" needed to change a section)
 - audit (all buckets, or one bucket: security, protection and cost findings)
-- space (bucket, prefix, mode quick|standard|deep); inventory_discover (bucket); inventory_analyze (bucket, manifestKey, inventoryBucket): whole-bucket numbers without listing
+- space (bucket): whole-bucket size, cost and trend from the provider's monitoring, at any size. With prefix, also exact numbers for that folder within a fixed number of requests
+- inventory_discover (bucket); inventory_analyze (bucket, manifestKey, inventoryBucket): numbers from the provider's inventory files
 - lakehouse (bucket, prefix: Delta, Iceberg, Lance tables); inspect_local_table (path, format)
 - deleted (bucket, prefix: restorable objects); cors_probe (bucket, key, origin, method, requestHeaders: checked against the bucket's rules)
 - explain_url (url: why a presigned URL fails); eval_access (request, state: why AWS returns 403); cost (objectCount, avgObjectBytes, fromTier, toTier, retentionDays)
-- changes (recent changes, or one by changeId); transfers (running and recent jobs)
-Results say when they are partial, sampled or unreadable. Repeat that to the user; never treat it as "none".`
+- changes (recent changes, or one by changeId; waitSeconds waits for a person's decision and the result); transfers (running and recent jobs)
+Results say when they are partial, stopped early, unknown or unreadable. Repeat that to the user; never treat it as "none". Never page through a whole large bucket: use space, or ask for a folder.`
 
 const OPERATIONS = [
   'list_buckets',
@@ -68,7 +73,6 @@ export const inspectShape = {
   recursive: z.boolean().optional(),
   limit: z.number().int().min(1).max(5000).optional().describe('Most items or rows to return'),
   cursor: z.string().optional().describe('list: nextCursor from the previous page'),
-  mode: z.enum(['quick', 'standard', 'deep']).optional(),
   manifestKey: z.string().optional(),
   inventoryBucket: z.string().optional(),
   url: z.string().optional(),
@@ -85,10 +89,61 @@ export const inspectShape = {
   path: z.string().optional().describe('inspect_local_table: local table directory'),
   format: z.enum(['delta', 'iceberg', 'hudi']).optional(),
   changeId: z.string().optional(),
+  waitSeconds: z.number().int().min(0).max(50).optional(),
 }
 
 const inspectSchema = z.object(inspectShape)
 export type InspectInput = z.infer<typeof inspectSchema>
+
+/** The change once it is decided and finished, or as it is when the time is up. */
+async function settled(id: string, waitSeconds: number, signal?: AbortSignal) {
+  const until = Date.now() + waitSeconds * 1000
+  for (;;) {
+    const change = getChange(id)
+    const open = change?.status === 'pending' || change?.status === 'applying'
+    if (!open || Date.now() >= until || signal?.aborted) return change
+    await new Promise((r) => setTimeout(r, 500))
+  }
+}
+
+const FOLDERS_SHOWN = 50
+/** MCP clients commonly give up on a tool after 60 seconds, and would then get nothing at all. */
+const FOLDER_TIME_LIMIT_MS = 45_000
+
+/** The biggest folders. The rest are counted, so the list does not look whole. */
+function shortSpace(report: SpaceReport) {
+  const { folder } = report
+  const more = (folder?.folders.length ?? 0) - FOLDERS_SHOWN
+  if (!folder || more <= 0) return report
+  return {
+    ...report,
+    folder: { ...folder, folders: folder.folders.slice(0, FOLDERS_SHOWN), foldersNotShown: more },
+  }
+}
+
+/**
+ * One page, small enough to be shown whole. Cutting it afterwards would lose the entries between the
+ * cut and `nextCursor`.
+ */
+async function listPage(
+  driver: StorageDriver,
+  bucket: string,
+  opts: { prefix: string; delimiter: string; cursor?: string; maxKeys: number },
+) {
+  for (let { maxKeys } = opts; ; ) {
+    const page = await driver.listObjects(bucket, { ...opts, maxKeys })
+    const short = {
+      prefix: page.prefix,
+      folders: page.folders.map((f) => f.key),
+      objects: page.objects.map(({ name: _name, isFolder: _folder, ...o }) => o),
+      truncated: page.truncated,
+      nextCursor: page.nextCursor,
+    }
+    const size = JSON.stringify(short, null, 1).length
+    if (size < MAX_CHARS * 0.9 || maxKeys <= 1) return short
+    maxKeys = Math.max(1, Math.floor((maxKeys * MAX_CHARS * 0.7) / size))
+  }
+}
 
 export async function inspectStorage(
   input: InspectInput,
@@ -125,9 +180,9 @@ export async function inspectStorage(
       return { jobs: jobs.list(input.limit ?? 20) }
     case 'changes': {
       if (input.changeId) {
-        const change = getChange(input.changeId)
+        const change = await settled(input.changeId, input.waitSeconds ?? 0, signal)
         if (!change) throw new Error(`Change "${input.changeId}" not found.`)
-        return changeView(change)
+        return changeForModel(changeView(change))
       }
       const found = listChanges({
         limit: input.limit ?? 20,
@@ -156,7 +211,7 @@ export async function inspectStorage(
     const bucket = need('bucket')
     switch (input.operation) {
       case 'list':
-        return driver.listObjects(bucket, {
+        return listPage(driver, bucket, {
           prefix,
           delimiter: input.recursive ? '' : '/',
           cursor: input.cursor,
@@ -193,7 +248,14 @@ export async function inspectStorage(
       case 'bucket_config':
         return readBucket(driver, bucket)
       case 'space':
-        return analyzeBucketSpace(driver, bucket, { prefix, mode: input.mode ?? 'quick', signal })
+        return shortSpace(
+          await readSpace(driver, bucket, {
+            prefix,
+            folder: input.prefix !== undefined,
+            timeLimitMs: FOLDER_TIME_LIMIT_MS,
+            signal,
+          }),
+        )
       case 'inventory_discover': {
         const problems: string[] = []
         const inventories = await discoverBucketInventories(driver, bucket, signal, problems)

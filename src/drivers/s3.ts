@@ -1,5 +1,5 @@
 /**
- * Official AWS SDK v3 StorageDriver covering AWS S3, Cloudflare R2, MinIO, Ceph RGW,
+ * Official AWS SDK v3 StorageDriver covering AWS S3, Cloudflare R2, MinIO, Ceph RGW, Baidu BOS,
  * and S3-compatible stores. Zero hand-rolled XML regexes — full native SDK reliability.
  */
 import { Readable } from 'node:stream'
@@ -57,7 +57,18 @@ import { Upload } from '@aws-sdk/lib-storage'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { assertSafeExternalUrl } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
-import { storageErrorCode, storageErrorStatus } from './errors.js'
+import {
+  classifyStorageError,
+  explainError,
+  isNotAStore,
+  isStoreAnswer,
+  isWebPage,
+  notAStore,
+  requireEtag,
+  storageErrorCode,
+  storageErrorStatus,
+} from './errors.js'
+import { bosBucketTotals, cloudWatchBucketTotals } from './monitoring.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
@@ -68,6 +79,8 @@ import {
   deleteInBatches,
   encodeMarkers,
   encodeTags,
+  fromWire,
+  isFolderMarker,
   runMultipart,
   sectionReader,
   sortVersions,
@@ -83,6 +96,7 @@ import type {
   DeleteObjectItem,
   DeleteObjectsResult,
   EncryptionConfig,
+  GovernanceSection,
   LifecycleRuleView,
   ListPage,
   MultipartUploadPage,
@@ -99,15 +113,88 @@ import type {
 const MAX_COPY_BYTES = 5 * 1024 ** 3
 const UPLOAD_PART_BYTES = 8 * 1024 * 1024
 
+/** The regions BOS documents for its S3 API. https://cloud.baidu.com/doc/BOS/s/xjwvyq9l4 */
+const BOS_HTTP_ONLY = ['fwh', 'hkg']
+export const bosEndpoint = (region: string): string =>
+  `${BOS_HTTP_ONLY.includes(region) ? 'http' : 'https'}://s3.${region}.bcebos.com`
+
+/**
+ * What BOS does not document for its S3 API. It also wants CORS and lifecycle rules written as JSON
+ * of its own, which the SDK cannot send. https://cloud.baidu.com/doc/BOS/s/Njwvyq8ho
+ */
+const BOS_UNSUPPORTED: GovernanceSection[] = [
+  'publicAccessBlock',
+  'policy',
+  'encryption',
+  'ownership',
+]
+const BOS_UNSUPPORTED_WRITES = {
+  putBucketPublicAccessBlock: undefined,
+  putBucketPolicy: undefined,
+  putBucketEncryption: undefined,
+  putBucketCors: undefined,
+  putBucketLifecycle: undefined,
+  listBucketInventories: undefined,
+}
+
+/**
+ * Headers can only hold ASCII. S3 documents RFC 2047 for metadata, in words of at most 75 characters.
+ * https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html
+ */
+function encodeMetadata(meta?: Record<string, string>): Record<string, string> | undefined {
+  const encode = (value: string) => {
+    if (!/[^\x20-\x7e\t]/.test(value)) return value
+    const words = ['']
+    for (const char of value) {
+      if (Buffer.byteLength(words.at(-1)! + char) > 45) words.push('')
+      words[words.length - 1] += char
+    }
+    return words.map((w) => `=?UTF-8?B?${Buffer.from(w).toString('base64')}?=`).join(' ')
+  }
+  return meta && Object.fromEntries(Object.entries(meta).map(([k, v]) => [k, encode(v)]))
+}
+
+function decodeMetadata(meta: Record<string, string> = {}): Record<string, string> {
+  const word = /=\?utf-8\?([bq])\?([^?]*)\?=/gi
+  const decode = (value: string) =>
+    fromWire(
+      value.replace(/(\?=)\s+(?==\?)/g, '$1').replace(word, (_, kind: string, text: string) =>
+        kind.toLowerCase() === 'b'
+          ? Buffer.from(text, 'base64').toString('utf8')
+          : Buffer.from(
+              text
+                .replace(/_/g, ' ')
+                .replace(/=([0-9a-f]{2})/gi, (_m, hex) => String.fromCharCode(parseInt(hex, 16))),
+              'latin1',
+            ).toString('utf8'),
+      ),
+    )
+  return Object.fromEntries(Object.entries(meta).map(([k, v]) => [k, decode(v)]))
+}
+
+/** The form RFC 6266 gives a file name that is not ASCII. */
+function asciiDisposition(value?: string): string | undefined {
+  if (!value || !/[^\x20-\x7e]/.test(value)) return value
+  const name = /;\s*filename=(?:"((?:\\.|[^"\\])*)"|([^;]*))/i.exec(value)
+  const plain = (s: string) => s.replace(/[^\x20-\x7e]+/g, '_')
+  if (!name || /filename\*=/i.test(value)) return plain(value)
+  const text = (name[1]?.replace(/\\(.)/g, '$1') ?? name[2] ?? '').trim()
+  const encoded = encodeURIComponent(text).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  )
+  return `${plain(value)}; filename*=UTF-8''${encoded}`
+}
+
 function objectParams(opts?: PutObjectOptions) {
   return {
     ContentType: opts?.contentType,
     StorageClass: opts?.storageClass as StorageClass | undefined,
     CacheControl: opts?.cacheControl,
     ContentEncoding: opts?.contentEncoding,
-    ContentDisposition: opts?.contentDisposition,
+    ContentDisposition: asciiDisposition(opts?.contentDisposition),
     ContentLanguage: opts?.contentLanguage,
-    Metadata: opts?.metadata,
+    Metadata: encodeMetadata(opts?.metadata),
     Tagging: opts?.tags && Object.keys(opts.tags).length > 0 ? encodeTags(opts.tags) : undefined,
     ACL: opts?.acl as ObjectCannedACL | undefined,
     ...(opts?.native as ReturnType<typeof nativeFields> | undefined),
@@ -174,12 +261,42 @@ function encodeCopySource(bucket: string, key: string): string {
   return `${bucket}/${key.split('/').map(encodeURIComponent).join('/')}`
 }
 
+type Middleware = Parameters<S3Client['middlewareStack']['add']>[0]
+
+/** Hangs up on an answer that is not an object. */
+function assertObject(res: { ETag?: string; Body?: unknown }): void {
+  if (!res.ETag) toReadable(res.Body).destroy()
+  requireEtag(res.ETag)
+}
+
+/** Without this the SDK reads a web page or an empty body as a result with nothing in it. */
+const checkAnswer: Middleware = (next, context) => async (args) => {
+  const result = await next(args)
+  const command = context.commandName
+  const response = result.response as { statusCode: number; body?: unknown }
+  const { method } = args.request as { method: string }
+  if (command === 'GetObjectCommand' || method === 'HEAD' || response.statusCode >= 300) {
+    return result
+  }
+  const body = Buffer.from(await bodyToUint8Array(response.body))
+  response.body = Readable.from([body])
+  const text = body.toString('utf8')
+  const isWrite = method === 'PUT' || method === 'DELETE' || response.statusCode === 204
+  const ok =
+    isWrite && !command?.includes('Copy')
+      ? !isWebPage(text)
+      : isStoreAnswer(text) || (command === 'GetBucketPolicyCommand' && /^\s*\{/.test(text))
+  if (!ok) throw notAStore()
+  return result
+}
+
 export class S3StorageDriver implements StorageDriver {
   readonly id: string
   readonly provider: CloudProvider
   readonly region: string
   readonly endpoint?: string
   readonly defaultBucket?: string
+  readonly getBucketTotals?: StorageDriver['getBucketTotals']
   private readonly client: S3Client
   private readonly presignIn: (region: string) => S3Client
   private readonly presignClients = new Map<string, S3Client>()
@@ -187,8 +304,33 @@ export class S3StorageDriver implements StorageDriver {
   constructor(profile: StorageProfile) {
     this.id = profile.name
     this.provider = profile.provider
-    this.region = profile.region || (profile.provider === 'r2' ? 'auto' : 'us-east-1')
-    this.endpoint = profile.endpoint?.trim() || undefined
+    const isBos = profile.provider === 'bos'
+    this.region =
+      profile.region || (isBos ? 'bj' : profile.provider === 'r2' ? 'auto' : 'us-east-1')
+    this.endpoint =
+      profile.endpoint?.trim() || (isBos ? bosEndpoint(this.region.trim()) : undefined)
+    const host = this.endpoint?.replace(/^https?:\/\//i, '').split(/[/:]/)[0] ?? ''
+    // Only the real clouds have monitoring: an AWS profile can also point at something else.
+    if (profile.provider === 'aws' && (!host || /\.amazonaws\.com(\.cn)?$/i.test(host))) {
+      this.getBucketTotals = async (bucket, signal) => {
+        const head = await this.client.send(new HeadBucketCommand({ Bucket: bucket }), {
+          abortSignal: signal,
+        })
+        return cloudWatchBucketTotals(profile, head.BucketRegion || this.region, bucket, { signal })
+      }
+    } else if (isBos) {
+      Object.assign(this, BOS_UNSUPPORTED_WRITES)
+      if (/\.bcebos\.com$/i.test(host)) {
+        this.getBucketTotals = async (bucket, signal) => {
+          // Cloud Monitor wants the account id, which is what BOS gives as the owner.
+          const { Owner } = await this.client.send(new GetBucketAclCommand({ Bucket: bucket }), {
+            abortSignal: signal,
+          })
+          if (!Owner?.ID) throw new Error('BOS did not say which account owns this bucket.')
+          return bosBucketTotals(profile, this.region, Owner.ID, bucket, { signal })
+        }
+      }
+    }
     if (this.endpoint) {
       assertSafeExternalUrl(
         this.endpoint.includes('://') ? this.endpoint : `https://${this.endpoint}`,
@@ -201,6 +343,7 @@ export class S3StorageDriver implements StorageDriver {
       profile.forcePathStyle ??
       (profile.provider === 'r2' ||
         profile.provider === 'minio' ||
+        isBos ||
         profile.provider === 's3-compatible' ||
         Boolean(
           this.endpoint &&
@@ -218,8 +361,32 @@ export class S3StorageDriver implements StorageDriver {
         sessionToken: profile.sessionToken,
       },
       maxAttempts: 3,
+      // AWS_ENDPOINT_URL and ~/.aws/config must not send a saved connection to another store.
+      ignoreConfiguredEndpointUrls: true,
+      // The newer default checksums are an AWS feature that other stores reject or mishandle.
+      ...(profile.provider === 'aws' && !this.endpoint
+        ? {}
+        : {
+            requestChecksumCalculation: 'WHEN_REQUIRED',
+            responseChecksumValidation: 'WHEN_REQUIRED',
+          }),
     }
     this.client = new S3Client(config)
+    this.client.middlewareStack.add(checkAnswer, {
+      step: 'deserialize',
+      name: 'checkAnswer',
+      priority: 'low',
+    })
+    this.client.middlewareStack.add(
+      (next) => async (args) => {
+        try {
+          return await next(args)
+        } catch (err) {
+          throw explainError(err)
+        }
+      },
+      { step: 'initialize', name: 'explainError', priority: 'high' },
+    )
     // By default a presigned PUT is signed with the checksum of an empty body, which no upload matches.
     this.presignIn = (region) =>
       new S3Client({ ...config, region, requestChecksumCalculation: 'WHEN_REQUIRED' })
@@ -263,28 +430,37 @@ export class S3StorageDriver implements StorageDriver {
 
   async testConnection(): Promise<ConnectionTestResult> {
     const start = Date.now()
+    const hint =
+      this.provider === 'bos' && this.endpoint?.startsWith('http://')
+        ? 'BOS offers this region over HTTP only: the secret key is never sent, but object data is not encrypted on the way.'
+        : undefined
     try {
       if (this.defaultBucket) {
         await this.client.send(new HeadBucketCommand({ Bucket: this.defaultBucket }))
+        // Any web server can answer HEAD with 200. Not being allowed to list is fine here.
+        await this.listObjects(this.defaultBucket, { maxKeys: 1 }).catch((err) => {
+          if (isNotAStore(err)) throw err
+        })
         return {
           ok: true,
+          hint,
           latencyMs: Date.now() - start,
           checkedBucket: this.defaultBucket,
           buckets: [{ name: this.defaultBucket, region: this.region }],
         }
       }
       const buckets = await this.listBuckets()
-      return { ok: true, latencyMs: Date.now() - start, buckets }
+      return { ok: true, latencyMs: Date.now() - start, buckets, hint }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       let hint: string | undefined
-      if (/SignatureDoesNotMatch/i.test(msg)) {
+      if (/SignatureDoesNotMatch/i.test(`${storageErrorCode(err)} ${msg}`)) {
         hint =
           'Secret Access Key or Region/Endpoint mismatch — verify credentials and path-style setting.'
-      } else if (/AccessDenied|403/i.test(msg)) {
+      } else if (classifyStorageError(err) === 'forbidden' && !this.defaultBucket) {
         hint =
-          'Credentials work, but s3:ListAllMyBuckets is denied. Set a Default Bucket name in connection settings.'
-      } else if (/ENOTFOUND|ECONNREFUSED|fetch failed/i.test(msg)) {
+          'If the key is right, it may lack s3:ListAllMyBuckets. Set a Default Bucket name in the connection settings.'
+      } else if (classifyStorageError(err) === 'network') {
         hint =
           'Network/Endpoint unreachable — verify Endpoint URL and protocol (http:// vs https://).'
       }
@@ -373,7 +549,7 @@ export class S3StorageDriver implements StorageDriver {
       })
 
     const objects: ObjectEntry[] = (res.Contents || [])
-      .filter((o) => Boolean(o.Key) && o.Key !== prefix)
+      .filter((o) => o.Key && !isFolderMarker(o.Key, o.Size ?? 0, prefix))
       .map((o) => {
         const key = o.Key!
         const name = key.slice(prefix.length) || key.split('/').pop() || key
@@ -417,16 +593,16 @@ export class S3StorageDriver implements StorageDriver {
     return {
       key,
       size: head.ContentLength ?? 0,
-      etag: cleanEtag(head.ETag),
+      etag: cleanEtag(requireEtag(head.ETag)),
       contentType: head.ContentType,
       lastModified: head.LastModified?.toISOString(),
       storageClass: head.StorageClass || 'STANDARD',
       cacheControl: head.CacheControl,
       contentEncoding: head.ContentEncoding,
-      contentDisposition: head.ContentDisposition,
+      contentDisposition: fromWire(head.ContentDisposition),
       contentLanguage: head.ContentLanguage,
       versionId: head.VersionId,
-      metadata: head.Metadata || {},
+      metadata: decodeMetadata(head.Metadata),
       tags: tags || {},
       ...(tags ? {} : { tagsUnreadable: true }),
       native: nativeFields(head),
@@ -446,6 +622,7 @@ export class S3StorageDriver implements StorageDriver {
         Range: `bytes=${Math.max(0, start)}-${Math.max(start, endInclusive)}`,
       }),
     )
+    assertObject(res)
     return bodyToUint8Array(res.Body)
   }
 
@@ -454,6 +631,7 @@ export class S3StorageDriver implements StorageDriver {
     key: string,
   ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
     const res = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+    assertObject(res)
     return {
       stream: toReadable(res.Body),
       size: res.ContentLength ?? 0,
@@ -481,7 +659,7 @@ export class S3StorageDriver implements StorageDriver {
         abortSignal: signal,
       })
       opts?.onProgress?.(body.byteLength, body.byteLength)
-      return { etag: cleanEtag(res.ETag) }
+      return { etag: cleanEtag(requireEtag(res.ETag)) }
     }
     const size = body instanceof Readable ? opts?.contentLength : body.byteLength
     // Upload's own abort returns before the parts are cleaned up. Failing its requests instead makes
@@ -533,10 +711,10 @@ export class S3StorageDriver implements StorageDriver {
     }
     const attributes = {
       ContentType: opts?.contentType ?? head.ContentType,
-      Metadata: opts?.metadata ?? head.Metadata,
+      Metadata: encodeMetadata(opts?.metadata ?? decodeMetadata(head.Metadata)),
       CacheControl: head.CacheControl,
       ContentEncoding: head.ContentEncoding,
-      ContentDisposition: head.ContentDisposition,
+      ContentDisposition: asciiDisposition(fromWire(head.ContentDisposition)),
       ContentLanguage: head.ContentLanguage,
       Expires,
     }
@@ -737,7 +915,10 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
-    const { unreadable, read } = sectionReader((err) => this.isUnsupported(err))
+    const { unreadable, unsupported, read, report } = sectionReader(
+      this.provider === 'bos' ? ['referer', ...BOS_UNSUPPORTED] : ['referer'],
+      (err) => this.isUnsupported(err),
+    )
     const Bucket = bucket
     const [bpa, policy, enc, ver, own, lc, cors, log, acl, mpu] = await Promise.all([
       read(
@@ -795,6 +976,7 @@ export class S3StorageDriver implements StorageDriver {
       bucket,
       provider: this.provider,
       region: this.region,
+      // A store without versioning keeps no old versions, so "Disabled" is right for it.
       versioning: unreadable.has('versioning')
         ? 'Unknown'
         : ver?.Status === 'Enabled'
@@ -802,11 +984,14 @@ export class S3StorageDriver implements StorageDriver {
           : ver?.Status === 'Suspended'
             ? 'Suspended'
             : 'Disabled',
-      encryption: unreadable.has('encryption') ? 'Unknown' : encDefault?.SSEAlgorithm || 'None',
+      encryption:
+        unreadable.has('encryption') || unsupported.has('encryption')
+          ? 'Unknown'
+          : encDefault?.SSEAlgorithm || 'None',
       encryptionKmsKeyId: encDefault?.KMSMasterKeyID,
       encryptionBucketKey: encRule?.BucketKeyEnabled,
       ownership: own?.OwnershipControls?.Rules?.[0]?.ObjectOwnership,
-      acl: acl ? describeAcl(acl.Grants || []) : undefined,
+      acl: acl ? describeAcl(acl.Grants || [], acl.Owner) : undefined,
       publicAccessBlock: pab
         ? {
             blockPublicAcls: Boolean(pab.BlockPublicAcls),
@@ -822,7 +1007,7 @@ export class S3StorageDriver implements StorageDriver {
       loggingEnabled: log ? Boolean(log.LoggingEnabled?.TargetBucket) : undefined,
       incompleteMultiparts: mpu?.uploads || [],
       incompleteMultipartsTruncated: mpu?.truncated,
-      ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
+      ...report(),
     }
   }
 
@@ -989,8 +1174,13 @@ export class S3StorageDriver implements StorageDriver {
   }
 }
 
-/** The canned-ACL name that matches the public part of the grants. */
-function describeAcl(grants: Grant[]): string {
+/** Grants to named accounts. Stores that do not name the owner cannot be judged. */
+function sharedWithOthers(grants: Grant[], owner?: { ID?: string }): boolean {
+  return Boolean(owner?.ID) && grants.some((g) => !g.Grantee?.URI && g.Grantee?.ID !== owner?.ID)
+}
+
+/** The canned-ACL name that matches the public grants, or "custom" for grants to other accounts. */
+function describeAcl(grants: Grant[], owner?: { ID?: string }): string {
   const to = (group: string) =>
     new Set(
       grants
@@ -1008,7 +1198,7 @@ function describeAcl(grants: Grant[]): string {
       ? 'authenticated-read'
       : 'authenticated-read-write'
   }
-  return 'private'
+  return sharedWithOthers(grants, owner) ? 'custom' : 'private'
 }
 
 function parseS3LifecycleRule(r: LifecycleRule, idx: number): LifecycleRuleView {

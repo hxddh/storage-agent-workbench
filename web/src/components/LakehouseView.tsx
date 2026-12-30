@@ -14,12 +14,18 @@ import {
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, copyToClipboard, qs, serverText } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
-import type { LakehouseTableReport, SpaceApiCost } from '../types'
+import type { LakehouseTableReport } from '../types'
 import { BrandMark } from './BrandMark'
+
+interface ApiCost {
+  listCalls: number
+  getCalls: number
+  elapsedMs: number
+}
 
 interface LakehouseApiResponse {
   tables: LakehouseTableReport[]
-  apiCost?: SpaceApiCost
+  apiCost?: ApiCost
   scannedDirs?: number
   scanTruncated?: boolean
   cached?: boolean
@@ -50,7 +56,7 @@ export function LakehouseView(props: {
 }) {
   const [tables, setTables] = useState<LakehouseTableReport[]>([])
   const [meta, setMeta] = useState<{
-    apiCost?: SpaceApiCost
+    apiCost?: ApiCost
     scannedDirs?: number
     scanTruncated?: boolean
     cached?: boolean

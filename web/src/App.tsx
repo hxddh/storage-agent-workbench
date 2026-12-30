@@ -1,6 +1,6 @@
 import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, checkForUpdate, messageOf, qs, setServerTextLang } from './api'
+import { apiJson, checkForUpdate, messageOf, qs, serverText, setServerTextLang } from './api'
 import {
   CHANGE_EVENT,
   type ChangeEventDetail,
@@ -173,6 +173,23 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
       )}
     </div>
   )
+}
+
+const PLACE_KEY = 'sagent.place'
+interface Place {
+  conn: string
+  bucket: string
+  prefix: string
+  tab: ActiveTab
+}
+function lastPlace(): Place | null {
+  try {
+    const p = JSON.parse(sessionStorage.getItem(PLACE_KEY) || 'null')
+    const ok = [p?.conn, p?.bucket, p?.prefix].every((v) => typeof v === 'string') && p.bucket
+    return ok && ['objects', 'insights', 'governance'].includes(p.tab) ? p : null
+  } catch {
+    return null
+  }
 }
 
 export function App() {
@@ -538,6 +555,17 @@ export function App() {
     }
   }, [])
 
+  // Reloading the page, e.g. after an update, comes back to the same place. Per window.
+  useEffect(() => {
+    if (!activeBucket) return
+    const here: Place = { conn: activeConn, bucket: activeBucket, prefix, tab: activeTab }
+    try {
+      sessionStorage.setItem(PLACE_KEY, JSON.stringify(here))
+    } catch {
+      // Without storage the page starts at the first bucket.
+    }
+  }, [activeConn, activeBucket, prefix, activeTab])
+
   const refreshState = useCallback(
     async (init = false): Promise<WorkbenchState | null> => {
       if (IS_TAURI_BOOT_ORIGIN) return null
@@ -549,6 +577,22 @@ export function App() {
           setTransfers(s.transfers || [])
         }
         if (init && s.connections.length > 0) {
+          const last = lastPlace()
+          if (last && s.connections.some((c) => c.id === last.conn)) {
+            setExpandedConns({ [last.conn]: true })
+            setActiveConn(last.conn)
+            setActiveBucket(last.bucket)
+            setPrefix(last.prefix)
+            setActiveTab(last.tab)
+            void loadBuckets(last.conn).then((list) => {
+              // It may be gone by now.
+              if (list.length > 0 && !list.some((b) => b.name === last.bucket)) {
+                setActiveBucket(list[0]!.name)
+                setPrefix('')
+              }
+            })
+            return s
+          }
           const def = s.connections.find((c) => c.isDefault) || s.connections[0]!
           setExpandedConns({ [def.id]: true })
           void loadBuckets(def.id, true)
@@ -766,10 +810,16 @@ export function App() {
   }
 
   const handleFixCard = (card: FixCard) => {
-    void changes.api.run({
-      conn: card.connectionId,
-      bucket: card.bucket,
-      intent: { type: 'fix', fix: card.fix },
+    void changes.api.plan({
+      goal: serverText(card.title),
+      steps: [
+        {
+          conn: card.connectionId,
+          bucket: card.bucket,
+          intent: { type: 'fix', fix: card.fix },
+          solves: [card.code],
+        },
+      ],
     })
   }
 
@@ -1097,6 +1147,7 @@ export function App() {
                 prefix={prefix}
                 refreshNonce={viewRefreshNonce}
                 initialMode={insightsMode}
+                onConsumeInitialMode={() => setInsightsMode(null)}
                 initialInventory={insightsInventory}
                 onConsumeInitialInventory={() => setInsightsInventory(null)}
                 headerLeading={headerLeading}
@@ -1122,6 +1173,7 @@ export function App() {
                 prefix={prefix}
                 refreshNonce={govRefreshNonce}
                 focusTool={govFocusTool}
+                onConsumeFocusTool={() => setGovFocusTool(null)}
                 headerLeading={headerLeading}
                 headerTrailing={copilotTrigger}
                 onAskCopilot={(p) => {
@@ -1165,7 +1217,13 @@ export function App() {
           onClose={() => setConnectModal((m) => ({ ...m, open: false }))}
           onSaved={(name) => {
             setExpandedConns((m) => ({ ...m, [name]: true }))
-            void refreshState(false).then(() => loadBuckets(name))
+            const replaced = name === activeConn
+            if (replaced) {
+              // The same name can now be another account, so nothing on screen may stay.
+              navigateLocation(name, '', '')
+              userNavigatedRef.current = false
+            }
+            void refreshState(false).then(() => loadBuckets(name, replaced))
           }}
           onNotify={notify}
         />
@@ -1174,6 +1232,8 @@ export function App() {
           lang={lang}
           open={modelModalOpen}
           presets={state.modelPresets || []}
+          current={state.modelSettings ?? null}
+          savedKeys={state.savedKeys ?? []}
           autoUpdateCheck={Boolean(state.autoUpdateCheck)}
           updateCheckDisabledByEnv={Boolean(state.updateCheckDisabledByEnv)}
           availableUpdate={availableUpdate}
@@ -1283,7 +1343,7 @@ export function App() {
         )}
 
         {/* Frosted Glass Floating Toasts */}
-        <div className="pointer-events-none fixed right-4 bottom-4 z-50 flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2 sm:right-5 sm:bottom-5 sm:max-w-md">
+        <div className="pointer-events-none fixed right-4 bottom-4 z-[60] flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2 sm:right-5 sm:bottom-5 sm:max-w-md">
           {toasts.map((toast) => (
             <div
               key={toast.id}

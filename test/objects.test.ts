@@ -31,9 +31,16 @@ describe('search', () => {
       query: 'only-match',
       maxPages: 2,
     })
-    expect(early).toMatchObject({ objects: [], scanned: 2, truncated: true })
+    expect(early).toMatchObject({ objects: [], scanned: 2, truncated: true, complete: false })
+    expect(early.searchedTo).toBe('logs/b.txt')
+    expect(early.coverage).toMatch(/Not found in the part that was searched: 2 objects/)
     const capped = await searchBucketObjects(bucketOf(files), 'b', { query: 'only', maxScan: 2 })
     expect(capped).toMatchObject({ objects: [], truncated: true })
+    const all = await searchBucketObjects(bucketOf(files), 'b', { query: 'nothing' })
+    expect(all).toMatchObject({
+      complete: true,
+      coverage: 'All 4 objects in the bucket were searched.',
+    })
   })
 })
 

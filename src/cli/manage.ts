@@ -19,6 +19,7 @@ import { createInterface } from 'node:readline/promises'
 import {
   discoverOllamaModels,
   hasConfiguredModel,
+  modelAccess,
   type ProviderName,
   parseModelSpec,
   verifyModelConnection,
@@ -27,6 +28,7 @@ import { createDriverFromProfile, listConnections, PROVIDER_CATALOG } from '../d
 import { APP_VERSION } from '../generated/assets.js'
 import { findLegacyHome } from '../state/db.js'
 import {
+  apiKeySlot,
   getHomeDir,
   readUserConfig,
   type StorageProfile,
@@ -179,7 +181,8 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
   }
 
   let apiKey = ''
-  const existing = readUserConfig().apiKeys?.[provider]
+  const slot = apiKeySlot(provider, modelAccess(provider, baseUrl).baseUrl)
+  const existing = readUserConfig().apiKeys?.[slot]
   if (needsKey) {
     const hint = existing ? ' (Enter to keep existing key)' : ''
     apiKey = await askMasked(`API key for ${provider}${hint}: `)
@@ -211,8 +214,9 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
   updateUserConfig({
     provider,
     model: spec,
-    ...(baseUrl ? { baseUrl } : { baseUrl: undefined }),
-    ...(apiKey ? { apiKeys: { [provider]: apiKey } } : {}),
+    // Empty: back to the standard address, which is the one that was just checked.
+    baseUrl,
+    ...(apiKey ? { apiKeys: { [slot]: apiKey } } : {}),
   })
 
   console.log(`${c.green('✓')} Saved ${c.bold(spec)} -> ${c.dim(getHomeDir())}`)
@@ -222,7 +226,9 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
 
 export async function runStorageSetupWizard(): Promise<boolean> {
   if (!process.stdin.isTTY) {
-    console.error('Run "sagent storage" in an interactive terminal or via "sagent web".')
+    console.error(
+      'Run "sagent storage" in an interactive terminal or connect in the workbench: run "sagent".',
+    )
     return false
   }
   console.log('')
@@ -283,7 +289,7 @@ export async function runStorageSetupWizard(): Promise<boolean> {
     ...(endpoint ? { endpoint } : {}),
     accessKeyId,
     secretAccessKey,
-    forcePathStyle: ['r2', 'minio', 's3-compatible'].includes(preset.id),
+    forcePathStyle: ['r2', 'minio', 'bos', 's3-compatible'].includes(preset.id),
     ...(defaultBucket ? { defaultBucket } : {}),
   }
 
@@ -346,18 +352,7 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
   console.log(c.bold('AI Model'))
   if (configured && parsed) {
     if (live) {
-      const apiKey =
-        process.env.SAGENT_API_KEY ||
-        (parsed.provider === 'anthropic'
-          ? process.env.ANTHROPIC_API_KEY
-          : parsed.provider === 'openai'
-            ? process.env.OPENAI_API_KEY
-            : parsed.provider === 'gemini'
-              ? process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY
-              : undefined) ||
-        userCfg.apiKeys?.[parsed.provider]
-      const baseUrl =
-        process.env.SAGENT_BASE_URL || userCfg.baseUrls?.[parsed.provider] || userCfg.baseUrl
+      const { apiKey, baseUrl } = modelAccess(parsed.provider)
       const res = await verifyModelConnection({ provider: parsed.provider, apiKey, baseUrl })
       if (res.ok) {
         ok(
@@ -595,6 +590,30 @@ export async function runSelfUpdate(): Promise<void> {
   }
 }
 
+/** Removes the program. Windows cannot delete a running .exe, but it can rename it. */
+export function removeBinary(target: string, isWindows = process.platform === 'win32'): void {
+  if (!isWindows) {
+    unlinkSync(target)
+    return
+  }
+  const old = `${target}.old`
+  rmSync(old, { force: true })
+  renameSync(target, old)
+  // Delete it once we have exited.
+  const child = spawn(
+    'cmd',
+    ['/d', '/s', '/c', `"ping -n 3 127.0.0.1 >nul & del /f /q "${old}""`],
+    {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    },
+  )
+  child.on('error', () => {})
+  child.unref()
+}
+
 export function runUninstall(): void {
   if (!isStandaloneBinary()) {
     console.log(
@@ -603,7 +622,7 @@ export function runUninstall(): void {
     return
   }
   const target = process.execPath
-  unlinkSync(target)
+  removeBinary(target)
   console.log(`${c.green('✓')} Removed ${target}`)
   console.log(
     c.dim(`Your config & sessions remain at ${getHomeDir()} (delete manually if desired).`),
@@ -616,6 +635,8 @@ export function openBrowserUrl(url: string): boolean {
       process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open'
     const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
     const child = spawn(cmd, args, { stdio: 'ignore', detached: true })
+    // A machine without a browser is fine: the address has been printed. Unhandled, this would exit.
+    child.on('error', () => {})
     child.unref()
     return true
   } catch {

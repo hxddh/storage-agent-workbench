@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test'
-import { browse, expect, fail, test } from './fixtures'
+import { browse, expect, fail, patchJson, test } from './fixtures'
 
 const view = (page: Page, name: '空间成本' | '数据湖') =>
   page.locator('main header').getByRole('button', { name })
@@ -11,13 +11,72 @@ const hang = (page: Page, url: string) => page.route(url, () => {})
 
 test.beforeEach(({ open }) => open())
 
+test('a small folder is read at once and shown in all four views', async ({ page }) => {
+  const read = page.waitForRequest('**/api/analytics/space**')
+  await openInsights(page)
+  expect(new URL((await read).url()).searchParams.get('budget')).toBe('20')
+  await expect(page.getByTestId('bucket-totals')).toContainText('来自 Sandbox demo data')
+  for (const title of ['前缀空间热图', '对象大小分布', '存储类型与最大对象']) {
+    await expect(page.getByRole('heading', { name: title })).toBeVisible()
+  }
+  await expect(page.getByTestId('folder-tile').first()).toContainText(/\d%/)
+  await expect(page.getByTestId('folder-stopped')).toHaveCount(0)
+  // The trend names its days when pointed at.
+  await page.getByTestId('trend').getByRole('img').hover()
+  await expect(page.getByTestId('trend-tooltip')).toContainText(/\d{4}-\d{2}-\d{2}/)
+  await page.getByTestId('folder-tile').filter({ hasText: 'reports' }).click()
+  await expect(page.locator('main').getByText('prod-datalake/reports/')).toBeVisible()
+})
+
+test('a folder too big for a first look asks before it reads more', async ({ page }) => {
+  const budgets: Array<string | null> = []
+  await patchJson(page, '**/api/analytics/space**', (space) => {
+    space.folder.state = 'stopped'
+    space.folder.reason = 'Stopped after 20 requests. Open a subfolder to read it in full.'
+    for (const f of space.folder.folders) f.state = 'stopped'
+  })
+  page.on('request', (r) => {
+    if (r.url().includes('/analytics/space'))
+      budgets.push(new URL(r.url()).searchParams.get('budget'))
+  })
+  await openInsights(page)
+  await expect(page.getByTestId('folder-stopped')).toContainText('这个目录太大')
+  // What the provider measured is still complete.
+  await expect(page.getByTestId('bucket-totals')).toContainText('整个桶')
+  await expect(page.getByTestId('folder-tile').first()).toContainText('至少')
+  await expect(page.locator('main').getByText(/\d%/)).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: '对象大小分布' })).toHaveCount(0)
+  expect(budgets).toEqual(['20'])
+  await page.getByRole('button', { name: '完整读取（最多 1000 次 LIST 请求）' }).click()
+  await expect(page.getByTestId('folder-stopped')).toContainText('仍没有读完')
+  await expect(page.getByRole('heading', { name: '对象大小分布' })).toBeVisible()
+  await expect(page.locator('main').getByText(/\d%/)).toHaveCount(0)
+  expect(budgets).toEqual(['20', null])
+})
+
+test('unknown totals say why, and the folder is shown all the same', async ({ page }) => {
+  await patchJson(page, '**/api/analytics/space**', (space) => {
+    space.totals = {
+      state: 'unknown',
+      reason:
+        'Amazon CloudWatch refused the request. Allow cloudwatch:GetMetricData for this key to see bucket totals.',
+    }
+  })
+  await openInsights(page)
+  await expect(page.getByTestId('bucket-totals')).toContainText('整个桶的总量：未知')
+  await expect(page.getByTestId('bucket-totals')).toContainText(
+    '给这个密钥加上 cloudwatch:GetMetricData 权限',
+  )
+  await expect(page.getByText('精确全量')).toBeVisible()
+})
+
 test('a full scan is called exact, and the inventory needs no LIST', async ({ page }) => {
   await openInsights(page)
   await expect(page.getByText('精确全量')).toBeVisible()
   await page.getByRole('button', { name: '离线清单分析 (0 LIST)' }).click()
   await expect(page.getByText('离线清单 · 0 LIST')).toBeVisible()
   await expect(page.getByText('archive-cold').first()).toBeVisible()
-  await page.getByRole('button', { name: '返回实时扫描' }).click()
+  await page.getByRole('button', { name: '返回实时读取' }).click()
   await expect(page.getByText('精确全量')).toBeVisible()
 })
 
