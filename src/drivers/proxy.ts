@@ -76,7 +76,7 @@ export class ProxyAgent extends https.Agent {
     const login = proxy.username
       ? `Basic ${Buffer.from(`${decoded(proxy.username)}:${decoded(proxy.password)}`).toString('base64')}`
       : undefined
-    const target = `${host}:${options.port || 443}`
+    const target = `${isIP(host) === 6 ? `[${host}]` : host}:${options.port || 443}`
     const secure = proxy.protocol === 'https:'
     const request = (secure ? https : http).request({
       host: proxy.hostname,
@@ -106,7 +106,13 @@ export class ProxyAgent extends https.Agent {
       const { path: _path, ...tls } = options as object as Record<string, unknown>
       callback(
         null,
-        tlsConnect({ ...tls, socket, servername: options.servername || host } as never),
+        // An address is no server name. The certificate is still compared with it.
+        tlsConnect({
+          ...tls,
+          host,
+          socket,
+          servername: options.servername || (isIP(host) ? undefined : host),
+        } as never),
       )
     })
     request.end()
@@ -122,3 +128,46 @@ export const proxyAgent = (): ProxyAgent | undefined =>
   process.env.ALL_PROXY
     ? new ProxyAgent({ keepAlive: true, maxSockets: 50 })
     : undefined
+
+/** `fetch` that uses the proxy too. The one in Node does not read HTTPS_PROXY by itself; Bun's does. */
+export async function proxyFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
+  const url = new URL(input)
+  if (process.versions.bun || url.protocol !== 'https:' || !proxyFor(url.hostname)) {
+    return fetch(url, init)
+  }
+  const agent = new ProxyAgent({ keepAlive: false })
+  return new Promise<Response>((resolve, reject) => {
+    const request = https.request(url, {
+      agent,
+      method: init.method ?? 'GET',
+      headers: Object.fromEntries(new Headers(init.headers)),
+      signal: init.signal ?? undefined,
+    })
+    request.on('error', reject)
+    request.on('response', (res) => {
+      const status = res.statusCode ?? 500
+      if (init.redirect === 'error' && status >= 300 && status < 400) {
+        request.destroy(new Error('The server answered with a redirect.'))
+        return
+      }
+      const chunks: Buffer[] = []
+      res.on('data', (chunk: Buffer) => chunks.push(chunk))
+      res.on('error', reject)
+      res.on('end', () => {
+        const headers = new Headers()
+        for (const [name, value] of Object.entries(res.headers)) {
+          for (const one of [value].flat()) if (one !== undefined) headers.append(name, one)
+        }
+        const empty = init.method === 'HEAD' || [204, 205, 304].includes(status)
+        resolve(
+          new Response(empty ? null : Buffer.concat(chunks), {
+            status,
+            statusText: res.statusMessage,
+            headers,
+          }),
+        )
+      })
+    })
+    request.end(init.body as string | undefined)
+  }).finally(() => agent.destroy())
+}

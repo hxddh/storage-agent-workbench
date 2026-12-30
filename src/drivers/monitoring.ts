@@ -3,8 +3,10 @@
  * whatever the size of the bucket. The storage SDKs do not cover these services, and the requests
  * are small, so they are signed here.
  */
+
 import { createHash, createHmac } from 'node:crypto'
 import type { StorageProfile } from '../state/files.js'
+import { proxyFetch } from './proxy.js'
 import type { BucketTotals } from './types.js'
 
 type Keys = Pick<StorageProfile, 'accessKeyId' | 'secretAccessKey' | 'sessionToken'>
@@ -121,7 +123,7 @@ async function send(
 ): Promise<Answer> {
   const limit = AbortSignal.timeout(TIMEOUT_MS)
   try {
-    const res = await fetch(url, {
+    const res = await proxyFetch(url, {
       ...init,
       redirect: 'error',
       signal: signal ? AbortSignal.any([signal, limit]) : limit,

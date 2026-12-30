@@ -31,6 +31,9 @@ export interface SearchBucketResult {
   coverage: string
 }
 
+/** macOS writes "é" as two characters, a keyboard as one. They are the same name to a person. */
+const comparable = (text: string) => text.normalize('NFC').toLowerCase()
+
 export async function searchBucketObjects(
   driver: StorageDriver,
   bucket: string,
@@ -38,7 +41,7 @@ export async function searchBucketObjects(
 ): Promise<SearchBucketResult> {
   const prefix = opts.prefix || ''
   const rawQuery = opts.query.trim()
-  const q = rawQuery.toLowerCase()
+  const q = comparable(rawQuery.trim())
   const maxMatches =
     typeof opts.limit === 'number' && Number.isFinite(opts.limit) && Math.trunc(opts.limit) >= 1
       ? Math.min(2000, Math.trunc(opts.limit))
@@ -84,7 +87,7 @@ export async function searchBucketObjects(
       }
       scanned++
       lastKey = obj.key
-      if (!q || obj.key.toLowerCase().includes(q)) {
+      if (!q || comparable(obj.key).includes(q)) {
         if (matches.length < maxMatches) {
           matches.push(obj)
         } else {

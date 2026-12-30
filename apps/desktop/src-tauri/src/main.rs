@@ -163,6 +163,9 @@ fn focused_or_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow
 }
 
 fn window_state_path() -> Option<PathBuf> {
+  if let Some(own) = std::env::var_os("SAGENT_HOME").filter(|v| !v.is_empty()) {
+    return Some(PathBuf::from(own).join("window-state.json"));
+  }
   let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
   Some(PathBuf::from(home).join(".storage-agent").join("window-state.json"))
 }

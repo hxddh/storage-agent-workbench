@@ -118,7 +118,7 @@ When something could not be read or was read only in part, it says so instead of
 
 Connections, their keys and your settings are in `~/.storage-agent/state.db`, readable only by your user (`SAGENT_HOME` moves it). They are **not encrypted**. The agent has no shell and cannot write local files. The local files it can read exclude this folder and known credential files such as `~/.aws/credentials` and `~/.ssh`. It asks before it reads anything outside the folder you started it in. Also, known secrets are removed from what it sees and from saved sessions.
 
-Behind a proxy, set `HTTPS_PROXY` (and `NO_PROXY`). When you run from npm or source, also set `NODE_USE_ENV_PROXY=1` for BOS and the AI model.
+Behind a proxy, set `HTTPS_PROXY` (and `NO_PROXY`). When you run from npm or source, also set `NODE_USE_ENV_PROXY=1` for the AI model.
 
 MCP servers you add in `~/.storage-agent/mcp.json` run with your permissions. A project's own MCP configuration is ignored. Tools of other servers count as writes unless you mark them as reads, and ask you first.
 

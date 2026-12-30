@@ -690,7 +690,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const key = required(query, 'key')
         const name = (key.split('/').pop() || 'download').replace(/[\r\n]/g, '')
         const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
-        const headers = (type: string | undefined, size: number) => ({
+        // Stored compressed under a name that does not say so, such as app.js: the browser unpacks it.
+        const encodingOf = (encoding: string | undefined) => {
+          const one = encoding?.trim().toLowerCase() ?? ''
+          const takes = String(req.headers['accept-encoding'] ?? '').toLowerCase()
+          return /^(gzip|br|zstd|deflate)$/.test(one) &&
+            takes.includes(one) &&
+            !/\.(gz|gzip|tgz|br|zst|zz)$/i.test(name)
+            ? { 'content-encoding': one }
+            : {}
+        }
+        const headers = (type: string | undefined, size: number, encoding?: string) => ({
+          ...encodingOf(encoding),
           'content-type': type || 'application/octet-stream',
           ...(size >= 0 ? { 'content-length': String(size) } : {}),
           'content-disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
@@ -699,12 +710,15 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         })
         if (req.method === 'HEAD') {
           const stat = await driver.statObject(bucket, key)
-          res.writeHead(200, headers(stat.contentType, stat.size))
+          res.writeHead(200, headers(stat.contentType, stat.size, stat.contentEncoding))
           res.end()
           return DONE
         }
-        const { stream, size, contentType } = await driver.getObjectStream(bucket, key)
-        res.writeHead(200, headers(contentType, size))
+        const { stream, size, contentType, contentEncoding } = await driver.getObjectStream(
+          bucket,
+          key,
+        )
+        res.writeHead(200, headers(contentType, size, contentEncoding))
         stream.on('error', () => res.destroy())
         res.on('close', () => stream.destroy())
         stream.pipe(res)

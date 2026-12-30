@@ -56,7 +56,8 @@ const looksAfter = (rules: LifecycleRuleView[], prefix: string) =>
 const decided = (goals: GoalSpec[], { connection, bucket }: StoredFacts, prefix: string) =>
   goals.some(
     (g) =>
-      (g.rule.kind === 'retention' || g.rule.kind === 'tiering') &&
+      // "Keep for at least" says nothing about when the data goes.
+      (g.rule.kind === 'tiering' || (g.rule.kind === 'retention' && g.rule.deleteAfterDays)) &&
       prefixesOf(g).some((p) => prefix.startsWith(p)) &&
       exceptionsAt(g, { connection, bucket })?.every((e) => !prefix.startsWith(e.prefix ?? '')),
   )

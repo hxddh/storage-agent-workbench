@@ -4,7 +4,7 @@
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { getHomeDir } from '../state/db.js'
 
 // Text may be JSON inside a JSON string, so every quote can have backslashes before it. A pattern must
@@ -34,9 +34,12 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   ],
   [/\b((?:AKIA|ASIA)[0-9A-Z]{16}\s*[,:=]\s*)([A-Za-z0-9/+=]{40})\b/g, '$1[REDACTED_AWS_SECRET]'],
   [
-    /([?&](?:X-Amz-Signature|X-Goog-Signature|X-Amz-Security-Token|sig)=)[^&\s"']+/gi,
+    // Whoever has the signature of a temporary link can use it. Every cloud names it differently.
+    /([?&](?:X-(?:Amz|Goog|Oss)-Signature|(?:X-(?:Amz|Oss|Cos|Bce)-)?Security-Token|q-signature|Signature|sig|authorization)=)[^&\s"']+/gi,
     '$1[REDACTED_SIG]',
   ],
+  // The password in an address, e.g. of a proxy.
+  [/(:\/\/[^\s:@/"']{0,200}:)[^\s@/"']{1,300}@/g, '$1[REDACTED]@'],
   [
     // The value ends at a quote with as many backslashes as the one it began with.
     /((\\{0,8}")(?:apiKey|api_key|clientSecret|client_secret|accessToken|access_token|refreshToken|refresh_token|sasToken|sas_token|signingSecret|password|private_key)\2\s*:\s*\2)(?:[^"\\]|(?!\2)\\+"?)+/gi,
@@ -110,6 +113,14 @@ export function clearRuntimeSecrets(): void {
   literalSecrets.clear()
 }
 
+const encodedOnce = (text: string) => {
+  try {
+    return encodeURIComponent(text)
+  } catch {
+    return text
+  }
+}
+
 export function redactSecrets(input: string): string {
   if (!input) return input
   registerAmbientEnvSecrets()
@@ -118,8 +129,9 @@ export function redactSecrets(input: string): string {
     out = out.replace(re, replacement)
   }
   for (const secret of literalSecrets) {
-    if (out.includes(secret)) {
-      out = out.split(secret).join('[REDACTED_SECRET]')
+    // A URL holds it encoded.
+    for (const form of new Set([secret, encodedOnce(secret)])) {
+      if (out.includes(form)) out = out.split(form).join('[REDACTED_SECRET]')
     }
   }
   return out
@@ -167,6 +179,16 @@ const PROTECTED_PATH_REGEXES: RegExp[] = [
   /(^|[\\/])(id_(rsa|dsa|ecdsa|ed25519)(?![^\\/]*\.pub$)[^\\/]*|[^\\/]+\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk))$/i,
   /(^|[\\/])Library[\\/](Keychains|Cookies)([\\/]|$)/i,
 ]
+
+/** Where the links in a path lead. What does not exist is where its folder is. */
+export function realPath(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    const parent = dirname(path)
+    return parent === path ? path : join(realPath(parent), basename(path))
+  }
+}
 
 export function expandUserPath(rawPath: string, cwd: string): string {
   if (rawPath === '~') return homedir()

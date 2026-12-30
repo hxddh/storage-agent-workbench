@@ -111,6 +111,7 @@ import type {
   LifecycleRuleView,
   ListPage,
   MultipartUploadPage,
+  ObjectBody,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
@@ -239,8 +240,11 @@ function objectParams(opts?: PutObjectOptions) {
 function nativeFields(head: HeadObjectCommandOutput) {
   const expires = head.ExpiresString ? new Date(head.ExpiresString) : undefined
   return {
-    Expires: expires && !Number.isNaN(expires.getTime()) ? expires : undefined,
-    WebsiteRedirectLocation: head.WebsiteRedirectLocation,
+    // Only what is there: a copy through another connection warns about what it cannot keep.
+    ...(expires && !Number.isNaN(expires.getTime()) ? { Expires: expires } : {}),
+    ...(head.WebsiteRedirectLocation
+      ? { WebsiteRedirectLocation: head.WebsiteRedirectLocation }
+      : {}),
     ...(head.ServerSideEncryption?.startsWith('aws:kms')
       ? {
           ServerSideEncryption: head.ServerSideEncryption,
@@ -723,16 +727,14 @@ export class S3StorageDriver implements StorageDriver {
     return bodyToUint8Array(res.Body)
   }
 
-  async getObjectStream(
-    bucket: string,
-    key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
+  async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {
     const res = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
     assertObject(res)
     return {
       stream: toReadable(res.Body),
       size: res.ContentLength ?? 0,
       contentType: res.ContentType,
+      contentEncoding: res.ContentEncoding,
       etag: cleanEtag(res.ETag),
     }
   }

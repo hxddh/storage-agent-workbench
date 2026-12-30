@@ -54,7 +54,7 @@ export interface AmbientEnv {
 
 export function getSessionsDir(): string {
   const dir = join(getHomeDir(), 'sessions')
-  mkdirSync(dir, { recursive: true })
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
   return dir
 }
 
@@ -156,7 +156,45 @@ export function loadSession(id: string): SessionData | null {
   } catch {
     // ignore
   }
-  return { meta, messages, ...(summary ? { summary } : {}) }
+  return { meta, messages: answerCalls(messages), ...(summary ? { summary } : {}) }
+}
+
+/**
+ * A crash can lose the results of the last tool calls, and no model takes a call without one. The
+ * same file always gives the same messages, because a summary counts them.
+ */
+function answerCalls(messages: ModelMessage[]): ModelMessage[] {
+  const out: ModelMessage[] = []
+  messages.forEach((message, i) => {
+    out.push(message)
+    if (message.role !== 'assistant' || typeof message.content === 'string') return
+    const next = messages[i + 1]
+    const answered = new Set(
+      next?.role === 'tool'
+        ? next.content.map((p) => ('toolCallId' in p ? p.toolCallId : undefined))
+        : [],
+    )
+    const lost = message.content.flatMap((p) =>
+      p.type === 'tool-call' && !p.providerExecuted && !answered.has(p.toolCallId)
+        ? [
+            {
+              type: 'tool-result' as const,
+              toolCallId: p.toolCallId,
+              toolName: p.toolName,
+              output: {
+                type: 'error-text' as const,
+                value:
+                  'The program stopped before this returned, so the result is unknown. For a change, look it up under changes.',
+              },
+            },
+          ]
+        : [],
+    )
+    if (lost.length === 0) return
+    if (next?.role === 'tool') next.content = [...next.content, ...lost]
+    else out.push({ role: 'tool', content: lost })
+  })
+  return out
 }
 
 function readSessionMetaFast(file: string): SessionMeta | null {

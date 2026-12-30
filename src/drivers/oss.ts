@@ -52,6 +52,7 @@ import type {
   LifecycleRuleView,
   ListPage,
   MultipartUploadPage,
+  ObjectBody,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
@@ -351,10 +352,7 @@ export class OssStorageDriver implements StorageDriver {
     return new Uint8Array(buf)
   }
 
-  async getObjectStream(
-    bucket: string,
-    key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
+  async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {
     const c = await this.clientFor(bucket)
     const res = await c.getStream(checkKey(key)).catch(async (err: unknown) => {
       // The SDK throws away the reason of a failed streamed read. Archived objects are the common one.
@@ -377,6 +375,7 @@ export class OssStorageDriver implements StorageDriver {
       stream: res.stream as Readable,
       size: Number(h['content-length'] || 0),
       contentType: h['content-type'],
+      contentEncoding: h['content-encoding'],
       etag: cleanEtag(h.etag),
     }
   }

@@ -15,7 +15,6 @@
   },
   "files": [
     "dist",
-    "dist-web",
     "skills",
     "README.md",
     "LICENSE"

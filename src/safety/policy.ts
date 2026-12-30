@@ -7,6 +7,7 @@ import { getDriver, listConnections } from '../drivers/registry.js'
 import { goalInput } from '../goals/input.js'
 import { getGoal } from '../goals/store.js'
 import { getHomeDir } from '../state/db.js'
+import { expandUserPath, realPath } from './redact.js'
 
 /** `plan`: the agent reads and prepares changes, but nothing is applied during the turn. */
 export type SafetyMode = 'default' | 'plan'
@@ -68,6 +69,14 @@ export function loadDenyRules(): RegExp[] {
   })
 }
 
+/** A local path as written, as a full path, and where its links lead. */
+function pathSpellings(input: unknown, cwd: string): unknown[] {
+  const path = input && typeof input === 'object' && 'path' in input ? input.path : undefined
+  if (typeof path !== 'string' || !path) return []
+  const full = expandUserPath(path, cwd)
+  return [...new Set([full, realPath(full)])].map((p) => ({ ...(input as object), path: p }))
+}
+
 /** The input as sent, and with the connection it really resolves to, so leaving it out changes nothing. */
 function spellings(input: unknown): unknown[] {
   if (!input || typeof input !== 'object' || !('bucket' in input || 'operation' in input)) {
@@ -117,13 +126,19 @@ function goalSpellings(input: unknown): unknown[] {
   ]
 }
 
-export function assertAllowed(rules: RegExp[], tool: string, input: unknown): void {
+export function assertAllowed(
+  rules: RegExp[],
+  tool: string,
+  input: unknown,
+  cwd = process.cwd(),
+): void {
   if (rules.length === 0) return
   // Each step of a plan is judged alone, as if it had been proposed alone. The goal is only prose.
   const steps = tool === 'propose_change' && (input as { steps?: unknown } | null)?.steps
   const parts = Array.isArray(steps) ? steps : [input]
   const spelled = tool === 'propose_goal' ? goalSpellings : spellings
-  const texts = parts.flatMap(spelled).map((x) => `${tool} ${JSON.stringify(x)}`)
+  const all = parts.flatMap((p) => [p, ...pathSpellings(p, cwd)])
+  const texts = all.flatMap(spelled).map((x) => `${tool} ${JSON.stringify(x)}`)
   const rule = rules.find((r) => texts.some((text) => r.test(text)))
   if (rule) throw new DeniedError(`Blocked by your deny rule ${rule} in policy.json.`)
 }
@@ -138,8 +153,8 @@ export class PermissionGate {
     private readonly granted = new Set<string>(),
   ) {}
 
-  assertAllowed(tool: string, input: unknown): void {
-    assertAllowed(this.deny, tool, input)
+  assertAllowed(tool: string, input: unknown, cwd?: string): void {
+    assertAllowed(this.deny, tool, input, cwd)
   }
 
   /** Ask a person about one cloud change. `later`: nobody can answer now, so it stays pending. */

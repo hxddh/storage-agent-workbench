@@ -46,7 +46,7 @@ export function createMcpServer(cwd: string): McpServer {
     },
     (input, { signal }) =>
       reply(async () => {
-        assertAllowed(deny, 'inspect_storage', input)
+        assertAllowed(deny, 'inspect_storage', input, cwd)
         return toolText(await inspectStorage(input, { cwd, signal }))
       }),
   )

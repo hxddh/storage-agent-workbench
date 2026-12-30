@@ -238,6 +238,17 @@ async function applyDelete(
   op: Extract<SingleOp, { kind: 'delete' }>,
   { driver, bucket }: ApplyContext,
 ): Promise<Outcome> {
+  // The person confirmed a delete that can be undone. Without versions it would be permanent.
+  if (
+    op.versioned &&
+    op.items.some((i) => !i.versionId) &&
+    (await driver.getVersioning(bucket)) !== 'Enabled'
+  ) {
+    throw new ChangeError(
+      'conflict',
+      'The bucket no longer keeps versions, so this delete could not be undone. Nothing was deleted. Propose it again.',
+    )
+  }
   const tally = new Tally(op.items.length)
   const ready: typeof op.items = []
   await eachLimit(op.items, 12, async (item) => {

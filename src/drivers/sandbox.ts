@@ -37,6 +37,7 @@ import type {
   LifecycleRuleView,
   ListPage,
   MultipartUploadPage,
+  ObjectBody,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
@@ -997,15 +998,13 @@ export class SandboxStorageDriver implements StorageDriver {
     return latest.data.slice(s, e + 1)
   }
 
-  async getObjectStream(
-    bucketName: string,
-    key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
+  async getObjectStream(bucketName: string, key: string): Promise<ObjectBody> {
     const latest = this.getCurrent(bucketName, key)
     return {
       stream: Readable.from([Buffer.from(latest.data)]),
       size: latest.data.byteLength,
       contentType: latest.contentType,
+      contentEncoding: latest.contentEncoding,
       etag: latest.etag,
     }
   }

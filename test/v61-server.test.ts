@@ -1,6 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getSandboxDriver } from '../src/drivers/registry.js'
 import { startWebServer } from '../src/web/server.js'
@@ -296,6 +297,19 @@ describe('reads over HTTP', () => {
       versions: [],
       versionsUnreadable: expect.stringContaining('no access'),
     })
+  })
+
+  it('says that a stored object is compressed, so that the browser unpacks it', async () => {
+    const at = `/api/objects/download?conn=sandbox&bucket=${LAKE}&key=`
+    const { call } = await boot()
+    const driver = getSandboxDriver()
+    const data = gzipSync('let a = 1')
+    for (const key of ['app.js', 'app.js.gz']) {
+      await driver.putObject(LAKE, key, data, { contentEncoding: 'gzip' })
+    }
+    const text = (key: string) => call('GET', at + key)
+    expect((await text('app.js')).headers.get('content-encoding')).toBe('gzip')
+    expect((await text('app.js.gz')).headers.get('content-encoding')).toBeNull()
   })
 
   it('downloads with a safe file name', async () => {

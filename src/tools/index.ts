@@ -5,7 +5,7 @@ import { applyChange, type ChangeView, changeView, rejectChange } from '../chang
 import { getChange } from '../change/store.js'
 import type { PermissionGate } from '../safety/policy.js'
 import { listSkillSummaries, loadSkill } from '../state/skills.js'
-import { assertReadable, folderToAllow, readLocalFile } from './files.js'
+import { allowLocalPath, readLocalFile } from './files.js'
 import { INSPECT_DESCRIPTION, inspectShape, inspectStorage } from './inspect.js'
 import { toolText } from './output.js'
 import {
@@ -43,14 +43,19 @@ export function skillText(cwd: string, name?: string): string {
 
 export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   const readOnly = !ctx.onSpawnSubagent
+  const askRead = (folder: string, path: string) => ctx.gate.askRead(folder, path)
   const tools: ToolSet = {
     inspect_storage: tool({
       description: INSPECT_DESCRIPTION,
       inputSchema: z.object(inspectShape),
       execute: async (input, { abortSignal }) => {
-        ctx.gate.assertAllowed('inspect_storage', input)
+        ctx.gate.assertAllowed('inspect_storage', input, ctx.cwd)
         return toolText(
-          await inspectStorage(input, { cwd: ctx.cwd, signal: abortSignal ?? ctx.signal }),
+          await inspectStorage(input, {
+            cwd: ctx.cwd,
+            signal: abortSignal ?? ctx.signal,
+            askRead,
+          }),
         )
       },
     }),
@@ -62,10 +67,8 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         limit: z.number().int().min(1).max(1000).optional().describe('Default 250 lines'),
       }),
       execute: async (input) => {
-        ctx.gate.assertAllowed('read_file', input)
-        assertReadable(ctx.cwd, input.path)
-        const folder = folderToAllow(ctx.cwd, input.path)
-        if (folder) await ctx.gate.askRead(folder, input.path)
+        ctx.gate.assertAllowed('read_file', input, ctx.cwd)
+        await allowLocalPath(ctx.cwd, input.path, askRead)
         return toolText(readLocalFile({ cwd: ctx.cwd, ...input }))
       },
     }),

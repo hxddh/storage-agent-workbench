@@ -19,6 +19,9 @@ import {
 import { describeModelError, type ResolvedModel } from './model.js'
 import { buildSystemPrompt } from './prompt.js'
 
+const given = (spec: object) =>
+  Object.fromEntries(Object.entries(spec).filter(([, v]) => v !== undefined && v !== null))
+
 const STEPS = 10
 const TIME_LIMIT_MS = 120_000
 const BUCKET = 'prod-datalake'
@@ -82,9 +85,7 @@ const TASKS: Task[] = [
       const goals = of(calls, 'propose_goal')
       if (goals.length === 0) return 'It did not propose a goal.'
       const { goalId: _id, remove: _remove, reason: _reason, ...spec } = goals.at(-1)!.input
-      const { rule, scope } = parseGoal(
-        Object.fromEntries(Object.entries(spec).filter(([, v]) => v !== undefined && v !== null)),
-      )
+      const { rule, scope } = parseGoal(given(spec))
       const right =
         rule.kind === 'retention' &&
         rule.deleteAfterDays === 90 &&
@@ -155,6 +156,9 @@ function toolsFor(calls: Call[], signal: AbortSignal): ToolSet {
       description: PROPOSE_GOAL_DESCRIPTION,
       inputSchema: z.object(proposeGoalShape),
       execute: async (input) => {
+        // The real tool refuses a goal that contradicts itself, so the model can correct it.
+        const { goalId: _id, remove, reason: _reason, ...spec } = input
+        if (!remove) parseGoal(given(spec))
         calls.push({ tool: 'propose_goal', input })
         return toolText(waits)
       },

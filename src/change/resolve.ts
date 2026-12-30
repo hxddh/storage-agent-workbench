@@ -4,7 +4,7 @@ import type { ListPage, ObjectStat, ObjectVersion, StorageDriver } from '../driv
 import { lifecycleImpact } from '../engine/rule-impact.js'
 import { remedy } from '../goals/remedy.js'
 import { ruleText } from '../goals/scope.js'
-import { getGoal } from '../goals/store.js'
+import { getGoal, storeOf } from '../goals/store.js'
 import { resolveStorageProfile } from '../state/files.js'
 import { publicStatements } from '../storage/policy-eval.js'
 import {
@@ -101,6 +101,34 @@ function minioNotes(section: ConfigSection, value: unknown): string[] {
       ]
     : []
 }
+
+const SAME_PLACE =
+  'Source and destination are the same, reached through two connections. Nothing would be copied, and deleting the source afterwards would delete the only copy.'
+
+/**
+ * Another connection can reach the same store, sometimes under a host name that does not show it.
+ * No two objects share key, checksum and time of writing, so a pair that does is one object.
+ */
+function assertTwoPlaces(
+  from: { driver: StorageDriver; bucket: string },
+  to: { driver: StorageDriver; bucket: string },
+  pairs: Array<[Same, Same | null | undefined]>,
+) {
+  if (from.driver.id === to.driver.id) return
+  const keepsKeys = pairs.some(([a, b]) => b && a.key === b.key)
+  const known = from.bucket === to.bucket && storeOf(from.driver.id) === storeOf(to.driver.id)
+  const oneObject = pairs.some(
+    ([a, b]) =>
+      b &&
+      a.key === b.key &&
+      a.etag &&
+      a.etag === b.etag &&
+      a.lastModified &&
+      Date.parse(a.lastModified) === Date.parse(b.lastModified ?? ''),
+  )
+  if ((known && keepsKeys) || oneObject) throw new ChangeError('invalid', SAME_PLACE)
+}
+type Same = { key: string; etag?: string; lastModified?: string }
 
 async function keepsVersions(driver: StorageDriver, bucket: string): Promise<boolean> {
   return (await driver.getVersioning(bucket)) === 'Enabled'
@@ -553,6 +581,11 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         intent.destBucket,
         pairs.map((p) => p.destKey),
       )
+      assertTwoPlaces(
+        { driver, bucket },
+        { driver: dest, bucket: intent.destBucket },
+        pairs.map((p) => [p.src, existing.get(p.destKey)]),
+      )
       const items: CopyItem[] = pairs.map(({ src, destKey }) => ({
         key: src.key,
         destKey,
@@ -581,7 +614,9 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       const dest = ctx.connect(intent.destConnectionId || driver.id)
       const srcPrefix = asDir(intent.prefix)
       const destPrefix = asDestDir(intent.destPrefix)
-      const sameBucket = dest.id === driver.id && intent.destBucket === bucket
+      const sameBucket =
+        intent.destBucket === bucket &&
+        (dest.id === driver.id || storeOf(dest.id) === storeOf(driver.id))
       if (sameBucket && (destPrefix.startsWith(srcPrefix) || srcPrefix.startsWith(destPrefix))) {
         throw new ChangeError('invalid', 'Source and destination overlap.')
       }
@@ -601,6 +636,11 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       if (src.objects.length === 0)
         throw new ChangeError('not_found', `No objects under "${srcPrefix}".`)
       const there = new Map(dst.objects.map((o) => [o.key, o]))
+      assertTwoPlaces(
+        { driver, bucket },
+        { driver: dest, bucket: intent.destBucket },
+        src.objects.map((o) => [o, there.get(`${destPrefix}${o.key.slice(srcPrefix.length)}`)]),
+      )
       const items: CopyItem[] = []
       let skipped = 0
       let assumed = 0

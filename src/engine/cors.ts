@@ -151,12 +151,19 @@ export async function probeCors(
     const missing = requestHeaders.filter(
       (h) => !acah.includes(h.toLowerCase()) && !acah.includes('*'),
     )
-    const allowed =
-      missing.length === 0 &&
-      resp.status >= 200 &&
-      resp.status < 300 &&
-      (acao === '*' || acao === origin) &&
-      (!acam || acam.includes(method) || acam === '*')
+    const methods = acam.split(',').map((m) => m.trim())
+    const why = !acao
+      ? 'missing Access-Control-Allow-Origin header'
+      : acao !== '*' && acao !== origin
+        ? `ACAO="${acao}" did not match "${origin}"`
+        : acam && !methods.includes(method) && !methods.includes('*')
+          ? `method ${method} is not allowed, only ${methods.join(', ')}`
+          : missing.length > 0
+            ? `request header(s) ${missing.join(', ')} not allowed`
+            : resp.status < 200 || resp.status >= 300
+              ? 'the server did not accept the request'
+              : undefined
+    const allowed = why === undefined
     return {
       url: parsedUrl.toString(),
       origin,
@@ -168,7 +175,7 @@ export async function probeCors(
       responseHeaders: resHeaders,
       diagnosis: allowed
         ? `Live OPTIONS preflight succeeded (HTTP ${resp.status}): Access-Control-Allow-Origin="${acao}".`
-        : `Live OPTIONS preflight FAILED (HTTP ${resp.status}): ${missing.length > 0 ? `request header(s) ${missing.join(', ')} not allowed` : acao ? `ACAO="${acao}" did not match "${origin}"` : 'missing Access-Control-Allow-Origin header'}.`,
+        : `Live OPTIONS preflight FAILED (HTTP ${resp.status}): ${why}.`,
       suggestedRule,
     }
   } catch (err) {

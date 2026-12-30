@@ -23,6 +23,7 @@ import { overview, refreshOverview } from '../goals/overview.js'
 import { findUnmanaged, unmanaged } from '../goals/unmanaged.js'
 import { type StorageTier, simulateStorageTransition } from '../storage/cost.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
+import { allowLocalPath } from './files.js'
 import { MAX_CHARS } from './output.js'
 import { changeForModel } from './propose.js'
 
@@ -156,7 +157,12 @@ async function listPage(
 
 export async function inspectStorage(
   input: InspectInput,
-  ctx: { cwd: string; signal?: AbortSignal },
+  ctx: {
+    cwd: string
+    signal?: AbortSignal
+    /** Asks a person for a local folder. Without it, only the project can be read. */
+    askRead?: (folder: string, path: string) => Promise<void>
+  },
 ): Promise<unknown> {
   const { signal } = ctx
   const need = <K extends keyof InspectInput>(name: K): NonNullable<InspectInput[K]> => {
@@ -182,9 +188,13 @@ export async function inspectStorage(
         expectedRetentionDays: input.retentionDays,
       })
     case 'inspect_local_table':
-      return inspectLocalTable(need('format'), need('path'), {
-        retentionMs: (input.retentionDays ?? 7) * 864e5,
-      })
+      return inspectLocalTable(
+        need('format'),
+        await allowLocalPath(ctx.cwd, need('path'), ctx.askRead),
+        {
+          retentionMs: (input.retentionDays ?? 7) * 864e5,
+        },
+      )
     case 'transfers':
       return { jobs: jobs.list(input.limit ?? 20) }
     case 'changes': {
