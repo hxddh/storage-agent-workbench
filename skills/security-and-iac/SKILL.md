@@ -6,7 +6,7 @@ description: Review bucket security (public access, policies, encryption, TLS, O
 # Storage security and IaC review
 
 ## Live buckets
-1. `inspect_storage` operation `audit`. An incomplete audit has grade `?`: list what was not read and do not call the bucket safe.
+1. `inspect_storage` operation `audit`. When it is incomplete, list what was not read and do not call the bucket safe. "No bucket may be public" is a goal: use `propose_goal`.
 2. `bucket_config` for the exact policy, CORS and encryption behind each finding.
 3. Fix with one `propose_change` plan that has a step for each finding, with its code in `solves`. Before you close public access, ask whether the bucket serves a website or a CDN.
 

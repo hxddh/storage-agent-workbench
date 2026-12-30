@@ -319,14 +319,17 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
   let refresh = MenuItemBuilder::with_id("sagent-refresh", "Refresh View")
     .accelerator("CmdOrCtrl+R")
     .build(app)?;
-  let tab_objects = MenuItemBuilder::with_id("sagent-tab-objects", "Objects")
+  let tab_home = MenuItemBuilder::with_id("sagent-tab-home", "Home")
     .accelerator("CmdOrCtrl+1")
     .build(app)?;
-  let tab_insights = MenuItemBuilder::with_id("sagent-tab-insights", "Insights")
+  let tab_objects = MenuItemBuilder::with_id("sagent-tab-objects", "Objects")
     .accelerator("CmdOrCtrl+2")
     .build(app)?;
-  let tab_governance = MenuItemBuilder::with_id("sagent-tab-governance", "Governance")
+  let tab_insights = MenuItemBuilder::with_id("sagent-tab-insights", "Insights")
     .accelerator("CmdOrCtrl+3")
+    .build(app)?;
+  let tab_governance = MenuItemBuilder::with_id("sagent-tab-governance", "Governance")
+    .accelerator("CmdOrCtrl+4")
     .build(app)?;
   let sidebar = MenuItemBuilder::with_id("sagent-sidebar", "Toggle Sidebar")
     .accelerator("CmdOrCtrl+B")
@@ -368,6 +371,7 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     .build()?;
 
   let view_builder = SubmenuBuilder::new(app, "View")
+    .item(&tab_home)
     .item(&tab_objects)
     .item(&tab_insights)
     .item(&tab_governance)
@@ -856,6 +860,7 @@ fn main() {
             "sagent-palette" => Some("palette"),
             "sagent-settings" => Some("settings"),
             "sagent-refresh" => Some("refresh"),
+            "sagent-tab-home" => Some("tab:home"),
             "sagent-tab-objects" => Some("tab:objects"),
             "sagent-tab-insights" => Some("tab:insights"),
             "sagent-tab-governance" => Some("tab:governance"),

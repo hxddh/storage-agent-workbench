@@ -69,15 +69,15 @@ const find = async (driver: StorageDriver, code: string) =>
   (await runAudit(driver)).buckets.flatMap((b) => b.findings).find((f) => f.code === code)
 
 describe('runAudit coverage', () => {
-  it('grades a clean, fully read bucket', async () => {
+  it('finds nothing in a clean, fully read bucket', async () => {
     const report = await runAudit(fakeDriver('aws'))
     expect(report.buckets[0]!.findings).toEqual([])
     expect(report).toMatchObject({ complete: true, bucketsTotal: 1, bucketsScanned: 1 })
-    expect(report.healthScore).toEqual({ score: 100, grade: 'A', projectedScore: 100 })
+    expect(report).not.toHaveProperty('healthScore')
     expect(auditExitCode(report, 'critical')).toBe(0)
   })
 
-  it('keeps going past a broken bucket and gives no score', async () => {
+  it('keeps going past a broken bucket', async () => {
     const report = await runAudit(
       fakeDriver(
         'oss',
@@ -90,20 +90,19 @@ describe('runAudit coverage', () => {
     )
     expect(report.buckets.map((b) => b.status)).toEqual(['scanned', 'failed', 'scanned'])
     expect(report).toMatchObject({ complete: false, bucketsTotal: 3, bucketsScanned: 2 })
-    expect(report.healthScore).toEqual({ score: null, grade: '?', projectedScore: null })
     expect(report.incompleteReasons.join()).toContain('wrong region')
     expect(auditExitCode(report, 'critical')).toBe(3)
     const html = renderAuditHtml(report)
     expect(html).toContain('This audit is incomplete')
     expect(html).toContain('NOT READ')
-    for (const text of [html, formatAuditTerminal(report)]) expect(text).not.toMatch(/\d+ ?\/ ?100/)
+    for (const text of [html, formatAuditTerminal(report)])
+      expect(text).not.toMatch(/score|\d+ ?\/ ?100/i)
   })
 
   it('reports the bucket cap', async () => {
     const listBuckets = async () => Array.from({ length: 5 }, (_, i) => ({ name: `b${i}` }))
     const report = await runAudit(fakeDriver('aws', {}, { listBuckets }), { maxBuckets: 2 })
     expect(report).toMatchObject({ bucketsTotal: 5, bucketsScanned: 2, complete: false })
-    expect(report.healthScore.grade).toBe('?')
   })
 
   it.each([
@@ -120,7 +119,6 @@ describe('runAudit coverage', () => {
     const report = await runAudit(fakeDriver('oss', gov, over))
     expect(report.buckets[0]!.status).toBe('partial')
     expect(report.complete).toBe(false)
-    expect(report.healthScore.score).toBeNull()
   })
 
   it('does not call an empty bucket list healthy', async () => {

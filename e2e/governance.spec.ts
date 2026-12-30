@@ -90,16 +90,14 @@ test('a section that could not be read cannot be edited or saved', async ({ page
   await expect(cors(page)).toBeEditable()
 })
 
-test('an incomplete audit has no score and says what is missing', async ({ page }) => {
+test('an incomplete audit says what is missing', async ({ page }) => {
   await patchJson(page, '**/api/audit', (audit) => {
     audit.complete = false
     audit.incompleteReasons = ['policy: AccessDenied (simulated)']
-    audit.healthScore = { score: null, grade: '?', projectedScore: null, projectedGrade: '?' }
   })
   await openGovernance(page)
-  await expect(page.getByText('体检不完整，不给分')).toBeVisible()
+  await expect(page.getByTestId('audit-count')).toContainText('没有查全')
   await expect(page.getByTestId('audit-incomplete')).toContainText('AccessDenied (simulated)')
-  await expect(page.getByText(/\d+\/100/)).toHaveCount(0)
 })
 
 test('looking at another tab does not run the audit again', async ({ page }) => {
@@ -108,11 +106,11 @@ test('looking at another tab does not run the audit again', async ({ page }) => 
     if (r.url().includes('/api/audit')) audits += 1
   })
   await openGovernance(page)
-  await expect(page.getByText(/\d+\/100/).first()).toBeVisible()
+  await expect(page.getByTestId('audit-count')).toBeVisible()
   await openGovernance(page, 'config')
   await expect(policy(page)).toBeVisible()
   await openGovernance(page)
-  await expect(page.getByText(/\d+\/100/).first()).toBeVisible()
+  await expect(page.getByTestId('audit-count')).toBeVisible()
   expect(audits).toBe(1)
 })
 

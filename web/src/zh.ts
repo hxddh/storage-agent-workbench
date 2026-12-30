@@ -1182,6 +1182,186 @@ const TEXT: Array<[en: string, zh: string]> = [
   ],
   ['The upload was given up: no data arrived for {} seconds.', '上传已放弃：$1 秒内没有收到数据。'],
 
+  // Goals
+  ['Not public', '不公开'],
+  ['Kept for at least {} day{}', '至少保留 $1 天'],
+  ['Deleted after {} day{}', '$1 天后删除'],
+  ['Moved to infrequent access after {} day{}', '$1 天后转为低频'],
+  ['Moved to archive after {} day{}', '$1 天后转为归档'],
+  ['Unfinished uploads removed after {} day{}', '未完成的上传 $1 天后清理'],
+  ['Old versions removed after {} day{}', '旧版本 $1 天后清理'],
+  ['At most {} of growth in 30 days', '30 天内最多增长 $1'],
+  ['At most {}', '最多 $1'],
+  ['The bucket ACL is {}.', '桶的 ACL 是 $1。'],
+  ['The bucket ACL becomes {}.', '桶的 ACL 会变成 $1。'],
+  ['The policy statement without a name lets anyone in.', '一条没有名字的策略语句允许任何人访问。'],
+  [
+    'The policy statement without a name lets anyone in under "{}".',
+    '一条没有名字的策略语句允许任何人访问 "$1" 下的内容。',
+  ],
+  ['The policy statement "{}" lets anyone in.', '策略语句 "$1" 允许任何人访问。'],
+  [
+    'The policy statement "{}" lets anyone in under "{}".',
+    '策略语句 "$1" 允许任何人访问 "$2" 下的内容。',
+  ],
+  ['The policy statement {} lets anyone in{}.', '策略语句 $1 允许任何人访问$2。'],
+  [
+    'Block Public Access is not fully on, so single objects can still be made public.',
+    '公共访问阻止没有全部打开，单个对象仍可能被设为公开。',
+  ],
+  [
+    'The API of R2 does not say whether public access is on. Look in the Cloudflare dashboard.',
+    'R2 的接口不说明是否开放了公共访问，请到 Cloudflare 控制台查看。',
+  ],
+  ['Could not be read: {,}.', '读不到：$1。'],
+  ['This storage does not say who can read the bucket.', '这种存储不说明谁能读取这个桶。'],
+  [
+    'A single object can have a public ACL of its own. That is not visible here.',
+    '单个对象可能有自己的公开 ACL，这里看不到。',
+  ],
+  ['This storage does not show its lifecycle rules.', '这种存储不提供生命周期规则。'],
+  ['It could not be read whether the bucket keeps old versions.', '读不到这个桶是否保留旧版本。'],
+  ['Not checked yet.', '还没有检查。'],
+  ['It holds {}.', '现在有 $1。'],
+  ['It grew by {} in {} day{}.', '$2 天增长了 $1。'],
+  [
+    'There are only {} day{} of history so far. 25 days are needed.',
+    '目前只有 $1 天的记录，至少需要 25 天。',
+  ],
+  ['It is not clear when rule "{}" deletes objects.', '不清楚规则 "$1" 什么时候删除对象。'],
+  ['This storage does not report the size of a bucket.', '这种存储不提供桶的容量。'],
+  ['No answer.', '没有收到回答。'],
+  ['No rule deletes the objects.', '没有规则会删除对象。'],
+  ['No rule deletes the objects under "{}".', '"$1" 下没有规则会删除对象。'],
+  ['The objects are deleted only after {} day{}.', '对象要 $1 天后才删除。'],
+  ['The objects are deleted only after {} day{} under "{}".', '"$3" 下对象要 $1 天后才删除。'],
+  [
+    'The bucket keeps old versions, and no rule deletes them.',
+    '桶保留旧版本，但没有规则会删除它们。',
+  ],
+  [
+    'The bucket keeps old versions, and no rule deletes them under "{}".',
+    '"$1" 下桶保留旧版本，但没有规则会删除它们。',
+  ],
+  ['The old versions stay for {} day{} more.', '旧版本还会再保留 $1 天。'],
+  ['The old versions stay for {} day{} more under "{}".', '"$3" 下旧版本还会再保留 $1 天。'],
+  ['No rule removes unfinished uploads.', '没有规则会清理未完成的上传。'],
+  ['No rule removes unfinished uploads under "{}".', '"$1" 下没有规则会清理未完成的上传。'],
+  ['Unfinished uploads are removed only after {} day{}.', '未完成的上传要 $1 天后才清理。'],
+  [
+    'Unfinished uploads are removed only after {} day{} under "{}".',
+    '"$3" 下未完成的上传要 $1 天后才清理。',
+  ],
+  ['No rule removes old versions.', '没有规则会清理旧版本。'],
+  ['No rule removes old versions under "{}".', '"$1" 下没有规则会清理旧版本。'],
+  ['Old versions are removed only after {} day{}.', '旧版本要 $1 天后才清理。'],
+  ['Old versions are removed only after {} day{} under "{}".', '"$3" 下旧版本要 $1 天后才清理。'],
+  ['No rule moves the objects to archive.', '没有规则会把对象转为归档。'],
+  ['No rule moves the objects to archive under "{}".', '"$1" 下没有规则会把对象转为归档。'],
+  ['No rule moves the objects to infrequent access.', '没有规则会把对象转为低频。'],
+  [
+    'No rule moves the objects to infrequent access under "{}".',
+    '"$1" 下没有规则会把对象转为低频。',
+  ],
+  ['The objects are moved only after {} day{}.', '对象要 $1 天后才转换。'],
+  ['The objects are moved only after {} day{} under "{}".', '"$3" 下对象要 $1 天后才转换。'],
+  ['Rule "{}" deletes objects after {} day{}.', '规则 "$1" 在 $2 天后就删除对象。'],
+  [
+    'Rule "{}" deletes objects under "{}" after {} day{}.',
+    '规则 "$1" 在 $3 天后就删除 "$2" 下的对象。',
+  ],
+  [
+    'Rule "{}" does this for only some objects{}, or under conditions that cannot be judged here.',
+    '规则 "$1" 只对部分对象这样做，或带有这里无法判断的条件。',
+  ],
+  [
+    'Rule "{}" moves only some objects{}, or in a way that cannot be judged here.',
+    '规则 "$1" 只转换部分对象，或者转换方式在这里无法判断。',
+  ],
+  [
+    'This breaks the goal "{*}". {*} Change the goal first, or add an exception to it.',
+    '这违反目标“$1”。$2请先修改目标，或给它加一个例外。',
+  ],
+  [
+    '{} of the objects {} younger than {} days, for example {}.',
+    '其中 $1 个对象还不到 $3 天，例如 $4。',
+  ],
+  ['The bucket would become larger than that.', '写入后，这个桶会超过上限。'],
+  ['Invalid goal: {}', '目标的格式不对：$1'],
+  ['"{}" does not belong to a {} goal.', '"$1" 不适用于这种目标（$2）。'],
+  [
+    'A tiering goal needs the days and where the objects go.',
+    '请填写多少天后转换，以及转为低频还是归档。',
+  ],
+  ['The goal has no number.', '请至少填写一个数字。'],
+  [
+    'Objects cannot be kept for longer than the time after which they are deleted.',
+    '“至少保留”的天数不能比“多久后删除”更长。',
+  ],
+  [
+    'The provider reports the size of whole buckets, so this goal cannot have folders.',
+    '云厂商只统计整个桶的容量，所以这种目标不能限定目录。',
+  ],
+  [
+    'A lifecycle rule cannot leave out one folder. Limit the goal to the folders it is about instead.',
+    '生命周期规则没法单独排除一个目录。请改为只选择目标要管的目录。',
+  ],
+  [
+    'No setting limits the size of a bucket. Decide what can be deleted or moved.',
+    '没有哪项设置能限制桶的容量，需要你决定删除或转移哪些内容。',
+  ],
+  [
+    'Lifecycle rule "{}" has settings that cannot be edited here (tags, dates, version counts or provider-specific fields). Edit it in the provider console.',
+    '生命周期规则 "$1" 含有这里不能修改的设置（标签、日期、版本数量或厂商专有字段）。请到云厂商控制台修改。',
+  ],
+  [
+    'It is not known here which storage class of this provider means archive. Add the rule in the provider console.',
+    '这里不知道这家厂商的归档对应哪种存储类型，请到云厂商控制台添加规则。',
+  ],
+  [
+    'It is not known here which storage class of this provider means {}. Add the rule in the provider console.',
+    '这里不知道这家厂商的低频对应哪种存储类型，请到云厂商控制台添加规则。',
+  ],
+  [
+    'S3 moves objects to infrequent access after 30 days at the earliest.',
+    'S3 最早只能在 30 天后转为低频。',
+  ],
+  [
+    'Whoever reads this bucket without credentials today loses access, a website too.',
+    '现在不用密钥就能读取这个桶的人（包括网站访客）将无法访问。',
+  ],
+  ['There is no goal "{}".', '没有这个目标："$1"。'],
+  ['Which goal?', '请说明是哪个目标。'],
+  ['The goal already says this.', '目标已经是这样了。'],
+  ['No bucket can meet this goal and "{*}" at the same time.', '没有桶能同时符合这个目标和“$1”。'],
+  ['No known bucket matches this goal.', '目前没有桶在这个目标的范围内。'],
+  ['It is about {} bucket(s) now: {*}.', '目前涉及 $1 个桶：$2。'],
+  [
+    '{} meet it, {} do not, {} are not known or not checked yet.',
+    '$1 个符合，$2 个不符合，$3 个未知或还没检查。',
+  ],
+  ['A goal changes nothing in the cloud by itself.', '目标本身不会改动云上的任何东西。'],
+  [
+    'What this goal stopped until now can become possible.',
+    '这个目标原来拦截的操作，之后可能会放行。',
+  ],
+  ['This goal was changed again after this.', '这个目标之后又被改过。'],
+  ['This goal does not exist any more.', '这个目标已经不存在了。'],
+  ['A goal is not a step.', '目标不能作为一个步骤。'],
+  ['Not a goal.', '这不是目标。'],
+  ['New goal: {*}', '新目标：$1'],
+  ['Change goal: {*}', '修改目标：$1'],
+  ['Remove goal: {*}', '移除目标：$1'],
+  ['The goal is not about this bucket.', '目标不涉及这个桶。'],
+  ['It meets the goal.', '它已经符合目标。'],
+  ['There is nothing here that could change this.', '这里没有能改善它的设置。'],
+  ['The bucket could not be checked again.', '没能重新检查这个桶。'],
+  ['The bucket now meets the goal "{*}".', '这个桶现在符合目标“$1”。'],
+  [
+    'The bucket ACL has grants of its own, which would be lost. Edit it in the provider console.',
+    '桶的 ACL 含有自定义授权，在这里修改会丢失它们。请到云厂商控制台修改。',
+  ],
+
   // These fit many sentences, so they come last.
   ['{} and {} more', '$1，以及另外 $2 个'],
   ['{} and more', '$1 等'],
@@ -1193,17 +1373,42 @@ let rules: Array<{ match: RegExp; kinds: string[]; zh: string }> | undefined
 const compile = () =>
   TEXT.map(([en, zh]) => {
     const kinds: string[] = []
-    const source = en.replace(/\{([*,;]?)\}|[\\^$.*+?()[\]{}|]/g, (part, kind) => {
+    const source = en.replace(/\{([*,;]?)\}|[\\^$.*+?()[\]{}|]/g, (part, kind, at) => {
       if (kind === undefined) return `\\${part}`
       kinds.push(kind)
+      if (kind === '' && en[at - 1] === '"' && en[at + 2] === '"') return '([^"]*)'
       return '([\\s\\S]*?)'
     })
     return { match: new RegExp(`^${source}$`), kinds, zh }
   })
 
+const RULE = '(?:Not public|(?:Kept|Deleted|Moved|Unfinished uploads|Old versions|At most) [^;:"]+)'
+const GOAL = new RegExp(
+  `^(${RULE}(?:; ${RULE})*): (.+?)(?: on (.+?))?(?: under (.+?))?(?:, except (.+))?$`,
+)
+
+/** A goal as one sentence. Its parts are optional, so no single pattern fits. */
+function goalInChinese(text: string): string | undefined {
+  const found = GOAL.exec(text)
+  if (!found) return undefined
+  const [, rule, buckets, connections, folders, except] = found
+  const list = (names: string) => names.replaceAll(', ', '、')
+  return [
+    `${rule!.split('; ').map(toChinese).join('；')}：${connections ? `${list(connections)} 的` : ''}${
+      buckets === 'all buckets' ? '所有桶' : `${connections ? ' ' : ''}${list(buckets!)}`
+    }`,
+    folders && `目录 ${list(folders)}`,
+    except && `例外：${except}`,
+  ]
+    .filter(Boolean)
+    .join('，')
+}
+
 /** The Chinese for a sentence from the server, or the sentence itself when there is none. */
 export function toChinese(text: string): string {
   rules ??= compile()
+  const goal = goalInChinese(text)
+  if (goal) return goal
   for (const { match, kinds, zh } of rules) {
     const found = match.exec(text)
     if (!found) continue

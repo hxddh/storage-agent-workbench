@@ -14,7 +14,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, messageOf, qs, serverText } from '../api'
+import { apiJson, dismissSuggestion, messageOf, qs, serverText } from '../api'
 import { CHANGE_EVENT, type ChangeEventDetail, useChanges } from '../changes'
 import { guard, useDirty } from '../dirty'
 import { formatBytes, type Lang, t } from '../i18n'
@@ -102,62 +102,6 @@ const NO_BLOCK: PublicAccessBlock = {
   ignorePublicAcls: false,
   blockPublicPolicy: false,
   restrictPublicBuckets: false,
-}
-
-function HealthScoreRing(props: {
-  /** Null when the audit was incomplete. */
-  score: number | null
-  grade: string
-  lang?: Lang
-}) {
-  const incomplete = props.score === null
-  const clamped = Math.max(0, Math.min(100, props.score ?? 0))
-  const r = 32
-  const circumference = 2 * Math.PI * r
-  const offset = circumference * (1 - clamped / 100)
-  const tone = incomplete
-    ? { stroke: '#f59e0b', text: 'text-amber-600 dark:text-amber-400' }
-    : clamped >= 85
-      ? { stroke: '#10b981', text: 'text-emerald-600 dark:text-emerald-400' }
-      : clamped >= 65
-        ? { stroke: '#f59e0b', text: 'text-amber-600 dark:text-amber-400' }
-        : { stroke: '#f43f5e', text: 'text-rose-600 dark:text-rose-400' }
-
-  return (
-    <div className="relative flex h-[76px] w-[76px] shrink-0 items-center justify-center">
-      <svg viewBox="0 0 80 80" className="h-full w-full -rotate-90" aria-hidden="true">
-        <circle
-          cx="40"
-          cy="40"
-          r={r}
-          fill="none"
-          stroke="var(--border-strong)"
-          strokeWidth="5.5"
-          opacity="0.55"
-        />
-        <circle
-          cx="40"
-          cy="40"
-          r={r}
-          fill="none"
-          stroke={tone.stroke}
-          strokeWidth="5.5"
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          strokeDashoffset={offset}
-          style={{ transition: 'stroke-dashoffset 600ms cubic-bezier(0.16, 1, 0.3, 1)' }}
-        />
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center font-mono-num">
-        <span className={`text-[21px] font-bold leading-none tracking-tight ${tone.text}`}>
-          {incomplete ? '?' : props.grade}
-        </span>
-        <span className="mt-0.5 text-[10px] font-semibold" style={{ color: 'var(--text-muted)' }}>
-          {incomplete ? (props.lang === 'zh' ? '不完整' : 'Partial') : `${clamped}/100`}
-        </span>
-      </div>
-    </div>
-  )
 }
 
 const notOffered = (lang: Lang) =>
@@ -621,8 +565,34 @@ export function GovernanceOpsView(props: {
   }
 
   const allFindings = audit?.buckets.flatMap((b) => b.findings) || []
-  const findings = allFindings.filter((f) => sevFilter === 'all' || f.severity === sevFilter)
-  const totalIssues = audit ? audit.summary.critical + audit.summary.high + audit.summary.medium : 0
+  // What a goal judges is shown with the goal, and what was put away stays away.
+  const covered = allFindings.filter((f) => f.goal && !f.dismissed)
+  const dismissed = allFindings.filter((f) => f.dismissed)
+  const suggestions = allFindings.filter((f) => !f.goal && !f.dismissed)
+  const findings = suggestions.filter((f) => sevFilter === 'all' || f.severity === sevFilter)
+  const ofSeverity = (sev: AuditFinding['severity']) =>
+    suggestions.filter((f) => f.severity === sev).length
+  const totalIssues = suggestions.filter((f) => f.severity !== 'info').length
+
+  const dismiss = async (f: AuditFinding, on: boolean) => {
+    try {
+      await dismissSuggestion(props.conn, f.bucket, f.code, on)
+      setAudit(
+        (cur) =>
+          cur && {
+            ...cur,
+            buckets: cur.buckets.map((b) => ({
+              ...b,
+              findings: b.findings.map((x) =>
+                x.bucket === f.bucket && x.code === f.code ? { ...x, dismissed: on } : x,
+              ),
+            })),
+          },
+      )
+    } catch (err) {
+      props.onNotify(messageOf(err), 'err')
+    }
+  }
 
   const sevLabels: Record<'all' | 'critical' | 'high' | 'medium', string> = {
     all: t(props.lang, 'allSev'),
@@ -768,7 +738,7 @@ export function GovernanceOpsView(props: {
         {subTab === 'audit' && auditLoading && !audit && (
           <div className="space-y-4">
             <div className="surface-card flex items-center gap-4 rounded-2xl p-5">
-              <div className="h-[76px] w-[76px] animate-pulse rounded-full bg-current opacity-10" />
+              <div className="h-10 w-10 animate-pulse rounded-full bg-current opacity-10" />
               <div className="space-y-2.5">
                 <div className="h-4 w-48 animate-pulse rounded bg-current opacity-15" />
                 <div className="h-3 w-64 animate-pulse rounded bg-current opacity-8" />
@@ -801,43 +771,28 @@ export function GovernanceOpsView(props: {
         )}
         {subTab === 'audit' && audit && (
           <div className="space-y-4">
-            {/* Health Score Banner with Circular SVG Ring */}
+            {/* How many suggestions, and all fixes at once */}
             <div className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5">
-              <div className="flex items-center gap-4">
-                <HealthScoreRing
-                  score={audit.healthScore.score}
-                  grade={audit.healthScore.grade}
-                  lang={props.lang}
-                />
-                <div>
-                  <div className="flex flex-wrap items-center gap-2 text-[14.5px] font-semibold tracking-tight">
-                    <span>
-                      {t(props.lang, 'healthScore')}:{' '}
-                      {audit.healthScore.score === null
-                        ? props.lang === 'zh'
-                          ? '体检不完整，不给分'
-                          : 'No score, the audit is incomplete'
-                        : `${audit.healthScore.score}/100`}
-                    </span>
-                    {audit.healthScore.score !== null &&
-                      audit.healthScore.projectedScore !== null &&
-                      audit.healthScore.projectedScore > audit.healthScore.score && (
-                        <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 font-mono-num text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                          → {audit.healthScore.projectedScore}/100 {t(props.lang, 'afterFixes')}
-                        </span>
-                      )}
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-3 font-mono-num text-[12px]">
-                    <span className="font-medium text-rose-600 dark:text-rose-400">
-                      {audit.summary.critical} {t(props.lang, 'criticalSev')}
-                    </span>
-                    <span className="font-medium text-amber-700 dark:text-amber-400">
-                      {audit.summary.high} {t(props.lang, 'highSev')}
-                    </span>
-                    <span className="font-medium text-indigo-600 dark:text-indigo-400">
-                      {audit.summary.medium} {t(props.lang, 'mediumSev')}
-                    </span>
-                  </div>
+              <div>
+                <div
+                  data-testid="audit-count"
+                  className="text-[14.5px] font-semibold tracking-tight"
+                >
+                  {props.lang === 'zh'
+                    ? `${suggestions.length} 条建议`
+                    : `${suggestions.length} suggestion${suggestions.length === 1 ? '' : 's'}`}
+                  {!audit.complete && (props.lang === 'zh' ? '（没有查全）' : ' (incomplete)')}
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-3 font-mono-num text-[12px]">
+                  <span className="font-medium text-rose-600 dark:text-rose-400">
+                    {ofSeverity('critical')} {t(props.lang, 'criticalSev')}
+                  </span>
+                  <span className="font-medium text-amber-700 dark:text-amber-400">
+                    {ofSeverity('high')} {t(props.lang, 'highSev')}
+                  </span>
+                  <span className="font-medium text-indigo-600 dark:text-indigo-400">
+                    {ofSeverity('medium')} {t(props.lang, 'mediumSev')}
+                  </span>
                 </div>
               </div>
 
@@ -903,8 +858,8 @@ export function GovernanceOpsView(props: {
                 style={{ color: 'var(--text-muted)' }}
               >
                 {props.lang === 'zh'
-                  ? `对象只看了每个桶最前面的一部分（${audit.bucketsSampled} 个桶没有看完）。分数只反映设置。`
-                  : `Only the first objects were looked at in ${audit.bucketsSampled} ${audit.bucketsSampled === 1 ? 'bucket' : 'buckets'}. The score is about settings only.`}
+                  ? `对象只看了每个桶最前面的一部分（${audit.bucketsSampled} 个桶没有看完）。`
+                  : `Only the first objects were looked at in ${audit.bucketsSampled} ${audit.bucketsSampled === 1 ? 'bucket' : 'buckets'}.`}
               </div>
             )}
 
@@ -1048,6 +1003,14 @@ export function GovernanceOpsView(props: {
                                   : t(props.lang, 'previewSafeFix')}
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => void dismiss(f, true)}
+                              className="btn-ghost rounded-xl px-2.5 py-1.5 text-[12px]"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {props.lang === 'zh' ? '不再提醒' : 'Do not show again'}
+                            </button>
                           </div>
                         </div>
                       )
@@ -1055,6 +1018,48 @@ export function GovernanceOpsView(props: {
                   </Fragment>
                 ))}
               </div>
+            )}
+            {covered.length > 0 && (
+              <details data-testid="audit-covered" className="px-1 text-[12.5px]">
+                <summary className="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+                  {props.lang === 'zh'
+                    ? `另有 ${covered.length} 项由你的目标判断，在首页处理`
+                    : `${covered.length} more are judged by your goals, on the first page`}
+                </summary>
+                <ul className="mt-2 space-y-1">
+                  {covered.map((f, i) => (
+                    <li key={i} className="break-words">
+                      <span className="font-mono-num">{f.bucket}</span> ·{' '}
+                      {localizeFinding(props.lang, f).title} ·{' '}
+                      <span style={{ color: 'var(--text-muted)' }}>{serverText(f.goal!)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            {dismissed.length > 0 && (
+              <details data-testid="audit-dismissed" className="px-1 text-[12.5px]">
+                <summary className="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+                  {props.lang === 'zh'
+                    ? `${dismissed.length} 条建议不再提醒`
+                    : `${dismissed.length} not shown again`}
+                </summary>
+                <ul className="mt-2 space-y-1">
+                  {dismissed.map((f, i) => (
+                    <li key={i} className="flex flex-wrap items-baseline gap-x-2 break-words">
+                      <span className="font-mono-num">{f.bucket}</span>
+                      <span>{localizeFinding(props.lang, f).title}</span>
+                      <button
+                        type="button"
+                        onClick={() => void dismiss(f, false)}
+                        className="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      >
+                        {props.lang === 'zh' ? '恢复提醒' : 'Show again'}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </details>
             )}
           </div>
         )}

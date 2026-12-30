@@ -2,10 +2,11 @@
 import { AlertTriangle, Check, CheckCircle2, CircleHelp, Copy, XCircle } from 'lucide-react'
 import { useState } from 'react'
 import { copyToClipboard, serverText } from '../api'
-import type { Lang } from '../i18n'
+import { formatBytes, type Lang } from '../i18n'
 import type { ChangeStatus, ChangeView, PlanStep, RiskCode } from '../types'
 
 const SECTION_ZH: Record<string, string> = {
+  acl: '桶 ACL',
   policy: '桶策略',
   cors: 'CORS 规则',
   lifecycle: '生命周期规则',
@@ -58,6 +59,7 @@ export const RISK: Record<RiskCode, { zh: string; en: string }> = {
     zh: '会覆盖现有对象，且没有旧版本可恢复',
     en: 'Overwrites objects with no old version',
   },
+  goal: { zh: '会改变你定下的目标', en: 'Changes a goal you set' },
   cost: { zh: '可能产生明显费用，或让读取变慢', en: 'May cost a lot or slow down reads' },
 }
 
@@ -69,6 +71,7 @@ export const ACTOR = {
 
 export function changeTitle(lang: Lang, c: ChangeView | PlanStep): string {
   if (lang !== 'zh') return c.title
+  if (c.op.kind === 'goal') return serverText(c.title)
   const { op } = c
   const n = c.itemsTotal ?? 0
   const title = {
@@ -84,9 +87,14 @@ export function changeTitle(lang: Lang, c: ChangeView | PlanStep): string {
     share: `生成分享链接：${op.key}`,
     put: `上传 ${op.key}`,
     plan: serverText(c.title),
+    goal: serverText(c.title),
   }[op.kind]
   return c.title.startsWith('Undo: ') && op.kind !== 'plan' ? `撤销：${title}` : title
 }
+
+/** Where it writes. A goal is about many places and writes to none. */
+export const placeText = (c: ChangeView) =>
+  c.op.kind === 'goal' ? '' : `${c.connectionId} / ${c.bucket}`
 
 export function ChangeBadge(props: { lang: Lang; status: ChangeStatus }) {
   const s = STATUS[props.status]
@@ -429,13 +437,38 @@ function Checks(props: { lang: Lang; change: ChangeView }) {
             <Icon className={`mt-px h-3.5 w-3.5 shrink-0 ${cls}`} />
             <div className="min-w-0 break-words">
               <b>{text[props.lang]}</b> ·{' '}
-              {c.result !== 'open' && `${FINDING[c.code]?.[props.lang] ?? c.code}: `}
+              {c.result !== 'open' &&
+                !c.code.startsWith('goal_') &&
+                `${FINDING[c.code]?.[props.lang] ?? c.code}: `}
               {serverText(c.message)}
               {many && <span className="font-mono-num opacity-70"> ({c.bucket})</span>}
             </div>
           </div>
         )
       })}
+    </div>
+  )
+}
+
+/** Facts only: other things can have changed the size too. */
+function Sizes(props: { lang: Lang; change: ChangeView }) {
+  const sizes = props.change.sizes
+  if (!sizes?.length) return null
+  const zh = props.lang === 'zh'
+  return (
+    <div data-testid="change-sizes" className="space-y-1">
+      <div className="font-semibold">{zh ? '容量' : 'Size'}</div>
+      {sizes.map((s) => (
+        <div key={`${s.connection}/${s.bucket}`} className="break-words font-mono-num">
+          {s.bucket}: {formatBytes(s.before.bytes)} ({s.before.date.slice(0, 10)}) →{' '}
+          {formatBytes(s.now.bytes)} ({s.now.date.slice(0, 10)})
+        </div>
+      ))}
+      <div style={{ color: 'var(--text-muted)' }}>
+        {zh
+          ? '这是执行前后的两次统计，变化也可能有别的原因。'
+          : 'Two measurements, before and after. Other things can have changed the size too.'}
+      </div>
     </div>
   )
 }
@@ -469,6 +502,14 @@ export function ChangeBody(props: {
   const r = c.receipt
   const bad = ['partial', 'conflict', 'failed', 'interrupted'].includes(c.status)
   const plan = c.op.kind === 'plan'
+  // The lines of a goal are sentences.
+  const diff =
+    c.op.kind === 'goal'
+      ? c.diff
+          .split('\n')
+          .map((l) => l.slice(0, 2) + serverText(l.slice(2)))
+          .join('\n')
+      : c.diff
   return (
     <div className="space-y-3 text-xs">
       <Purpose lang={lang} change={c} />
@@ -516,6 +557,7 @@ export function ChangeBody(props: {
         </div>
       )}
       {!plan && <Checks lang={lang} change={c} />}
+      <Sizes lang={lang} change={c} />
       {r?.shareUrl && (
         <div
           className="flex items-center gap-2 rounded-xl border px-3 py-2"
@@ -542,9 +584,9 @@ export function ChangeBody(props: {
           <Checks lang={lang} change={c} />
         </>
       ) : props.compact ? (
-        <DiffView diff={c.diff.split('\n').slice(0, 14).join('\n')} />
+        <DiffView diff={diff.split('\n').slice(0, 14).join('\n')} />
       ) : (
-        <Diff lang={lang} diff={c.diff} hcl={c.terraformHcl} />
+        <Diff lang={lang} diff={diff} hcl={c.terraformHcl} />
       )}
     </div>
   )

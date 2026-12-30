@@ -51,7 +51,7 @@ import { searchBucketObjects } from '../engine/search.js'
 import { MAX_FOLDER_REQUESTS, readSpace } from '../engine/space.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { APP_VERSION } from '../generated/assets.js'
-import { parseGoal } from '../goals/input.js'
+import { goalInput, parseGoal } from '../goals/input.js'
 import { affected, overview, refreshOverview, sizesSince } from '../goals/overview.js'
 import { goalText } from '../goals/scope.js'
 import { dismiss, getGoal, listGoals, placeOf } from '../goals/store.js'
@@ -185,6 +185,15 @@ function stepIndexes(raw: unknown): number[] | undefined {
   return raw as number[]
 }
 
+/** Goals in the flat form, which is what the form of the page fills in. */
+function overviewView() {
+  const { goals, ...rest } = overview()
+  return {
+    ...rest,
+    goals: goals.map(({ goal, ...g }) => ({ id: goal.id, input: goalInput(goal), ...g })),
+  }
+}
+
 /** Every bucket a change can write to, so that open pages reload the right ones. */
 function placesOf(
   conn: string,
@@ -257,7 +266,7 @@ function describeWorkbench(raw: unknown): string | undefined {
     `connection: ${quoted(wb.conn || 'sandbox')}`,
     `bucket: ${quoted(wb.bucket)}`,
     `prefix: ${quoted(wb.prefix || '')}`,
-    `view: ${quoted(wb.activeTab || 'objects')}`,
+    `view: ${quoted(wb.activeTab || 'home')}`,
     ...(text(wb.inspectedKey) ? [`open object: ${quoted(wb.inspectedKey)}`] : []),
     ...(selected.length > 0
       ? [
@@ -896,25 +905,26 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
     ],
 
     // ── Goals and all buckets ───────────────────────────────────────────────────────────
-    ['GET', '/api/overview', () => overview()],
+    ['GET', '/api/overview', () => overviewView()],
     [
       'POST',
       '/api/overview/refresh',
       async (c) => {
         const { force } = await c.json()
         void refreshOverview({ force: force === true })
-        return overview()
+        return overviewView()
       },
     ],
     [
       'POST',
       '/api/goals/preview',
       async (c) => {
-        const { goal, id } = await c.json()
+        const { goal, id, read } = await c.json()
         const spec = parseGoal(goal)
         const others = listGoals().filter((g) => g.id !== id)
-        // Reads what is not known about these buckets. The page asks again until that has ended.
-        void refreshOverview({ goals: [...others, spec] })
+        // Reads what is not known about these buckets. The page asks again, without this, until that
+        // has ended.
+        if (read === true) void refreshOverview({ goals: [...others, spec] })
         const buckets = affected(spec)
         return { text: goalText(spec), buckets, running: overview([]).progress.running }
       },

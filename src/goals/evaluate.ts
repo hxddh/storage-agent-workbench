@@ -304,12 +304,7 @@ export function lifecycleProblems(
   return out
 }
 
-function judgeLifecycle(
-  goal: GoalSpec,
-  exceptions: GoalException[],
-  f: BucketFacts,
-  s: BucketGovernance,
-): Found {
+function judgeLifecycle(goal: GoalSpec, exceptions: GoalException[], s: BucketGovernance): Found {
   if (s.unsupportedSections?.includes('lifecycle')) {
     return { ...nothing(), unknown: ['This storage does not show its lifecycle rules.'] }
   }
@@ -388,7 +383,7 @@ export function evaluate(goal: GoalSpec, f: BucketFacts): Verdict {
   else if (!f.settings) found = { ...nothing(), unknown: ['Not checked yet.'] }
   else if ('error' in f.settings) found = { ...nothing(), unknown: [f.settings.error] }
   else if (goal.rule.kind === 'private') found = judgeAccess(goal, exceptions, f, f.settings)
-  else found = judgeLifecycle(goal, exceptions, f, f.settings)
+  else found = judgeLifecycle(goal, exceptions, f.settings)
   const status = found.problems.length > 0 ? 'unmet' : found.unknown.length > 0 ? 'unknown' : 'met'
   return { status, ...found }
 }

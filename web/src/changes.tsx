@@ -22,11 +22,13 @@ import {
   messageOf,
   type PlanRequest,
   proposeChange,
+  proposeGoalFix,
   proposePlan,
   proposeUndo,
   putChangeContent,
   qs,
   rejectChange,
+  saveGoal,
   serverText,
 } from './api'
 import {
@@ -35,12 +37,13 @@ import {
   ChangeBadge,
   ChangeBody,
   changeTitle,
+  placeText,
   RISK,
 } from './components/ChangeBody'
 import { Dialog } from './components/Dialog'
 import { holdPage } from './dirty'
 import type { Lang } from './i18n'
-import type { ChangeStatus, ChangeView } from './types'
+import type { ChangeStatus, ChangeView, GoalInput } from './types'
 
 /** Shown before they run even without a risk: one click changes a whole bucket or many objects. */
 const SHOW_FIRST = new Set<ChangeRequest['intent']['type']>(['config', 'fix', 'storage_class'])
@@ -63,6 +66,13 @@ export interface ChangeApi {
   run: (req: ChangeRequest, opts?: { quiet?: boolean }) => Promise<ChangeView | null>
   /** Shows several changes for one goal, to be approved together. */
   plan: (req: PlanRequest) => Promise<ChangeView | null>
+  /** Adds or changes a goal, or removes it (null). */
+  goal: (goal: GoalInput | null, id?: string) => Promise<ChangeView | null>
+  /** Shows what these buckets need to meet a goal, as one plan. */
+  meetGoal: (
+    id: string,
+    buckets: Array<{ conn: string; bucket: string }>,
+  ) => Promise<ChangeView | null>
   /** Uploads one after the other; asks once for all files that would be overwritten. */
   upload: (
     files: UploadRequest[],
@@ -230,11 +240,16 @@ export function useChangeFlow(
       return finish(yes.key, () => applyChange(change.id, true, yes.dropped), quiet)
     }
 
-    const proposed = async (work: () => Promise<ChangeView>, quiet?: boolean) => {
+    const proposed = async (
+      work: () => Promise<ChangeView>,
+      quiet?: boolean,
+      /** Buckets that were left out are worth a reason each. */
+      sayWhy?: boolean,
+    ) => {
       try {
         return await decide(await work(), quiet)
       } catch (err) {
-        if (err instanceof ApiError && err.code === 'noop') {
+        if (err instanceof ApiError && err.code === 'noop' && !sayWhy) {
           latest.current.notify(say('没有需要修改的内容', 'Nothing to change'))
         } else error(err)
         return null
@@ -306,7 +321,10 @@ export function useChangeFlow(
       try {
         let change = await proposeUndo(id)
         // Like the original change, undoing it is shown before it runs.
-        if (!change.needsConfirm && !['config', 'storage_class', 'plan'].includes(change.op.kind)) {
+        if (
+          !change.needsConfirm &&
+          !['config', 'storage_class', 'plan', 'goal'].includes(change.op.kind)
+        ) {
           change = await applyChange(change.id, false)
         }
         await decide(change)
@@ -319,6 +337,8 @@ export function useChangeFlow(
       run: (req, opts) =>
         proposed(() => proposeChange(req, !SHOW_FIRST.has(req.intent.type)), opts?.quiet),
       plan: (req) => proposed(() => proposePlan(req)),
+      goal: (goal, id) => proposed(() => saveGoal(goal, id)),
+      meetGoal: (id, buckets) => proposed(() => proposeGoalFix(id, buckets), false, true),
       upload: (files, onProgress) => holdPage(() => upload(files, onProgress)),
       open,
       undo,
@@ -405,12 +425,9 @@ export function useChangeFlow(
         }
         subtitle={
           <span className="font-mono-num">
-            {places > 1
-              ? zh
-                ? `${places} 个桶`
-                : `${places} buckets`
-              : `${first.connectionId} / ${first.bucket}`}{' '}
-            · {ACTOR[first.actor][lang]} · {first.id}
+            {places > 1 ? (zh ? `${places} 个桶` : `${places} buckets`) : placeText(first)}
+            {placeText(first) || places > 1 ? ' · ' : ''}
+            {ACTOR[first.actor][lang]} · {first.id}
           </span>
         }
         width="max-w-2xl"
@@ -559,7 +576,7 @@ export function ChangesModal(props: { lang: Lang; onClose: () => void; notify: N
           className="mt-0.5 truncate font-mono-num text-[11px]"
           style={{ color: 'var(--text-muted)' }}
         >
-          {new Date(c.createdAt).toLocaleString()} · {c.connectionId}/{c.bucket} ·{' '}
+          {[new Date(c.createdAt).toLocaleString(), placeText(c)].filter(Boolean).join(' · ')} ·{' '}
           {ACTOR[c.actor][props.lang]}
           {c.undoneBy ? (zh ? ' · 已撤销' : ' · undone') : ''}
         </div>

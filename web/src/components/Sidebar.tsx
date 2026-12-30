@@ -6,6 +6,7 @@ import {
   Database,
   FolderOpen,
   History,
+  House,
   Languages,
   Moon,
   PanelLeftClose,
@@ -116,9 +117,10 @@ export function Sidebar(props: {
   }
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: typeof FolderOpen; kbd: string }> = [
-    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen, kbd: '⌘1' },
-    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3, kbd: '⌘2' },
-    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck, kbd: '⌘3' },
+    { id: 'home', label: t(props.lang, 'home'), icon: House, kbd: '⌘1' },
+    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen, kbd: '⌘2' },
+    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3, kbd: '⌘3' },
+    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck, kbd: '⌘4' },
   ]
 
   return (
@@ -165,7 +167,7 @@ export function Sidebar(props: {
         </kbd>
       </button>
 
-      {/* Primary 3-Pillar Workspace Navigation */}
+      {/* Primary Workspace Navigation */}
       <nav className="mt-3.5 space-y-0.5">
         {navItems.map((item) => {
           const Icon = item.icon

@@ -52,7 +52,7 @@ const LANGUAGES = {
   zh: {
     nav: ['文件', '洞察', '治理'],
     space: '精确全量',
-    audit: '存储健康评分',
+    audit: '条建议',
     config: '桶配置',
     policy: '存储桶策略 (Bucket Policy JSON)',
     changes: '还没有任何修改',
@@ -60,7 +60,7 @@ const LANGUAGES = {
   en: {
     nav: ['Files', 'Insights', 'Guard'],
     space: 'Exact',
-    audit: 'Storage Health Score',
+    audit: 'suggestion',
     config: 'Bucket Config',
     policy: 'Bucket Policy JSON',
     changes: 'No changes yet',
@@ -75,7 +75,7 @@ for (const lang of ['zh', 'en'] as const) {
     await nav(1).click()
     await expect(page.locator('main').getByText(text.space, { exact: true })).toBeVisible()
     await nav(2).click()
-    await expect(page.getByText(text.audit)).toBeVisible()
+    await expect(page.getByTestId('audit-count')).toContainText(text.audit)
     await page.locator('main header').getByRole('button', { name: text.config }).click()
     await expect(page.getByLabel(text.policy)).toBeVisible()
     if (lang === 'en') expect(await page.locator('body').innerText()).not.toMatch(/[㐀-鿿]{2,}/)
@@ -117,6 +117,7 @@ test('a palette command runs with the arrow keys and Enter', async ({ page, open
   await page.keyboard.press('ControlOrMeta+k')
   await dialog(page).getByRole('textbox').fill('视图')
   await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
   await page.keyboard.press('Enter')
   await expect(dialog(page)).toHaveCount(0)
   await expect(page.getByText('精确全量')).toBeVisible()
@@ -126,12 +127,12 @@ test('shortcuts switch views, but not behind a dialog', async ({ page, open }) =
   await open()
   await page.keyboard.press('ControlOrMeta+Comma')
   await expect(dialog(page)).toBeVisible()
-  await page.keyboard.press('ControlOrMeta+3')
+  await page.keyboard.press('ControlOrMeta+4')
   await page.keyboard.press('Escape')
   await expect(dialog(page)).toHaveCount(0)
   await expect(row(page, 'events')).toBeVisible()
-  await page.keyboard.press('ControlOrMeta+3')
-  await expect(page.getByText('存储健康评分')).toBeVisible()
+  await page.keyboard.press('ControlOrMeta+4')
+  await expect(page.getByTestId('audit-count')).toBeVisible()
 })
 
 test('focus stays inside the settings and connection dialogs', async ({ page, open }) => {
@@ -205,9 +206,9 @@ test('a reload comes back to the same folder and view', async ({ page, open }) =
   await page.reload()
   await expect(row(page, 'storage-cost-summary.csv')).toBeVisible()
   await page.locator('nav').getByRole('button', { name: '治理' }).click()
-  await expect(page.getByText('存储健康评分')).toBeVisible()
+  await expect(page.getByTestId('audit-count')).toBeVisible()
   await page.reload()
-  await expect(page.getByText('存储健康评分')).toBeVisible()
+  await expect(page.getByTestId('audit-count')).toBeVisible()
 })
 
 test('looks for updates only when asked', async ({ page, open }) => {
@@ -287,12 +288,13 @@ test.describe('on a phone', () => {
     await open()
     expect(await overflow(page)).toBeLessThanOrEqual(0)
     for (const [tab, text] of [
-      ['治理', '存储健康评分'],
+      ['治理', /条建议/],
       ['洞察', '精确全量'],
+      ['首页', '所有桶'],
     ] as const) {
       await page.locator('main header button').first().click()
       await page.locator('nav').getByRole('button', { name: tab }).click()
-      await expect(page.getByText(text)).toBeVisible()
+      await expect(page.locator('main').getByText(text).first()).toBeVisible()
       await expect(page.locator('nav')).toHaveCount(0)
       expect(await overflow(page), tab).toBeLessThanOrEqual(0)
     }

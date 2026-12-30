@@ -301,6 +301,9 @@ export interface AuditFinding {
   detail: string
   remediation: string
   fix?: FixId
+  /** The goal that judges the same thing. */
+  goal?: string
+  dismissed?: boolean
 }
 
 export interface AuditReport {
@@ -313,12 +316,6 @@ export interface AuditReport {
   complete: boolean
   incompleteReasons: string[]
   summary: Record<AuditFinding['severity'], number>
-  /** Null scores mean the audit was incomplete. */
-  healthScore: {
-    score: number | null
-    grade: 'A' | 'B' | 'C' | 'D' | 'F' | '?'
-    projectedScore: number | null
-  }
   buckets: Array<{
     bucket: string
     status: 'scanned' | 'partial' | 'failed'
@@ -347,7 +344,7 @@ export interface PublicAccessBlock {
 }
 
 export type ConfigSection =
-  'policy' | 'cors' | 'lifecycle' | 'publicAccessBlock' | 'encryption' | 'referer'
+  'acl' | 'policy' | 'cors' | 'lifecycle' | 'publicAccessBlock' | 'encryption' | 'referer'
 
 export interface BucketView {
   bucket: string
@@ -391,6 +388,7 @@ export interface CorsProbeResult {
 export type Intent =
   | { type: 'config'; section: ConfigSection; value: unknown; baseVersion: string }
   | { type: 'fix'; fix: FixId; corsRule?: CorsRule }
+  | { type: 'goal'; goal: string }
   | { type: 'delete'; items: Array<{ key: string; versionId?: string }> }
   | { type: 'undelete'; keys: string[] }
   | {
@@ -441,6 +439,7 @@ export type ChangeOp = {
     | 'share'
     | 'put'
     | 'plan'
+    | 'goal'
   steps?: PlanStep[]
   section?: ConfigSection
   key?: string
@@ -451,7 +450,7 @@ export type ChangeOp = {
   expiresInSec?: number
 }
 
-export type RiskCode = 'data_loss' | 'public_access' | 'lockout' | 'overwrite' | 'cost'
+export type RiskCode = 'data_loss' | 'public_access' | 'lockout' | 'overwrite' | 'cost' | 'goal'
 
 export interface PlanStep {
   connectionId: string
@@ -501,6 +500,13 @@ export interface ChangeView {
   undoneBy?: string
   undoable: boolean
   undoBlocker?: string
+  /** Two measurements of the buckets whose lifecycle rules it changed. Only with a single change. */
+  sizes?: Array<{
+    connection: string
+    bucket: string
+    before: { date: string; bytes: number }
+    now: { date: string; bytes: number }
+  }>
   receipt?: {
     finishedAt: string
     itemsTotal: number
@@ -571,7 +577,7 @@ export interface WorkbenchState {
   mcpProblems: string[]
 }
 
-export type ActiveTab = 'objects' | 'insights' | 'governance'
+export type ActiveTab = 'home' | 'objects' | 'insights' | 'governance'
 
 export interface FixCard {
   kind: 'fix'
@@ -606,3 +612,71 @@ export interface InsightCard {
 }
 
 export type AgentActionCard = { kind: 'change'; changeId: string } | FixCard | SqlCard | InsightCard
+
+export interface GoalInput {
+  kind: 'private' | 'retention' | 'tiering' | 'cleanup' | 'capacity'
+  deleteAfterDays?: number
+  keepDays?: number
+  afterDays?: number
+  to?: 'infrequent' | 'archive'
+  uploadsDays?: number
+  oldVersionsDays?: number
+  maxBytes?: number
+  maxGrowthBytes?: number
+  /** Empty lists mean all. */
+  connections?: string[]
+  buckets?: string[]
+  prefixes?: string[]
+  exceptions?: Array<{ connection?: string; bucket: string; prefix?: string; reason: string }>
+}
+
+export type GoalStatus = 'met' | 'unmet' | 'unknown' | 'exempt'
+
+export interface GoalBucket {
+  connection: string
+  bucket: string
+  status: GoalStatus
+  /** What is wrong, or why it is not known. */
+  why: string[]
+  notes: string[]
+  /** Of the exception. */
+  reason?: string
+  checkedAt?: string
+}
+
+export interface GoalReport {
+  id: string
+  text: string
+  input: GoalInput
+  counts: Record<GoalStatus, number>
+  buckets: GoalBucket[]
+}
+
+export interface BucketRow {
+  connection: string
+  provider: CloudProvider
+  bucket: string
+  region?: string
+  bytes?: number
+  objects?: number
+  asOf?: string
+  source?: string
+  growth?: { bytes: number; days: number }
+  /** Why the size is missing, or not the newest. */
+  sizeError?: string
+}
+
+export interface Overview {
+  progress: {
+    running: boolean
+    startedAt?: string
+    finishedAt?: string
+    done: number
+    total: number
+  }
+  goals: GoalReport[]
+  buckets: BucketRow[]
+  failures: Array<{ connection: string; error: string }>
+  read: boolean
+  demo: boolean
+}

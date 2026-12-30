@@ -23,6 +23,7 @@ it('knows every write method of a driver', () => {
     'copyObject',
     'createBucket',
     'deleteObjects',
+    'putBucketAcl',
     'putBucketCors',
     'putBucketEncryption',
     'putBucketLifecycle',

@@ -1,5 +1,5 @@
 import type { Lang } from './i18n'
-import type { ChangeView, Intent, ObjectEntry } from './types'
+import type { ChangeView, GoalBucket, GoalInput, Intent, ObjectEntry, Overview } from './types'
 import { toChinese } from './zh'
 
 export class ApiError extends Error {
@@ -197,6 +197,31 @@ export interface PlanRequest {
 }
 
 export const proposePlan = (plan: PlanRequest) => post<ChangeView>('/api/changes', plan)
+
+/** Several buckets that should meet one goal, as one plan. */
+export const proposeGoalFix = (id: string, buckets: Array<{ conn: string; bucket: string }>) =>
+  post<ChangeView>(`/api/goals/${encodeURIComponent(id)}/fix`, { buckets })
+
+/** Adds a goal, changes the one with this id, or removes it when no goal is given. */
+export const saveGoal = (goal: GoalInput | null, id?: string) =>
+  post<ChangeView>('/api/goals', { goal: goal ?? undefined, id, remove: goal === null })
+
+/** `read`: also read the buckets that are not known yet. Ask again without it until that has ended. */
+export const previewGoal = (goal: GoalInput, id: string | undefined, read: boolean) =>
+  post<{ text: string; buckets: GoalBucket[]; running: boolean }>('/api/goals/preview', {
+    goal,
+    id,
+    read,
+  })
+
+/** The stored state, and how far a run that reads it again has come. */
+export const fetchOverview = () => apiJson<Overview>('/api/overview')
+
+/** Reads again what is old, or everything. Answers at once. */
+export const refreshOverview = (force = false) => post<Overview>('/api/overview/refresh', { force })
+
+export const dismissSuggestion = (conn: string, bucket: string, code: string, on: boolean) =>
+  post('/api/suggestions/dismiss', { conn, bucket, code, on })
 
 export const fetchChange = (id: string) =>
   apiJson<ChangeView>(`/api/changes/${encodeURIComponent(id)}`)

@@ -4,13 +4,30 @@
 
 Not released yet.
 
+Say once what must stay true about your buckets. The first page shows what does not meet it, one approval fixes it, and changes that would break it are stopped.
+
+### Before you upgrade
+
+- **An older version cannot open the state file after this one.** Copy `~/.storage-agent/state.db` first if you may want to go back.
+- **Not tested with a real Baidu account.** Requests with a wrong key reach the real service, but no successful answer has been seen. Use the connection check, and send its result if something is missing.
+- The health score and its grades are gone, also from `sagent audit --json`. The exit codes are the same.
+- `⌘1` is now the first page. Files, Insights and Governance moved to `⌘2`, `⌘3` and `⌘4`.
+
 ### New
 
+- **Goals.** Five kinds: not public, how long to keep, move to colder storage, clean up unfinished uploads and old versions, size or growth. A goal can be limited to connections, buckets and folders, and can have exceptions with a reason. Say it to the agent or fill in a form; you confirm the exact sentence. What cannot be judged is "unknown", never "met".
+- **First page.** For each goal how many buckets meet it, and below that every bucket with size, object count and growth over 30 days. Only settings and monitoring are read, never a listing of objects.
+- **One plan for a goal**, for up to 100 buckets, approved once and checked again afterwards. A bucket that fails does not stop the others.
+- **Changes that break a goal are refused**, whoever proposes them, and the goal is named. They are checked when proposed and again when applied.
+- `sagent goals` and `sagent check` for scripts and CI. MCP clients and the agent can read goals and propose them.
+- **Bucket ACLs** can be set to one of the standard values. An ACL with grants of its own is left alone.
+- Suggestions of the audit can be put away. What a goal judges is no longer listed there a second time.
 - **Baidu BOS over its own API, without the Baidu SDK.** Lifecycle and CORS rules can be changed. Size, object count and trend come from Baidu Cloud Monitor, for up to 100 buckets in one request. Rules this app does not fully understand are kept as they are.
 - **Connection check.** The check next to a connection, or `sagent doctor --live`, tries each read and shows what the provider answers. The result has no keys, bucket names or object names. Nothing is written.
 
 ### Fixed
 
+- Two programs that opened a new or upgraded state file at the same moment could fail with "database is locked".
 - **BOS connections saved before v62 had no bucket totals.** They were saved as "S3-compatible", and only the new "Baidu BOS" type asked Baidu Cloud Monitor. Every connection to a `bcebos.com` address now counts as BOS, without saving it again. `bj.bcebos.com` and `<bucket>.bj.bcebos.com` work too.
 - **The reason was wrong.** Whatever made Baidu refuse, the page said that a permission was missing. It now shows the answer of Baidu.
 - One storage class that Baidu refuses no longer hides the others.

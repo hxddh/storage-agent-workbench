@@ -2,6 +2,8 @@
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
+import { parseGoal } from '../src/goals/input.js'
+import { goalText } from '../src/goals/scope.js'
 import { toChinese } from '../web/src/zh.js'
 
 const FILES = [
@@ -33,6 +35,7 @@ const FILES = [
   ...['bos', 'cos', 'errors', 'monitoring', 'oss', 'registry', 's3', 'sandbox', 'shared'].map(
     (f) => `drivers/${f}`,
   ),
+  ...['evaluate', 'guard', 'input', 'overview', 'remedy'].map((f) => `goals/${f}`),
   'agent/loop',
   'agent/model',
   'storage/presigned',
@@ -47,6 +50,10 @@ const NOT_SHOWN =
 function fill(node: ts.Expression): string {
   const word = ts.isConditionalExpression(node) ? node.whenTrue : undefined
   if (word && ts.isStringLiteral(word) && /^\w+$/.test(word.text)) return word.text
+  // Helpers of the goals: a number of days, and " under a folder", which can be empty.
+  const helper = ts.isCallExpression(node) ? node.expression.getText() : ''
+  if (helper === 'days') return '7 days'
+  if (helper === 'under') return ''
   const noun = ts.isCallExpression(node) && node.expression.getText() === 'plural'
   return noun ? `7 ${(node.arguments[1] as ts.StringLiteral).text}s` : '7'
 }
@@ -80,12 +87,14 @@ function sentences(file: string): string[] {
       node.arguments?.forEach(collect)
     } else if (
       ts.isCallExpression(node) &&
-      /\b(notes|warnings|reasons|problems)\.push$|\.(warn|problem)$/.test(node.expression.getText())
+      /\b(notes|warnings|reasons|problems|unknown)\.push$|\.(warn|problem)$|^(skip|unsupported|invalid)$/.test(
+        node.expression.getText(),
+      )
     ) {
       node.arguments.forEach(collect)
     } else if (
       ts.isPropertyAssignment(node) &&
-      /^(message|fix|detail|title|diagnosis|reason|remediation|warnings)$/.test(
+      /^(message|fix|detail|title|diagnosis|reason|remediation|warnings|none|late|unknown)$/.test(
         node.name.getText(),
       ) &&
       // Titles of changes are built in the web code from the change itself.
@@ -98,7 +107,9 @@ function sentences(file: string): string[] {
     ts.forEachChild(node, visit)
   }
   visit(source)
-  return [...new Set(out)].filter((s) => /[A-Za-z]{2,} [A-Za-z(]/.test(s) && !NOT_SHOWN.test(s))
+  // These two are the start of a sentence.
+  const whole = file === 'goals/evaluate' ? out.map((s) => s.replace(/[^.]$/, '$&.')) : out
+  return [...new Set(whole)].filter((s) => /[A-Za-z]{2,} [A-Za-z(]/.test(s) && !NOT_SHOWN.test(s))
 }
 
 describe('Chinese texts', () => {
@@ -106,6 +117,47 @@ describe('Chinese texts', () => {
     const found = sentences(file)
     const missing = found.filter((s) => !/[\u4e00-\u9fff]/.test(toChinese(s)))
     expect(missing.join('\n')).toBe('')
+  })
+
+  it('say a goal in one sentence', () => {
+    const goal = (input: object) => toChinese(goalText(parseGoal(input)))
+    expect(goal({ kind: 'private' })).toBe('不公开：所有桶')
+    expect(
+      goal({
+        kind: 'retention',
+        deleteAfterDays: 30,
+        keepDays: 7,
+        connections: ['prod'],
+        buckets: ['app-*', 'web'],
+        prefixes: ['logs/', 'tmp/'],
+      }),
+    ).toBe('至少保留 7 天；30 天后删除：prod 的 app-*、web，目录 logs/、tmp/')
+    expect(
+      goal({
+        kind: 'private',
+        exceptions: [
+          { bucket: 'site', reason: 'public: on purpose' },
+          { bucket: 'b', prefix: 'img/', reason: '官网' },
+        ],
+      }),
+    ).toBe('不公开：所有桶，例外：site (public: on purpose), b/img/ (官网)')
+    expect(goal({ kind: 'cleanup', uploadsDays: 7, oldVersionsDays: 1 })).toBe(
+      '未完成的上传 7 天后清理；旧版本 1 天后清理：所有桶',
+    )
+    expect(goal({ kind: 'capacity', maxBytes: 1024 ** 4, maxGrowthBytes: 1024 ** 3 })).toBe(
+      '最多 1 TiB；30 天内最多增长 1 GiB：所有桶',
+    )
+    expect(goal({ kind: 'tiering', afterDays: 90, to: 'archive', buckets: ['b'] })).toBe(
+      '90 天后转为归档：b',
+    )
+    expect(
+      toChinese(
+        'This breaks the goal "Not public: all buckets". The bucket ACL is public-read. Change the goal first, or add an exception to it.',
+      ),
+    ).toBe('这违反目标“不公开：所有桶”。桶的 ACL 是 public-read。请先修改目标，或给它加一个例外。')
+    expect(
+      toChinese('No rule deletes the objects under "a/". No rule deletes the objects under "b/".'),
+    ).toBe('"a/" 下没有规则会删除对象。"b/" 下没有规则会删除对象。')
   })
 
   it('keep names and numbers, and translate what they contain', () => {
