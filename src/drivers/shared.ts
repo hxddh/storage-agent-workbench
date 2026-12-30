@@ -1,6 +1,6 @@
 /** Helpers the S3, OSS and COS drivers have in common. */
 import { addAbortSignal, Readable } from 'node:stream'
-import { classifyStorageError, storageErrorCode } from './errors.js'
+import { classifyStorageError, storageErrorCode, storageErrorStatus } from './errors.js'
 import type {
   DeleteObjectItem,
   DeleteObjectsResult,
@@ -286,12 +286,28 @@ export async function deleteInBatches(
  * else marks the section unsupported or unreadable, except a missing bucket, which fails the whole
  * read. `never` lists the sections this driver has no way to read.
  */
+/** Status, code and message as the provider gave them. */
+export function providerWords(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err)
+  const code = storageErrorCode(err)
+  const status = storageErrorStatus(err)
+  return [
+    status && `HTTP ${status}`,
+    code && !message.startsWith(code) ? code : '',
+    message.split('\n')[0]!.slice(0, 300),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
 export function sectionReader(
   never: GovernanceSection[] = [],
   isUnsupported: (err: unknown) => boolean = () => false,
 ) {
   const unreadable = new Set<GovernanceSection>()
   const unsupported = new Set<GovernanceSection>(never)
+  /** What the provider said, by section. */
+  const errors: Partial<Record<GovernanceSection, string>> = {}
   const read = async <T>(
     sections: GovernanceSection | GovernanceSection[],
     load: () => Promise<T>,
@@ -304,13 +320,17 @@ export function sectionReader(
     } catch (err) {
       if (classifyStorageError(err) === 'bucket_not_found') throw err
       if (absent?.test(storageErrorCode(err))) return null
-      for (const s of all) (isUnsupported(err) ? unsupported : unreadable).add(s)
+      for (const s of all) {
+        ;(isUnsupported(err) ? unsupported : unreadable).add(s)
+        errors[s] = providerWords(err)
+      }
       return null
     }
   }
   const report = () => ({
     ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
     ...(unsupported.size > 0 ? { unsupportedSections: [...unsupported] } : {}),
+    ...(Object.keys(errors).length > 0 ? { sectionErrors: errors } : {}),
   })
   return { unreadable, unsupported, read, report }
 }

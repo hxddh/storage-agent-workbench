@@ -1,6 +1,6 @@
 {
   "name": "storage-agent",
-  "version": "62.0.1",
+  "version": "63.0.0",
   "description": "A workbench and agent for object storage: AWS S3, Alibaba Cloud OSS, Tencent Cloud COS, Cloudflare R2, MinIO and S3-compatible stores. Every write goes through one path that shows it first, never overwrites newer data unasked, and leaves a receipt.",
   "type": "module",
   "license": "Apache-2.0",

@@ -1,14 +1,20 @@
 # Changelog
 
-## 62.0.1
+## 63.0.0
 
-Size and object count of Baidu BOS buckets.
+Not released yet.
 
-- **BOS connections saved before v62 had no bucket totals.** They were saved as "S3-compatible", and only the new "Baidu BOS" type asked Baidu Cloud Monitor. Every connection to a `bcebos.com` address now counts as BOS, without saving it again. `bj.bcebos.com` and `<bucket>.bj.bcebos.com` work too: they are changed to the address for the S3 protocol.
+### New
+
+- **Baidu BOS over its own API, without the Baidu SDK.** Lifecycle and CORS rules can be changed. Size, object count and trend come from Baidu Cloud Monitor, for up to 100 buckets in one request. Rules this app does not fully understand are kept as they are.
+- **Connection check.** The check next to a connection, or `sagent doctor --live`, tries each read and shows what the provider answers. The result has no keys, bucket names or object names. Nothing is written.
+
+### Fixed
+
+- **BOS connections saved before v62 had no bucket totals.** They were saved as "S3-compatible", and only the new "Baidu BOS" type asked Baidu Cloud Monitor. Every connection to a `bcebos.com` address now counts as BOS, without saving it again. `bj.bcebos.com` and `<bucket>.bj.bcebos.com` work too.
 - **The reason was wrong.** Whatever made Baidu refuse, the page said that a permission was missing. It now shows the answer of Baidu.
-- One storage class that Baidu refuses no longer hides the others. The page names what is not included.
-- A key that may list buckets but not read their ACL gets totals too. When there are no daily values, hourly ones are used.
-- Not yet tested with a real Baidu account. The addresses and the request format were checked against the real service without one.
+- One storage class that Baidu refuses no longer hides the others.
+- A key that may list buckets but not read their ACL gets totals too.
 
 ## 62.0.0
 

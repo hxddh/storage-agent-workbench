@@ -86,10 +86,10 @@ export function signTencent(
   return `TC3-HMAC-SHA256 Credential=${keys.accessKeyId}/${scope}, SignedHeaders=content-type;host, Signature=${signature}`
 }
 
-/** bce-auth-v1 for a GET request: https://cloud.baidu.com/doc/Reference/s/njwvz1yfu */
+/** bce-auth-v1: https://cloud.baidu.com/doc/Reference/s/njwvz1yfu */
 export function signBaidu(
   keys: Keys,
-  request: { url: URL; headers: Record<string, string> },
+  request: { method?: string; url: URL; headers: Record<string, string> },
   now: Date,
 ): string {
   const prefix = `bce-auth-v1/${keys.accessKeyId}/${now.toISOString().replace(/\.\d+/, '')}/1800`
@@ -99,7 +99,12 @@ export function signBaidu(
     .map(([k, v]) => `${encode(k)}:${encode(v)}`)
     .sort()
   const names = headers.map((h) => h.split(':')[0]).join(';')
-  const canonical = ['GET', request.url.pathname, query.join('&'), headers.join('\n')].join('\n')
+  const canonical = [
+    request.method ?? 'GET',
+    request.url.pathname,
+    query.join('&'),
+    headers.join('\n'),
+  ].join('\n')
   return `${prefix}/${names}/${hmac(key, canonical).digest('hex')}`
 }
 
@@ -426,68 +431,159 @@ const BOS_METRICS: Array<[storageClass: string, bytes: string, objects: string]>
   ['MAZ_STANDARD_IA', 'BucketMAZStandardIASpaceUsedBytes', 'BucketMAZStandardIAObjectCount'],
 ]
 
-/** https://cloud.baidu.com/doc/BCM/s/9jwvym3kb */
-export async function bosBucketTotals(
+const BOS_SERIES = BOS_METRICS.flatMap(([storageClass, bytes, objects]) => [
+  { storageClass, kind: 'bytes' as const, metric: bytes },
+  { storageClass, kind: 'objects' as const, metric: objects },
+])
+type BosSeries = (typeof BOS_SERIES)[number]
+interface BosPoint {
+  average?: number
+  timestamp: string
+}
+
+const BCM = 'Baidu Cloud Monitor'
+/** Most buckets that one request may ask for: https://cloud.baidu.com/doc/BCM/s/qlu15rkn3 */
+const BCM_BATCH = 100
+
+async function askBcm(keys: Keys, url: URL, now: Date, body?: unknown, signal?: AbortSignal) {
+  const method = body === undefined ? 'GET' : 'POST'
+  const headers: Record<string, string> = {
+    'x-bce-date': `${now.toISOString().slice(0, 19)}Z`,
+    ...(keys.sessionToken ? { 'x-bce-security-token': keys.sessionToken } : {}),
+  }
+  const authorization = signBaidu(keys, { method, url, headers }, now)
+  const { status, json } = await send(
+    BCM,
+    url,
+    {
+      method,
+      headers: {
+        ...headers,
+        authorization,
+        ...(body === undefined ? {} : { 'content-type': 'application/json; charset=utf-8' }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    },
+    signal,
+  )
+  if (status !== 200) {
+    throw refused(
+      BCM,
+      String(json.code ?? status),
+      json.message ?? '',
+      'reading Cloud Monitor (BCM)',
+    )
+  }
+  return json
+}
+
+/** One value for each day: the last one that was measured. */
+function bosDays(series: BosSeries, list: BosPoint[]): Point[] {
+  const days = new Map<string, Point>()
+  for (const p of list) {
+    if (!Number.isFinite(p.average)) continue
+    const point = { ...series, at: Date.parse(p.timestamp), date: p.timestamp.slice(0, 10) }
+    const old = days.get(point.date)
+    if (!old || old.at <= point.at) days.set(point.date, { ...point, value: p.average! })
+  }
+  return [...days.values()]
+}
+
+const bosSpan = (now: Date) => ({
+  // Baidu keeps 40 days: https://cloud.baidu.com/doc/BOS/s/slkroxiw3
+  startTime: `${new Date(now.getTime() - 40 * DAY).toISOString().slice(0, 19)}Z`,
+  endTime: `${now.toISOString().slice(0, 19)}Z`,
+})
+
+/** All metrics of up to 100 buckets in one request. Buckets without any value are left out. */
+export async function bosBatch(
+  keys: Keys,
+  region: string,
+  accountId: string,
+  buckets: string[],
+  { signal, baseUrl, now = new Date() }: Options,
+): Promise<Map<string, BucketTotals>> {
+  const url = new URL(
+    '/csm/api/v2/data/metricAllData',
+    baseUrl ?? `https://bcm.${region}.baidubce.com`,
+  )
+  const json = await askBcm(
+    keys,
+    url,
+    now,
+    {
+      userId: accountId,
+      scope: 'BCE_BOS',
+      region,
+      type: 'Instance',
+      metricNames: BOS_SERIES.map((s) => s.metric),
+      statistics: ['average'],
+      dimensions: buckets.map((value) => [{ name: 'BucketId', value }]),
+      cycle: 86_400,
+      ...bosSpan(now),
+    },
+    signal,
+  )
+  const metrics = json.metrics ?? json.result?.metrics
+  if (!Array.isArray(metrics)) {
+    throw refused(
+      BCM,
+      String(json.code ?? 'no metrics'),
+      json.message ?? '',
+      'reading Cloud Monitor (BCM)',
+    )
+  }
+  const points = new Map<string, Point[]>()
+  for (const m of metrics) {
+    const bucket = m.dimensions?.find?.((d: { name: string }) => d.name === 'BucketId')?.value
+    const series = BOS_SERIES.find((s) => s.metric === m.metricName)
+    if (!bucket || !series || !Array.isArray(m.dataPoints)) continue
+    points.set(bucket, [...(points.get(bucket) ?? []), ...bosDays(series, m.dataPoints)])
+  }
+  const out = new Map<string, BucketTotals>()
+  for (const [bucket, list] of points) {
+    if (list.some((p) => p.kind === 'bytes')) out.set(bucket, combine(BCM, list, []))
+  }
+  return out
+}
+
+/** One metric at a time: https://cloud.baidu.com/doc/BCM/s/9jwvym3kb */
+export async function bosOneByOne(
   keys: Keys,
   region: string,
   accountId: string,
   bucket: string,
-  { signal, baseUrl, now = new Date() }: Options = {},
+  { signal, baseUrl, now = new Date() }: Options,
 ): Promise<BucketTotals> {
-  const service = 'Baidu Cloud Monitor'
   const base = baseUrl ?? `https://bcm.${region}.baidubce.com`
-  const time = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}Z`
-  const metrics = BOS_METRICS.flatMap(([storageClass, bytes, objects]) => [
-    { storageClass, kind: 'bytes' as const, metric: bytes },
-    { storageClass, kind: 'objects' as const, metric: objects },
-  ])
-  const read = async (m: (typeof metrics)[number], periodSeconds: number): Promise<Point[]> => {
+  const read = async (m: BosSeries, periodSeconds: number): Promise<Point[]> => {
     const url = new URL(`/json-api/v1/metricdata/${encode(accountId)}/BCE_BOS/${m.metric}`, base)
     url.search = new URLSearchParams({
       dimensions: `BucketId:${bucket}`,
       'statistics[]': 'average',
       periodInSecond: String(periodSeconds),
-      // Baidu keeps 40 days: https://cloud.baidu.com/doc/BOS/s/slkroxiw3
-      startTime: time(now.getTime() - 40 * DAY),
-      endTime: time(now.getTime()),
+      ...bosSpan(now),
     }).toString()
-    const headers: Record<string, string> = {
-      'x-bce-date': time(now.getTime()),
-      ...(keys.sessionToken ? { 'x-bce-security-token': keys.sessionToken } : {}),
-    }
-    const { status, json } = await send(
-      service,
-      url,
-      { headers: { ...headers, authorization: signBaidu(keys, { url, headers }, now) } },
-      signal,
-    )
-    if (status !== 200 || !Array.isArray(json.dataPoints)) {
+    const json = await askBcm(keys, url, now, undefined, signal)
+    if (!Array.isArray(json.dataPoints)) {
       throw refused(
-        service,
-        String(json.code ?? status),
+        BCM,
+        String(json.code ?? 'no dataPoints'),
         json.message ?? '',
         'reading Cloud Monitor (BCM)',
       )
     }
-    // One value for each day: the last one that was measured.
-    const days = new Map<string, Point>()
-    for (const p of json.dataPoints as Array<{ average?: number; timestamp: string }>) {
-      if (!Number.isFinite(p.average)) continue
-      const point = { ...m, at: Date.parse(p.timestamp), date: p.timestamp.slice(0, 10) }
-      const old = days.get(point.date)
-      if (!old || old.at <= point.at) days.set(point.date, { ...point, value: p.average! })
-    }
-    return [...days.values()]
+    return bosDays(m, json.dataPoints)
   }
   const readAll = async (periodSeconds: number) => {
     const notes: string[] = []
-    const points = await inTurn(metrics, async (m) => {
+    const points = await inTurn(BOS_SERIES, async (m) => {
       try {
         return await read(m, periodSeconds)
       } catch (err) {
         // A class that this region does not have must not hide the others. The first one, which is
         // asked alone, stands for the key and the account.
-        if (signal?.aborted || m === metrics[0]) throw err
+        if (signal?.aborted || m === BOS_SERIES[0]) throw err
         notes.push(`Not included: ${m.storageClass}. ${(err as Error).message}`)
         return []
       }
@@ -497,5 +593,49 @@ export async function bosBucketTotals(
   let found = await readAll(86_400)
   // The documentation does not say for which periods BOS keeps values, and its example is shorter.
   if (found.points.length === 0) found = await readAll(3600)
-  return combine(service, found.points, found.notes)
+  return combine(BCM, found.points, found.notes)
+}
+
+/** Totals of many buckets. What the shared request does not answer is asked for bucket by bucket. */
+export async function bosTotals(
+  keys: Keys,
+  region: string,
+  accountId: string,
+  buckets: string[],
+  opts: Options = {},
+): Promise<Map<string, BucketTotals | Error>> {
+  const out = new Map<string, BucketTotals | Error>()
+  for (let i = 0; i < buckets.length; i += BCM_BATCH) {
+    const part = buckets.slice(i, i + BCM_BATCH)
+    const batch = await bosBatch(keys, region, accountId, part, opts).catch((err) => {
+      if (opts.signal?.aborted) throw err
+      return new Map<string, BucketTotals>()
+    })
+    for (const [name, totals] of batch) if (part.includes(name)) out.set(name, totals)
+  }
+  const missing = buckets.filter((b) => !out.has(b))
+  for (let i = 0; i < missing.length; i += 4) {
+    await Promise.all(
+      missing.slice(i, i + 4).map(async (bucket) => {
+        const totals = await bosOneByOne(keys, region, accountId, bucket, opts).catch((err) => {
+          if (opts.signal?.aborted) throw err
+          return err as Error
+        })
+        out.set(bucket, totals)
+      }),
+    )
+  }
+  return out
+}
+
+export async function bosBucketTotals(
+  keys: Keys,
+  region: string,
+  accountId: string,
+  bucket: string,
+  opts: Options = {},
+): Promise<BucketTotals> {
+  const totals = (await bosTotals(keys, region, accountId, [bucket], opts)).get(bucket)!
+  if (totals instanceof Error) throw totals
+  return totals
 }

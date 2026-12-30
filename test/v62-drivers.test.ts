@@ -378,13 +378,17 @@ describe('bos', () => {
     expect(url.searchParams.get('X-Amz-Credential')).toContain('/gz/s3/')
 
     const d = s3('bos', { region: 'bj' })
-    for (const section of ['policy', 'cors', 'lifecycle', 'encryption'] as const) {
+    for (const section of ['policy', 'encryption'] as const) {
       expect(canWriteSection(d, section), section).toBe(false)
     }
     handler = (r) =>
       r.query.has('uploads')
         ? { body: '<ListMultipartUploadsResult></ListMultipartUploadsResult>' }
-        : { body: '<Result></Result>' }
+        : r.query.has('lifecycle')
+          ? { status: 404, body: '{"code":"NoLifecycleConfiguration","message":"none"}' }
+          : r.query.has('cors')
+            ? { status: 404, body: '{"code":"NoSuchCORSConfiguration","message":"none"}' }
+            : { body: '<Result></Result>' }
     const gov = await d.getBucketGovernance('b')
     expect(gov.unreadableSections).toBeUndefined()
     expect(gov).toMatchObject({
@@ -660,8 +664,8 @@ describe('bucket totals', () => {
       totalBytes: 5,
       classes: [{ storageClass: 'STANDARD', bytes: 5 }],
     })
-    expect(log[0]!.path).toMatch(/^\/json-api\/v1\/metricdata\/u1\/BCE_BOS\//)
-    expect(log[0]!.query.get('dimensions')).toBe('BucketId:b')
+    expect(log[1]!.path).toMatch(/^\/json-api\/v1\/metricdata\/u1\/BCE_BOS\//)
+    expect(log[1]!.query.get('dimensions')).toBe('BucketId:b')
   })
 
   const bosPoint = (average: number, timestamp = '2026-12-29T00:00:00Z') => ({ average, timestamp })
@@ -748,8 +752,9 @@ describe('bucket totals', () => {
       provider: 'bos',
       totals: { state: 'known', totals: { totalBytes: 1e15, objectCount: 1e10 } },
     })
-    expect(asked).toHaveLength(12)
-    expect(asked[0]).toBe(
+    // The shared request, which this answer does not suit, and then one for each metric.
+    expect(asked).toHaveLength(13)
+    expect(asked[1]).toBe(
       'bcm.bj.baidubce.com/json-api/v1/metricdata/acct1/BCE_BOS/BucketSpaceUsedBytes',
     )
   })

@@ -995,6 +995,58 @@ const TEXT: Array<[en: string, zh: string]> = [
     '这个文件不是 UTF-8 文本：里面有很多零字节，可能是没有字节序标记的 UTF-16。请先转成 UTF-8。',
   ],
 
+  // Connection check
+  ['List buckets', '列出桶'],
+  ['List objects', '列出对象'],
+  ['Read an object', '读取对象'],
+  ['List old versions', '列出旧版本'],
+  ['Size and object count of the bucket', '桶的容量和对象数'],
+  ['Account that owns the buckets', '桶所属的账号 ID'],
+  ['Cloud Monitor, one request for many buckets', '云监控：批量查询'],
+  ['Cloud Monitor, one request for each number', '云监控：逐项查询'],
+  ['Block public access', '阻止公开访问'],
+  ['Bucket policy', '桶策略'],
+  ['Bucket ACL', '桶 ACL'],
+  ['Lifecycle rules', '生命周期规则'],
+  ['CORS rules', '跨域规则'],
+  ['Versioning', '版本控制'],
+  ['Default encryption', '默认加密'],
+  ['Object ownership', '对象所有权'],
+  ['Referer list', '防盗链'],
+  ['Access logging', '访问日志'],
+  ['Unfinished uploads', '未完成的上传'],
+  ['Bucket settings', '桶设置'],
+  ['Everything else', '其余项目'],
+  ['Works', '正常'],
+  ['Works. The bucket has no objects at the top.', '正常。桶的第一层没有对象。'],
+  ['{} found', '找到 $1 个'],
+  ['No object to try it on.', '没有对象可以试读。'],
+  [
+    'No bucket to try it on. Name one that this key may read.',
+    '没有可以检查的桶。请先打开一个这个密钥能读的桶。',
+  ],
+  ['From {}, measured {}, {} days of history', '来自 $1，统计时间 $2，有 $3 天的历史'],
+  ['{} days, last one {}', '$1 天的数据，最近一天是 $2'],
+  ['{} characters', '已取得（$1 个字符）'],
+  ['The answer has no values for this bucket.', '有应答，但没有这个桶的数据。'],
+  ['Not offered by this storage.', '这种存储没有这个功能。'],
+  ['Could not be read.', '读不到。'],
+  ['The bucket was not found.', '找不到这个桶。'],
+  ['No answer within 45 seconds.', '45 秒内没有应答。'],
+
+  // Baidu BOS
+  ['BOS did not say which account owns these buckets.', 'BOS 没有说明这些桶属于哪个账号。'],
+  [
+    'A BOS lifecycle rule does exactly one thing, but "{}" has {} actions. Use one rule for each action.',
+    'BOS 的一条生命周期规则只能做一件事，但“$1”有 $2 个动作。请每个动作写一条规则。',
+  ],
+  [
+    'Rule "{}": a minimum object size cannot be set for BOS here.',
+    '规则“$1”：这里不能给 BOS 设置最小对象大小。',
+  ],
+  ['BOS gave {} rules in an unknown form.', 'BOS 返回的 $1 规则格式无法识别。'],
+  ['BOS gave an answer that is not JSON.', 'BOS 返回的内容不是 JSON。'],
+
   // Totals from the clouds
   [
     '{} refused the request. Allow {} for this key to see bucket totals.',

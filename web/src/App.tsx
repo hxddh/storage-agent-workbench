@@ -9,6 +9,7 @@ import {
   useChangeFlow,
 } from './changes'
 import { BrandMark } from './components/BrandMark'
+import { CheckupDialog } from './components/CheckupDialog'
 import { CommandPaletteModal } from './components/CommandPalette'
 import { CopilotSidebar } from './components/CopilotSidebar'
 import { Dialog } from './components/Dialog'
@@ -211,6 +212,7 @@ export function App() {
   const [prefix, setPrefix] = useState('')
   const [inspectedKey, setInspectedKey] = useState<string | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
+  const [checkupConn, setCheckupConn] = useState('')
   const [activeTab, setActiveTab] = useState<ActiveTab>('objects')
   const [insightsMode, setInsightsMode] = useState<{
     mode: 'space' | 'lakehouse'
@@ -1002,6 +1004,7 @@ export function App() {
                 if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
               }}
               onRefreshConn={(id) => void loadBuckets(id)}
+              onCheckConn={setCheckupConn}
               onCreateBucket={async (connId, name) => {
                 const done = await changes.api.run({
                   conn: connId,
@@ -1227,6 +1230,15 @@ export function App() {
           }}
           onNotify={notify}
         />
+
+        {checkupConn && (
+          <CheckupDialog
+            lang={lang}
+            conn={checkupConn}
+            bucket={checkupConn === activeConn ? activeBucket || undefined : undefined}
+            onClose={() => setCheckupConn('')}
+          />
+        )}
 
         <ModelSetupModal
           lang={lang}

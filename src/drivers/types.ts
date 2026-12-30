@@ -165,6 +165,8 @@ export interface BucketGovernance {
    * is a placeholder too: it is neither a failed read nor a sign that the bucket is safe.
    */
   unsupportedSections?: GovernanceSection[]
+  /** What the provider said for the sections above, in its own words. */
+  sectionErrors?: Partial<Record<GovernanceSection, string>>
 }
 
 export interface ConnectionTestResult {
@@ -301,6 +303,8 @@ export interface StorageDriver {
     rules: LifecycleRuleView[],
     opts?: { transitionMinSize?: string },
   ): Promise<void>
+  /** Throws when the store cannot hold these rules, before anything is proposed. */
+  checkLifecycle?(bucket: string, rules: LifecycleRuleView[]): void
   /** `null` removes the default-encryption configuration. */
   putBucketEncryption?(bucket: string, cfg: EncryptionConfig | null): Promise<void>
   /** `null` restores the provider default (no referer restriction). */
@@ -310,6 +314,13 @@ export interface StorageDriver {
    * bucket size. Throws when they cannot be read (no permission, no data yet): that is "unknown".
    */
   getBucketTotals?(bucket: string, signal?: AbortSignal): Promise<BucketTotals>
+  /** The same for many buckets in few requests, where the provider has that. */
+  getManyTotals?(
+    buckets: string[],
+    signal?: AbortSignal,
+  ): Promise<Map<string, BucketTotals | Error>>
+  /** Requests of this provider that the connection check runs one by one. */
+  probes?(bucket: string): Array<{ what: string; run: () => Promise<string> }>
   /** Discover configured offline bucket inventory exports (e.g. AWS S3 Inventory). */
   listBucketInventories?(bucket: string): Promise<BucketInventoryConfig[]>
 }

@@ -40,6 +40,7 @@ import {
   PROVIDER_CATALOG,
 } from '../drivers/registry.js'
 import { type AuditReport, renderAuditHtml, runAudit, runDemoAudit } from '../engine/audit.js'
+import { checkConnection } from '../engine/checkup.js'
 import { probeCors } from '../engine/cors.js'
 import { scanDeletedObjects } from '../engine/deleted.js'
 import { analyzeBucketInventory, discoverBucketInventories } from '../engine/inventory.js'
@@ -568,6 +569,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         scans.clear()
         return { deleted: true, connections: listConnections() }
       },
+    ],
+
+    [
+      'GET',
+      '/api/connections/:id/checkup',
+      ({ params: [id], query }) => checkConnection(getDriver(id), query.get('bucket') ?? undefined),
     ],
 
     // ── Reads ───────────────────────────────────────────────────────────────────────────

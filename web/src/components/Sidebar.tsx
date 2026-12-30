@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Stethoscope,
   Sun,
   Trash2,
 } from 'lucide-react'
@@ -87,6 +88,7 @@ export function Sidebar(props: {
   onOpenChanges: () => void
   onToggleConn: (connId: string) => void
   onRefreshConn: (connId: string) => void
+  onCheckConn: (connId: string) => void
   onCreateBucket: (connId: string, name: string) => Promise<boolean>
   onSelectBucket: (connId: string, bucket: string) => void
   onDeleteConn: (connId: string) => void
@@ -276,6 +278,16 @@ export function Sidebar(props: {
                         >
                           <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
                         </button>
+                        {!conn.builtIn && (
+                          <button
+                            type="button"
+                            onClick={() => props.onCheckConn(conn.id)}
+                            title={props.lang === 'zh' ? '连接体检' : 'Check this connection'}
+                            className="btn-ghost rounded-md p-1"
+                          >
+                            <Stethoscope className="h-3 w-3" />
+                          </button>
+                        )}
                       </>
                     )}
                     {!conn.builtIn &&

@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { bosRuleFromFields } from '../drivers/bos.js'
 import { serializeCosLifecycleRule } from '../drivers/cos.js'
 import { serializeOssLifecycleRules } from '../drivers/oss.js'
 import { serializeS3LifecycleRule } from '../drivers/s3.js'
@@ -310,7 +311,7 @@ export const configInput = {
 } satisfies Record<ConfigSection, z.ZodType>
 
 /** True when our fields say everything the provider's own rule says. */
-function fullyDescribed(rule: LifecycleRuleView): boolean {
+export function fullyDescribed(rule: LifecycleRuleView): boolean {
   if (!rule.raw) return true
   try {
     // Each provider has its own shape. Parsed XML has text for numbers and no list for one item.
@@ -319,6 +320,10 @@ function fullyDescribed(rule: LifecycleRuleView): boolean {
         typeof x === 'number' ? String(x) : Array.isArray(x) && x.length === 1 ? x[0] : x,
       )
     const plain = { ...rule, raw: undefined }
+    // BOS names its bucket in each rule and refuses what it cannot express.
+    if (Array.isArray((rule.raw as { resource?: unknown }).resource)) {
+      return sameJson(text(bosRuleFromFields(rule)), text(rule.raw))
+    }
     return [
       serializeS3LifecycleRule(plain),
       serializeCosLifecycleRule(plain),

@@ -384,6 +384,13 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
               planned ? (planned.value as ConfigValues[typeof s]) : sectionFrom(gov, s),
             )
           : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
+      if (section === 'lifecycle') {
+        try {
+          driver.checkLifecycle?.(bucket, (value as ConfigValues['lifecycle']).rules)
+        } catch (err) {
+          throw new ChangeError('invalid', (err as Error).message)
+        }
+      }
       const op = configOp(section, before, value as ConfigValues[typeof section])
       let risks: Risk[] = []
       if (section === 'lifecycle') {

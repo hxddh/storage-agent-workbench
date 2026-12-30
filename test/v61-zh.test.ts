@@ -19,6 +19,7 @@ const FILES = [
   ].map((f) => `change/${f}`),
   ...[
     'audit',
+    'checkup',
     'cors',
     'inventory',
     'lakehouse',
@@ -29,7 +30,7 @@ const FILES = [
     'sql',
     'tabular',
   ].map((f) => `engine/${f}`),
-  ...['cos', 'errors', 'monitoring', 'oss', 'registry', 's3', 'sandbox', 'shared'].map(
+  ...['bos', 'cos', 'errors', 'monitoring', 'oss', 'registry', 's3', 'sandbox', 'shared'].map(
     (f) => `drivers/${f}`,
   ),
   'agent/loop',

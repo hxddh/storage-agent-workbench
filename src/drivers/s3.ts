@@ -57,6 +57,7 @@ import { Upload } from '@aws-sdk/lib-storage'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { assertSafeExternalUrl } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
+import { BosSettings, serializeBosLifecycleRule } from './bos.js'
 import {
   classifyStorageError,
   explainError,
@@ -68,7 +69,13 @@ import {
   storageErrorCode,
   storageErrorStatus,
 } from './errors.js'
-import { bosBucketTotals, cloudWatchBucketTotals } from './monitoring.js'
+import {
+  bosBatch,
+  bosBucketTotals,
+  bosOneByOne,
+  bosTotals,
+  cloudWatchBucketTotals,
+} from './monitoring.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
@@ -89,6 +96,7 @@ import type {
   BucketGovernance,
   BucketInfo,
   BucketInventoryConfig,
+  BucketTotals,
   CloudProvider,
   ConnectionTestResult,
   CopyObjectOptions,
@@ -141,8 +149,8 @@ export const bosEndpoint = (region: string): string =>
   `${BOS_HTTP_ONLY.includes(region) ? 'http' : 'https'}://s3.${region}.bcebos.com`
 
 /**
- * What BOS does not document for its S3 API. It also wants CORS and lifecycle rules written as JSON
- * of its own, which the SDK cannot send. https://cloud.baidu.com/doc/BOS/s/Njwvyq8ho
+ * What BOS does not document for its S3 API. CORS and lifecycle rules go through its own API.
+ * https://cloud.baidu.com/doc/BOS/s/Njwvyq8ho
  */
 const BOS_UNSUPPORTED: GovernanceSection[] = [
   'publicAccessBlock',
@@ -154,8 +162,6 @@ const BOS_UNSUPPORTED_WRITES = {
   putBucketPublicAccessBlock: undefined,
   putBucketPolicy: undefined,
   putBucketEncryption: undefined,
-  putBucketCors: undefined,
-  putBucketLifecycle: undefined,
   listBucketInventories: undefined,
 }
 
@@ -319,6 +325,10 @@ export class S3StorageDriver implements StorageDriver {
   readonly endpoint?: string
   readonly defaultBucket?: string
   readonly getBucketTotals?: StorageDriver['getBucketTotals']
+  readonly probes?: StorageDriver['probes']
+  readonly getManyTotals?: StorageDriver['getManyTotals']
+  readonly checkLifecycle?: StorageDriver['checkLifecycle']
+  private readonly bos?: BosSettings
   private readonly client: S3Client
   private readonly presignIn: (region: string) => S3Client
   private readonly presignClients = new Map<string, S3Client>()
@@ -342,6 +352,10 @@ export class S3StorageDriver implements StorageDriver {
       }
     } else if (isBos) {
       Object.assign(this, BOS_UNSUPPORTED_WRITES)
+      this.bos = new BosSettings(profile, this.endpoint!)
+      this.checkLifecycle = (bucket, rules) => {
+        for (const rule of rules) serializeBosLifecycleRule(rule, bucket)
+      }
       if (/\.bcebos\.com$/i.test(host)) {
         this.getBucketTotals = async (bucket, signal) => {
           // Cloud Monitor wants the account id, which is what BOS gives as the owner. A key may be
@@ -359,6 +373,43 @@ export class S3StorageDriver implements StorageDriver {
             })
           if (!Owner?.ID) throw new Error('BOS did not say which account owns this bucket.')
           return bosBucketTotals(profile, this.region, Owner.ID, bucket, { signal })
+        }
+        this.probes = (bucket) => {
+          const owner = async () => {
+            const { Owner } = await this.client.send(new ListBucketsCommand({}))
+            if (!Owner?.ID) throw new Error('BOS did not say which account owns these buckets.')
+            return Owner.ID
+          }
+          const told = (t?: BucketTotals) =>
+            t
+              ? `${t.trend.length} days, last one ${t.asOf.slice(0, 10)}`
+              : 'The answer has no values for this bucket.'
+          return [
+            {
+              what: 'Account that owns the buckets',
+              run: async () => `${(await owner()).length} characters`,
+            },
+            {
+              what: 'Cloud Monitor, one request for many buckets',
+              run: async () => {
+                const all = await bosBatch(profile, this.region, await owner(), [bucket], {})
+                if (!all.has(bucket)) throw new Error(told())
+                return told(all.get(bucket))
+              },
+            },
+            {
+              what: 'Cloud Monitor, one request for each number',
+              run: async () =>
+                told(await bosOneByOne(profile, this.region, await owner(), bucket, {})),
+            },
+          ]
+        }
+        this.getManyTotals = async (buckets, signal) => {
+          const { Owner } = await this.client.send(new ListBucketsCommand({}), {
+            abortSignal: signal,
+          })
+          if (!Owner?.ID) throw new Error('BOS did not say which account owns these buckets.')
+          return bosTotals(profile, this.region, Owner.ID, buckets, { signal })
         }
       }
     }
@@ -978,12 +1029,30 @@ export class S3StorageDriver implements StorageDriver {
       ),
       read(
         'lifecycle',
-        () => this.client.send(new GetBucketLifecycleConfigurationCommand({ Bucket })),
-        /^NoSuchLifecycleConfiguration$/,
+        async () => {
+          if (this.bos) return { rules: await this.bos.getLifecycle(bucket), minSize: undefined }
+          const res = await this.client.send(new GetBucketLifecycleConfigurationCommand({ Bucket }))
+          return {
+            rules: (res.Rules || []).map(parseS3LifecycleRule),
+            minSize: res.TransitionDefaultMinimumObjectSize,
+          }
+        },
+        /^(NoSuchLifecycleConfiguration|NoLifecycleConfiguration)$/,
       ),
       read(
         'cors',
-        () => this.client.send(new GetBucketCorsCommand({ Bucket })),
+        async (): Promise<CorsRule[]> => {
+          if (this.bos) return this.bos.getCors(bucket)
+          const res = await this.client.send(new GetBucketCorsCommand({ Bucket }))
+          return (res.CORSRules || []).map((c) => ({
+            id: c.ID,
+            allowedOrigins: c.AllowedOrigins || [],
+            allowedMethods: c.AllowedMethods || [],
+            allowedHeaders: c.AllowedHeaders,
+            exposeHeaders: c.ExposeHeaders,
+            maxAgeSeconds: c.MaxAgeSeconds,
+          }))
+        },
         /^NoSuchCORSConfiguration$/,
       ),
       read('logging', () => this.client.send(new GetBucketLoggingCommand({ Bucket }))),
@@ -994,14 +1063,6 @@ export class S3StorageDriver implements StorageDriver {
     const encRule = enc?.ServerSideEncryptionConfiguration?.Rules?.[0]
     const encDefault = encRule?.ApplyServerSideEncryptionByDefault
     const pab = bpa?.PublicAccessBlockConfiguration
-    const corsRules: CorsRule[] = (cors?.CORSRules || []).map((c) => ({
-      id: c.ID,
-      allowedOrigins: c.AllowedOrigins || [],
-      allowedMethods: c.AllowedMethods || [],
-      allowedHeaders: c.AllowedHeaders,
-      exposeHeaders: c.ExposeHeaders,
-      maxAgeSeconds: c.MaxAgeSeconds,
-    }))
 
     return {
       bucket,
@@ -1032,9 +1093,9 @@ export class S3StorageDriver implements StorageDriver {
           }
         : null,
       policy,
-      lifecycleRules: (lc?.Rules || []).map(parseS3LifecycleRule),
-      lifecycleTransitionMinSize: lc?.TransitionDefaultMinimumObjectSize,
-      corsRules,
+      lifecycleRules: lc?.rules ?? [],
+      lifecycleTransitionMinSize: lc?.minSize,
+      corsRules: cors ?? [],
       loggingEnabled: log ? Boolean(log.LoggingEnabled?.TargetBucket) : undefined,
       incompleteMultiparts: mpu?.uploads || [],
       incompleteMultipartsTruncated: mpu?.truncated,
@@ -1074,6 +1135,7 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
+    if (this.bos) return this.bos.putCors(bucket, rules)
     if (rules.length === 0) {
       await this.client.send(new DeleteBucketCorsCommand({ Bucket: bucket }))
       return
@@ -1100,6 +1162,7 @@ export class S3StorageDriver implements StorageDriver {
     rules: LifecycleRuleView[],
     opts?: { transitionMinSize?: string },
   ): Promise<void> {
+    if (this.bos) return this.bos.putLifecycle(bucket, rules)
     if (rules.length === 0) {
       await this.client.send(new DeleteBucketLifecycleCommand({ Bucket: bucket }))
       return
