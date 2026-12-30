@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { runAgentTurn } from './agent/loop.js'
 import { describeModelError } from './agent/model.js'
-import { readBucket } from './change/config.js'
+import { readBucket, sameJson } from './change/config.js'
 import { applyChange, changeView, proposeGoal, proposeUndo, rejectChange } from './change/kernel.js'
 import { getChange, listChanges } from './change/store.js'
 import type { Change, ChangeReceipt } from './change/types.js'
@@ -623,7 +623,7 @@ async function runGoals([action, target]: string[], json: boolean): Promise<void
   if (action === 'export') return print(listGoals().map(goalInput))
   if (action === 'import' && target) {
     for (const spec of goalsFrom(target)) {
-      if (listGoals().some((g) => goalText(g) === goalText(spec))) continue
+      if (listGoals().some((g) => sameJson(goalInput(g), goalInput(spec)))) continue
       const change = proposeGoal({ spec, actor: 'human' })
       const done = await applyChange(change.id, { confirmed: true })
       console.log(`${done.status}: ${plain(goalText(spec))}`)
@@ -644,20 +644,21 @@ async function runCheck(
   values: { goals?: string; connection?: string },
   json: boolean,
 ): Promise<void> {
+  // A misspelled name is an error, and the case of a name does not matter.
+  const only = values.connection ? getDriver(values.connection).id : undefined
   const goals = (values.goals ? goalsFrom(values.goals) : listGoals()).map((g) => {
     const goal: Goal = 'id' in g ? (g as Goal) : newGoal(g)
-    if (!values.connection) return goal
+    if (!only) return goal
     const { connections } = goal.scope
-    const about = connections.length === 0 || connections.includes(values.connection)
-    return about ? { ...goal, scope: { ...goal.scope, connections: [values.connection] } } : null
+    const about =
+      connections.length === 0 || connections.some((c) => c.toLowerCase() === only.toLowerCase())
+    return about ? { ...goal, scope: { ...goal.scope, connections: [only] } } : null
   })
   const wanted = goals.filter((g) => g !== null)
   if (wanted.length === 0) throw new UsageError('There are no goals to check.')
   await refreshOverview({ force: true, goals: wanted })
   const result = overview(wanted)
-  const failures = result.failures.filter(
-    (f) => !values.connection || f.connection === values.connection,
-  )
+  const failures = result.failures.filter((f) => !only || f.connection === only)
   if (json) print({ goals: result.goals, failures })
   else {
     const mark = { unmet: red('✗'), unknown: yellow('?'), met: green('✓'), exempt: dim('-') }

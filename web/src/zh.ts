@@ -90,8 +90,6 @@ const TEXT: Array<[en: string, zh: string]> = [
     'A CORS rule with a wildcard origin lets pages from many or all websites use this bucket.',
     '来源带通配符的 CORS 规则，会让很多网站（甚至所有网站）的网页都能使用这个桶。',
   ],
-  ['Rule "{}": {*}. Rule {}', '规则 "$1"：$2。规则 $3'],
-  ['Rule "{}": {*}.', '规则 "$1"：$2。'],
   ['objects {*} expire after {} days', '$1的对象在 $2 天后自动删除'],
   ['old versions {*} are deleted after {} days', '$1的旧版本在 $2 天后自动删除'],
   ['objects or versions {*} are deleted automatically', '$1的对象或旧版本会被自动删除'],
@@ -1221,6 +1219,27 @@ const TEXT: Array<[en: string, zh: string]> = [
   ],
   ['This storage does not show its lifecycle rules.', '这种存储不提供生命周期规则。'],
   ['It could not be read whether the bucket keeps old versions.', '读不到这个桶是否保留旧版本。'],
+  ['No connection shows this bucket.', '没有连接能看到这个桶。'],
+  [
+    'Single objects outside the public folder can be public too, because ACLs are on for this bucket.',
+    '这个桶启用了 ACL，公开目录以外的单个对象也可能是公开的。',
+  ],
+  [
+    'Rule "{}" removes old versions after {} day, so an object that is overwritten or deleted elsewhere is gone then.',
+    '规则“$1”在 $2 天后清理旧版本，所以在别处被覆盖或删除的对象到时就没有了。',
+  ],
+  [
+    'Rule "{}" removes old versions after {} days, so an object that is overwritten or deleted elsewhere is gone then.',
+    '规则“$1”在 $2 天后清理旧版本，所以在别处被覆盖或删除的对象到时就没有了。',
+  ],
+  ['The size could not be read again. {*}', '容量没能重新读取。$1'],
+  ['The newest size is from {}.', '最新的容量数据是 $1 的。'],
+  ['The bucket would grow by more than that.', '桶的增长会超过这个数。'],
+  ['BOS gave an ACL in an unknown form.', 'BOS 返回的 ACL 格式无法识别。'],
+  [
+    'This goal was changed in the meantime. Nothing was saved.',
+    '这个目标刚刚被改过，没有保存。请重新打开再改。',
+  ],
   ['Not checked yet.', '还没有检查。'],
   ['It holds {}.', '现在有 $1。'],
   ['It grew by {} in {} day{}.', '$2 天增长了 $1。'],
@@ -1361,17 +1380,20 @@ const TEXT: Array<[en: string, zh: string]> = [
     'The bucket ACL has grants of its own, which would be lost. Edit it in the provider console.',
     '桶的 ACL 含有自定义授权，在这里修改会丢失它们。请到云厂商控制台修改。',
   ],
+]
 
-  // These fit many sentences, so they come last.
+/** These fit many sentences, so they come last, and only for a single sentence. */
+const BROAD: Array<[string, string]> = [
+  ['Rule "{}": {*}.', '规则 "$1"：$2。'],
   ['{} and {} more', '$1，以及另外 $2 个'],
   ['{} and more', '$1 等'],
   ['This change {*}.', '这个变更$1。'],
   ['{*}, and {*}', '$1；$2'],
 ]
 
-let rules: Array<{ match: RegExp; kinds: string[]; zh: string }> | undefined
+let rules: Array<{ match: RegExp; kinds: string[]; zh: string; broad: boolean }> | undefined
 const compile = () =>
-  TEXT.map(([en, zh]) => {
+  [...TEXT, ...BROAD].map(([en, zh], i) => {
     const kinds: string[] = []
     const source = en.replace(/\{([*,;]?)\}|[\\^$.*+?()[\]{}|]/g, (part, kind, at) => {
       if (kind === undefined) return `\\${part}`
@@ -1379,13 +1401,15 @@ const compile = () =>
       if (kind === '' && en[at - 1] === '"' && en[at + 2] === '"') return '([^"]*)'
       return '([\\s\\S]*?)'
     })
-    return { match: new RegExp(`^${source}$`), kinds, zh }
+    return { match: new RegExp(`^${source}$`), kinds, zh, broad: i >= TEXT.length }
   })
 
 const RULE = '(?:Not public|(?:Kept|Deleted|Moved|Unfinished uploads|Old versions|At most) [^;:"]+)'
 const GOAL = new RegExp(
   `^(${RULE}(?:; ${RULE})*): (.+?)(?: on (.+?))?(?: under (.+?))?(?:, except (.+))?$`,
 )
+
+const RULES = new RegExp(`^${RULE}(?:; ${RULE})+$`)
 
 /** A goal as one sentence. Its parts are optional, so no single pattern fits. */
 function goalInChinese(text: string): string | undefined {
@@ -1407,10 +1431,14 @@ function goalInChinese(text: string): string | undefined {
 /** The Chinese for a sentence from the server, or the sentence itself when there is none. */
 export function toChinese(text: string): string {
   rules ??= compile()
+  if (text.includes('\n')) return text.split('\n').map(toChinese).join('\n')
   const goal = goalInChinese(text)
   if (goal) return goal
-  for (const { match, kinds, zh } of rules) {
-    const found = match.exec(text)
+  if (RULES.test(text)) return text.split('; ').map(toChinese).join('；')
+  // Reasons are often put together from several sentences.
+  const sentences = text.split(/(?<=\.) (?=[A-Z"\d])/)
+  for (const { match, kinds, zh, broad } of rules) {
+    const found = !(broad && sentences.length > 1) && match.exec(text)
     if (!found) continue
     return zh.replace(/\$(\d)/g, (_, n) => {
       const value = found[Number(n)] ?? ''
@@ -1420,7 +1448,5 @@ export function toChinese(text: string): string {
       return kind === ';' ? value.split('; ').map(toChinese).join('；') : value
     })
   }
-  // Reasons are often put together from several sentences.
-  const sentences = text.split(/(?<=\.) (?=[A-Z"\d])/)
   return sentences.length > 1 ? sentences.map(toChinese).join('') : text
 }

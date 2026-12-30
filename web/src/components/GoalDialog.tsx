@@ -1,10 +1,10 @@
 /** The form of one goal. Before it is saved it shows the goal as a sentence and the buckets it is about. */
 import { Plus, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { messageOf, previewGoal, serverText } from '../api'
+import { type GoalPreview, messageOf, previewGoal, serverText } from '../api'
 import { useChanges } from '../changes'
 import type { Lang } from '../i18n'
-import type { ConnectionSummary, GoalBucket, GoalInput, GoalStatus } from '../types'
+import type { ConnectionSummary, GoalInput, GoalStatus } from '../types'
 import { Dialog } from './Dialog'
 
 type Kind = GoalInput['kind']
@@ -45,12 +45,13 @@ interface Draft {
 
 const size = (bytes?: number): [string, number] => {
   if (!bytes) return ['', TIB]
-  const unit = bytes % TIB === 0 ? TIB : GIB
-  return [String(bytes / unit), unit]
+  const unit = bytes >= TIB ? TIB : GIB
+  return [String(Number((bytes / unit).toFixed(4))), unit]
 }
-const words = (text: string) =>
+/** Names of buckets have no spaces, folders can. */
+const words = (text: string, separator = /[,，、\n]+/) =>
   text
-    .split(/[,，、\n]+/)
+    .split(separator)
     .map((w) => w.trim())
     .filter(Boolean)
 
@@ -80,10 +81,22 @@ function draftOf(g: GoalInput, except?: { connection: string; bucket: string }):
   }
 }
 
-/** Null while something needed is missing. */
-function goalOf(d: Draft): GoalInput | null {
+const MAX_DAYS = 36_500
+
+/** Null while something needed is missing. `was`: the goal that is changed. */
+function goalOf(d: Draft, was: GoalInput): GoalInput | null {
+  // "logs" would also reach "logs-archive/". What a goal already has stays as it is.
+  const had = [...(was.prefixes ?? []), ...(was.exceptions ?? []).map((e) => e.prefix)]
+  const folder = (p: string) =>
+    p.endsWith('/') || p.endsWith('*') || had.includes(p) ? p : `${p}/`
   const days = (s: string) => (s.trim() ? Number(s) : undefined)
-  const bytes = (s: string, unit: number) => (s.trim() ? Math.round(Number(s) * unit) : undefined)
+  // A size that was not touched keeps every byte, although the field shows it rounded.
+  const bytes = (s: string, unit: number, old?: number) =>
+    !s.trim()
+      ? undefined
+      : old && size(old)[0] === s && size(old)[1] === unit
+        ? old
+        : Math.round(Number(s) * unit)
   const own: Omit<GoalInput, 'kind'> =
     d.kind === 'retention'
       ? { keepDays: days(d.keepDays), deleteAfterDays: days(d.deleteAfterDays) }
@@ -93,24 +106,26 @@ function goalOf(d: Draft): GoalInput | null {
           ? { uploadsDays: days(d.uploadsDays), oldVersionsDays: days(d.oldVersionsDays) }
           : d.kind === 'capacity'
             ? {
-                maxBytes: bytes(d.maxSize, d.maxSizeUnit),
-                maxGrowthBytes: bytes(d.maxGrowth, d.maxGrowthUnit),
+                maxBytes: bytes(d.maxSize, d.maxSizeUnit, was.maxBytes),
+                maxGrowthBytes: bytes(d.maxGrowth, d.maxGrowthUnit, was.maxGrowthBytes),
               }
             : {}
   const numbers = Object.values(own).filter((v) => typeof v === 'number')
   if (d.kind !== 'private' && numbers.length === 0) return null
   if (numbers.some((n) => !Number.isFinite(n) || n <= 0)) return null
+  if (d.kind !== 'capacity' && numbers.some((n) => !Number.isInteger(n) || n > MAX_DAYS))
+    return null
   if (d.exceptions.some((e) => !e.bucket.trim() || !e.reason.trim())) return null
   return {
     kind: d.kind,
     ...own,
     connections: d.connections,
-    buckets: words(d.buckets),
-    ...(d.kind === 'capacity' ? {} : { prefixes: words(d.prefixes) }),
+    buckets: words(d.buckets, /[,，、\s]+/),
+    ...(d.kind === 'capacity' ? {} : { prefixes: words(d.prefixes).map(folder) }),
     exceptions: d.exceptions.map((e) => ({
       ...(e.connection ? { connection: e.connection } : {}),
       bucket: e.bucket.trim(),
-      ...(e.prefix.trim() ? { prefix: e.prefix.trim() } : {}),
+      ...(e.prefix.trim() ? { prefix: folder(e.prefix.trim()) } : {}),
       reason: e.reason.trim(),
     })),
   }
@@ -133,17 +148,15 @@ export function GoalDialog(props: {
   const zh = props.lang === 'zh'
   const changes = useChanges()
   const [d, setD] = useState(() => draftOf(props.initial, props.except))
-  const [preview, setPreview] = useState<{
-    text: string
-    buckets: GoalBucket[]
-    running: boolean
-  } | null>(null)
+  /** With what it was made from: only the sentence on the screen can be confirmed. */
+  const [seen, setPreview] = useState<(GoalPreview & { wire: string }) | null>(null)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const set = (next: Partial<Draft>) => setD((cur) => ({ ...cur, ...next }))
 
-  const goal = goalOf(d)
+  const goal = goalOf(d, props.initial)
   const wire = goal ? JSON.stringify(goal) : ''
+  const preview = seen?.wire === wire ? seen : null
   useEffect(() => {
     setError('')
     if (!wire) {
@@ -152,12 +165,16 @@ export function GoalDialog(props: {
     }
     let gone = false
     let timer = 0
+    let reads = 0
     const look = (read: boolean) =>
       previewGoal(JSON.parse(wire), props.id, read).then(
         (p) => {
           if (gone) return
-          setPreview(p)
-          if (p.running) timer = window.setTimeout(() => void look(false), 1200)
+          setPreview({ ...p, wire })
+          // A run that had started before may not have known about this goal.
+          const missed = p.buckets.some((b) => b.why.includes('Not checked yet.'))
+          const again = !p.running && missed && ++reads < 3
+          if (p.running || again) timer = window.setTimeout(() => void look(again), 1200)
         },
         (err) => {
           if (gone) return
@@ -176,7 +193,7 @@ export function GoalDialog(props: {
     if (!goal || saving) return
     setSaving(true)
     // Its own dialog asks when a goal is changed, on top of this one.
-    const done = await changes.goal(goal, props.id)
+    const done = await changes.goal(goal, props.id, props.id ? props.initial : undefined)
     setSaving(false)
     if (done) props.onClose()
   }
@@ -349,6 +366,19 @@ export function GoalDialog(props: {
                 {c.name}
               </label>
             ))}
+            {d.connections
+              .filter((id) => !props.connections.some((c) => c.id === id))
+              .map((id) => (
+                <label key={id} className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked
+                    onChange={() => set({ connections: d.connections.filter((x) => x !== id) })}
+                  />
+                  {id}
+                  <span style={muted}>{zh ? '（连接已移除）' : '(removed)'}</span>
+                </label>
+              ))}
             {d.connections.length === 0 && (
               <span style={muted}>
                 {zh ? '不选表示全部（不含演示数据）' : 'None ticked: all, without the demo'}
@@ -447,8 +477,12 @@ export function GoalDialog(props: {
                   ? '例外需要桶名和原因。'
                   : 'An exception needs a bucket and a reason.'
                 : zh
-                  ? '请填写数字。'
-                  : 'Fill in a number.'}
+                  ? d.kind === 'capacity'
+                    ? '请填写大于 0 的数字。'
+                    : `请填写 1 到 ${MAX_DAYS} 的整数。`
+                  : d.kind === 'capacity'
+                    ? 'Fill in a number above 0.'
+                    : `Fill in a whole number from 1 to ${MAX_DAYS}.`}
             </div>
           ) : !preview ? (
             <div style={muted}>{zh ? '正在检查…' : 'Checking…'}</div>
@@ -460,6 +494,20 @@ export function GoalDialog(props: {
                   ? `涉及 ${preview.buckets.length} 个桶：${count('unmet')} 个不符合，${count('met')} 个符合，${count('unknown')} 个未知${count('exempt') ? `，${count('exempt')} 个例外` : ''}${preview.running ? '（正在读取…）' : ''}`
                   : `${preview.buckets.length} buckets: ${count('unmet')} do not meet it, ${count('met')} do, ${count('unknown')} unknown${count('exempt') ? `, ${count('exempt')} left out` : ''}${preview.running ? ' (reading…)' : ''}`}
               </div>
+              {!preview.running && preview.buckets.length === 0 && (
+                <div className="text-amber-700 dark:text-amber-300">
+                  {zh
+                    ? '没有匹配的桶，这个目标现在不起作用。请检查范围。'
+                    : 'No bucket matches, so this goal does nothing now. Check which buckets it is about.'}
+                </div>
+              )}
+              {!preview.running && preview.unused.length > 0 && (
+                <div className="text-amber-700 dark:text-amber-300">
+                  {zh
+                    ? `例外没有匹配到桶：${preview.unused.join('、')}`
+                    : `These exceptions match no bucket: ${preview.unused.join(', ')}`}
+                </div>
+              )}
               {count('unmet') > 0 && (
                 <div className="break-words font-mono-num text-[11.5px]" style={muted}>
                   {zh ? '不符合：' : 'Not met: '}

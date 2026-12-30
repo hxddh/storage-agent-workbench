@@ -1,5 +1,6 @@
 /** Goals: how a bucket is judged, what is stopped, and what a fix changes. */
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readBucket, sectionFrom } from '../src/change/config.js'
 import {
   applyChange,
   proposeChange,
@@ -7,16 +8,19 @@ import {
   proposePlan,
   proposeUndo,
 } from '../src/change/kernel.js'
+import { parseBosLifecycleRule } from '../src/drivers/bos.js'
 import { getDriver, resetSandboxDriver } from '../src/drivers/registry.js'
-import type { BucketGovernance, LifecycleRuleView } from '../src/drivers/types.js'
+import { S3StorageDriver } from '../src/drivers/s3.js'
+import type { BucketGovernance, LifecycleRuleView, StorageDriver } from '../src/drivers/types.js'
 import { runAudit } from '../src/engine/audit.js'
 import { type BucketFacts, evaluate, growthOf } from '../src/goals/evaluate.js'
 import { goalInput, parseGoal } from '../src/goals/input.js'
-import { overview, refreshOverview } from '../src/goals/overview.js'
+import { overview, refreshOverview, rereadBuckets } from '../src/goals/overview.js'
 import { remedy } from '../src/goals/remedy.js'
 import { covers, goalText } from '../src/goals/scope.js'
 import { dismiss, listGoals } from '../src/goals/store.js'
 import { getDb } from '../src/state/db.js'
+import { removeStorageProfile, upsertStorageProfile } from '../src/state/files.js'
 
 const settings = (g: Partial<BucketGovernance>): BucketGovernance => ({
   bucket: 'b',
@@ -90,10 +94,15 @@ describe('not public', () => {
   })
   it('allows one folder to be public, and nothing else', () => {
     const except = { ...goal, exceptions: [{ bucket: 'b', prefix: 'site/', reason: 'website' }] }
-    const open = (r: string) => facts({ ownership: 'ObjectWriter', policy: allow(r) })
+    const open = (r: string, ownership = 'BucketOwnerEnforced') =>
+      facts({ ownership, policy: allow(r) })
     expect(status(except, open('arn:aws:s3:::b/site/*'))).toBe('met')
     expect(status(except, open('arn:aws:s3:::b/*'))).toBe('unmet')
     expect(status(except, open('arn:aws:s3:::b/s*'))).toBe('unmet')
+    // The bucket name again, inside a key.
+    expect(status(except, open('arn:aws:s3:::b/internal/b/site/*'))).toBe('unmet')
+    // Objects can have ACLs of their own.
+    expect(status(except, open('arn:aws:s3:::b/site/*', 'ObjectWriter'))).toBe('unknown')
   })
 })
 
@@ -144,6 +153,52 @@ describe('retention', () => {
   })
 })
 
+describe('rules that say more than their prefix', () => {
+  it('BOS: every place of a rule counts, and a pattern is only some objects', () => {
+    const bos = (days: number, ...resource: string[]) =>
+      facts({
+        lifecycleRules: [
+          parseBosLifecycleRule(
+            {
+              id: 'r',
+              status: 'enabled',
+              resource,
+              condition: { time: { dateGreaterThan: `$(lastModified)+P${days}D` } },
+              action: { name: 'DeleteObject' },
+            },
+            'b',
+          ),
+        ],
+      })
+    const keep = { kind: 'retention', keepDays: 365, prefixes: ['contracts/'] }
+    expect(status(keep, bos(1, 'b/tmp/*', 'b/contracts/*'))).toBe('unmet')
+    expect(status(keep, bos(1, 'b/*.pdf'))).toBe('unmet')
+    expect(status(keep, bos(1, 'b/tmp/*', 'b/logs/*'))).toBe('met')
+    const gone = { kind: 'retention', deleteAfterDays: 30, prefixes: ['logs/'] }
+    expect(status(gone, bos(30, 'b/tmp/*', 'b/logs/*'))).toBe('met')
+    expect(status(gone, bos(30, 'b/logs/*.gz'))).toBe('unknown')
+  })
+  it('a condition that is not known here is never "met"', () => {
+    const raw = {
+      ID: 'r',
+      Prefix: '',
+      Status: 'Enabled',
+      Transition: { Days: 30, StorageClass: 'IA', IsAccessTime: 'true' },
+    }
+    const f = facts({
+      lifecycleRules: [rule({ raw, transitions: [{ days: 30, storageClass: 'IA' }] })],
+    })
+    expect(status({ kind: 'tiering', afterDays: 30, to: 'infrequent' }, f)).toBe('unknown')
+  })
+  it('a store without versioning keeps no old versions', () => {
+    const f = facts({
+      unsupportedSections: ['versioning'],
+      lifecycleRules: [rule({ expirationDays: 30 })],
+    })
+    expect(status({ kind: 'retention', deleteAfterDays: 30 }, f)).toBe('met')
+  })
+})
+
 it('judges moves by how cold the class is', () => {
   const goal = { kind: 'tiering', afterDays: 60, to: 'infrequent' }
   const moved = (storageClass: string, days: number) =>
@@ -157,10 +212,11 @@ it('judges moves by how cold the class is', () => {
 })
 
 it('judges size and growth from monitoring, and says when it does not know', () => {
-  const day = (n: number) => new Date(Date.UTC(2026, 0, n)).toISOString()
+  const start = Date.now() - 40 * 86_400_000
+  const day = (n: number) => new Date(start + n * 86_400_000).toISOString()
   const totals = (days: number, step: number) => ({
     source: 's',
-    asOf: day(days),
+    asOf: day(40),
     totalBytes: days * step,
     classes: [],
     notes: [],
@@ -170,6 +226,11 @@ it('judges size and growth from monitoring, and says when it does not know', () 
   expect(growthOf(totals(40, 10).trend)).toEqual({ bytes: 300, days: 30 })
   expect(status({ kind: 'capacity', maxBytes: 100 }, at(totals(10, 10)))).toBe('met')
   expect(status({ kind: 'capacity', maxBytes: 99 }, at(totals(10, 10)))).toBe('unmet')
+  const old = { ...totals(10, 10), asOf: day(30) }
+  expect(status({ kind: 'capacity', maxBytes: 100 }, at(old))).toBe('unknown')
+  expect(status({ kind: 'capacity', maxBytes: 99 }, at(old))).toBe('unmet')
+  const failed = { ...at(totals(10, 10)), totalsError: 'AccessDenied' }
+  expect(status({ kind: 'capacity', maxBytes: 100 }, failed)).toBe('unknown')
   expect(status({ kind: 'capacity', maxBytes: 99 }, at({ error: 'no' }))).toBe('unknown')
   expect(status({ kind: 'capacity', maxGrowthBytes: 200 }, at(totals(40, 10)))).toBe('unmet')
   expect(status({ kind: 'capacity', maxGrowthBytes: 200 }, at(totals(5, 10)))).toBe('unknown')
@@ -197,9 +258,16 @@ it('reads a goal strictly and writes it back the same', () => {
     { kind: 'capacity', maxBytes: 1, prefixes: ['a/'] },
     { kind: 'cleanup', uploadsDays: 1, exceptions: [{ bucket: 'b', prefix: 'a/', reason: 'r' }] },
     { kind: 'encrypted' },
+    { kind: 'private', prefixes: ['a*b/'] },
   ]) {
     expect(() => parseGoal(bad)).toThrow()
   }
+  expect(parseGoal({ kind: 'private', prefixes: ['logs/*'] }).scope.prefixes).toEqual(['logs/'])
+  // Two different goals never read the same.
+  const size = (maxBytes: number) => goalText(parseGoal({ kind: 'capacity', maxBytes }))
+  expect(size(5 * 1024 ** 4)).toBe('At most 5 TiB: all buckets')
+  expect(size(5 * 1024 ** 4 + 4 * 1024 ** 3)).toBe('At most 5124 GiB: all buckets')
+  expect(size(Math.round(13.301 * 1024 ** 4))).toBe('At most 13.301 TiB: all buckets')
 })
 
 describe('what a fix writes', () => {
@@ -224,6 +292,21 @@ describe('what a fix writes', () => {
       { ...rule({ expirationDays: 30 }), raw: undefined },
     ])
     expect(fixed(goal, [other], true)).toHaveLength(3)
+  })
+  it('leaves a later move to a colder class alone', () => {
+    const deep = rule({ transitions: [{ days: 365, storageClass: 'DEEP_ARCHIVE' }] })
+    const after = fixed({ kind: 'tiering', afterDays: 30, to: 'infrequent' }, [deep])
+    expect(after[0]).toEqual(deep)
+    expect(after[1]!.transitions).toEqual([{ days: 30, storageClass: 'STANDARD_IA' }])
+  })
+  it('keeps the part of a policy that is public on purpose', () => {
+    const spec = parseGoal({
+      kind: 'private',
+      exceptions: [{ bucket: 'b', prefix: 'site/', reason: 'website' }],
+    })
+    const statement = { ...allow('').Statement[0]!, Resource: ['x:b/site/*', 'x:b/docs/*'] }
+    const { value } = remedy(spec, at, 'policy', { Statement: [statement] }, false)
+    expect(value).toEqual({ Statement: [{ ...statement, Resource: ['x:b/site/*'] }] })
   })
   it('makes a rule that deletes too early wait', () => {
     const after = fixed({ kind: 'retention', keepDays: 90 }, [rule({ expirationDays: 30 })])
@@ -276,10 +359,7 @@ describe('a goal in the kernel', () => {
   it('stops whoever opens the bucket, and lets a change through that improves it', async () => {
     await setGoal({ kind: 'private' })
     const policy = allow(`arn:aws:s3:::${BUCKET}/*`)
-    const { versions } = await (await import('../src/change/config.js')).readBucket(
-      getDriver('sandbox'),
-      BUCKET,
-    )
+    const { versions } = await readBucket(getDriver('sandbox'), BUCKET)
     await expect(
       propose({ type: 'config', section: 'policy', value: policy, baseVersion: versions.policy! }),
     ).rejects.toMatchObject({ code: 'goal' })
@@ -318,6 +398,159 @@ describe('a goal in the kernel', () => {
     expect(overview().goals.map((g) => g.counts.met)).toEqual([1, 1])
     // Undoing would open the bucket again.
     await expect(proposeUndo(done.id, 'human')).rejects.toMatchObject({ code: 'goal' })
+  })
+})
+
+describe('ways around a goal', () => {
+  const sandbox = () => getDriver('sandbox') as Required<StorageDriver>
+  const versions = async () => (await readBucket(sandbox(), BUCKET)).versions
+  const config = async (section: 'publicAccessBlock' | 'policy' | 'lifecycle', value: unknown) =>
+    propose({ type: 'config', section, value, baseVersion: (await versions())[section]! })
+
+  it('looks at the policy when Block Public Access is loosened, and only then', async () => {
+    await sandbox().putBucketPublicAccessBlock(BUCKET, BLOCKED)
+    const half = { ...BLOCKED, blockPublicPolicy: false, restrictPublicBuckets: false }
+    await setGoal({ kind: 'private' })
+    await expect(config('publicAccessBlock', half)).rejects.toMatchObject({ code: 'goal' })
+    await sandbox().putBucketPolicy(BUCKET, null)
+    expect((await config('publicAccessBlock', half)).status).toBe('pending')
+  })
+
+  it('lets a public policy become narrower, not wider', async () => {
+    await sandbox().putBucketPublicAccessBlock(BUCKET, null)
+    await sandbox().putBucketPolicy(BUCKET, allow(`arn:aws:s3:::${BUCKET}/a/*`))
+    await setGoal({ kind: 'private' })
+    const to = (path: string) => config('policy', allow(`arn:aws:s3:::${BUCKET}/${path}`))
+    expect((await to('a/b/*')).status).toBe('pending')
+    await expect(to('*')).rejects.toMatchObject({ code: 'goal' })
+  })
+
+  it('does not lose an object through its old version', async () => {
+    const { objects } = await sandbox().listObjects(BUCKET, { delimiter: '' })
+    await setGoal({ kind: 'retention', keepDays: 36_000 })
+    const put = () => propose({ type: 'put', key: objects[0]!.key, size: 1 })
+    expect((await put()).op.kind).toBe('put')
+    await sandbox().putBucketLifecycle(BUCKET, [rule({ noncurrentExpirationDays: 1 })])
+    await expect(put()).rejects.toThrow(/younger than/)
+  })
+
+  it('counts what every step adds, and an empty bucket too', async () => {
+    await setGoal({ kind: 'capacity', maxBytes: 1000 })
+    expect((await propose({ type: 'put', key: 'new', size: 1000 })).status).toBe('pending')
+    await expect(propose({ type: 'put', key: 'new', size: 1001 })).rejects.toThrow(/larger/)
+  })
+
+  it('refuses to drop grants that a standard ACL does not have', () => {
+    const gov = settings({ acl: 'public-read', aclHasMore: true })
+    expect(() => sectionFrom(gov, 'acl')).toThrow(/would be lost/)
+  })
+
+  it('notices that a goal was changed since the form was opened', async () => {
+    const { id } = await setGoal({ kind: 'cleanup', uploadsDays: 7 })
+    const spec = (uploadsDays: number) => parseGoal({ kind: 'cleanup', uploadsDays, ...here })
+    expect(() => proposeGoal({ id, spec: spec(6), from: spec(8), actor: 'human' })).toThrow(
+      /in the meantime/,
+    )
+    expect(proposeGoal({ id, spec: spec(6), from: spec(7), actor: 'human' }).status).toBe('pending')
+  })
+
+  it('a named bucket that is not there is unknown', async () => {
+    await setGoal({ kind: 'cleanup', uploadsDays: 7, buckets: ['no-such'] })
+    await refreshOverview()
+    expect(overview().goals[0]!.counts).toMatchObject({ unknown: 1, met: 0 })
+  })
+})
+
+describe('two connections to one account', () => {
+  const profile = (name: string) => ({
+    name,
+    provider: 'aws' as const,
+    region: 'us-east-1',
+    accessKeyId: 'AK',
+    secretAccessKey: 'SK',
+  })
+  let block: typeof BLOCKED | null = null
+  beforeEach(() => {
+    block = null
+    for (const name of ['prod', 'second']) upsertStorageProfile(profile(name))
+    vi.spyOn(S3StorageDriver.prototype, 'listBuckets').mockResolvedValue([{ name: 'b' }])
+    for (const name of ['prod', 'second']) {
+      getDriver(name).getBucketTotals = async () => Promise.reject(new Error('no'))
+    }
+    vi.spyOn(S3StorageDriver.prototype, 'getBucketGovernance').mockImplementation(async () =>
+      settings({ ownership: 'ObjectWriter', acl: 'private', publicAccessBlock: block }),
+    )
+    vi.spyOn(S3StorageDriver.prototype, 'putBucketPublicAccessBlock').mockImplementation(
+      async (_b, next) => {
+        block = next as typeof BLOCKED | null
+      },
+    )
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    for (const name of ['prod', 'second']) removeStorageProfile(name)
+  })
+  const goal = async () => {
+    const spec = parseGoal({ kind: 'private', connections: ['prod'] })
+    await applyChange(proposeGoal({ spec, actor: 'human' }).id, { confirmed: true })
+    return listGoals()[0]!.id
+  }
+
+  it('are one bucket: it is fixed once, and checked through either', async () => {
+    await applyChange(proposeGoal({ spec: parseGoal({ kind: 'private' }), actor: 'human' }).id, {
+      confirmed: true,
+    })
+    await refreshOverview({ force: true })
+    expect(overview().buckets).toHaveLength(1)
+    expect(overview().goals[0]!.counts.unmet).toBe(1)
+    const plan = await proposePlan({
+      goal: 'g',
+      actor: 'human',
+      steps: ['second', 'prod'].map((connectionId) => ({
+        connectionId,
+        bucket: 'b',
+        intent: { type: 'goal', goal: listGoals()[0]!.id },
+      })),
+    })
+    const done = await applyChange(plan.id, { confirmed: true })
+    expect(done.status).toBe('applied')
+    expect(done.receipt?.checks?.map((c) => c.result)).toEqual(['solved'])
+  })
+
+  it('are both held to a goal that names one of them', async () => {
+    await goal()
+    block = BLOCKED
+    const driver = getDriver('second')
+    const { versions } = await readBucket(driver, 'b')
+    await expect(
+      proposeChange({
+        connectionId: 'second',
+        bucket: 'b',
+        intent: {
+          type: 'config',
+          section: 'publicAccessBlock',
+          value: null,
+          baseVersion: versions.publicAccessBlock!,
+        },
+        actor: 'human',
+      }),
+    ).rejects.toMatchObject({ code: 'goal' })
+  })
+
+  it('keep newer settings when an older reading ends later', async () => {
+    await goal()
+    let end = () => {}
+    const late = new Promise<never>((_r, fail) => {
+      end = () => fail(new Error('late'))
+    })
+    for (const name of ['prod', 'second']) getDriver(name).getBucketTotals = () => late
+    const running = refreshOverview({ force: true })
+    await vi.waitFor(() => expect(overview().goals[0]!.counts.unmet).toBe(1))
+    block = BLOCKED
+    await rereadBuckets([{ connection: 'prod', bucket: 'b' }])
+    end()
+    await running
+    expect(overview().goals[0]!.counts.met).toBe(1)
   })
 })
 

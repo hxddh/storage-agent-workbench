@@ -1058,7 +1058,17 @@ export class S3StorageDriver implements StorageDriver {
         /^NoSuchCORSConfiguration$/,
       ),
       read('logging', () => this.client.send(new GetBucketLoggingCommand({ Bucket }))),
-      read('acl', () => this.client.send(new GetBucketAclCommand({ Bucket }))),
+      read('acl', async () => {
+        const [res, own] = await Promise.all([
+          this.client.send(new GetBucketAclCommand({ Bucket })),
+          this.bos?.getAcl(bucket),
+        ])
+        const grants = res.Grants ?? []
+        const acl = describeAcl(grants, res.Owner)
+        // Public in one of the two answers is public.
+        if (own && !/public/.test(acl)) return own
+        return { acl, hasMore: hasOtherGrants(grants, res.Owner) || Boolean(own?.hasMore) }
+      }),
       read('multiparts', () => this.listMultipartUploads(bucket, { maxUploads: 200 })),
     ])
 
@@ -1085,7 +1095,8 @@ export class S3StorageDriver implements StorageDriver {
       encryptionKmsKeyId: encDefault?.KMSMasterKeyID,
       encryptionBucketKey: encRule?.BucketKeyEnabled,
       ownership: own?.OwnershipControls?.Rules?.[0]?.ObjectOwnership,
-      acl: acl ? describeAcl(acl.Grants || [], acl.Owner) : undefined,
+      acl: acl?.acl,
+      aclHasMore: acl?.hasMore,
       publicAccessBlock: pab
         ? {
             blockPublicAcls: Boolean(pab.BlockPublicAcls),
@@ -1277,6 +1288,16 @@ export class S3StorageDriver implements StorageDriver {
 /** Grants to named accounts. Stores that do not name the owner cannot be judged. */
 function sharedWithOthers(grants: Grant[], owner?: { ID?: string }): boolean {
   return Boolean(owner?.ID) && grants.some((g) => !g.Grantee?.URI && g.Grantee?.ID !== owner?.ID)
+}
+
+/** Grants that writing a standard ACL would silently remove. */
+function hasOtherGrants(grants: Grant[], owner?: { ID?: string }): boolean {
+  return (
+    sharedWithOthers(grants, owner) ||
+    grants.some(
+      (g) => g.Grantee?.URI && !/\/global\/(AllUsers|AuthenticatedUsers)$/.test(g.Grantee.URI),
+    )
+  )
 }
 
 /** The canned-ACL name that matches the public grants, or "custom" for grants to other accounts. */

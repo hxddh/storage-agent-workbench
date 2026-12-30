@@ -48,6 +48,9 @@ import type { ChangeStatus, ChangeView, GoalInput } from './types'
 /** Shown before they run even without a risk: one click changes a whole bucket or many objects. */
 const SHOW_FIRST = new Set<ChangeRequest['intent']['type']>(['config', 'fix', 'storage_class'])
 
+/** One plan is one decision, so it stays short enough to be read. */
+export const MAX_FIX = 100
+
 export interface UploadRequest {
   conn: string
   bucket: string
@@ -67,7 +70,7 @@ export interface ChangeApi {
   /** Shows several changes for one goal, to be approved together. */
   plan: (req: PlanRequest) => Promise<ChangeView | null>
   /** Adds or changes a goal, or removes it (null). */
-  goal: (goal: GoalInput | null, id?: string) => Promise<ChangeView | null>
+  goal: (goal: GoalInput | null, id?: string, from?: GoalInput) => Promise<ChangeView | null>
   /** Shows what these buckets need to meet a goal, as one plan. */
   meetGoal: (
     id: string,
@@ -80,7 +83,7 @@ export interface ChangeApi {
   ) => Promise<Array<ChangeView | null>>
   /** Shows a stored change: to decide on it, or to see how it went. */
   open: (id: string) => void
-  undo: (id: string) => Promise<void>
+  undo: (id: string, dialog?: number) => Promise<void>
 }
 
 const ChangesContext = createContext<ChangeApi | null>(null)
@@ -317,9 +320,23 @@ export function useChangeFlow(
       }, error)
     }
 
-    const undo = async (id: string) => {
+    /** The first buckets for which something can be done. */
+    const nextFix = async (id: string, buckets: Array<{ conn: string; bucket: string }>) => {
+      for (let at = 0; ; at += MAX_FIX) {
+        try {
+          return await proposeGoalFix(id, buckets.slice(at, at + MAX_FIX))
+        } catch (err) {
+          const none = err instanceof ApiError && err.code === 'noop'
+          if (!none || at + MAX_FIX >= buckets.length) throw err
+        }
+      }
+    }
+
+    /** `key`: the dialog it was asked in, which stays when it is refused. */
+    const undo = async (id: string, key?: number) => {
       try {
         let change = await proposeUndo(id)
+        if (key !== undefined) close(key)
         // Like the original change, undoing it is shown before it runs.
         if (
           !change.needsConfirm &&
@@ -337,8 +354,8 @@ export function useChangeFlow(
       run: (req, opts) =>
         proposed(() => proposeChange(req, !SHOW_FIRST.has(req.intent.type)), opts?.quiet),
       plan: (req) => proposed(() => proposePlan(req)),
-      goal: (goal, id) => proposed(() => saveGoal(goal, id)),
-      meetGoal: (id, buckets) => proposed(() => proposeGoalFix(id, buckets), false, true),
+      goal: (goal, id, from) => proposed(() => saveGoal(goal, id, from)),
+      meetGoal: (id, buckets) => proposed(() => nextFix(id, buckets), false, true),
       upload: (files, onProgress) => holdPage(() => upload(files, onProgress)),
       open,
       undo,
@@ -463,10 +480,7 @@ export function useChangeFlow(
             {first.undoable && (
               <button
                 type="button"
-                onClick={() => {
-                  flow.close(entry.key)
-                  void api.undo(first.id)
-                }}
+                onClick={() => void api.undo(first.id, entry.key)}
                 className={`${btn} flex items-center gap-1.5`}
                 style={edge}
               >

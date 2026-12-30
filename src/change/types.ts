@@ -99,6 +99,7 @@ export interface CopyItem {
   destEtag: string | null
   /** Of the object that is replaced. */
   destModified?: string
+  destSize?: number
 }
 
 /** What will be done, fully resolved. Applying never looks anything up that the approver did not see. */
@@ -119,6 +120,8 @@ export type ChangeOp =
         etag?: string
         size?: number
         lastModified?: string
+        /** Removing it only makes an object visible again. */
+        marker?: true
       }>
       versioned: boolean
     }
@@ -157,6 +160,7 @@ export type ChangeOp =
       storageClass?: string
       destEtag: string | null
       destModified?: string
+      destSize?: number
       preserve: boolean
     }
   /** Several changes that serve one goal, approved together and run in order. */

@@ -145,6 +145,8 @@ export interface BucketGovernance {
   encryptionBucketKey?: boolean
   ownership?: string
   acl?: string
+  /** The ACL also has grants that this name does not say, for example to another account. */
+  aclHasMore?: boolean
   publicAccessBlock?: PublicAccessBlockConfig | null
   referer?: RefererConfig | null
   policy?: Record<string, unknown> | null

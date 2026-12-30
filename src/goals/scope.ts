@@ -24,7 +24,7 @@ export function covers(goal: GoalSpec, connection: string, bucket: string): bool
 /** The exceptions of this bucket. One without a folder leaves out the whole bucket. */
 export function exceptionsFor(goal: GoalSpec, connection: string, bucket: string): GoalException[] {
   return goal.exceptions.filter(
-    (e) => e.bucket === bucket && (!e.connection || same(e.connection, connection)),
+    (e) => matches(e.bucket, bucket) && (!e.connection || same(e.connection, connection)),
   )
 }
 
@@ -52,6 +52,15 @@ export function bytesText(bytes: number): string {
   return `${Number(n.toFixed(n < 10 ? 2 : 1))} ${UNITS[i]}`
 }
 
+/** Without rounding, so that two different goals never read the same. */
+function exactBytes(bytes: number): string {
+  for (let i = UNITS.length - 1; i > 0; i--) {
+    const n = Number((bytes / 1024 ** i).toFixed(3))
+    if (n >= 1 && Math.round(n * 1024 ** i) === bytes) return `${n} ${UNITS[i]}`
+  }
+  return `${bytes} B`
+}
+
 const days = (n: number) => `${n} day${n === 1 ? '' : 's'}`
 
 export function ruleText(rule: GoalRule): string {
@@ -73,9 +82,9 @@ export function ruleText(rule: GoalRule): string {
                 rule.oldVersionsDays && `Old versions removed after ${days(rule.oldVersionsDays)}`,
               ]
             : [
-                rule.maxBytes && `At most ${bytesText(rule.maxBytes)}`,
+                rule.maxBytes && `At most ${exactBytes(rule.maxBytes)}`,
                 rule.maxGrowthBytes &&
-                  `At most ${bytesText(rule.maxGrowthBytes)} of growth in 30 days`,
+                  `At most ${exactBytes(rule.maxGrowthBytes)} of growth in 30 days`,
               ]
   return parts.filter(Boolean).join('; ')
 }
@@ -90,7 +99,10 @@ export function goalText(goal: GoalSpec): string {
     .filter(Boolean)
     .join(' ')
   const except = goal.exceptions
-    .map((e) => `${e.bucket}${e.prefix ? `/${e.prefix}` : ''} (${e.reason})`)
+    .map(
+      (e) =>
+        `${e.bucket}${e.prefix ? `/${e.prefix}` : ''}${e.connection ? ` on ${e.connection}` : ''} (${e.reason})`,
+    )
     .join(', ')
   return `${ruleText(goal.rule)}: ${where}${except ? `, except ${except}` : ''}`
 }

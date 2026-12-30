@@ -177,6 +177,18 @@ describe('Chinese texts', () => {
     expect(toChinese('Only the first 5 rows were read. Scan aborted')).toBe(
       '只读了前 5 行。扫描已停止',
     )
+    expect(toChinese('New goal: Kept for at least 7 days; Deleted after 30 days: b')).toMatch(
+      /至少保留 7 天.*30 天后删除/,
+    )
+    expect(toChinese('At most 5 TiB; At most 500 GiB of growth in 30 days')).toMatch(
+      /5 TiB.*500 GiB/,
+    )
+    const two = toChinese(
+      'No rule deletes the objects. The bucket keeps old versions, and no rule deletes them.',
+    )
+    expect(two).not.toMatch(/[a-z]{3}/)
+    const rules = 'Rule "r": old versions in the WHOLE bucket are deleted after 30 days.'
+    expect(toChinese(`${rules} ${rules}`)).not.toMatch(/[a-z]{3}/)
     expect(toChinese('b: not checked: policy, acl.')).toBe('b：没有检查：桶策略、ACL。')
     expect(toChinese('A provider error with $1 in it')).toBe('A provider error with $1 in it')
   })

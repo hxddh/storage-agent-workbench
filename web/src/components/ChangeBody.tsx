@@ -235,7 +235,7 @@ function Purpose(props: { lang: Lang; change: ChangeView }) {
   const zh = props.lang === 'zh'
   return (
     <div data-testid="change-purpose" className="leading-relaxed">
-      {shownGoal && <div className="font-semibold">{shownGoal}</div>}
+      {shownGoal && <div className="font-semibold">{serverText(shownGoal)}</div>}
       {reason && <div className="whitespace-pre-wrap break-words">{reason}</div>}
       {actor !== 'human' && (
         <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>

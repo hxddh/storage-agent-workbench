@@ -25,7 +25,7 @@ test('starts with all buckets, their size and what they are', async ({ page, ope
   await expect(page.getByTestId('buckets-total')).toContainText(`${rows} 个桶，合计`)
   await expect(page.getByText('现在显示的是演示数据')).toBeVisible()
   // Looking at the page is one round of reading, not one after the other.
-  await expect(page.getByTestId('overview-progress')).toContainText('更新')
+  await expect(page.getByTestId('overview-progress')).toContainText('刚刚读取')
   let requests = 0
   page.on('request', (r) => {
     if (r.url().includes('/api/overview')) requests += 1
@@ -192,4 +192,44 @@ test('the connection check lists each read and what was answered', async ({ page
   await page.getByRole('button', { name: '连接体检' }).click()
   await expect(page.getByText('1 项读不到')).toBeVisible()
   await expect(page.getByTestId('checkup-items')).toContainText('AccessDenied: no BCM')
+})
+
+test('only the sentence on the screen can be confirmed', async ({ page, open }) => {
+  await open()
+  await home(page)
+  await page.getByRole('button', { name: '添加目标' }).click()
+  // The demo is ticked while nothing else is connected.
+  await expect(page.getByTestId('goal-preview')).toContainText('sandbox')
+  await form(page).getByRole('button', { name: '清理残留' }).click()
+  await form(page).getByLabel('未完成的上传').fill('3')
+  await expect(page.getByTestId('goal-save')).toBeEnabled()
+  await page.route('**/api/goals/preview', async (route) => {
+    await new Promise((r) => setTimeout(r, 1500))
+    await route.continue()
+  })
+  await form(page).getByLabel('未完成的上传').fill('90')
+  await expect(page.getByTestId('goal-save')).toBeDisabled()
+  await expect(page.getByTestId('goal-preview')).toContainText('正在检查')
+  await expect(page.getByTestId('goal-preview')).toContainText('90 天后清理')
+  await expect(page.getByTestId('goal-save')).toBeEnabled()
+  await form(page).getByLabel('未完成的上传').fill('1.5')
+  await expect(page.getByTestId('goal-preview')).toContainText('1 到 36500 的整数')
+})
+
+test('one failed poll does not stop the page', async ({ page, open, expectFailure }) => {
+  expectFailure(/overview/)
+  let state = 0
+  await page.route('**/api/overview/refresh', async (route) => {
+    const res = await route.fetch()
+    const body = await res.json()
+    if (state === 0) body.progress = { ...body.progress, running: true, finishedAt: undefined }
+    await route.fulfill({ response: res, json: body })
+  })
+  await page.route('**/api/overview', async (route) => {
+    if (state++ === 0) await route.abort()
+    else await route.continue()
+  })
+  await open()
+  await home(page)
+  await expect(page.getByTestId('overview-progress')).toContainText('刚刚读取', { timeout: 15_000 })
 })

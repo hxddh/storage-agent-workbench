@@ -13,7 +13,7 @@ import {
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { fetchOverview, messageOf, refreshOverview, serverText } from '../api'
-import { CHANGE_EVENT, type ChangeEventDetail, useChanges } from '../changes'
+import { CHANGE_EVENT, type ChangeEventDetail, MAX_FIX, useChanges } from '../changes'
 import { formatBytes, formatTimeAgo, type Lang } from '../i18n'
 import type {
   BucketRow,
@@ -27,8 +27,7 @@ import type {
 import { GoalDialog } from './GoalDialog'
 
 const POLL_MS = 1500
-/** One plan is one decision, so it stays short enough to be read. */
-const MAX_FIX = 100
+const RETRY_MS = 4000
 const ROWS = 100
 
 export const GOAL_STATUS: Record<GoalStatus, { zh: string; en: string; cls: string }> = {
@@ -46,7 +45,7 @@ const ghost =
   'btn-ghost flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium'
 
 /** The stored state at once, then every bucket as it is read. */
-function useOverview(onError: (msg: string) => void) {
+function useOverview(connections: string, onError: (msg: string) => void) {
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState('')
   const live = useRef({ gone: false, timer: 0, again: false, busy: false, onError })
@@ -70,6 +69,7 @@ function useOverview(onError: (msg: string) => void) {
       if (me.gone) return
       setError(messageOf(err))
       if (how === 'all') me.onError(messageOf(err))
+      me.timer = window.setTimeout(() => void load('watch'), RETRY_MS)
     } finally {
       me.busy = false
     }
@@ -93,6 +93,15 @@ function useOverview(onError: (msg: string) => void) {
       window.removeEventListener(CHANGE_EVENT, onChange)
     }
   }, [load])
+
+  // A run that has started does not know a connection that was added since.
+  const before = useRef(connections)
+  useEffect(() => {
+    if (before.current === connections) return
+    before.current = connections
+    live.current.again = true
+    if (!live.current.busy) void load()
+  }, [connections, load])
   return { data, error, load }
 }
 
@@ -117,7 +126,7 @@ function BucketLine(props: {
       >
         {GOAL_STATUS[b.status][lang]}
       </span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1 basis-48">
         <button
           type="button"
           onClick={props.onOpen}
@@ -125,7 +134,7 @@ function BucketLine(props: {
         >
           {b.bucket}
         </button>
-        {props.many && <span style={muted}> · {b.connection}</span>}
+        {props.many && b.connection && <span style={muted}> · {b.connection}</span>}
         {[...why, ...notes].map((text, i) => (
           <div key={i} className="break-words" style={muted}>
             {text}
@@ -142,6 +151,8 @@ function GoalCard(props: {
   goal: GoalReport
   many: boolean
   checking: boolean
+  /** Connections it is about whose buckets could not be listed. */
+  unread: number
   canAsk: boolean
   onOpenBucket: (conn: string, bucket: string) => void
   onEdit: () => void
@@ -166,7 +177,7 @@ function GoalCard(props: {
     try {
       await changes.meetGoal(
         g.id,
-        buckets.slice(0, MAX_FIX).map((b) => ({ conn: b.connection, bucket: b.bucket })),
+        buckets.map((b) => ({ conn: b.connection, bucket: b.bucket })),
       )
     } finally {
       setBusy(false)
@@ -201,6 +212,13 @@ function GoalCard(props: {
               {g.counts[s]} {GOAL_STATUS[s][lang]}
             </span>
           ))}
+          {props.unread > 0 && (
+            <span className={`rounded-md px-1.5 py-0.5 font-medium ${GOAL_STATUS.unknown.cls}`}>
+              {zh
+                ? `${props.unread} 个连接读不到`
+                : `${props.unread} connection${props.unread === 1 ? '' : 's'} not read`}
+            </span>
+          )}
           {g.buckets.length === 0 && (
             <span style={muted}>
               {props.checking
@@ -272,7 +290,7 @@ function GoalCard(props: {
           </button>
           <button
             type="button"
-            onClick={() => void changes.goal(null, g.id)}
+            onClick={() => void changes.goal(null, g.id, g.input)}
             className="btn-ghost rounded-lg p-1.5"
             aria-label={zh ? '移除目标' : 'Remove goal'}
             title={zh ? '移除目标' : 'Remove goal'}
@@ -283,7 +301,7 @@ function GoalCard(props: {
       </div>
       {open && (
         <div className="mt-2.5">
-          {g.input.kind !== 'capacity' && (
+          {g.input.kind !== 'capacity' && g.input.kind !== 'private' && (
             <div className="pb-2 text-[11.5px]" style={muted}>
               {zh
                 ? '“符合”指设置正确。云厂商按自己的时间执行生命周期规则，已有的对象可能过几天才处理。'
@@ -377,6 +395,8 @@ function Buckets(props: {
   const known = rows.filter((b) => b.bytes !== undefined)
   const total = known.reduce((n, b) => n + b.bytes!, 0)
 
+  // A phone has room for the name and two numbers.
+  const wide = 'hidden sm:table-cell'
   const head = (by: SortBy, label: string, cls = 'text-right') => (
     <th
       scope="col"
@@ -408,10 +428,19 @@ function Buckets(props: {
           </h2>
           <div data-testid="buckets-total" className="mt-0.5 text-[12px]" style={muted}>
             {rows.length > 0 &&
-              (zh
-                ? `${rows.length} 个桶，合计 ${formatBytes(total)}`
-                : `${rows.length} bucket${rows.length === 1 ? '' : 's'}, ${formatBytes(total)} in total`)}
-            {known.length < rows.length &&
+              (zh ? `${rows.length} 个桶` : `${rows.length} bucket${rows.length === 1 ? '' : 's'}`)}
+            {rows.length > 0 &&
+              (known.length > 0
+                ? zh
+                  ? `，合计 ${formatBytes(total)}`
+                  : `, ${formatBytes(total)} in total`
+                : props.checking
+                  ? ''
+                  : zh
+                    ? '，容量未知'
+                    : ', size unknown')}
+            {known.length > 0 &&
+              known.length < rows.length &&
               (zh
                 ? `（不含容量未知的 ${rows.length - known.length} 个）`
                 : ` (without ${rows.length - known.length} of unknown size)`)}
@@ -434,9 +463,12 @@ function Buckets(props: {
             <tr>
               {head('bucket', zh ? '桶' : 'Bucket', 'text-left')}
               {head('bytes', zh ? '容量' : 'Size')}
-              {head('objects', zh ? '对象数' : 'Objects')}
+              {head('objects', zh ? '对象数' : 'Objects', `text-right ${wide}`)}
               {head('growth', zh ? '近 30 天增长' : 'Growth, 30 days')}
-              <th scope="col" className="whitespace-nowrap px-3 py-2 text-right font-medium">
+              <th
+                scope="col"
+                className={`whitespace-nowrap px-3 py-2 text-right font-medium ${wide}`}
+              >
                 {zh ? '统计时间' : 'Measured'}
               </th>
             </tr>
@@ -450,7 +482,7 @@ function Buckets(props: {
                 className="cursor-pointer border-t hover:bg-[var(--bg-hover)]"
                 style={edge}
               >
-                <td className="max-w-0 w-[45%] px-3 py-2">
+                <td className="w-[45%] min-w-40 max-w-0 px-3 py-2">
                   <button
                     type="button"
                     className="block max-w-full truncate text-left font-mono-num font-medium"
@@ -469,7 +501,7 @@ function Buckets(props: {
                 <td className="whitespace-nowrap px-3 py-2 text-right font-mono-num">
                   {b.bytes === undefined ? unknown(b) : formatBytes(b.bytes)}
                 </td>
-                <td className="whitespace-nowrap px-3 py-2 text-right font-mono-num">
+                <td className={`whitespace-nowrap px-3 py-2 text-right font-mono-num ${wide}`}>
                   {b.objects === undefined ? unknown(b) : b.objects.toLocaleString()}
                 </td>
                 <td className="whitespace-nowrap px-3 py-2 text-right font-mono-num">
@@ -481,7 +513,7 @@ function Buckets(props: {
                   )}
                 </td>
                 <td
-                  className="whitespace-nowrap px-3 py-2 text-right font-mono-num text-[11.5px]"
+                  className={`whitespace-nowrap px-3 py-2 text-right font-mono-num text-[11.5px] ${wide}`}
                   style={muted}
                   title={b.source && serverText(b.source)}
                 >
@@ -537,7 +569,9 @@ export function HomeView(props: {
 }) {
   const { lang } = props
   const zh = lang === 'zh'
-  const { data, error, load } = useOverview((msg) => props.onNotify(msg, 'err'))
+  const { data, error, load } = useOverview(JSON.stringify(props.connections), (msg) =>
+    props.onNotify(msg, 'err'),
+  )
   const [wish, setWish] = useState('')
   const [form, setForm] = useState<{
     id?: string
@@ -584,10 +618,10 @@ export function HomeView(props: {
                 : zh
                   ? '正在读取…'
                   : 'Reading…'
-              : progress?.finishedAt
+              : data?.readAt
                 ? zh
-                  ? `${formatTimeAgo(progress.finishedAt, lang)}更新`
-                  : `Updated ${formatTimeAgo(progress.finishedAt, lang)}`
+                  ? `${formatTimeAgo(data.readAt, lang)}读取`
+                  : `Read ${formatTimeAgo(data.readAt, lang)}`
                 : ''}
           </span>
         </div>
@@ -643,7 +677,11 @@ export function HomeView(props: {
             <h2 className="text-[14.5px] font-semibold tracking-tight">{zh ? '目标' : 'Goals'}</h2>
             <button
               type="button"
-              onClick={() => setForm({ goal: { kind: 'private' } })}
+              onClick={() =>
+                setForm({
+                  goal: { kind: 'private', ...(data?.demo ? { connections: ['sandbox'] } : {}) },
+                })
+              }
               className={ghost}
               style={edge}
             >
@@ -699,6 +737,12 @@ export function HomeView(props: {
                 goal={g}
                 many={many}
                 checking={checking}
+                unread={
+                  data!.failures.filter(
+                    ({ connection }) =>
+                      !g.input.connections?.length || g.input.connections.includes(connection),
+                  ).length
+                }
                 canAsk={props.canAsk}
                 onOpenBucket={props.onOpenBucket}
                 onEdit={() => setForm({ id: g.id, goal: g.input })}

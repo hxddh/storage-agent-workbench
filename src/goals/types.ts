@@ -48,6 +48,8 @@ export interface Problem {
   key: string
   /** Larger is worse, for problems with the same key. */
   size?: number
+  /** What the key is about, as starts of keys with a final `*`. A narrower reach is no new problem. */
+  reach?: string[]
   message: string
 }
 

@@ -1,4 +1,5 @@
 /** Baidu BOS over its own API, and the connection check. */
+
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -10,6 +11,7 @@ import {
   writeSection,
 } from '../src/change/config.js'
 import { resolveIntent } from '../src/change/resolve.js'
+import { parseBosAcl } from '../src/drivers/bos.js'
 import { bosTotals } from '../src/drivers/monitoring.js'
 import { S3StorageDriver } from '../src/drivers/s3.js'
 import { SandboxStorageDriver } from '../src/drivers/sandbox.js'
@@ -233,5 +235,25 @@ describe('connection check', () => {
     expect(item('Lifecycle rules')!.detail).toMatch(/HTTP 403 · AccessDenied · <bucket>: no/)
     expect(item('Bucket policy')).toMatchObject({ result: 'unsupported' })
     expect(JSON.stringify(report)).not.toMatch(/secret-project|SK-long-enough-secret/)
+  })
+})
+
+describe('ACL', () => {
+  const owner = { id: 'o' }
+  const acl = (...accessControlList: unknown[]) => parseBosAcl({ owner, accessControlList })
+  const mine = { grantee: [{ id: 'o' }], permission: ['FULL_CONTROL'] }
+  it('sees custom rules that are open to everyone', () => {
+    expect(acl(mine)).toEqual({ acl: 'private', hasMore: false })
+    const all = [{ id: '*' }]
+    expect(acl(mine, { grantee: all, permission: ['READ'] }).acl).toBe('public-read')
+    expect(acl(mine, { grantee: all, permission: ['PutObject'] }).acl).toBe('public-read-write')
+    const part = { grantee: all, permission: ['GetObject'], resource: ['b/site/*'] }
+    expect(acl(mine, part)).toEqual({ acl: 'public-read', hasMore: true })
+    expect(acl(mine, { ...part, effect: 'Deny' })).toEqual({ acl: 'custom', hasMore: true })
+    expect(acl({ grantee: [{ id: 'x' }], permission: ['READ'] }).acl).toBe('custom')
+  })
+  it('does not guess when the answer looks different', () => {
+    expect(() => parseBosAcl({ owner })).toThrow(/unknown form/)
+    expect(() => acl({ grantee: 'x', permission: ['READ'] })).toThrow(/unknown form/)
   })
 })

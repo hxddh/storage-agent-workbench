@@ -388,7 +388,13 @@ describe('bos', () => {
           ? { status: 404, body: '{"code":"NoLifecycleConfiguration","message":"none"}' }
           : r.query.has('cors')
             ? { status: 404, body: '{"code":"NoSuchCORSConfiguration","message":"none"}' }
-            : { body: '<Result></Result>' }
+            : r.query.has('acl') && !r.query.has('x-id')
+              ? {
+                  body: r.headers.authorization?.startsWith('bce-auth')
+                    ? '{"owner":{"id":"o"},"accessControlList":[]}'
+                    : '<Result></Result>',
+                }
+              : { body: '<Result></Result>' }
     const gov = await d.getBucketGovernance('b')
     expect(gov.unreadableSections).toBeUndefined()
     expect(gov).toMatchObject({

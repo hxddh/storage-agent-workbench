@@ -18,6 +18,8 @@ export interface BucketFacts {
   /** Settings, or why they could not be read. Absent: not read yet. */
   settings?: BucketGovernance | { error: string }
   totals?: BucketTotals | { error: string }
+  /** Why the newest size is missing. */
+  totalsError?: string
 }
 
 interface Found {
@@ -37,17 +39,22 @@ export const allBlocked = (b?: PublicAccessBlockConfig | null) =>
 
 // ---------------------------------------------------------------- not public
 
-/** Where in the bucket a statement reaches, as the start of the keys. */
-function statementPrefixes(statement: Record<string, unknown>, bucket: string): string[] {
-  const field = Object.entries(statement).find(([k]) => k.toLowerCase() === 'resource')?.[1]
+const isResource = (field: string) => field.toLowerCase() === 'resource'
+
+/** Which keys a statement reaches, as patterns. */
+function statementReach(statement: Record<string, unknown>, bucket: string): string[] {
+  const field = Object.entries(statement).find(([k]) => isResource(k))?.[1]
   const list = Array.isArray(field) ? field : field === undefined ? [] : [field]
-  if (list.length === 0) return ['']
+  if (list.length === 0) return ['*']
   return list.map((r) => {
     const text = String(r)
-    const at = text.lastIndexOf(`${bucket}/`)
-    return at < 0 ? '' : text.slice(at + bucket.length + 1).replace(/[*?$].*$/s, '')
+    // The bucket name can come again inside a key.
+    const at = text.startsWith(`${bucket}/`) ? 0 : text.search(nameIn(bucket))
+    return at < 0 ? '*' : text.slice(text.indexOf(`${bucket}/`, at) + bucket.length + 1)
   })
 }
+const nameIn = (bucket: string) => new RegExp(`[:/]${bucket.replace(/[.\\]/g, '\\$&')}/`)
+const startOf = (pattern: string) => pattern.replace(/[*?$].*$/s, '')
 
 export interface AccessSettings {
   acl?: string
@@ -55,6 +62,9 @@ export interface AccessSettings {
   block?: PublicAccessBlockConfig | null
   ownership?: string
 }
+
+const objectsCanBePublic = (s: AccessSettings) =>
+  s.ownership !== 'BucketOwnerEnforced' && !s.block?.ignorePublicAcls
 
 export function accessProblems(
   goal: GoalSpec,
@@ -74,21 +84,25 @@ export function accessProblems(
   }
   if (!(aws && s.block?.restrictPublicBuckets)) {
     for (const statement of publicStatements(s.policy)) {
-      const reach = statementPrefixes(statement, bucket)
-      if (!reach.some((r) => prefixesOf(goal).some((p) => overlap(r, p)))) continue
-      const left = reach.filter((r) => !exceptions.some((e) => e.prefix && r.startsWith(e.prefix)))
+      const reach = statementReach(statement, bucket)
+      const left = reach.filter((pattern) => {
+        const r = startOf(pattern)
+        return (
+          prefixesOf(goal).some((p) => overlap(r, p)) &&
+          !exceptions.some((e) => e.prefix && r.startsWith(e.prefix))
+        )
+      })
       if (left.length === 0) continue
       const name = Object.entries(statement).find(([k]) => k.toLowerCase() === 'sid')?.[1]
       out.push({
-        key: `policy:${JSON.stringify(canonicalStatement(statement))}`,
-        message: `The policy statement ${name ? `"${String(name)}"` : 'without a name'} lets anyone in${under(left.includes('') ? '' : left[0]!)}.`,
+        key: `policy:${JSON.stringify(canonicalStatement(Object.fromEntries(Object.entries(statement).filter(([k]) => !isResource(k)))))}`,
+        reach: left,
+        message: `The policy statement ${name ? `"${String(name)}"` : 'without a name'} lets anyone in${under(left.some((r) => !startOf(r)) ? '' : startOf(left[0]!))}.`,
       })
     }
   }
   // With ACLs turned off for the bucket, a public object needs a public policy, which is seen above.
-  const objectsCanBePublic =
-    aws && s.ownership !== 'BucketOwnerEnforced' && !s.block?.ignorePublicAcls
-  if (objectsCanBePublic && exceptions.length === 0) {
+  if (aws && objectsCanBePublic(s) && exceptions.length === 0) {
     out.push({
       key: 'block',
       message: 'Block Public Access is not fully on, so single objects can still be made public.',
@@ -97,10 +111,10 @@ export function accessProblems(
   return out
 }
 
-function judgeAccess(
+export function judgeAccess(
   goal: GoalSpec,
   exceptions: GoalException[],
-  f: BucketFacts,
+  f: Pick<BucketFacts, 'bucket' | 'provider'>,
   s: BucketGovernance,
 ) {
   const out = nothing()
@@ -115,12 +129,13 @@ function judgeAccess(
   }
   const block = readable('publicAccessBlock') ? s.publicAccessBlock : undefined
   if (isAws(f.provider) && allBlocked(block)) return out
-  out.problems = accessProblems(goal, exceptions, f.bucket, f.provider, {
+  const seen: AccessSettings = {
     acl: readable('acl') ? s.acl : undefined,
     policy: readable('policy') ? s.policy : undefined,
     block,
     ownership: readable('ownership') ? s.ownership : undefined,
-  })
+  }
+  out.problems = accessProblems(goal, exceptions, f.bucket, f.provider, seen)
   const unread = (['publicAccessBlock', 'policy', 'acl'] as const).filter((x) =>
     s.unreadableSections?.includes(x),
   )
@@ -131,6 +146,11 @@ function judgeAccess(
   if (!readable('acl') && !readable('policy') && unread.length === 0) {
     out.unknown.push('This storage does not say who can read the bucket.')
   }
+  if (isAws(f.provider) && exceptions.length > 0 && !unread.length && objectsCanBePublic(seen)) {
+    out.unknown.push(
+      'Single objects outside the public folder can be public too, because ACLs are on for this bucket.',
+    )
+  }
   if (!isAws(f.provider)) {
     out.notes.push('A single object can have a public ACL of its own. That is not visible here.')
   }
@@ -139,11 +159,37 @@ function judgeAccess(
 
 // ---------------------------------------------------------------- lifecycle
 
-/** Fields that make a rule reach less than its prefix says, or keep a number of versions. */
-const LIMITS =
-  /"(tags?|and|not|objectsizelessthan|objectsizegreaterthan|newernoncurrentversions|noncurrentversionstoretain)":/i
+/** Fields that do not narrow what a rule does. Any other one makes the rule uncertain. */
+const PLAIN = new Set(
+  `id status filter prefix expiration days transition transitions storageclass
+  noncurrentversionexpiration noncurrentversionexpirations noncurrentdays
+  noncurrentversiontransition noncurrentversiontransitions abortincompletemultipartupload
+  daysafterinitiation abortmultipartupload expiredobjectdeletemarker`.split(/\s+/),
+)
+function onlyPlain(raw: unknown): boolean {
+  if (Array.isArray(raw)) return raw.every(onlyPlain)
+  if (!raw || typeof raw !== 'object') return true
+  return Object.entries(raw).every(
+    ([k, v]) =>
+      v === undefined ||
+      v === null ||
+      String(v) === 'false' ||
+      (PLAIN.has(k.toLowerCase()) && onlyPlain(v)),
+  )
+}
 const certain = (r: LifecycleRuleView) =>
-  fullyDescribed(r) || !LIMITS.test(JSON.stringify(r.raw ?? {}))
+  fullyDescribed(r) || (r.minObjectSizeBytes === undefined && onlyPlain(r.raw))
+
+/** A BOS rule can name several places in the bucket, and patterns. Each gets a rule of its own here. */
+export function perPrefix(r: LifecycleRuleView): LifecycleRuleView[] {
+  const list = (r.raw as { resource?: unknown } | undefined)?.resource
+  if (!Array.isArray(list)) return [r]
+  return list.map((one) => ({
+    ...r,
+    prefix: startOf(String(one).slice(String(one).indexOf('/') + 1)),
+    raw: { ...(r.raw as object), resource: [one] },
+  }))
+}
 const covers = (r: LifecycleRuleView, prefix: string) => prefix.startsWith(r.prefix ?? '')
 
 type DaysField = 'expirationDays' | 'noncurrentExpirationDays' | 'abortIncompleteMultipartDays'
@@ -190,11 +236,12 @@ function deletesUnseen(r: LifecycleRuleView): boolean {
 export function lifecycleProblems(
   goal: GoalSpec,
   exceptions: GoalException[],
-  rules: LifecycleRuleView[],
+  all: LifecycleRuleView[],
   /** The bucket keeps, or may keep, old versions. */
   versioned: boolean,
 ): Found {
   const out = nothing()
+  const rules = all.flatMap(perPrefix)
   const { rule } = goal
   const need = (
     prefix: string,
@@ -227,12 +274,18 @@ export function lifecycleProblems(
       for (const r of rules.filter(reached)) {
         if (r.status === 'Enabled' && r.expirationDays && r.expirationDays < keep) {
           out.problems.push({
-            key: `early:${r.prefix ?? ''}`,
+            key: 'early',
+            reach: [`${r.prefix ?? ''}*`],
             size: keep - r.expirationDays,
             message: `Rule "${r.id}" deletes objects${under(r.prefix ?? '')} after ${days(r.expirationDays)}.`,
           })
         } else if (deletesUnseen(r)) {
           out.unknown.push(`It is not clear when rule "${r.id}" deletes objects.`)
+        }
+        if (versioned && r.status === 'Enabled' && (r.noncurrentExpirationDays ?? keep) < keep) {
+          out.notes.push(
+            `Rule "${r.id}" removes old versions after ${days(r.noncurrentExpirationDays!)}, so an object that is overwritten or deleted elsewhere is gone then.`,
+          )
         }
       }
     }
@@ -304,17 +357,19 @@ export function lifecycleProblems(
   return out
 }
 
-function judgeLifecycle(goal: GoalSpec, exceptions: GoalException[], s: BucketGovernance): Found {
+export function judgeLifecycle(
+  goal: GoalSpec,
+  exceptions: GoalException[],
+  s: BucketGovernance,
+): Found {
   if (s.unsupportedSections?.includes('lifecycle')) {
     return { ...nothing(), unknown: ['This storage does not show its lifecycle rules.'] }
   }
   if (s.unreadableSections?.includes('lifecycle')) {
     return { ...nothing(), unknown: ['Could not be read: lifecycle.'] }
   }
-  const unclear =
-    s.versioning === 'Unknown' ||
-    s.unreadableSections?.includes('versioning') ||
-    s.unsupportedSections?.includes('versioning')
+  // A store without versioning keeps no old versions.
+  const unclear = s.versioning === 'Unknown' || s.unreadableSections?.includes('versioning')
   const judge = (versioned: boolean) =>
     lifecycleProblems(goal, exceptions, s.lifecycleRules, versioned)
   // Suspended buckets still hold the versions they had.
@@ -328,6 +383,8 @@ function judgeLifecycle(goal: GoalSpec, exceptions: GoalException[], s: BucketGo
 // ---------------------------------------------------------------- capacity
 
 const DAY = 86_400_000
+/** Providers measure once a day, and some are a day or two behind. */
+const STALE_DAYS = 3
 
 /** How much was added over about 30 days, or over the shorter time there is. */
 export function growthOf(
@@ -348,7 +405,7 @@ function judgeCapacity(goal: GoalSpec, f: BucketFacts): Found {
   if (!f.totals) out.unknown.push('Not checked yet.')
   else if ('error' in f.totals) out.unknown.push(f.totals.error)
   else {
-    const { totalBytes, trend } = f.totals
+    const { totalBytes, trend, asOf } = f.totals
     if (rule.maxBytes && totalBytes > rule.maxBytes) {
       out.problems.push({
         key: 'size',
@@ -369,6 +426,10 @@ function judgeCapacity(goal: GoalSpec, f: BucketFacts): Found {
           `There are only ${days(growth?.days ?? 0)} of history so far. 25 days are needed.`,
         )
       }
+    }
+    if (f.totalsError) out.unknown.push(`The size could not be read again. ${f.totalsError}`)
+    else if (Date.now() - Date.parse(asOf) > STALE_DAYS * DAY) {
+      out.unknown.push(`The newest size is from ${asOf.slice(0, 10)}.`)
     }
   }
   return out

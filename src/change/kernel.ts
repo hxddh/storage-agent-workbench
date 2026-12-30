@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { assertGoalsKept } from '../goals/guard.js'
-import { newGoal } from '../goals/input.js'
+import { goalInput, newGoal } from '../goals/input.js'
 import { affected, rereadBuckets } from '../goals/overview.js'
 import { contradiction, covers, goalText, ruleText } from '../goals/scope.js'
 import { getGoal, listGoals, replaceGoal } from '../goals/store.js'
@@ -141,11 +141,16 @@ const NAMES_SHOWN = 5
 export function proposeGoal(req: {
   id?: string
   spec: GoalSpec | null
+  /** The goal the person started from, to notice what somebody else changed since. */
+  from?: GoalSpec
   reason?: string
   actor: Actor
 }): Change {
   const before = req.id ? getGoal(req.id) : null
   if (req.id && !before) throw new ChangeError('not_found', `There is no goal "${req.id}".`)
+  if (before && req.from && !sameJson(goalInput(before), goalInput(req.from))) {
+    throw new ChangeError('conflict', 'This goal was changed in the meantime. Nothing was saved.')
+  }
   if (!before && !req.spec) throw new ChangeError('invalid', 'Which goal?')
   const after = req.spec && (before ? { ...before, ...req.spec } : newGoal(req.spec))
   return recordGoal(before, after, req)
@@ -157,7 +162,8 @@ function recordGoal(
   meta: { actor: Actor; reason?: string; undoOf?: Change },
 ): Change {
   const text = (g: Goal | null) => (g ? visible(goalText(g)) : undefined)
-  if (text(before) === text(after)) throw new ChangeError('noop', 'The goal already says this.')
+  if (before && after && sameJson(goalInput(before), goalInput(after)))
+    throw new ChangeError('noop', 'The goal already says this.')
   const notes: string[] = []
   if (after) {
     const places = affected(after)
@@ -276,7 +282,7 @@ export async function applyChange(
     throw new ChangeError('invalid', 'These steps cannot be taken out: at least one must stay.')
   }
   // A goal can have been added since this was proposed.
-  assertGoalsKept(
+  await assertGoalsKept(
     proposed.op.kind === 'plan'
       ? proposed.op.steps.filter((_s, i) => !drop.has(i))
       : [{ ...proposed, op: proposed.op }],
@@ -395,7 +401,7 @@ export async function proposeUndo(id: string, actor: Actor): Promise<Change> {
     return recordGoal(after, before, { actor, undoOf: original })
   }
   const { steps, notes } = await reverseUnits(unitsOf(original))
-  assertGoalsKept(steps)
+  await assertGoalsKept(steps)
   return record(steps, { actor, notes, undoOf: original })
 }
 

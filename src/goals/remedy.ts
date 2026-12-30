@@ -3,7 +3,7 @@ import { fullyDescribed, policyStatements } from '../change/config.js'
 import { ChangeError } from '../change/errors.js'
 import type { ConfigSection, ConfigValues } from '../change/types.js'
 import type { BucketGovernance, CloudProvider, LifecycleRuleView } from '../drivers/types.js'
-import { accessProblems, allBlocked, coldness, lifecycleProblems } from './evaluate.js'
+import { accessProblems, allBlocked, lifecycleProblems, perPrefix } from './evaluate.js'
 import { exceptionsFor, overlap, prefixesOf } from './scope.js'
 import type { GoalException, GoalSpec } from './types.js'
 
@@ -133,8 +133,11 @@ function lifecycleFor(
           r.status === 'Enabled' &&
           r.expirationDays &&
           r.expirationDays < keep &&
-          prefixesOf(goal).some((p) => overlap(r.prefix ?? '', p)) &&
-          !exceptions.some((e) => e.prefix && (r.prefix ?? '').startsWith(e.prefix)),
+          perPrefix(r).some(
+            ({ prefix = '' }) =>
+              prefixesOf(goal).some((p) => overlap(prefix, p)) &&
+              !exceptions.some((e) => e.prefix && prefix.startsWith(e.prefix)),
+          ),
       )
       for (const r of early) set.edit(r, { expirationDays: keep })
     }
@@ -159,9 +162,9 @@ function lifecycleFor(
     }
     for (const prefix of prefixesOf(goal)) {
       if (!open.has(`tiering:${prefix}`)) continue
-      const wanted = rule.to === 'archive' ? 2 : 1
+      // A later move to a colder class is a decision of its own and stays as it is.
       const moves = (r: LifecycleRuleView) =>
-        r.transitions?.length === 1 && (coldness(r.transitions[0]!.storageClass) ?? 0) >= wanted
+        r.transitions?.length === 1 && r.transitions[0]!.storageClass === storageClass
           ? r.transitions[0]!.days
           : undefined
       const late = set.late(prefix, moves, rule.afterDays)
@@ -207,18 +210,24 @@ export function remedy(
   }
   if (section === 'acl') return { value: 'private', notes }
   const policy = current as ConfigValues['policy']
-  const kept = policyStatements(policy).filter(
-    (s) =>
-      accessProblems(goal, exceptions, at.bucket, at.provider, {
-        policy: { Statement: [s] },
-        block: {
-          blockPublicAcls: true,
-          ignorePublicAcls: true,
-          blockPublicPolicy: false,
-          restrictPublicBuckets: false,
-        },
-      }).length === 0,
-  )
+  const fine = (s: Record<string, unknown>) =>
+    accessProblems(goal, exceptions, at.bucket, at.provider, {
+      policy: { Statement: [s] },
+      block: {
+        blockPublicAcls: true,
+        ignorePublicAcls: true,
+        blockPublicPolicy: false,
+        restrictPublicBuckets: false,
+      },
+    }).length === 0
+  const kept = (policyStatements(policy) as Array<Record<string, unknown>>).flatMap((s) => {
+    if (fine(s)) return [s]
+    // The part that is public on purpose stays.
+    const field = Object.keys(s).find((k) => k.toLowerCase() === 'resource')
+    const list = field && Array.isArray(s[field]) ? (s[field] as unknown[]) : []
+    const rest = list.filter((r) => fine({ ...s, [field!]: [r] }))
+    return rest.length > 0 ? [{ ...s, [field!]: rest }] : []
+  })
   const field = policy && 'statement' in policy ? 'statement' : 'Statement'
   return { value: kept.length > 0 ? { ...policy, [field]: kept } : null, notes }
 }

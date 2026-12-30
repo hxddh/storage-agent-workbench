@@ -53,7 +53,7 @@ import { queryCloudObjectSql } from '../engine/sql.js'
 import { APP_VERSION } from '../generated/assets.js'
 import { goalInput, parseGoal } from '../goals/input.js'
 import { affected, overview, refreshOverview, sizesSince } from '../goals/overview.js'
-import { goalText } from '../goals/scope.js'
+import { exceptionsFor, goalText } from '../goals/scope.js'
 import { dismiss, getGoal, listGoals, placeOf } from '../goals/store.js'
 import {
   type ApprovalAnswer,
@@ -926,17 +926,27 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         // has ended.
         if (read === true) void refreshOverview({ goals: [...others, spec] })
         const buckets = affected(spec)
-        return { text: goalText(spec), buckets, running: overview([]).progress.running }
+        const unused = spec.exceptions
+          .filter(
+            (e) =>
+              !buckets.some(
+                (b) =>
+                  exceptionsFor({ ...spec, exceptions: [e] }, b.connection, b.bucket).length > 0,
+              ),
+          )
+          .map((e) => e.bucket)
+        return { text: goalText(spec), buckets, unused, running: overview([]).progress.running }
       },
     ],
     [
       'POST',
       '/api/goals',
       async (c) => {
-        const { goal, id, remove } = await c.json()
+        const { goal, id, remove, from } = await c.json()
         const change = proposeGoal({
           id: optional(id),
           spec: remove === true ? null : parseGoal(goal),
+          from: from ? parseGoal(from) : undefined,
           actor: 'human',
         })
         return change.needsConfirm ? changeView(change) : apply(change.id, false)

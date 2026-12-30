@@ -77,7 +77,7 @@ A goal is a lasting requirement. Say it in one sentence to the agent, or fill in
 
 - **The first page** counts for every goal how many buckets meet it, do not, or cannot be judged, and lists all buckets with size, object count and growth. It reads settings and monitoring and never lists objects, so the size of a bucket makes no difference.
 - **Fix** puts what is needed in all those buckets into one plan. You approve once, and the buckets are checked again.
-- **A change that breaks a goal is refused**, whether you, the agent or an MCP client proposes it. Change the goal first, or add an exception with a reason. Only what goes through this tool can be stopped: "keep for at least" does not replace an object lock.
+- **A change that breaks a goal is refused**, whether you, the agent or an MCP client proposes it. Change the goal first, or add an exception with a reason. Only what goes through this tool can be stopped: "keep for at least" does not replace an object lock. Size goals are compared with the last size the provider measured.
 - **"Met" is about the settings.** The provider runs lifecycle rules on its own schedule, and old objects can stay for some days.
 - **In CI:** `sagent goals export > goals.json`, then `sagent check --goals goals.json` exits 2 when a goal is not met and 3 when something could not be checked.
 

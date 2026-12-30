@@ -202,13 +202,20 @@ export const proposePlan = (plan: PlanRequest) => post<ChangeView>('/api/changes
 export const proposeGoalFix = (id: string, buckets: Array<{ conn: string; bucket: string }>) =>
   post<ChangeView>(`/api/goals/${encodeURIComponent(id)}/fix`, { buckets })
 
-/** Adds a goal, changes the one with this id, or removes it when no goal is given. */
-export const saveGoal = (goal: GoalInput | null, id?: string) =>
-  post<ChangeView>('/api/goals', { goal: goal ?? undefined, id, remove: goal === null })
+/** Adds a goal, changes the one with this id, or removes it (null). `from`: what the person saw. */
+export const saveGoal = (goal: GoalInput | null, id?: string, from?: GoalInput) =>
+  post<ChangeView>('/api/goals', { goal: goal ?? undefined, id, from, remove: goal === null })
 
+export interface GoalPreview {
+  text: string
+  buckets: GoalBucket[]
+  /** Exceptions that leave out no known bucket. */
+  unused: string[]
+  running: boolean
+}
 /** `read`: also read the buckets that are not known yet. Ask again without it until that has ended. */
 export const previewGoal = (goal: GoalInput, id: string | undefined, read: boolean) =>
-  post<{ text: string; buckets: GoalBucket[]; running: boolean }>('/api/goals/preview', {
+  post<GoalPreview>('/api/goals/preview', {
     goal,
     id,
     read,

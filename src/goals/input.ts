@@ -6,6 +6,11 @@ import type { Goal, GoalSpec } from './types.js'
 
 const Days = z.number().int().min(1).max(36_500)
 const Bytes = z.number().int().min(1)
+/** People write "logs/*" for a folder. A `*` elsewhere would be a pattern, which rules cannot have. */
+const Prefix = z
+  .string()
+  .transform((p) => p.replace(/\*+$/, ''))
+  .refine((p) => p.length > 0 && !p.includes('*'), 'A folder cannot contain "*".')
 
 /** Flat, because models fill a flat shape more reliably. */
 export const goalShape = {
@@ -23,13 +28,13 @@ export const goalShape = {
     .array(z.string().min(1))
     .optional()
     .describe('Names; * stands for any text. Empty: all'),
-  prefixes: z.array(z.string().min(1)).optional().describe('Folders such as "logs/". Empty: all'),
+  prefixes: z.array(Prefix).optional().describe('Folders such as "logs/". Empty: all'),
   exceptions: z
     .array(
       z.object({
         connection: z.string().min(1).optional(),
-        bucket: z.string().min(1),
-        prefix: z.string().min(1).optional(),
+        bucket: z.string().min(1).describe('A name; * stands for any text'),
+        prefix: Prefix.optional(),
         reason: z.string().trim().min(1).max(200),
       }),
     )

@@ -653,6 +653,13 @@ export class CosStorageDriver implements StorageDriver {
           : 'Disabled',
       encryption: unreadable.has('encryption') ? 'Unknown' : parseCosEncryptionAlgorithm(enc),
       acl: acl?.ACL,
+      aclHasMore: Boolean(
+        acl?.GrantFullControl ||
+          acl?.GrantRead ||
+          acl?.GrantWrite ||
+          acl?.GrantReadAcp ||
+          acl?.GrantWriteAcp,
+      ),
       policy,
       lifecycleRules: parseCosLifecycleRules(lc?.Rules || []),
       corsRules,

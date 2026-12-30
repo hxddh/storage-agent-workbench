@@ -6,7 +6,7 @@ import { assertGoalsKept } from '../goals/guard.js'
 import { rereadBuckets } from '../goals/overview.js'
 import { sectionsToChange } from '../goals/remedy.js'
 import { covers, ruleText } from '../goals/scope.js'
-import { getGoal } from '../goals/store.js'
+import { getGoal, storeOf } from '../goals/store.js'
 import { executeOp, type Outcome } from './apply.js'
 import { sectionFrom, sectionVersion } from './config.js'
 import { ChangeError } from './errors.js'
@@ -50,7 +50,7 @@ export function unitsOf(change: Change): Unit[] {
 }
 
 const nothingLeft = (notes: string[]) =>
-  new ChangeError('noop', notes.join(' ') || 'Nothing to change.')
+  new ChangeError('noop', notes.join('\n') || 'Nothing to change.')
 
 /** What each goal needs in its bucket. A bucket that needs nothing, or that nothing here can help, is noted. */
 async function expandGoals(
@@ -111,7 +111,18 @@ export async function freezeSteps(
     )
   }
   const notes: string[] = []
-  const requests = await expandGoals(asked, notes, signal)
+  // Two connections can reach the same bucket. The second fix would only meet a conflict.
+  const seen = new Set<string>()
+  const distinct = asked.filter((r) => {
+    if (r.intent.type !== 'goal') return true
+    const id = JSON.stringify([
+      storeOf(getDriver(r.connectionId).id),
+      r.bucket.trim(),
+      r.intent.goal,
+    ])
+    return !seen.has(id) && Boolean(seen.add(id))
+  })
+  const requests = await expandGoals(distinct, notes, signal)
   if (requests.length === 0) throw nothingLeft(notes)
   const many = asked.length > 1 || requests.length > 1
   const frozen: Array<{ at: number; step: PlanStep }> = []
@@ -154,7 +165,7 @@ export async function freezeSteps(
         : resolved,
       { driver, bucket, solves: [...(old?.step.solves ?? []), ...(req.solves ?? [])] },
     )
-    if (independent) assertGoalsKept([step])
+    if (independent) await assertGoalsKept([step])
     if (old) old.step = step
     else frozen.push({ at: i, step })
   }
@@ -192,7 +203,7 @@ export async function freezeSteps(
 
   const steps = frozen.sort((a, b) => a.at - b.at).map((f) => f.step)
   if (steps.length === 0) throw nothingLeft(notes)
-  assertGoalsKept(steps)
+  if (!independent) await assertGoalsKept(steps)
   await confirmFindings(steps, notes, signal)
   return { steps, notes, independent }
 }

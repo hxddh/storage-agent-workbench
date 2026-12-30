@@ -452,6 +452,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         key: v.key,
         versionId: v.versionId,
         lastModified: v.lastModified,
+        ...(v.isDeleteMarker ? { marker: true as const } : {}),
       }))
       if (keys.length > 0 || asked.size === 0) {
         const found = await presentOnly(driver, bucket, requireKeys(keys), notes)
@@ -543,6 +544,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         etag: src.etag,
         destEtag: existing.get(destKey) ? (existing.get(destKey)!.etag ?? '') : null,
         destModified: existing.get(destKey)?.lastModified,
+        destSize: existing.get(destKey)?.size,
       }))
       return {
         title: `Copy ${plural(items.length, 'object')} from ${bucket} to ${dest.id}/${intent.destBucket}/${asDestDir(intent.destPrefix)}`,
@@ -604,6 +606,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
             etag: o.etag,
             destEtag: current ? (current.etag ?? '') : null,
             destModified: current?.lastModified,
+            destSize: current?.size,
           })
         }
       }
@@ -790,6 +793,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           storageClass: intent.storageClass,
           destEtag: stat ? (stat.etag ?? '') : null,
           destModified: stat?.lastModified,
+          destSize: stat?.size,
           preserve: editing,
         },
         notes,

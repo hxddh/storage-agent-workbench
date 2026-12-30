@@ -667,6 +667,8 @@ export interface BucketRow {
 }
 
 export interface Overview {
+  /** The oldest reading behind what is shown. */
+  readAt?: string
   progress: {
     running: boolean
     startedAt?: string

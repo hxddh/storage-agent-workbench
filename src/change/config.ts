@@ -184,6 +184,7 @@ export function sectionFrom<S extends ConfigSection>(
       `The current ${section} of "${gov.bucket}" could not be read, so it cannot be changed safely: it may contain settings that would be lost.`,
     )
   }
+  if (section === 'acl' && gov.aclHasMore) assertStandardAcl('custom')
   const all: ConfigValues = {
     policy: gov.policy ?? null,
     cors: gov.corsRules,
@@ -228,7 +229,8 @@ export async function readBucket(driver: StorageDriver, bucket: string): Promise
   for (const section of CONFIG_SECTIONS) {
     const unknown =
       gov.unreadableSections?.includes(section) || gov.unsupportedSections?.includes(section)
-    if (unknown || !canWriteSection(driver, section)) continue
+    const mixed = section === 'acl' && gov.aclHasMore
+    if (unknown || mixed || !canWriteSection(driver, section)) continue
     versions[section] = sectionVersion(section, sectionFrom(gov, section))
   }
   return { ...gov, versions }

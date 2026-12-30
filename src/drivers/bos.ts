@@ -22,7 +22,7 @@ class BosError extends Error {
   }
 }
 
-type Section = 'cors' | 'lifecycle'
+type Section = 'cors' | 'lifecycle' | 'acl'
 
 /** The own address of a region answers over HTTPS everywhere, unlike the one for the S3 protocol. */
 const nativeEndpoint = (s3Endpoint: string): string =>
@@ -70,6 +70,8 @@ async function request(
   if (!res.ok) {
     throw new BosError(String(json.code ?? res.status), String(json.message ?? ''), res.status)
   }
+  const canned = res.headers.get('x-bce-acl')
+  if (section === 'acl' && canned) json.canned = canned
   return json
 }
 
@@ -172,6 +174,45 @@ function parseBosCorsRule(c: Record<string, any>): CorsRule {
   }
 }
 
+/**
+ * https://cloud.baidu.com/doc/BOS/s/2kc4euaor. Custom rules can open a bucket to everyone ("*"), and
+ * the S3 interface does not show those.
+ */
+export function parseBosAcl(json: Record<string, any>): { acl: string; hasMore: boolean } {
+  const list = json.accessControlList
+  if (!Array.isArray(list)) throw new Error('BOS gave an ACL in an unknown form.')
+  let hasMore = false
+  const open = new Set<string>()
+  let signedIn = false
+  for (const entry of list) {
+    const ids = [entry?.grantee].flat().map((g) => g?.id)
+    const can = [entry?.permission].flat()
+    if ([...ids, ...can].some((x) => typeof x !== 'string')) {
+      throw new Error('BOS gave an ACL in an unknown form.')
+    }
+    const plain = Object.keys(entry).every((k) => k === 'grantee' || k === 'permission')
+    if (!plain || ids.some((id) => id !== '*' && id !== json.owner?.id)) hasMore = true
+    if (String(entry.effect ?? 'Allow').toLowerCase() === 'deny') continue
+    if (ids.includes('*')) for (const p of can) open.add(p)
+    if (ids.includes('AuthenticatedUsers')) signedIn = true
+  }
+  const writes = [...open].some((p) =>
+    /^(full_control|write|modify|putobject|deleteobject)$/i.test(p),
+  )
+  const acl = /^public/.test(json.canned ?? '')
+    ? json.canned
+    : writes
+      ? 'public-read-write'
+      : open.size > 0
+        ? 'public-read'
+        : signedIn
+          ? 'authenticated-read'
+          : hasMore
+            ? 'custom'
+            : 'private'
+  return { acl, hasMore }
+}
+
 export class BosSettings {
   constructor(
     private readonly profile: StorageProfile,
@@ -180,6 +221,10 @@ export class BosSettings {
 
   private send(method: 'GET' | 'PUT' | 'DELETE', bucket: string, of: Section, body?: unknown) {
     return request(this.profile, this.endpoint, method, bucket, of, body)
+  }
+
+  async getAcl(bucket: string) {
+    return parseBosAcl(await this.send('GET', bucket, 'acl'))
   }
 
   /** The code is `NoLifecycleConfiguration` when there are no rules. */

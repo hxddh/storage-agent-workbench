@@ -17,6 +17,20 @@ export function placeOf(connection: string): string {
   }
 }
 
+/** Settings of an endpoint as one account sees them. */
+export const keyOf = (connection: string): string => {
+  const { place, account } = connectionTarget(connection)
+  return account ? `${place} ${account}` : place
+}
+
+/** Equal for two connections when the same bucket name means the same bucket. */
+export function storeOf(connection: string): string {
+  const place = placeOf(connection)
+  const provider = place.split(' ')[0]!
+  // These give each bucket name out once, whatever the endpoint.
+  return ['aws', 'oss', 'cos', 'bos'].includes(provider) ? provider : place
+}
+
 const parse = (row: Record<string, unknown>) => JSON.parse(String(row.body))
 
 export function listGoals(): Goal[] {
@@ -49,8 +63,6 @@ export interface StoredFacts extends BucketFacts {
   place: string
   region?: string
   settingsAt?: string
-  /** Why the newest size is missing. */
-  totalsError?: string
   totalsAt?: string
 }
 
@@ -68,6 +80,14 @@ export function saveFacts(f: StoredFacts): void {
        ON CONFLICT (place, bucket) DO UPDATE SET body = excluded.body`,
     )
     .run(f.place, f.bucket, JSON.stringify(f))
+}
+
+export function factsOf(place: string, bucket: string): StoredFacts | undefined {
+  if (place === 'sandbox') return demo.get(bucket)
+  const row = getDb()
+    .prepare('SELECT body FROM bucket_fact WHERE place = ? AND bucket = ?')
+    .get(place, bucket)
+  return row ? parse(row) : undefined
 }
 
 export function loadFacts(place: string): Map<string, StoredFacts> {
