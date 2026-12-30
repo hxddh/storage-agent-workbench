@@ -11,7 +11,7 @@ import type { BucketGovernance, CloudProvider } from '../drivers/types.js'
 import { growthOf, judgeAccess, judgeLifecycle, perPrefix } from './evaluate.js'
 import { covers, exceptionsFor, goalText, reachesKey } from './scope.js'
 import { factsOf, historyOf, keyOf, listGoals, placeOf, storeOf, wasListed } from './store.js'
-import type { Goal, GoalException, Problem } from './types.js'
+import type { Goal, GoalException, GoalSpec, Problem } from './types.js'
 
 const DAY = 86_400_000
 
@@ -89,7 +89,7 @@ interface At {
  * bucket can be reached through another connection than the one the goal names. Only a connection
  * whose buckets were listed, without this one, is known not to have it.
  */
-function exceptionsAt(goal: Goal, at: At): GoalException[] | undefined {
+export function exceptionsAt(goal: GoalSpec, at: At): GoalException[] | undefined {
   const store = storeOf(at.connection)
   const others = listConnections()
     .map((c) => c.id)
@@ -226,7 +226,6 @@ function addedSince(at: At): number {
       return false
     }
   }
-  const failed = (c: Pick<Change, 'receipt'>) => new Set(c.receipt?.problems.map((p) => p.key))
   return changesSince(since)
     .flatMap((c): Array<Step & Pick<Change, 'receipt'>> => {
       if (c.op.kind === 'goal') return []
@@ -236,14 +235,19 @@ function addedSince(at: At): number {
     .filter(here)
     .reduce((n, s) => {
       const { op } = s
-      const not = failed(s)
-      const done =
-        op.kind === 'copy' || op.kind === 'delete'
-          ? ({
-              ...op,
-              items: (op.items as Array<{ key: string }>).filter((i) => !not.has(i.key)),
-            } as SingleOp)
-          : op
+      // Only the first problems are listed, so what is not among them need not have worked. A copy
+      // counts then, and a delete only when the storage confirmed it.
+      let done: SingleOp = op
+      if (op.kind === 'copy') {
+        const failed = new Set(s.receipt?.problems.map((p) => p.key))
+        done = { ...op, items: op.items.filter((i) => !failed.has(i.key)) }
+      } else if (op.kind === 'delete') {
+        // Several versions of one object have the same name here: all of them or none.
+        const left = new Map<string, number>()
+        for (const { key } of op.items) left.set(key, (left.get(key) ?? 0) + 1)
+        for (const { key } of s.receipt?.deleted ?? []) left.set(key, (left.get(key) ?? 0) - 1)
+        done = { ...op, items: op.items.filter((i) => left.get(i.key) === 0) }
+      }
       return n + addedBytes({ ...s, op: done })
     }, 0)
 }

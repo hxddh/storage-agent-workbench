@@ -86,6 +86,28 @@ describe('a size limit', () => {
     expect(next.notes).toEqual([])
   })
 
+  it('gives back only what was really deleted, also when most of a batch failed', async () => {
+    await setGoal({ kind: 'capacity', maxBytes: 1000 })
+    await upload('one', 900)
+    const keys = Array.from({ length: 250 }, (_, i) => `old-${i}`)
+    for (const key of keys) server.buckets.get('b')!.set(key, Buffer.alloc(10))
+    const gone = await proposeChange({
+      connectionId: 'own',
+      bucket: 'b',
+      intent: { type: 'delete', items: keys.map((key) => ({ key })) },
+      actor: 'human',
+    })
+    vi.spyOn(S3StorageDriver.prototype, 'deleteObjects').mockResolvedValue({
+      deleted: 1,
+      items: [{ key: keys[0]! }],
+      errors: keys.slice(1).map((key) => ({ key, message: 'denied' })),
+    } as never)
+    const change = await applyChange(gone.id, { confirmed: true })
+    expect(change).toMatchObject({ status: 'partial', receipt: { problemsTotal: 249 } })
+    await expect(upload('more', 500)).rejects.toMatchObject({ code: 'goal' })
+    await expect(upload('small', 110)).resolves.toBeDefined()
+  })
+
   it('gives back what a permanent delete freed', async () => {
     await setGoal({ kind: 'capacity', maxBytes: 1000 })
     await upload('one', 900)

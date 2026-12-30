@@ -4,12 +4,13 @@
  * stored, so the first page can show it. Rules and goals are compared again each time it is shown.
  */
 import { eachLimit } from '../change/jobs.js'
-import { getDriver, listConnections } from '../drivers/registry.js'
+import { getDriver } from '../drivers/registry.js'
 import type { LifecycleRuleView } from '../drivers/types.js'
 import { type DatedFolder, findDatedFolders } from '../engine/dated-folders.js'
 import { waitFor } from '../engine/space.js'
 import { redactSecrets } from '../safety/redact.js'
 import { certain, deletesUnseen, perPrefix } from './evaluate.js'
+import { exceptionsAt } from './guard.js'
 import {
   connectionsInUse,
   failuresOf,
@@ -19,7 +20,7 @@ import {
   rereadBuckets,
   storedFacts,
 } from './overview.js'
-import { covers, prefixesOf } from './scope.js'
+import { prefixesOf } from './scope.js'
 import {
   dismissals,
   factsOf,
@@ -51,24 +52,14 @@ const looksAfter = (rules: LifecycleRuleView[], prefix: string) =>
         (r.expirationDays !== undefined || r.transitions?.length || deletesUnseen(r)),
     )
 
-/** A goal that names another connection to the same bucket counts as well. */
-const decided = (goals: GoalSpec[], f: StoredFacts, prefix: string) => {
-  const about = goals.filter(
+/** A goal for the folder. Where it makes an exception, nobody looks after the data either. */
+const decided = (goals: GoalSpec[], { connection, bucket }: StoredFacts, prefix: string) =>
+  goals.some(
     (g) =>
       (g.rule.kind === 'retention' || g.rule.kind === 'tiering') &&
-      prefixesOf(g).some((p) => prefix.startsWith(p)),
+      prefixesOf(g).some((p) => prefix.startsWith(p)) &&
+      exceptionsAt(g, { connection, bucket })?.every((e) => !prefix.startsWith(e.prefix ?? '')),
   )
-  if (about.length === 0) return false
-  const store = storeOf(f.connection)
-  const names = [
-    f.connection,
-    ...listConnections()
-      .map((c) => c.id)
-      .filter((id) => id !== f.connection && storeOf(id) === store)
-      .filter((id) => factsOf(keyOf(id), f.bucket)),
-  ]
-  return about.some((g) => names.some((id) => covers(g, id, f.bucket)))
-}
 
 const rulesOf = (f: StoredFacts): LifecycleRuleView[] | { error: string } => {
   const s = f.settings

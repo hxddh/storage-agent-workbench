@@ -333,6 +333,23 @@ describe('data without a rule', () => {
     }
   })
 
+  it('is shown where the goal makes an exception', async () => {
+    await findUnmanaged({ buckets: [lake] })
+    const goal = { kind: 'retention', keepDays: 90 }
+    const shown = async (more: object) => {
+      getDb().exec('DELETE FROM goal')
+      await setGoal({ ...goal, connections: ['sandbox'], ...more })
+      return unmanaged({ buckets: [lake] }).folders.length
+    }
+    const except = (prefix?: string) => ({
+      exceptions: [{ bucket: lake.bucket, reason: 'r', ...(prefix ? { prefix } : {}) }],
+    })
+    expect(await shown({})).toBe(0)
+    expect(await shown(except())).toBe(1)
+    expect(await shown(except('logs/'))).toBe(1)
+    expect(await shown(except('other/'))).toBe(0)
+  })
+
   it('is not hidden by a rule for some files of the whole bucket', async () => {
     const driver = getDriver('sandbox')
     const real = await driver.getBucketGovernance('prod-datalake')
