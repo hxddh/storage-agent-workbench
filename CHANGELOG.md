@@ -2,14 +2,13 @@
 
 ## 63.0.0
 
-Not released yet.
-
 Say once what must stay true about your buckets. The first page shows what does not meet it, one approval fixes it, and changes that would break it are stopped.
 
 ### Before you upgrade
 
 - **An older version cannot open the state file after this one.** Copy `~/.storage-agent/state.db` first if you may want to go back.
-- **Not tested with a real Baidu account.** Requests with a wrong key reach the real service, but no successful answer has been seen. Use the connection check, and send its result if something is missing.
+- **Not tested with a real Baidu account.** Requests with a wrong key reach the real service, but no successful answer has been seen, so size, object count and access rules can still be missing. Use the connection check, and send its result if something is missing.
+- **Not tested with a real AI model.** Goals can always be set with the form.
 - The health score and its grades are gone, also from `sagent audit --json`. The exit codes are the same.
 - `⌘1` is now the first page. Files, Insights and Governance moved to `⌘2`, `⌘3` and `⌘4`.
 
@@ -22,7 +21,7 @@ Say once what must stay true about your buckets. The first page shows what does 
 - `sagent goals` and `sagent check` for scripts and CI. MCP clients and the agent can read goals and propose them.
 - **Bucket ACLs** can be set to one of the standard values. An ACL with grants of its own is left alone.
 - Suggestions of the audit can be put away. What a goal judges is no longer listed there a second time.
-- **Baidu BOS over its own API, without the Baidu SDK.** Lifecycle and CORS rules can be changed. Size, object count and trend come from Baidu Cloud Monitor, for up to 100 buckets in one request. Rules this app does not fully understand are kept as they are.
+- **Baidu BOS over its own API, without the Baidu SDK.** Lifecycle and CORS rules can be changed, and custom access rules are read. Size, object count and trend come from Baidu Cloud Monitor, for up to 100 buckets in one request. Rules this app does not fully understand are kept as they are.
 - **Connection check.** The check next to a connection, or `sagent doctor --live`, tries each read and shows what the provider answers. The result has no keys, bucket names or object names. Nothing is written.
 
 ### Fixed
