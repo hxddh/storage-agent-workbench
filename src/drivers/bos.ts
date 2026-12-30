@@ -56,6 +56,9 @@ async function request(
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     redirect: 'error',
     signal: AbortSignal.timeout(TIMEOUT_MS),
+  }).catch((err) => {
+    const cause = err instanceof Error && err.message === 'fetch failed' ? err.cause : undefined
+    throw cause ? new Error(`BOS cannot be reached: ${(cause as Error).message}`) : err
   })
   const text = await res.text()
   let json: Record<string, unknown> = {}

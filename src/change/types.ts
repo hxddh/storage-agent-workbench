@@ -9,6 +9,7 @@ import type {
   PublicAccessBlockConfig,
   RefererConfig,
 } from '../drivers/types.js'
+import type { Goal } from '../goals/types.js'
 
 export type Actor = 'human' | 'agent' | 'mcp'
 
@@ -19,6 +20,8 @@ export interface ConfigValues {
   publicAccessBlock: PublicAccessBlockConfig | null
   encryption: EncryptionConfig | null
   referer: RefererConfig | null
+  /** One of the standard ACLs. */
+  acl: string
 }
 export type ConfigSection = keyof ConfigValues
 export const CONFIG_SECTIONS = [
@@ -28,6 +31,7 @@ export const CONFIG_SECTIONS = [
   'publicAccessBlock',
   'encryption',
   'referer',
+  'acl',
 ] as const satisfies readonly ConfigSection[]
 
 export const FIX_IDS = [
@@ -50,6 +54,8 @@ export type Intent =
       baseVersion: string
     }
   | { type: 'fix'; fix: FixId; corsRule?: CorsRule; days?: number }
+  /** Change this bucket so that it meets a goal. Without a section: everything that is needed. */
+  | { type: 'goal'; goal: string; section?: ConfigSection }
   | { type: 'delete'; items: Array<{ key: string; versionId?: string }> }
   | { type: 'undelete'; keys: string[] }
   | { type: 'abort_multiparts'; olderThanHours?: number }
@@ -91,6 +97,8 @@ export interface CopyItem {
   size: number
   etag?: string
   destEtag: string | null
+  /** Of the object that is replaced. */
+  destModified?: string
 }
 
 /** What will be done, fully resolved. Applying never looks anything up that the approver did not see. */
@@ -105,7 +113,13 @@ export type ChangeOp =
     }
   | {
       kind: 'delete'
-      items: Array<{ key: string; versionId?: string; etag?: string; size?: number }>
+      items: Array<{
+        key: string
+        versionId?: string
+        etag?: string
+        size?: number
+        lastModified?: string
+      }>
       versioned: boolean
     }
   | { kind: 'undelete'; items: Array<{ key: string; markerVersionIds: string[] }> }
@@ -142,13 +156,21 @@ export type ChangeOp =
       contentType?: string
       storageClass?: string
       destEtag: string | null
+      destModified?: string
       preserve: boolean
     }
   /** Several changes that serve one goal, approved together and run in order. */
-  | { kind: 'plan'; steps: PlanStep[] }
+  | {
+      kind: 'plan'
+      steps: PlanStep[]
+      /** The steps do not depend on each other, so one that fails does not stop the rest. */
+      independent?: boolean
+    }
+  /** Adds, changes or removes a goal. Writes to no cloud. */
+  | { kind: 'goal'; before: Goal | null; after: Goal | null }
 
 /** An op that writes something itself. A plan only holds these. */
-export type SingleOp = Exclude<ChangeOp, { kind: 'plan' }>
+export type SingleOp = Exclude<ChangeOp, { kind: 'plan' | 'goal' }>
 
 export type PlanStepStatus =
   | 'pending'
@@ -202,6 +224,8 @@ export type RiskCode =
   | 'overwrite'
   /** It can cost a lot, or make objects slow or expensive to read. */
   | 'cost'
+  /** A goal is changed or removed, so what it stopped becomes possible. */
+  | 'goal'
 
 export interface Risk {
   code: RiskCode

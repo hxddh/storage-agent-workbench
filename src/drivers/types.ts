@@ -307,6 +307,8 @@ export interface StorageDriver {
   checkLifecycle?(bucket: string, rules: LifecycleRuleView[]): void
   /** `null` removes the default-encryption configuration. */
   putBucketEncryption?(bucket: string, cfg: EncryptionConfig | null): Promise<void>
+  /** A standard ACL. It replaces every grant there is. */
+  putBucketAcl?(bucket: string, acl: string): Promise<void>
   /** `null` restores the provider default (no referer restriction). */
   putBucketReferer?(bucket: string, cfg: RefererConfig | null): Promise<void>
   /**

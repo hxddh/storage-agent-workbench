@@ -1045,6 +1045,11 @@ const TEXT: Array<[en: string, zh: string]> = [
     '规则“$1”：这里不能给 BOS 设置最小对象大小。',
   ],
   ['BOS gave {} rules in an unknown form.', 'BOS 返回的 $1 规则格式无法识别。'],
+  ['BOS cannot be reached: {}', '连不上 BOS：$1'],
+  [
+    '{} answered without a list of metrics. It holds: {}.',
+    '$1 有应答，但没有指标列表。应答里有：$2。',
+  ],
   ['BOS gave an answer that is not JSON.', 'BOS 返回的内容不是 JSON。'],
 
   // Totals from the clouds

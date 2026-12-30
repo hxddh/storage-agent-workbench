@@ -662,6 +662,10 @@ export class CosStorageDriver implements StorageDriver {
     }
   }
 
+  async putBucketAcl(bucket: string, acl: string): Promise<void> {
+    await this.cos.putBucketAcl({ ...(await this.at(bucket)), ACL: acl })
+  }
+
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
     const at = await this.at(bucket)
     if (rules.length === 0) {

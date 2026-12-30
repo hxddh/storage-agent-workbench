@@ -28,6 +28,7 @@ const CHANGE_STATUS: Record<ChangeErrorCode, number> = {
   noop: 409,
   state: 409,
   confirm_required: 409,
+  goal: 409,
   unreadable: 422,
   unsupported: 422,
 }

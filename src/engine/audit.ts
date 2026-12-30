@@ -2,8 +2,8 @@
  * The one bucket audit, used by the CLI, the web app, the agent and MCP. It reads only through the
  * StorageDriver interface and needs no AI key.
  *
- * A bucket or section that could not be read is reported as such, and an incomplete audit gets no
- * score: "we did not look" must never read as "healthy".
+ * A bucket or section that could not be read is reported as such: "we did not look" must never read
+ * as "healthy".
  */
 import type { FixId } from '../change/types.js'
 import { SandboxStorageDriver } from '../drivers/sandbox.js'
@@ -16,6 +16,9 @@ import type {
   StorageDriver,
 } from '../drivers/types.js'
 import { APP_VERSION } from '../generated/assets.js'
+import { covers, ruleText } from '../goals/scope.js'
+import { dismissals, listGoals, placeOf } from '../goals/store.js'
+import type { GoalRule } from '../goals/types.js'
 import { minimumBillableBytes } from '../storage/cost.js'
 import { normalizePolicyStatements, publicStatements } from '../storage/policy-eval.js'
 
@@ -31,6 +34,10 @@ export interface AuditFinding {
   remediation: string
   /** Set only when this driver can write the section the fix changes. */
   fix?: FixId
+  /** A goal of this person is about the same thing, so it is judged there. */
+  goal?: string
+  /** The person does not want to be told again. It is not counted. */
+  dismissed?: boolean
   /** Set when it rests on the listed objects, not on a setting. `detail` says on which ones. */
   basis?: 'objects'
 }
@@ -59,15 +66,6 @@ export interface AuditedBucket {
   findings: AuditFinding[]
 }
 
-/** About settings only. Findings with `basis: 'objects'` are listed but do not change it. */
-export interface HealthScore {
-  /** null when the audit is incomplete: there is no honest number to show. */
-  score: number | null
-  grade: 'A' | 'B' | 'C' | 'D' | 'F' | '?'
-  /** Score once every critical and high finding is fixed. */
-  projectedScore: number | null
-}
-
 export interface AuditReport {
   generatedAt: string
   version: string
@@ -85,7 +83,6 @@ export interface AuditReport {
   complete: boolean
   incompleteReasons: string[]
   summary: Record<FindingSeverity, number>
-  healthScore: HealthScore
   buckets: AuditedBucket[]
 }
 
@@ -607,6 +604,31 @@ async function auditBucket(
   }
 }
 
+/** The findings that say the same as a goal of this kind. */
+function goalKindOf(code: string): (rule: GoalRule) => boolean {
+  if (/^(BPA_|PUBLIC_)/.test(code)) return (r) => r.kind === 'private'
+  if (code === 'INCOMPLETE_MULTIPARTS' || code === 'NO_ABORT_MPU_RULE') {
+    return (r) => r.kind === 'cleanup' && Boolean(r.uploadsDays)
+  }
+  if (code === 'VERSIONING_NO_EXPIRE') {
+    return (r) => r.kind === 'cleanup' && Boolean(r.oldVersionsDays)
+  }
+  return () => false
+}
+
+function markFindings(driver: StorageDriver, buckets: AuditedBucket[]): void {
+  const goals = listGoals().filter((g) => g.scope.prefixes.length === 0)
+  const hidden = dismissals(placeOf(driver.id))
+  for (const b of buckets) {
+    for (const f of b.findings) {
+      const same = goalKindOf(f.code)
+      const goal = goals.find((g) => same(g.rule) && covers(g, driver.id, b.bucket))
+      if (goal) f.goal = ruleText(goal.rule)
+      if (hidden.has(`${b.bucket}\0${f.code}`)) f.dismissed = true
+    }
+  }
+}
+
 export async function runAudit(
   driver: StorageDriver,
   opts: AuditOptions = {},
@@ -657,8 +679,9 @@ export async function runAudit(
       reasons.push(`${b.bucket}: not checked: ${b.unreadable.join(', ')}.`)
   }
 
+  markFindings(driver, buckets)
   const summary: AuditReport['summary'] = { critical: 0, high: 0, medium: 0, info: 0 }
-  for (const f of buckets.flatMap((b) => b.findings)) summary[f.severity]++
+  for (const f of buckets.flatMap((b) => b.findings)) if (!f.dismissed) summary[f.severity]++
   const complete = reasons.length === 0
   return {
     generatedAt: new Date().toISOString(),
@@ -672,10 +695,6 @@ export async function runAudit(
     complete,
     incompleteReasons: reasons,
     summary,
-    healthScore: healthScore(
-      buckets.flatMap((b) => b.findings),
-      complete,
-    ),
     buckets,
   }
 }
@@ -683,15 +702,6 @@ export async function runAudit(
 /** The audit of the built-in sandbox, for people without credentials. */
 export async function runDemoAudit(): Promise<AuditReport> {
   return { ...(await runAudit(new SandboxStorageDriver())), demo: true }
-}
-
-function healthScore(findings: AuditFinding[], complete: boolean): HealthScore {
-  if (!complete) return { score: null, grade: '?', projectedScore: null }
-  const summary = { critical: 0, high: 0, medium: 0, info: 0 }
-  for (const f of findings) if (f.basis !== 'objects') summary[f.severity]++
-  const score = Math.max(0, 100 - summary.critical * 20 - summary.high * 8 - summary.medium * 3)
-  const grade = score >= 90 ? 'A' : score >= 80 ? 'B' : score >= 70 ? 'C' : score >= 55 ? 'D' : 'F'
-  return { score, grade, projectedScore: Math.max(0, 100 - summary.medium * 3) }
 }
 
 export const FAIL_ON_LEVELS = ['critical', 'high', 'medium'] as const
@@ -713,7 +723,12 @@ export function auditExitCode(report: AuditReport, failOn: FailOnLevel): 0 | 2 |
   // The coverage finding itself is not a reason to say "findings"; it is reported as incomplete.
   const hit = report.buckets
     .flatMap((b) => b.findings)
-    .some((f) => counted.some((l) => l === f.severity) && f.code !== 'AUDIT_COVERAGE_INCOMPLETE')
+    .some(
+      (f) =>
+        !f.dismissed &&
+        counted.some((l) => l === f.severity) &&
+        f.code !== 'AUDIT_COVERAGE_INCOMPLETE',
+    )
   return hit ? 2 : report.complete ? 0 : 3
 }
 
@@ -734,7 +749,7 @@ const unsupportedText = (b: AuditedBucket) =>
 
 const sampleNote = (report: AuditReport) =>
   report.bucketsSampled > 0
-    ? `Settings and objects are separate: in ${plural(report.bucketsSampled, 'bucket')} only the first objects in key order were looked at, not all of them. The score is about settings only.`
+    ? `Settings and objects are separate: in ${plural(report.bucketsSampled, 'bucket')} only the first objects in key order were looked at, not all of them.`
     : ''
 const DEMO_NOTE = 'Demo: built-in sample data, not your storage.'
 
@@ -753,16 +768,9 @@ export function formatAuditTerminal(report: AuditReport): string {
   const clean = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
   const severityColor = { critical: red, high: yellow, medium: cyan, info: dim }
 
-  const { score, grade, projectedScore } = report.healthScore
-  const health =
-    score === null || projectedScore === null
-      ? yellow('Settings health: ? (audit incomplete, no score)')
-      : `${(score >= 80 ? green : score >= 55 ? yellow : red)(`Settings health: ${score}/100 (${grade})`)}${
-          projectedScore > score ? dim(`, ${projectedScore} after critical and high fixes`) : ''
-        }`
   const lines = [
     '',
-    `${bold('Storage Agent audit')}  ${health}`,
+    bold('Storage Agent audit'),
     ...(report.demo ? [dim(DEMO_NOTE)] : []),
     dim(
       `${clean(report.profile)} (${report.provider}, ${clean(report.region)}). Buckets read: ${report.bucketsScanned} of ${report.bucketsTotal}`,
@@ -779,7 +787,7 @@ export function formatAuditTerminal(report: AuditReport): string {
     )
     if (b.unsupported.length > 0) lines.push(`  ${dim(clean(unsupportedText(b)))}`)
     if (b.findings.length === 0) lines.push(`  ${green(passText(b))}`)
-    for (const f of b.findings) {
+    for (const f of b.findings.filter((x) => !x.dismissed)) {
       lines.push(
         `  ${severityColor[f.severity](f.severity.toUpperCase().padEnd(8))} ${bold(clean(f.title))}`,
       )
@@ -799,7 +807,6 @@ const REPORT_CSS = `
   h1 { margin:0 0 4px; font-size:24px; }
   .sub { font-size:12.5px; color:#8fa0bd; margin-top:3px; }
   .box { background:#101726; border:1px solid #24314a; border-radius:10px; padding:14px 16px; }
-  .score { font-size:20px; font-weight:700; }
   .warn { border-color:#fbbf24; margin-bottom:18px; }
   .warn ul { margin:6px 0 0; padding-left:20px; }
   .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:18px; }
@@ -850,15 +857,6 @@ export function renderAuditHtml(report: AuditReport): string {
       /[&<>"']/g,
       (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!,
     )
-  const { score, grade, projectedScore } = report.healthScore
-  const health = score === null ? 'No score' : `${score} / 100 (${grade})`
-  const healthNote =
-    score === null || projectedScore === null
-      ? 'The audit is incomplete'
-      : projectedScore > score
-        ? `${projectedScore} after critical and high fixes`
-        : 'Settings health score'
-
   const rows = report.buckets
     .flatMap((b) => {
       const name = `<td><code>${esc(b.bucket)}</code><div class="sub">${esc(b.status === 'failed' ? 'not read' : sampleText(b))}</div>${b.unsupported.length > 0 ? `<div class="sub">${esc(unsupportedText(b))}</div>` : ''}</td>`
@@ -867,11 +865,13 @@ export function renderAuditHtml(report: AuditReport): string {
           `<tr data-sev="pass">${name}<td class="sev pass">PASS</td><td>${esc(passText(b))}</td><td></td></tr>`,
         ]
       }
-      return b.findings.map((f) => {
-        const unread = f.code === 'AUDIT_COVERAGE_INCOMPLETE'
-        const sev = unread ? 'unread' : f.severity
-        return `<tr data-sev="${sev}">${name}<td class="sev ${sev}">${unread ? 'NOT READ' : f.severity.toUpperCase()}</td><td><strong>${esc(f.title)}</strong><div class="sub">${esc(f.detail)}</div><div class="sub">${esc(f.code)}</div></td><td>${esc(f.remediation)}</td></tr>`
-      })
+      return b.findings
+        .filter((x) => !x.dismissed)
+        .map((f) => {
+          const unread = f.code === 'AUDIT_COVERAGE_INCOMPLETE'
+          const sev = unread ? 'unread' : f.severity
+          return `<tr data-sev="${sev}">${name}<td class="sev ${sev}">${unread ? 'NOT READ' : f.severity.toUpperCase()}</td><td><strong>${esc(f.title)}</strong><div class="sub">${esc(f.detail)}</div><div class="sub">${esc(f.code)}</div></td><td>${esc(f.remediation)}</td></tr>`
+        })
     })
     .join('\n')
 
@@ -888,7 +888,7 @@ export function renderAuditHtml(report: AuditReport): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Storage Agent Audit Report: ${esc(report.profile)}, ${esc(health)}</title>
+<title>Storage Agent Audit Report: ${esc(report.profile)}</title>
 <style>${REPORT_CSS}
 </style>
 </head>
@@ -899,7 +899,6 @@ export function renderAuditHtml(report: AuditReport): string {
       <h1>Storage Agent Audit Report</h1>
       <div class="sub">${report.demo ? `<strong>${esc(DEMO_NOTE)}</strong> ` : ''}<code>${esc(report.profile)}</code> (${esc(report.provider)}, ${esc(report.region)}). Generated ${esc(report.generatedAt)} by sagent v${esc(report.version)}</div>
     </div>
-    <div class="box"><div class="score">${esc(health)}</div><div class="sub">${esc(healthNote)}</div></div>
   </div>
   ${
     report.complete

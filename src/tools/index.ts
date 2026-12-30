@@ -8,7 +8,15 @@ import { listSkillSummaries, loadSkill } from '../state/skills.js'
 import { readLocalFile } from './files.js'
 import { INSPECT_DESCRIPTION, inspectShape, inspectStorage } from './inspect.js'
 import { toolText } from './output.js'
-import { changeForModel, PROPOSE_DESCRIPTION, propose, proposeShape } from './propose.js'
+import {
+  changeForModel,
+  PROPOSE_DESCRIPTION,
+  PROPOSE_GOAL_DESCRIPTION,
+  propose,
+  proposeGoalFrom,
+  proposeGoalShape,
+  proposeShape,
+} from './propose.js'
 
 /** Long copies keep running; the model gets their progress instead of waiting for the end. */
 const WAIT_FOR_RESULT_MS = 60_000
@@ -66,55 +74,67 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   }
   if (readOnly) return tools
 
+  /** Shows the proposal to the person and carries out what they decide. */
+  const decide = async (proposed: ChangeView): Promise<string> => {
+    ctx.onChange?.(proposed)
+    const { answer, drop } = await ctx.gate.askChange(proposed)
+    if (answer === 'later') {
+      return toolText({
+        ...changeForModel(proposed),
+        next: 'Not applied. It waits in Changes for a person to review.',
+      })
+    }
+    if (answer === 'no') {
+      // It may have been decided elsewhere (another window, the CLI) while the question was open.
+      if (getChange(proposed.id)?.status === 'pending') rejectChange(proposed.id)
+      const now = changeView(getChange(proposed.id)!)
+      ctx.onChange?.(now)
+      return toolText({
+        ...changeForModel(now),
+        next:
+          now.status === 'rejected'
+            ? 'The person declined. Do not propose it again unless they ask.'
+            : 'Decided elsewhere.',
+      })
+    }
+    const current = getChange(proposed.id)!
+    if (current.status !== 'pending') {
+      return toolText({ ...changeForModel(changeView(current)), next: 'Decided elsewhere.' })
+    }
+    const work = applyChange(proposed.id, { confirmed: true, drop })
+    let timer: NodeJS.Timeout | undefined
+    const done = await Promise.race([
+      work,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), WAIT_FOR_RESULT_MS)
+      }),
+    ]).finally(() => clearTimeout(timer))
+    if (!done) {
+      void work.then((c) => ctx.onChange?.(changeView(c))).catch(() => {})
+      return toolText({
+        ...changeForModel(changeView(getChange(proposed.id)!)),
+        next: 'Still running. Check later with inspect_storage changes.',
+      })
+    }
+    const view = changeView(done)
+    ctx.onChange?.(view)
+    return toolText(changeForModel(view))
+  }
+
   tools.propose_change = tool({
     description: PROPOSE_DESCRIPTION,
     inputSchema: z.object(proposeShape),
     execute: async (input, { abortSignal }) => {
       ctx.gate.assertAllowed('propose_change', input)
-      const proposed = await propose(input, 'agent', abortSignal ?? ctx.signal)
-      ctx.onChange?.(proposed)
-      const { answer, drop } = await ctx.gate.askChange(proposed)
-      if (answer === 'later') {
-        return toolText({
-          ...changeForModel(proposed),
-          next: 'Not applied. It waits in Changes for a person to review.',
-        })
-      }
-      if (answer === 'no') {
-        // It may have been decided elsewhere (another window, the CLI) while the question was open.
-        if (getChange(proposed.id)?.status === 'pending') rejectChange(proposed.id)
-        const now = changeView(getChange(proposed.id)!)
-        ctx.onChange?.(now)
-        return toolText({
-          ...changeForModel(now),
-          next:
-            now.status === 'rejected'
-              ? 'The person declined. Do not propose it again unless they ask.'
-              : 'Decided elsewhere.',
-        })
-      }
-      const current = getChange(proposed.id)!
-      if (current.status !== 'pending') {
-        return toolText({ ...changeForModel(changeView(current)), next: 'Decided elsewhere.' })
-      }
-      const work = applyChange(proposed.id, { confirmed: true, drop })
-      let timer: NodeJS.Timeout | undefined
-      const done = await Promise.race([
-        work,
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), WAIT_FOR_RESULT_MS)
-        }),
-      ]).finally(() => clearTimeout(timer))
-      if (!done) {
-        void work.then((c) => ctx.onChange?.(changeView(c))).catch(() => {})
-        return toolText({
-          ...changeForModel(changeView(getChange(proposed.id)!)),
-          next: 'Still running. Check later with inspect_storage changes.',
-        })
-      }
-      const view = changeView(done)
-      ctx.onChange?.(view)
-      return toolText(changeForModel(view))
+      return decide(await propose(input, 'agent', abortSignal ?? ctx.signal))
+    },
+  })
+  tools.propose_goal = tool({
+    description: PROPOSE_GOAL_DESCRIPTION,
+    inputSchema: z.object(proposeGoalShape),
+    execute: async (input) => {
+      ctx.gate.assertAllowed('propose_goal', input)
+      return decide(proposeGoalFrom(input, 'agent'))
     },
   })
   const spawn = ctx.onSpawnSubagent!

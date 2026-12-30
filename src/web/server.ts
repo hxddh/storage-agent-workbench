@@ -24,6 +24,7 @@ import {
   changeEvents,
   changeView,
   proposeChange,
+  proposeGoal,
   proposePlan,
   proposeUndo,
   rejectChange,
@@ -50,6 +51,10 @@ import { searchBucketObjects } from '../engine/search.js'
 import { MAX_FOLDER_REQUESTS, readSpace } from '../engine/space.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { APP_VERSION } from '../generated/assets.js'
+import { parseGoal } from '../goals/input.js'
+import { affected, overview, refreshOverview, sizesSince } from '../goals/overview.js'
+import { goalText } from '../goals/scope.js'
+import { dismiss, getGoal, listGoals, placeOf } from '../goals/store.js'
 import {
   type ApprovalAnswer,
   type ApprovalRequest,
@@ -189,10 +194,12 @@ function placesOf(
   const all =
     op.kind === 'plan'
       ? op.steps.flatMap((s) => placesOf(s.connectionId, s.bucket, s.op))
-      : [
-          { conn, bucket },
-          ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
-        ]
+      : op.kind === 'goal'
+        ? []
+        : [
+            { conn, bucket },
+            ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
+          ]
   return [...new Map(all.map((p) => [JSON.stringify(p), p])).values()]
 }
 
@@ -888,6 +895,82 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       async (c) => explainPresignedUrl(required(await c.json(), 'url').trim()),
     ],
 
+    // ── Goals and all buckets ───────────────────────────────────────────────────────────
+    ['GET', '/api/overview', () => overview()],
+    [
+      'POST',
+      '/api/overview/refresh',
+      async (c) => {
+        const { force } = await c.json()
+        void refreshOverview({ force: force === true })
+        return overview()
+      },
+    ],
+    [
+      'POST',
+      '/api/goals/preview',
+      async (c) => {
+        const { goal, id } = await c.json()
+        const spec = parseGoal(goal)
+        const others = listGoals().filter((g) => g.id !== id)
+        // Reads what is not known about these buckets. The page asks again until that has ended.
+        void refreshOverview({ goals: [...others, spec] })
+        const buckets = affected(spec)
+        return { text: goalText(spec), buckets, running: overview([]).progress.running }
+      },
+    ],
+    [
+      'POST',
+      '/api/goals',
+      async (c) => {
+        const { goal, id, remove } = await c.json()
+        const change = proposeGoal({
+          id: optional(id),
+          spec: remove === true ? null : parseGoal(goal),
+          actor: 'human',
+        })
+        return change.needsConfirm ? changeView(change) : apply(change.id, false)
+      },
+    ],
+    [
+      'POST',
+      '/api/goals/:id/fix',
+      async (c) => {
+        const goal = getGoal(c.params[0]!)
+        if (!goal) throw new HttpError(404, 'This goal does not exist any more.')
+        const { buckets } = await c.json()
+        if (!Array.isArray(buckets)) throw new HttpError(400, 'buckets must be a list')
+        const plan = await proposePlan({
+          goal: goalText(goal),
+          steps: buckets.map((b: Record<string, unknown>) => ({
+            connectionId: required(b, 'conn'),
+            bucket: required(b, 'bucket'),
+            intent: { type: 'goal' as const, goal: goal.id },
+          })),
+          actor: 'human',
+          signal: untilClosed(c.res),
+        })
+        return changeView(plan)
+      },
+    ],
+    [
+      'POST',
+      '/api/suggestions/dismiss',
+      async (c) => {
+        const body = await c.json()
+        dismiss(
+          {
+            place: placeOf(getDriver(optional(body.conn)).id),
+            bucket: required(body, 'bucket'),
+            code: required(body, 'code'),
+          },
+          body.on !== false,
+        )
+        scans.clear()
+        return { ok: true }
+      },
+    ],
+
     // ── Changes: the only way to write ──────────────────────────────────────────────────
     [
       'GET',
@@ -948,7 +1031,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       ({ params: [id] }) => {
         const change = getChange(id!)
         if (!change) throw new HttpError(404, `Change "${id}" not found.`)
-        return changeView(change, true)
+        return { ...changeView(change, true), sizes: sizesSince(change) }
       },
     ],
     [

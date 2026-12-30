@@ -1178,6 +1178,10 @@ export class SandboxStorageDriver implements StorageDriver {
     this.getBucket(bucketName).governance.publicAccessBlock = cfg && { ...cfg }
   }
 
+  async putBucketAcl(bucketName: string, acl: string): Promise<void> {
+    this.getBucket(bucketName).governance.acl = acl
+  }
+
   async putBucketPolicy(bucketName: string, policy: Record<string, unknown> | null): Promise<void> {
     this.getBucket(bucketName).governance.policy = policy ? structuredClone(policy) : null
   }

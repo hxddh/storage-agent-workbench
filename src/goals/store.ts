@@ -1,0 +1,144 @@
+/** Goals, what was last read about each bucket, and one size per bucket and day. All in state.db. */
+import { sameJson } from '../change/config.js'
+import { ChangeError } from '../change/errors.js'
+import { connectionTarget } from '../drivers/registry.js'
+import type { BucketTotals } from '../drivers/types.js'
+import { getDb, transact } from '../state/db.js'
+import type { BucketFacts } from './evaluate.js'
+import type { Goal } from './types.js'
+
+/** Settings and history of a bucket belong to its provider and endpoint, not to a connection name. */
+export function placeOf(connection: string): string {
+  try {
+    return connectionTarget(connection).place
+  } catch {
+    // A driver made without a saved connection.
+    return connection
+  }
+}
+
+const parse = (row: Record<string, unknown>) => JSON.parse(String(row.body))
+
+export function listGoals(): Goal[] {
+  return getDb().prepare('SELECT body FROM goal ORDER BY rowid').all().map(parse)
+}
+
+export function getGoal(id: string): Goal | null {
+  const row = getDb().prepare('SELECT body FROM goal WHERE id = ?').get(id)
+  return row ? parse(row) : null
+}
+
+/** Refused when the goal is no longer what the person saw. */
+export function replaceGoal(before: Goal | null, after: Goal | null): void {
+  const id = (after ?? before)!.id
+  transact((db) => {
+    if (!sameJson(getGoal(id), before)) {
+      throw new ChangeError('conflict', 'This goal was changed in the meantime. Nothing was saved.')
+    }
+    if (!after) db.prepare('DELETE FROM goal WHERE id = ?').run(id)
+    else {
+      db.prepare(
+        'INSERT INTO goal (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body',
+      ).run(id, JSON.stringify(after))
+    }
+  })
+}
+
+/** Facts belong to an endpoint and account, so an edited connection does not inherit them. */
+export interface StoredFacts extends BucketFacts {
+  place: string
+  region?: string
+  settingsAt?: string
+  /** Why the newest size is missing. */
+  totalsError?: string
+  totalsAt?: string
+}
+
+/** The demo lives in the memory of one program, and so does what is known about it. */
+const demo = new Map<string, StoredFacts>()
+
+export function saveFacts(f: StoredFacts): void {
+  if (f.place === 'sandbox') {
+    demo.set(f.bucket, f)
+    return
+  }
+  getDb()
+    .prepare(
+      `INSERT INTO bucket_fact (place, bucket, body) VALUES (?, ?, ?)
+       ON CONFLICT (place, bucket) DO UPDATE SET body = excluded.body`,
+    )
+    .run(f.place, f.bucket, JSON.stringify(f))
+}
+
+export function loadFacts(place: string): Map<string, StoredFacts> {
+  if (place === 'sandbox') return new Map(demo)
+  const rows = getDb().prepare('SELECT bucket, body FROM bucket_fact WHERE place = ?').all(place)
+  return new Map(rows.map((r) => [String(r.bucket), parse(r) as StoredFacts]))
+}
+
+/** Forgets the buckets that a complete listing no longer has. */
+export function keepFacts(place: string, buckets: string[]): void {
+  const now = new Set(buckets)
+  for (const b of demo.keys()) if (place === 'sandbox' && !now.has(b)) demo.delete(b)
+  transact((db) => {
+    for (const bucket of loadFacts(place).keys()) {
+      if (!now.has(bucket)) {
+        db.prepare('DELETE FROM bucket_fact WHERE place = ? AND bucket = ?').run(place, bucket)
+      }
+    }
+  })
+}
+
+const HISTORY_DAYS = 400
+
+export function recordTotals(place: string, bucket: string, t: BucketTotals): void {
+  if (place === 'sandbox') return
+  transact((db) => {
+    const put = db.prepare(
+      `INSERT INTO bucket_total (place, bucket, day, bytes, objects) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (place, bucket, day) DO UPDATE SET bytes = excluded.bytes, objects = excluded.objects`,
+    )
+    for (const p of [
+      ...t.trend,
+      { date: t.asOf, bytes: t.totalBytes, objectCount: t.objectCount },
+    ]) {
+      put.run(place, bucket, p.date.slice(0, 10), p.bytes, p.objectCount ?? null)
+    }
+    db.prepare(
+      `DELETE FROM bucket_total WHERE place = ? AND bucket = ? AND day < date('now', ?)`,
+    ).run(place, bucket, `-${HISTORY_DAYS} days`)
+  })
+}
+
+export function historyOf(place: string, bucket: string): BucketTotals['trend'] {
+  return getDb()
+    .prepare(
+      'SELECT day, bytes, objects FROM bucket_total WHERE place = ? AND bucket = ? ORDER BY day',
+    )
+    .all(place, bucket)
+    .map((r) => ({
+      date: String(r.day),
+      bytes: Number(r.bytes),
+      ...(r.objects === null ? {} : { objectCount: Number(r.objects) }),
+    }))
+}
+
+/** Suggestions a person does not want to see again. */
+export interface Dismissal {
+  place: string
+  bucket: string
+  code: string
+}
+export function dismiss(d: Dismissal, on: boolean): void {
+  getDb()
+    .prepare(
+      on
+        ? 'INSERT OR IGNORE INTO dismissal (place, bucket, code) VALUES (?, ?, ?)'
+        : 'DELETE FROM dismissal WHERE place = ? AND bucket = ? AND code = ?',
+    )
+    .run(d.place, d.bucket, d.code)
+}
+export function dismissals(place: string): Set<string> {
+  const rows = getDb().prepare('SELECT bucket, code FROM dismissal WHERE place = ?').all(place)
+  return new Set(rows.map((r) => `${r.bucket}\0${r.code}`))
+}

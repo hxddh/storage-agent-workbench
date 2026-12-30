@@ -7,6 +7,8 @@ export type ChangeErrorCode =
   | 'noop'
   | 'unreadable'
   | 'unsupported'
+  /** It would break a goal. */
+  | 'goal'
   | 'confirm_required'
   /** Already applied, rejected, expired or cannot be undone. */
   | 'state'

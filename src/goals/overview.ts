@@ -1,0 +1,367 @@
+/**
+ * All buckets of all connections: how much they hold, how that grows, and whether they meet the
+ * goals. Reads settings and monitoring, never a listing of objects, so a bucket costs the same at any
+ * size. What was read is stored, so the page has something to show before anything is read again.
+ */
+import { eachLimit } from '../change/jobs.js'
+import type { Change } from '../change/types.js'
+import { connectionTarget, getDriver, listConnections } from '../drivers/registry.js'
+import type { BucketTotals, StorageDriver } from '../drivers/types.js'
+import { waitFor } from '../engine/space.js'
+import { redactSecrets } from '../safety/redact.js'
+import { evaluate, growthOf } from './evaluate.js'
+import { covers, exceptionsFor, goalText } from './scope.js'
+import {
+  historyOf,
+  keepFacts,
+  listGoals,
+  loadFacts,
+  placeOf,
+  recordTotals,
+  type StoredFacts,
+  saveFacts,
+} from './store.js'
+import type { Goal, GoalSpec, GoalStatus, Verdict } from './types.js'
+
+const SETTINGS_FOR_MS = 3600_000
+/** Providers measure sizes once a day or every few hours. */
+const TOTALS_FOR_MS = 3 * 3600_000
+const TOTALS_TIMEOUT_MS = 60_000
+const CONNECTIONS = 4
+const BUCKETS = 4
+
+const wordsOf = (err: unknown) => redactSecrets(err instanceof Error ? err.message : String(err))
+const older = (at: string | undefined, ms: number) => !at || Date.now() - Date.parse(at) > ms
+
+/** Demo data shows up only while nothing is connected, or when a goal names it. */
+function connectionsInUse(goals: GoalSpec[]): string[] {
+  const all = listConnections()
+  const own = all.filter((c) => !c.builtIn).map((c) => c.id)
+  // Nothing saved: the AWS credentials of this computer, or the demo when there are none.
+  if (own.length === 0) own.push(...[getDriver().id].filter((id) => id !== 'sandbox'))
+  const demo = own.length === 0 || goals.some((g) => g.scope.connections.includes('sandbox'))
+  return [...own, ...(demo ? ['sandbox'] : [])]
+}
+
+const keyOf = (connection: string) => {
+  const { place, account } = connectionTarget(connection)
+  return { place, key: account ? `${place} ${account}` : place }
+}
+
+export interface Progress {
+  running: boolean
+  startedAt?: string
+  finishedAt?: string
+  /** Buckets whose settings are read, and how many of them are done. */
+  done: number
+  total: number
+}
+let progress: Progress = { running: false, done: 0, total: 0 }
+const failures = new Map<string, string>()
+let current: Promise<void> | undefined
+
+async function readSettings(driver: StorageDriver, facts: StoredFacts): Promise<StoredFacts> {
+  const settingsAt = new Date().toISOString()
+  try {
+    const gov = await driver.getBucketGovernance(facts.bucket)
+    // Long lists that no goal looks at.
+    return {
+      ...facts,
+      settingsAt,
+      settings: { ...gov, corsRules: [], incompleteMultiparts: [] },
+    }
+  } catch (err) {
+    return { ...facts, settingsAt, settings: { error: wordsOf(err) } }
+  }
+}
+
+async function readAllTotals(driver: StorageDriver, buckets: string[], signal?: AbortSignal) {
+  const out = new Map<string, BucketTotals | { error: string }>()
+  if (buckets.length === 0) return out
+  if (!driver.getBucketTotals) {
+    const error = 'This storage does not report the size of a bucket.'
+    for (const b of buckets) out.set(b, { error })
+    return out
+  }
+  if (driver.getManyTotals) {
+    try {
+      const found = await driver.getManyTotals(buckets, signal)
+      for (const b of buckets) {
+        const t = found.get(b)
+        out.set(b, t && !(t instanceof Error) ? t : { error: wordsOf(t ?? 'No answer.') })
+      }
+    } catch (err) {
+      for (const b of buckets) out.set(b, { error: wordsOf(err) })
+    }
+    return out
+  }
+  await eachLimit(buckets, BUCKETS, async (b) => {
+    try {
+      out.set(b, await waitFor(driver.getBucketTotals!(b, signal), TOTALS_TIMEOUT_MS, signal))
+    } catch (err) {
+      out.set(b, { error: wordsOf(err) })
+    }
+  })
+  return out
+}
+
+function withTotals(facts: StoredFacts, history: string, t: BucketTotals | { error: string }) {
+  const totalsAt = new Date().toISOString()
+  if ('error' in t) {
+    // The last known size is still worth more than nothing, and it carries its date.
+    const kept = facts.totals && !('error' in facts.totals) ? facts.totals : t
+    return { ...facts, totalsAt, totals: kept, totalsError: t.error }
+  }
+  recordTotals(history, facts.bucket, t)
+  const own = historyOf(history, facts.bucket)
+  return {
+    ...facts,
+    totalsAt,
+    totalsError: undefined,
+    totals: { ...t, trend: own.length > t.trend.length ? own : t.trend },
+  }
+}
+
+const needsSettings = (goals: GoalSpec[], connection: string, bucket: string) =>
+  goals.some(
+    (g) =>
+      g.rule.kind !== 'capacity' &&
+      covers(g, connection, bucket) &&
+      !exceptionsFor(g, connection, bucket).some((e) => !e.prefix),
+  )
+
+async function refreshConnection(
+  connection: string,
+  goals: GoalSpec[],
+  opts: { force: boolean; signal?: AbortSignal },
+) {
+  const driver = getDriver(connection)
+  const { place, key } = keyOf(connection)
+  let listed: Array<{ name: string; region?: string }>
+  try {
+    listed = await driver.listBuckets()
+    keepFacts(
+      key,
+      listed.map((b) => b.name),
+    )
+    failures.delete(connection)
+  } catch (err) {
+    failures.set(connection, wordsOf(err))
+    if (!driver.defaultBucket) return
+    listed = [{ name: driver.defaultBucket }]
+  }
+  const known = loadFacts(key)
+  const all = listed.map((b): StoredFacts => {
+    const facts: StoredFacts = {
+      ...known.get(b.name),
+      place: key,
+      connection,
+      bucket: b.name,
+      provider: driver.provider,
+      region: b.region ?? driver.region,
+    }
+    if (!known.has(b.name)) saveFacts(facts)
+    return facts
+  })
+  const settings = all.filter(
+    (f) =>
+      needsSettings(goals, connection, f.bucket) &&
+      (opts.force || older(f.settingsAt, SETTINGS_FOR_MS)),
+  )
+  progress.total += settings.length
+  const now = new Map(all.map((f) => [f.bucket, f]))
+  const put = (f: StoredFacts) => {
+    now.set(f.bucket, f)
+    saveFacts(f)
+  }
+  await Promise.all([
+    (async () => {
+      const due = all
+        .filter((f) => opts.force || older(f.totalsAt, TOTALS_FOR_MS))
+        .map((f) => f.bucket)
+      for (const [bucket, t] of await readAllTotals(driver, due, opts.signal)) {
+        put(withTotals(now.get(bucket)!, place, t))
+      }
+    })(),
+    eachLimit(settings, BUCKETS, async (f) => {
+      opts.signal?.throwIfAborted()
+      const read = await readSettings(driver, f)
+      put({ ...now.get(f.bucket)!, settings: read.settings, settingsAt: read.settingsAt })
+      progress.done++
+    }),
+  ])
+}
+
+/** Reads what is old, or everything with `force`. Callers share one run. `extra`: goals not saved yet. */
+export function refreshOverview(
+  opts: { force?: boolean; goals?: GoalSpec[]; signal?: AbortSignal } = {},
+): Promise<void> {
+  if (current) return current
+  const goals = opts.goals ?? listGoals()
+  progress = { running: true, startedAt: new Date().toISOString(), done: 0, total: 0 }
+  current = eachLimit(connectionsInUse(goals), CONNECTIONS, (connection) =>
+    refreshConnection(connection, goals, { force: opts.force ?? false, signal: opts.signal }).catch(
+      (err) => void failures.set(connection, wordsOf(err)),
+    ),
+  )
+    .then(() => undefined)
+    .finally(() => {
+      progress = { ...progress, running: false, finishedAt: new Date().toISOString() }
+      current = undefined
+    })
+  return current
+}
+
+/** Reads the settings of these buckets again, for example after they were changed. */
+export async function rereadBuckets(
+  places: Array<{ connection: string; bucket: string }>,
+): Promise<StoredFacts[]> {
+  const out: StoredFacts[] = []
+  await eachLimit(places, BUCKETS, async ({ connection, bucket }) => {
+    const driver = getDriver(connection)
+    const { key } = keyOf(connection)
+    const facts = loadFacts(key).get(bucket) ?? {
+      place: key,
+      connection,
+      bucket,
+      provider: driver.provider,
+      region: driver.region,
+    }
+    const now = await readSettings(driver, facts)
+    saveFacts(now)
+    out.push(now)
+  })
+  return out
+}
+
+export interface BucketRow {
+  connection: string
+  provider: string
+  bucket: string
+  region?: string
+  bytes?: number
+  objects?: number
+  /** When the provider measured it. */
+  asOf?: string
+  source?: string
+  growth?: { bytes: number; days: number }
+  /** Why the size is missing, or not the newest. */
+  sizeError?: string
+}
+
+export interface GoalResult extends Pick<Verdict, 'status' | 'notes' | 'reason'> {
+  connection: string
+  bucket: string
+  /** What is wrong, or why it is not known. */
+  why: string[]
+  checkedAt?: string
+}
+
+export interface GoalReport {
+  goal: Goal
+  text: string
+  counts: Record<GoalStatus, number>
+  buckets: GoalResult[]
+}
+
+export interface Overview {
+  progress: Progress
+  goals: GoalReport[]
+  buckets: BucketRow[]
+  /** Connections whose buckets could not be listed. */
+  failures: Array<{ connection: string; error: string }>
+  /** Every connection that was looked at has at least been listed once. */
+  read: boolean
+  demo: boolean
+}
+
+function storedFacts(goals: GoalSpec[]): StoredFacts[] {
+  return connectionsInUse(goals).flatMap((connection) => {
+    // Two connections can share an account. Each shows its own name.
+    return [...loadFacts(keyOf(connection).key).values()].map((f) => ({ ...f, connection }))
+  })
+}
+
+export function judge(goal: GoalSpec, facts: StoredFacts[]): GoalResult[] {
+  const order: GoalStatus[] = ['unmet', 'unknown', 'met', 'exempt']
+  return facts
+    .filter((f) => covers(goal, f.connection, f.bucket))
+    .map((f) => {
+      const v = evaluate(goal, f)
+      return {
+        connection: f.connection,
+        bucket: f.bucket,
+        status: v.status,
+        why: v.status === 'unmet' ? v.problems.map((p) => p.message) : v.unknown,
+        notes: v.notes,
+        ...(v.reason ? { reason: v.reason } : {}),
+        checkedAt: goal.rule.kind === 'capacity' ? f.totalsAt : f.settingsAt,
+      }
+    })
+    .sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status))
+}
+
+export function report(goal: Goal, facts = storedFacts([goal])): GoalReport {
+  const buckets = judge(goal, facts)
+  const counts = { met: 0, unmet: 0, unknown: 0, exempt: 0 }
+  for (const b of buckets) counts[b.status]++
+  return { goal, text: goalText(goal), counts, buckets }
+}
+
+export function overview(goals = listGoals()): Overview {
+  const facts = storedFacts(goals)
+  const inUse = connectionsInUse(goals)
+  return {
+    progress,
+    goals: goals.map((g) => report(g, facts)),
+    buckets: facts.map((f) => {
+      const t = f.totals && !('error' in f.totals) ? f.totals : undefined
+      const growth = t && growthOf(t.trend)
+      return {
+        connection: f.connection,
+        provider: f.provider,
+        bucket: f.bucket,
+        region: f.region,
+        ...(t
+          ? { bytes: t.totalBytes, objects: t.objectCount, asOf: t.asOf, source: t.source }
+          : {}),
+        ...(growth ? { growth } : {}),
+        ...(f.totalsError ? { sizeError: f.totalsError } : {}),
+      }
+    }),
+    failures: inUse.flatMap((connection) => {
+      const error = failures.get(connection)
+      return error ? [{ connection, error }] : []
+    }),
+    read: facts.length > 0 || Boolean(progress.finishedAt),
+    demo: inUse.length === 1 && inUse[0] === 'sandbox',
+  }
+}
+
+/** Buckets that are known by now, for the text a person confirms. */
+export function affected(goal: GoalSpec): GoalResult[] {
+  return judge(goal, storedFacts([goal]))
+}
+
+/**
+ * How large the buckets of an applied change were then and are now. Only two measurements: other
+ * things can have changed the size too.
+ */
+export function sizesSince(change: Change) {
+  const at = change.receipt?.finishedAt
+  if (!at || change.op.kind === 'goal') return []
+  const units = change.op.kind === 'plan' ? change.op.steps : [change]
+  const places = new Map(
+    units
+      .filter((u) => u.op.kind === 'config' && u.op.section === 'lifecycle')
+      .map((u) => [JSON.stringify([u.connectionId, u.bucket]), u]),
+  )
+  return [...places.values()].flatMap(({ connectionId, bucket }) => {
+    const history = historyOf(placeOf(connectionId), bucket)
+    const before = history.filter((p) => p.date <= at.slice(0, 10)).at(-1)
+    const now = history.at(-1)
+    return before && now && now.date > before.date
+      ? [{ connection: connectionId, bucket, before, now }]
+      : []
+  })
+}

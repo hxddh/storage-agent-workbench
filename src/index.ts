@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util'
 import { runAgentTurn } from './agent/loop.js'
 import { describeModelError } from './agent/model.js'
 import { readBucket } from './change/config.js'
-import { applyChange, changeView, proposeUndo, rejectChange } from './change/kernel.js'
+import { applyChange, changeView, proposeGoal, proposeUndo, rejectChange } from './change/kernel.js'
 import { getChange, listChanges } from './change/store.js'
 import type { Change, ChangeReceipt } from './change/types.js'
 import {
@@ -31,6 +31,11 @@ import { previewObject } from './engine/preview.js'
 import { APP_VERSION } from './generated/assets.js'
 import { evaluateAccess } from './generated/eval-access.mjs'
 import { inspectLocalTable } from './generated/inspect-table.mjs'
+import { goalInput, newGoal, parseGoal } from './goals/input.js'
+import { overview, refreshOverview } from './goals/overview.js'
+import { goalText } from './goals/scope.js'
+import { listGoals } from './goals/store.js'
+import type { Goal, GoalSpec } from './goals/types.js'
 import { startMcpServer } from './mcp-server.js'
 import {
   type ApprovalDecision,
@@ -57,6 +62,12 @@ const HELP = `Storage Agent v${APP_VERSION} (sagent): a workbench and agent for 
   sagent "<question>"                   Ask the agent once, in this terminal
   sagent audit [bucket] [--demo] [--report file.html] [--fail-on critical|high|medium]
                                         Check buckets. With --fail-on: exit 2 on findings, 3 if incomplete
+
+Goals (what must stay true about your buckets):
+  sagent goals [export | import <file> | remove <id>]
+                                        List them, or move them as a JSON file
+  sagent check [--goals file.json]      Read the buckets now. Exit 2 when a goal is not met, 3 when
+                                        something could not be checked
 
 Read:
   sagent s3 connections | test | ls [bucket[/prefix]] | stat <bucket/key> | head <bucket/key> | config <bucket>
@@ -109,6 +120,7 @@ const OPTIONS = {
   to: { type: 'string' },
   days: { type: 'string' },
   drop: { type: 'string' },
+  goals: { type: 'string' },
 } as const
 type Flag = keyof typeof OPTIONS
 
@@ -117,6 +129,8 @@ const COMMANDS: Record<string, { flags: Flag[]; args: number }> = {
   '': { flags: ['port', 'host', 'no-open', 'mode', 'model'], args: 0 },
   ask: { flags: ['model', 'mode', 'resume', 'json'], args: 1 },
   audit: { flags: ['connection', 'demo', 'report', 'fail-on', 'json'], args: 1 },
+  goals: { flags: ['json'], args: 2 },
+  check: { flags: ['goals', 'connection', 'json'], args: 0 },
   s3: { flags: ['connection', 'limit', 'json'], args: 2 },
   'explain-url': { flags: ['json'], args: 1 },
   cost: { flags: ['objects', 'avg-kb', 'from', 'to', 'days', 'json'], args: 0 },
@@ -208,6 +222,7 @@ function plain(s: string): string {
 
 /** The places a change writes to, each once. */
 function placesOf(change: Change): string[] {
+  if (change.op.kind === 'goal') return ['goal']
   const units = change.op.kind === 'plan' ? change.op.steps : [change]
   return [...new Set(units.map((u) => `${u.connectionId}/${u.bucket}`))]
 }
@@ -350,7 +365,7 @@ async function confirmAndApply(change: Change, json: boolean, dropped?: string):
   }
   const kept = change.op.kind === 'plan' ? change.op.steps.filter((_, i) => !drop.includes(i)) : []
   const risks = change.op.kind === 'plan' ? kept.flatMap((s) => s.risks) : change.risks
-  const strong = risks.some((r) => r.code !== 'overwrite')
+  const strong = risks.some((r) => r.code !== 'overwrite' && r.code !== 'goal')
   const buckets = new Set(kept.length > 0 ? kept.map((s) => s.bucket) : [change.bucket])
   const name = buckets.size === 1 ? [...buckets][0]!.toLowerCase() : 'apply'
   const word = strong ? name : 'y'
@@ -596,6 +611,73 @@ async function runQuestion(
   }
 }
 
+function goalsFrom(file: string): GoalSpec[] {
+  const input: unknown = JSON.parse(readFileSync(file, 'utf8'))
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new UsageError(`${file} must hold a list of goals, as "sagent goals export" writes it.`)
+  }
+  return input.map(parseGoal)
+}
+
+async function runGoals([action, target]: string[], json: boolean): Promise<void> {
+  if (action === 'export') return print(listGoals().map(goalInput))
+  if (action === 'import' && target) {
+    for (const spec of goalsFrom(target)) {
+      if (listGoals().some((g) => goalText(g) === goalText(spec))) continue
+      const change = proposeGoal({ spec, actor: 'human' })
+      const done = await applyChange(change.id, { confirmed: true })
+      console.log(`${done.status}: ${plain(goalText(spec))}`)
+    }
+    return
+  }
+  if (action === 'remove' && target) {
+    return confirmAndApply(proposeGoal({ id: target, spec: null, actor: 'human' }), json)
+  }
+  if (action) throw new UsageError('Usage: sagent goals [export | import <file> | remove <id>]')
+  if (json) return print(listGoals())
+  if (listGoals().length === 0)
+    console.log('No goals yet. Add them in the workbench: run "sagent".')
+  for (const g of listGoals()) console.log(`${g.id}  ${plain(goalText(g))}`)
+}
+
+async function runCheck(
+  values: { goals?: string; connection?: string },
+  json: boolean,
+): Promise<void> {
+  const goals = (values.goals ? goalsFrom(values.goals) : listGoals()).map((g) => {
+    const goal: Goal = 'id' in g ? (g as Goal) : newGoal(g)
+    if (!values.connection) return goal
+    const { connections } = goal.scope
+    const about = connections.length === 0 || connections.includes(values.connection)
+    return about ? { ...goal, scope: { ...goal.scope, connections: [values.connection] } } : null
+  })
+  const wanted = goals.filter((g) => g !== null)
+  if (wanted.length === 0) throw new UsageError('There are no goals to check.')
+  await refreshOverview({ force: true, goals: wanted })
+  const result = overview(wanted)
+  const failures = result.failures.filter(
+    (f) => !values.connection || f.connection === values.connection,
+  )
+  if (json) print({ goals: result.goals, failures })
+  else {
+    const mark = { unmet: red('✗'), unknown: yellow('?'), met: green('✓'), exempt: dim('-') }
+    for (const g of result.goals) {
+      const { met, unmet, unknown } = g.counts
+      console.log(`\n${plain(g.text)}\n  ${met} meet it, ${unmet} do not, ${unknown} unknown`)
+      if (g.buckets.length === 0) console.log(`  ${yellow('No bucket matches this goal.')}`)
+      for (const b of g.buckets) {
+        if (b.status === 'met') continue
+        const why = b.status === 'exempt' ? (b.reason ?? '') : b.why.join(' ')
+        console.log(`  ${mark[b.status]} ${plain(`${b.connection}/${b.bucket}: ${why}`)}`)
+      }
+    }
+    for (const f of failures) console.error(`${yellow('!')} ${f.connection}: ${plain(f.error)}`)
+  }
+  const unread =
+    failures.length > 0 || result.goals.some((g) => g.counts.unknown > 0 || g.buckets.length === 0)
+  process.exitCode = result.goals.some((g) => g.counts.unmet > 0) ? 2 : unread ? 3 : 0
+}
+
 async function main(): Promise<void> {
   const { command, args, values } = parseCommandLine(process.argv.slice(2))
   if (values.version) return console.log(`sagent ${APP_VERSION}`)
@@ -625,6 +707,10 @@ async function main(): Promise<void> {
       if (failOn) process.exitCode = auditExitCode(result, failOn)
       return
     }
+    case 'goals':
+      return runGoals(args, json)
+    case 'check':
+      return runCheck(values, json)
     case 's3':
       return runS3(args, values)
     case 'explain-url': {

@@ -526,11 +526,8 @@ export async function bosBatch(
   )
   const metrics = json.metrics ?? json.result?.metrics
   if (!Array.isArray(metrics)) {
-    throw refused(
-      BCM,
-      String(json.code ?? 'no metrics'),
-      json.message ?? '',
-      'reading Cloud Monitor (BCM)',
+    throw new Error(
+      `${BCM} answered without a list of metrics. It holds: ${Object.keys(json).join(', ') || 'nothing'}.`,
     )
   }
   const points = new Map<string, Point[]>()

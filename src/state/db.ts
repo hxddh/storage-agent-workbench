@@ -1,5 +1,5 @@
 /**
- * Local state in one SQLite file (0600): connections with their secrets, settings, and the change
+ * Local state in one SQLite file (0600): connections with their secrets, settings, and the goals and the change
  * queue shared by the workbench, the CLI and the MCP server. Sessions stay as JSONL files.
  *
  * A damaged file is an error, never an empty configuration: nothing here recreates or resets it.
@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 
-const SCHEMA_VERSION = 61
+const SCHEMA_VERSION = 63
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS connection (
@@ -25,6 +25,20 @@ CREATE TABLE IF NOT EXISTS change (
   body TEXT NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS change_created ON change (created_at DESC);
+CREATE TABLE IF NOT EXISTS goal (id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS bucket_fact (
+  place TEXT NOT NULL, bucket TEXT NOT NULL, body TEXT NOT NULL,
+  PRIMARY KEY (place, bucket)
+) STRICT;
+CREATE TABLE IF NOT EXISTS bucket_total (
+  place TEXT NOT NULL, bucket TEXT NOT NULL, day TEXT NOT NULL,
+  bytes INTEGER NOT NULL, objects INTEGER,
+  PRIMARY KEY (place, bucket, day)
+) STRICT;
+CREATE TABLE IF NOT EXISTS dismissal (
+  place TEXT NOT NULL, bucket TEXT NOT NULL, code TEXT NOT NULL,
+  PRIMARY KEY (place, bucket, code)
+) STRICT;
 `
 
 export class StateError extends Error {

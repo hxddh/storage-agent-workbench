@@ -1,19 +1,22 @@
 /** The one way the agent and MCP clients can ask for a cloud write. */
 import { z } from 'zod'
 import { INTENT_TYPES, parseIntent } from '../change/intent.js'
-import { type ChangeView, changeView, proposePlan } from '../change/kernel.js'
-import { MAX_STEPS, type StepRequest } from '../change/plan.js'
+import { type ChangeView, changeView, proposeGoal, proposePlan } from '../change/kernel.js'
+import { MAX_GOAL_STEPS, type StepRequest } from '../change/plan.js'
 import { type Actor, type ChangeReceipt, CONFIG_SECTIONS, FIX_IDS } from '../change/types.js'
+import { goalShape, parseGoal } from '../goals/input.js'
 
 export const PROPOSE_DESCRIPTION = `Propose what reaches the user's goal, as one plan the person approves once. This reads the current state and prepares exact diffs; nothing is written until then.
 goal: what will be true afterwards, in the user's words. reason: what you found that makes this necessary. steps: 1-20 changes, run in order; the run stops at the first step that fails. All steps are prepared against how things are now, so a step cannot use the result of an earlier one. solves: audit finding codes of that bucket that the step clears; they are checked again after the run. Fixes of the same bucket section are merged.
 Each step has a type:
+- goal (goalId): what this bucket needs to meet a goal of the person. Prefer this whenever a goal is not met; one step per bucket, up to 100 when all steps are of this type
 - fix (fix, optional days, corsRule): enable_bpa, remove_public_policy, enable_encryption, add_abort_multipart_rule, add_noncurrent_expiration_rule, add_cors_rule
 - config (section, value, baseVersion): replace one whole section. Read it first with bucket_config and pass versions[section] as baseVersion.
-  policy: policy JSON or null | cors: rule[] | lifecycle: {rules:[{id,status,prefix,transitions,expirationDays,...}]}, always the complete list | publicAccessBlock: 4 booleans or null | encryption: {algorithm,kmsKeyId} or null | referer: {allowEmpty,referers} or null
+  policy: policy JSON or null | cors: rule[] | lifecycle: {rules:[{id,status,prefix,transitions,expirationDays,...}]}, always the complete list | publicAccessBlock: 4 booleans or null | encryption: {algorithm,kmsKeyId} or null | referer: {allowEmpty,referers} or null | acl: private, public-read, public-read-write or authenticated-read
 - delete (keys, or items with versionId); undelete (keys); abort_multiparts (olderThanHours)
 - copy (keys, destBucket, destPrefix, destConnection); sync (prefix, destBucket, destPrefix, destConnection): adds and updates, never deletes
 - storage_class (keys, storageClass); tags (key, tags: the full new set); folder (prefix); create_bucket; share (key, expiresInSec, method): the link is shown to the person, not to you
+A change that would break a goal is refused, and the refusal names the goal. Tell the person. Never work around it, and propose to change a goal only when they ask for that.
 If the target changed since you read it you get a conflict: read again and propose again.`
 
 const TYPES = INTENT_TYPES.filter((t) => t !== 'put') as [string, ...string[]]
@@ -22,6 +25,7 @@ const stepShape = {
   type: z.enum(TYPES),
   connection: z.string().optional(),
   bucket: z.string().min(1),
+  goalId: z.string().optional(),
   fix: z.enum(FIX_IDS).optional(),
   days: z.number().int().optional(),
   corsRule: z
@@ -54,15 +58,15 @@ const stepShape = {
 export const proposeShape = {
   goal: z.string().min(1),
   reason: z.string().optional(),
-  steps: z.array(z.object(stepShape)).min(1).max(MAX_STEPS),
+  steps: z.array(z.object(stepShape)).min(1).max(MAX_GOAL_STEPS),
 }
 
 const proposeSchema = z.object(proposeShape)
 export type ProposeInput = z.infer<typeof proposeSchema>
 
 function stepRequest(input: ProposeInput['steps'][number]): StepRequest {
-  const { connection, bucket, destConnection, solves, ...rest } = input
-  const raw: Record<string, unknown> = { ...rest }
+  const { connection, bucket, destConnection, solves, goalId, ...rest } = input
+  const raw: Record<string, unknown> = { ...rest, goal: goalId }
   if (destConnection) raw.destConnectionId = destConnection
   if (input.type === 'delete' && !input.items && input.keys) {
     raw.items = input.keys.map((key) => ({ key }))
@@ -84,6 +88,30 @@ export async function propose(
   const { goal, reason } = input
   const steps = input.steps.map(stepRequest)
   return changeView(await proposePlan({ goal, reason, steps, actor, signal }))
+}
+
+export const PROPOSE_GOAL_DESCRIPTION = `Turn what the person requires into a goal that is checked from then on, or change (goalId) or remove (goalId, remove) one. They confirm the exact sentence; it changes nothing in the cloud. Only when they state a lasting requirement, never on your own idea.
+kind: private (not public) | retention (deleteAfterDays and/or keepDays) | tiering (afterDays, to) | cleanup (uploadsDays and/or oldVersionsDays) | capacity (maxBytes and/or maxGrowthBytes, per bucket). Anything else cannot be a goal: say so.
+Limit it with connections, buckets and prefixes as they said. Ask when the number or the buckets are not clear. For a change, give the complete new goal. An exception needs their reason.
+Afterwards, inspect_storage goals says which buckets do not meet it, and propose_change with steps of type goal fixes them.`
+
+export const proposeGoalShape = {
+  ...goalShape,
+  kind: goalShape.kind.optional(),
+  goalId: z.string().optional(),
+  remove: z.boolean().optional(),
+  reason: z.string().optional(),
+}
+const proposeGoalSchema = z.object(proposeGoalShape)
+
+export function proposeGoalFrom(input: z.infer<typeof proposeGoalSchema>, actor: Actor) {
+  const { goalId, remove, reason, ...spec } = input
+  const given = Object.fromEntries(
+    Object.entries(spec).filter(([, v]) => v !== undefined && v !== null),
+  )
+  return changeView(
+    proposeGoal({ id: goalId, spec: remove ? null : parseGoal(given), reason, actor }),
+  )
 }
 
 function withoutLink(receipt: ChangeReceipt | undefined) {

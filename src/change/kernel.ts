@@ -5,7 +5,14 @@
  */
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { assertGoalsKept } from '../goals/guard.js'
+import { newGoal } from '../goals/input.js'
+import { affected, rereadBuckets } from '../goals/overview.js'
+import { contradiction, covers, goalText, ruleText } from '../goals/scope.js'
+import { getGoal, listGoals, replaceGoal } from '../goals/store.js'
+import type { Goal, GoalSpec, GoalStatus } from '../goals/types.js'
 import type { PutBody } from './apply.js'
+import { sameJson } from './config.js'
 import { ChangeError } from './errors.js'
 import { visible } from './freeze.js'
 import type { TransferJob } from './jobs.js'
@@ -16,6 +23,7 @@ import {
   runSteps,
   runUnit,
   type StepRequest,
+  type Unit,
   unitBlocker,
   unitsOf,
 } from './plan.js'
@@ -38,6 +46,14 @@ const MAX_REASON = 2000
 
 const list = (names: string[]) => [...new Set(names)].join(', ')
 
+function store(change: Change): Change {
+  insertChange(change)
+  changeEvents.emit('change', change)
+  return change
+}
+
+const newId = () => `chg_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+
 /** Stores one step as a plain change, or several as a plan. */
 function record(
   steps: PlanStep[],
@@ -47,6 +63,7 @@ function record(
     reason?: string
     notes?: string[]
     undoOf?: Change
+    independent?: boolean
   },
 ): Change {
   const { actor, undoOf } = meta
@@ -65,7 +82,7 @@ function record(
         s.risks.map((r) => ({ ...r, message: `Step ${i + 1}, ${s.bucket}: ${r.message}` })),
       )
   const change: Change = {
-    id: `chg_${randomUUID().replaceAll('-', '').slice(0, 16)}`,
+    id: newId(),
     createdAt: now,
     updatedAt: now,
     actor,
@@ -76,7 +93,11 @@ function record(
           provider: list(steps.map((s) => s.provider)),
           bucket: list(steps.map((s) => s.bucket)),
           title: undoOf ? `Undo: ${undoOf.title}` : goal || `${steps.length} changes`,
-          op: { kind: 'plan', steps } as ChangeOp,
+          op: {
+            kind: 'plan',
+            steps,
+            ...(meta.independent ? { independent: true } : {}),
+          } as ChangeOp,
           targets: [],
           notes: [],
           diff: steps.map((s, i) => `# ${i + 1}. ${s.title}\n${s.diff}`).join('\n\n'),
@@ -89,9 +110,7 @@ function record(
     status: 'pending',
     ...(undoOf ? { undoOf: undoOf.id } : {}),
   }
-  insertChange(change)
-  changeEvents.emit('change', change)
-  return change
+  return store(change)
 }
 
 /** One goal, one approval. With a single step this is an ordinary change. */
@@ -105,8 +124,8 @@ export async function proposePlan(req: {
   if (req.steps.length > 1 && !req.goal?.trim()) {
     throw new ChangeError('invalid', 'A plan needs a goal.')
   }
-  const { steps, notes } = await freezeSteps(req.steps, req.signal)
-  return record(steps, { ...req, notes })
+  const { steps, notes, independent } = await freezeSteps(req.steps, req.signal)
+  return record(steps, { ...req, notes, independent })
 }
 
 export function proposeChange(
@@ -114,6 +133,118 @@ export function proposeChange(
 ): Promise<Change> {
   const { actor, signal, ...step } = req
   return proposePlan({ steps: [step], actor, signal })
+}
+
+const NAMES_SHOWN = 5
+
+/** Adds, changes (`id`) or removes (`spec: null`) a goal. The person confirms exactly this text. */
+export function proposeGoal(req: {
+  id?: string
+  spec: GoalSpec | null
+  reason?: string
+  actor: Actor
+}): Change {
+  const before = req.id ? getGoal(req.id) : null
+  if (req.id && !before) throw new ChangeError('not_found', `There is no goal "${req.id}".`)
+  if (!before && !req.spec) throw new ChangeError('invalid', 'Which goal?')
+  const after = req.spec && (before ? { ...before, ...req.spec } : newGoal(req.spec))
+  return recordGoal(before, after, req)
+}
+
+function recordGoal(
+  before: Goal | null,
+  after: Goal | null,
+  meta: { actor: Actor; reason?: string; undoOf?: Change },
+): Change {
+  const text = (g: Goal | null) => (g ? visible(goalText(g)) : undefined)
+  if (text(before) === text(after)) throw new ChangeError('noop', 'The goal already says this.')
+  const notes: string[] = []
+  if (after) {
+    const places = affected(after)
+    const clash = listGoals().find(
+      (g) =>
+        g.id !== after.id &&
+        contradiction(g, after) &&
+        (places.some((p) => covers(g, p.connection, p.bucket)) || sameJson(g.scope, after.scope)),
+    )
+    if (clash) {
+      throw new ChangeError(
+        'invalid',
+        `No bucket can meet this goal and "${goalText(clash)}" at the same time.`,
+      )
+    }
+    const names = [...new Set(places.map((p) => p.bucket))]
+    const more = names.length - NAMES_SHOWN
+    notes.push(
+      names.length === 0
+        ? 'No known bucket matches this goal.'
+        : `It is about ${names.length} bucket(s) now: ${names.slice(0, NAMES_SHOWN).join(', ')}${more > 0 ? ` and ${more} more` : ''}.`,
+    )
+    const count = (s: GoalStatus) => places.filter((p) => p.status === s).length
+    if (names.length > 0) {
+      notes.push(
+        `${count('met')} meet it, ${count('unmet')} do not, ${count('unknown')} are not known or not checked yet.`,
+      )
+    }
+    notes.push('A goal changes nothing in the cloud by itself.')
+  }
+  const verb = after ? (before ? 'Change goal' : 'New goal') : 'Remove goal'
+  const now = new Date().toISOString()
+  const reason = visible(meta.reason?.trim() ?? '').slice(0, MAX_REASON)
+  const risks = before
+    ? [
+        {
+          code: 'goal' as const,
+          message: 'What this goal stopped until now can become possible.',
+        },
+      ]
+    : []
+  return store({
+    id: newId(),
+    createdAt: now,
+    updatedAt: now,
+    actor: meta.actor,
+    connectionId: '',
+    provider: '',
+    bucket: '',
+    title: `${verb}: ${visible(ruleText((after ?? before)!.rule))}`,
+    ...(reason ? { reason } : {}),
+    op: { kind: 'goal', before, after },
+    targets: [],
+    notes: notes.map(visible),
+    risks,
+    needsConfirm: meta.actor !== 'human' || risks.length > 0,
+    status: 'pending',
+    diff: [before && `- ${text(before)}`, after && `+ ${text(after)}`].filter(Boolean).join('\n'),
+    ...(meta.undoOf ? { undoOf: meta.undoOf.id } : {}),
+  })
+}
+
+function applyGoal(change: Change): Change {
+  const { op } = change
+  if (op.kind !== 'goal') throw new ChangeError('invalid', 'Not a goal.')
+  const receipt = {
+    finishedAt: new Date().toISOString(),
+    itemsTotal: 1,
+    itemsDone: 1,
+    problems: [],
+    problemsTotal: 0,
+  }
+  let done: Change
+  try {
+    replaceGoal(op.before, op.after)
+    done = saveChange({ ...change, status: 'applied', receipt })
+  } catch (err) {
+    done = saveChange({
+      ...change,
+      status: err instanceof ChangeError && err.code === 'conflict' ? 'conflict' : 'failed',
+      receipt: { ...receipt, itemsDone: 0, error: describeError(err) },
+    })
+  }
+  changeEvents.emit('change', done)
+  const original = done.undoOf && done.status === 'applied' ? getChange(done.undoOf) : null
+  if (original) publishOriginal({ ...original, undoneBy: done.id })
+  return done
 }
 
 /**
@@ -138,11 +269,18 @@ export async function applyChange(
   if (proposed.op.kind === 'put' && !opts.body) {
     throw new ChangeError('invalid', 'This change needs the object content.')
   }
+  if (proposed.op.kind === 'goal') return applyGoal(claimChange(id))
   const drop = new Set(opts.drop)
   const total = proposed.op.kind === 'plan' ? proposed.op.steps.length : 0
   if (drop.size > 0 && (drop.size >= total || [...drop].some((i) => !(i in unitsOf(proposed))))) {
     throw new ChangeError('invalid', 'These steps cannot be taken out: at least one must stay.')
   }
+  // A goal can have been added since this was proposed.
+  assertGoalsKept(
+    proposed.op.kind === 'plan'
+      ? proposed.op.steps.filter((_s, i) => !drop.has(i))
+      : [{ ...proposed, op: proposed.op }],
+  )
   let change = claimChange(id)
   const publish = (next: Change) => {
     change = saveChange(next)
@@ -157,9 +295,16 @@ export async function applyChange(
       started?.(job)
     }
     const { op } = change
+    if (op.kind === 'goal') throw new ChangeError('invalid', 'A goal is not a step.')
     if (op.kind !== 'plan') return runUnit(id, { ...change, op }, { body: opts.body, onJob })
     const steps = op.steps.map((s, i) => (drop.has(i) ? { ...s, status: 'dropped' as const } : s))
-    return runSteps(id, steps, (now) => publish({ ...change, op: { ...op, steps: now } }), onJob)
+    return runSteps(
+      id,
+      steps,
+      (now) => publish({ ...change, op: { ...op, steps: now } }),
+      onJob,
+      op.independent,
+    )
   }
   const run = async (onJob?: (job: TransferJob) => void): Promise<Change> => {
     const stop = keepAlive(id)
@@ -170,6 +315,7 @@ export async function applyChange(
       if (result.receipt.itemsDone > 0 && ran.some((u) => u.solves)) {
         result.receipt.checks = await checkGoals(ran)
       }
+      await forgetSettings(ran)
     } finally {
       stop()
     }
@@ -200,6 +346,20 @@ export async function applyChange(
   })
 }
 
+/** What was known about the settings of these buckets is old now. */
+async function forgetSettings(units: Unit[]) {
+  const checked = (u: Unit) => u.solves?.some((c) => c.startsWith('goal_'))
+  const places = units.filter(
+    (u) =>
+      u.op.kind === 'config' &&
+      !checked(u) &&
+      listGoals().some((g) => g.rule.kind !== 'capacity' && covers(g, u.connectionId, u.bucket)),
+  )
+  await rereadBuckets(places.map((u) => ({ connection: u.connectionId, bucket: u.bucket }))).catch(
+    () => [],
+  )
+}
+
 function publishOriginal(change: Change): void {
   changeEvents.emit('change', saveChange(change))
 }
@@ -214,6 +374,7 @@ export function rejectChange(id: string): Change {
 export function undoBlocker(change: Change): string | undefined {
   if (change.undoneBy) return 'It has already been undone.'
   const { op, status } = change
+  if (op.kind === 'goal') return status === 'applied' ? undefined : 'It was not applied.'
   if (op.kind !== 'plan' || (status !== 'applied' && status !== 'partial')) {
     return unitBlocker({ ...change, op: unitsOf(change)[0]!.op })
   }
@@ -226,7 +387,15 @@ export async function proposeUndo(id: string, actor: Actor): Promise<Change> {
   if (!original) throw new ChangeError('not_found', `Change "${id}" not found.`)
   const blocker = undoBlocker(original)
   if (blocker) throw new ChangeError('state', `This change cannot be undone: ${blocker}`)
+  if (original.op.kind === 'goal') {
+    const { before, after } = original.op
+    if (!sameJson(getGoal((after ?? before)!.id), after)) {
+      throw new ChangeError('conflict', 'This goal was changed again after this.')
+    }
+    return recordGoal(after, before, { actor, undoOf: original })
+  }
   const { steps, notes } = await reverseUnits(unitsOf(original))
+  assertGoalsKept(steps)
   return record(steps, { actor, notes, undoOf: original })
 }
 

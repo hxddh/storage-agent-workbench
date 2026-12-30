@@ -5,6 +5,7 @@
 import { Readable } from 'node:stream'
 import {
   AbortMultipartUploadCommand,
+  type BucketCannedACL,
   CompleteMultipartUploadCommand,
   CopyObjectCommand,
   CreateBucketCommand,
@@ -39,6 +40,7 @@ import {
   ListObjectVersionsCommand,
   type ObjectCannedACL,
   type Permission,
+  PutBucketAclCommand,
   PutBucketCorsCommand,
   PutBucketEncryptionCommand,
   PutBucketLifecycleConfigurationCommand,
@@ -1122,6 +1124,10 @@ export class S3StorageDriver implements StorageDriver {
         },
       }),
     )
+  }
+
+  async putBucketAcl(bucket: string, acl: string): Promise<void> {
+    await this.client.send(new PutBucketAclCommand({ Bucket: bucket, ACL: acl as BucketCannedACL }))
   }
 
   async putBucketPolicy(bucket: string, policy: Record<string, unknown> | null): Promise<void> {

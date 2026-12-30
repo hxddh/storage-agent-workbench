@@ -2,9 +2,13 @@
 import { classifyStorageError, isNotFound } from '../drivers/errors.js'
 import type { ListPage, ObjectStat, ObjectVersion, StorageDriver } from '../drivers/types.js'
 import { lifecycleImpact } from '../engine/rule-impact.js'
+import { remedy } from '../goals/remedy.js'
+import { ruleText } from '../goals/scope.js'
+import { getGoal } from '../goals/store.js'
 import { resolveStorageProfile } from '../state/files.js'
 import { publicStatements } from '../storage/policy-eval.js'
 import {
+  assertStandardAcl,
   canonicalStatement,
   canWriteSection,
   parseSection,
@@ -355,9 +359,14 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
 
   switch (intent.type) {
     case 'config':
+    case 'goal':
     case 'fix': {
       const gov = await driver.getBucketGovernance(bucket)
-      const section = intent.type === 'config' ? intent.section : FIX_SECTION[intent.fix]
+      const goal = intent.type === 'goal' ? getGoal(intent.goal) : null
+      if (intent.type === 'goal' && (!goal || !intent.section)) {
+        throw new ChangeError('not_found', `There is no goal "${intent.goal}".`)
+      }
+      const section = intent.type === 'fix' ? FIX_SECTION[intent.fix] : intent.section!
       if (!canWriteSection(driver, section)) {
         throw new ChangeError(
           'unsupported',
@@ -378,12 +387,26 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           `An earlier step already changes the ${section} of "${bucket}". Put the complete new ${section} in one step.`,
         )
       }
+      const read = <S extends ConfigSection>(s: S) =>
+        planned ? (planned.value as ConfigValues[S]) : sectionFrom(gov, s)
+      if (section === 'acl') assertStandardAcl(before as string)
+      const meet = () => {
+        const { value, notes: more } = remedy(
+          goal!,
+          { connection: driver.id, bucket, provider: driver.provider },
+          section,
+          read(section),
+          gov.versioning !== 'Disabled',
+        )
+        notes.push(...more)
+        return { title: ruleText(goal!.rule), value }
+      }
       const { title, value } =
         intent.type === 'fix'
-          ? fixValue(intent, (s) =>
-              planned ? (planned.value as ConfigValues[typeof s]) : sectionFrom(gov, s),
-            )
-          : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
+          ? fixValue(intent, read)
+          : intent.type === 'goal'
+            ? meet()
+            : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
       if (section === 'lifecycle') {
         try {
           driver.checkLifecycle?.(bucket, (value as ConfigValues['lifecycle']).rules)
@@ -428,10 +451,13 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       const items: Extract<SingleOp, { kind: 'delete' }>['items'] = exact.map((v) => ({
         key: v.key,
         versionId: v.versionId,
+        lastModified: v.lastModified,
       }))
       if (keys.length > 0 || asked.size === 0) {
         const found = await presentOnly(driver, bucket, requireKeys(keys), notes)
-        items.push(...found.map((s) => ({ key: s.key, etag: s.etag, size: s.size })))
+        items.push(
+          ...found.map(({ key, etag, size, lastModified }) => ({ key, etag, size, lastModified })),
+        )
       }
       return {
         title: `Delete ${plural(items.length, asked.size > 0 ? 'version' : 'object')} ${where}`,
@@ -516,6 +542,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         size: src.size,
         etag: src.etag,
         destEtag: existing.get(destKey) ? (existing.get(destKey)!.etag ?? '') : null,
+        destModified: existing.get(destKey)?.lastModified,
       }))
       return {
         title: `Copy ${plural(items.length, 'object')} from ${bucket} to ${dest.id}/${intent.destBucket}/${asDestDir(intent.destPrefix)}`,
@@ -576,6 +603,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
             size: o.size,
             etag: o.etag,
             destEtag: current ? (current.etag ?? '') : null,
+            destModified: current?.lastModified,
           })
         }
       }
@@ -761,6 +789,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           contentType: intent.contentType,
           storageClass: intent.storageClass,
           destEtag: stat ? (stat.etag ?? '') : null,
+          destModified: stat?.lastModified,
           preserve: editing,
         },
         notes,

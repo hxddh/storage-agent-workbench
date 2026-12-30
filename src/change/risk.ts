@@ -111,6 +111,12 @@ function configRisks(op: Extract<SingleOp, { kind: 'config' }>): Risk[] {
         message: 'The referer restriction becomes looser or is removed.',
       })
     }
+  } else if (op.section === 'acl') {
+    const open = (v: unknown) =>
+      /public|authenticated/.test(String(v)) ? (/write/.test(String(v)) ? 2 : 1) : 0
+    if (open(op.after) > open(op.before)) {
+      risks.push({ code: 'public_access', message: `The bucket ACL becomes ${String(op.after)}.` })
+    }
   } else if (op.before && !op.after) {
     risks.push({ code: 'public_access', message: 'Default encryption is removed for new objects.' })
   }
