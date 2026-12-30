@@ -1,143 +1,119 @@
 /**
  * The only way anything is written to cloud storage:
  *   propose (read, freeze, assess) -> confirm -> apply (re-check, write, read back) -> receipt.
- * Undo is just another change, so it gets the same checks.
+ * A plan is one change with several steps. Undo is just another change, so it gets the same checks.
  */
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { connectionTarget, getDriver } from '../drivers/registry.js'
-import type { StorageDriver } from '../drivers/types.js'
-import { renderTerraform } from '../engine/hcl.js'
-import { executeChange, type PutBody } from './apply.js'
-import { sectionFrom, sectionVersion } from './config.js'
-import { unifiedDiff } from './diff.js'
+import type { PutBody } from './apply.js'
 import { ChangeError } from './errors.js'
+import { visible } from './freeze.js'
 import type { TransferJob } from './jobs.js'
-import { configOp, describeError, MAX_ITEMS, type Resolved, resolveIntent } from './resolve.js'
-import { assessRisks } from './risk.js'
-import { claimChange, getChange, insertChange, rejectPending, saveChange } from './store.js'
-import type { Actor, Change, ChangeOp, ConfigValues, Intent } from './types.js'
+import {
+  checkGoals,
+  freezeSteps,
+  reverseUnits,
+  runSteps,
+  runUnit,
+  type StepRequest,
+  unitBlocker,
+  unitsOf,
+} from './plan.js'
+import { describeError } from './resolve.js'
+import {
+  claimChange,
+  getChange,
+  insertChange,
+  keepAlive,
+  rejectPending,
+  saveChange,
+} from './store.js'
+import type { Actor, Change, ChangeOp, PlanStep } from './types.js'
 
 /** Emits `change` with every new or updated Change made by this process. */
 export const changeEvents = new EventEmitter()
 
-/** Everything but a large sync fits. */
-const DIFF_LINES = MAX_ITEMS
+const MAX_GOAL = 300
+const MAX_REASON = 2000
 
-/**
- * Keys come from the cloud. Line breaks, control and text-direction characters in them could forge
- * what the approver reads, so they are shown as codes.
- */
-const visible = (text: string) =>
-  text.replace(
-    /[\p{Cc}\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff]/gu,
-    (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`,
-  )
-const visibleLines = (text: string) => text.split('\n').map(visible).join('\n')
+const list = (names: string[]) => [...new Set(names)].join(', ')
 
-function describeOp(op: ChangeOp): string {
-  if (op.kind === 'config') return unifiedDiff(op.before, op.after)
-  if (op.kind === 'tags') return unifiedDiff(op.before, op.after)
-  if (op.kind === 'put') return `${op.destEtag === null ? '+' : '~'} ${op.key}`
-  if (op.kind === 'folder') return `+ ${op.prefix}`
-  if (op.kind === 'create_bucket') return '+ (new bucket)'
-  if (op.kind === 'share')
-    return `+ ${op.method} link for ${op.key}, valid ${op.expiresInSec} seconds`
-  const lines =
-    op.kind === 'delete'
-      ? op.items.map((i) => `- ${i.key}${i.versionId ? ` (version ${i.versionId})` : ''}`)
-      : op.kind === 'undelete'
-        ? op.items.map((i) => `+ ${i.key}`)
-        : op.kind === 'abort_multiparts'
-          ? op.uploads.map((u) => `- ${u.key} (started ${u.initiated ?? 'at an unknown time'})`)
-          : op.kind === 'copy'
-            ? // Replaced objects first, so that a cut list never hides them.
-              [...op.items]
-                .sort((a, b) => Number(a.destEtag === null) - Number(b.destEtag === null))
-                .map((i) => `${i.destEtag === null ? '+' : '~'} ${i.destKey}`)
-            : op.items.map((i) => `~ ${i.key} -> ${op.storageClass}`)
-  const shown = lines.slice(0, DIFF_LINES).map(visible)
-  if (lines.length > shown.length) {
-    shown.push(
-      `… and ${lines.length - shown.length} more. "sagent changes <id> --json" lists every item.`,
-    )
-  }
-  return shown.join('\n')
-}
-
-const targetsOf = (connectionId: string, op: ChangeOp) =>
-  [connectionId, ...(op.kind === 'copy' ? [op.destConnectionId] : [])].map(connectionTarget)
-
-/** `keyRotated`: a new access key for the same place is fine. */
-function assertSameTarget(change: Change, keyRotated = false): void {
-  const facts = (list: Change['targets']) =>
-    JSON.stringify(list.map((t) => [t.place, keyRotated || t.account]))
-  if (facts(targetsOf(change.connectionId, change.op)) !== facts(change.targets)) {
-    throw new ChangeError(
-      'conflict',
-      `The connection "${change.connectionId}" was edited and now points to a different account or endpoint than this change was made for. Nothing was written.`,
-    )
-  }
-}
-
+/** Stores one step as a plain change, or several as a plan. */
 function record(
-  resolved: Resolved,
-  target: { driver: StorageDriver; bucket: string; actor: Actor; undoOf?: string },
+  steps: PlanStep[],
+  meta: {
+    actor: Actor
+    goal?: string
+    reason?: string
+    notes?: string[]
+    undoOf?: Change
+  },
 ): Change {
-  const { driver, bucket, actor, undoOf } = target
-  const { op, title, notes, keepsVersions } = resolved
-  const risks = assessRisks(op, { driver, keepsVersions })
+  const { actor, undoOf } = meta
+  const goal = visible(meta.goal?.trim() ?? '').slice(0, MAX_GOAL)
+  const reason = (meta.reason?.trim() ?? '')
+    .split('\n')
+    .map(visible)
+    .join('\n')
+    .slice(0, MAX_REASON)
   const now = new Date().toISOString()
+  const only = steps.length === 1 ? steps[0]! : undefined
+  const { status: _status, permanent: _permanent, ...single } = only ?? steps[0]!
+  const risks = only
+    ? only.risks
+    : steps.flatMap((s, i) =>
+        s.risks.map((r) => ({ ...r, message: `Step ${i + 1}, ${s.bucket}: ${r.message}` })),
+      )
   const change: Change = {
     id: `chg_${randomUUID().replaceAll('-', '').slice(0, 16)}`,
     createdAt: now,
     updatedAt: now,
     actor,
-    connectionId: driver.id,
-    provider: driver.provider,
-    bucket,
-    title: visible(title),
-    op,
-    targets: targetsOf(driver.id, op),
-    notes: notes.map(visible),
-    risks: risks.map((r) => ({ ...r, message: visible(r.message) })),
-    needsConfirm: actor !== 'human' || risks.length > 0,
+    ...(only
+      ? single
+      : {
+          connectionId: list(steps.map((s) => s.connectionId)),
+          provider: list(steps.map((s) => s.provider)),
+          bucket: list(steps.map((s) => s.bucket)),
+          title: undoOf ? `Undo: ${undoOf.title}` : goal || `${steps.length} changes`,
+          op: { kind: 'plan', steps } as ChangeOp,
+          targets: [],
+          notes: [],
+          diff: steps.map((s, i) => `# ${i + 1}. ${s.title}\n${s.diff}`).join('\n\n'),
+        }),
+    ...(goal ? { goal } : {}),
+    ...(reason ? { reason } : {}),
+    notes: [...(only?.notes ?? []), ...(meta.notes ?? []).map(visible)],
+    risks,
+    needsConfirm: actor !== 'human' || !only || risks.length > 0,
     status: 'pending',
-    diff: visibleLines(describeOp(op)),
-    ...(op.kind === 'config'
-      ? {
-          terraformHcl: renderTerraform({
-            provider: driver.provider,
-            bucket,
-            section: op.section,
-            value: op.after as ConfigValues[typeof op.section],
-          }),
-        }
-      : {}),
-    ...(undoOf ? { undoOf } : {}),
+    ...(undoOf ? { undoOf: undoOf.id } : {}),
   }
   insertChange(change)
   changeEvents.emit('change', change)
   return change
 }
 
-export async function proposeChange(req: {
-  connectionId?: string
-  bucket: string
-  intent: Intent
+/** One goal, one approval. With a single step this is an ordinary change. */
+export async function proposePlan(req: {
+  goal?: string
+  reason?: string
+  steps: StepRequest[]
   actor: Actor
   signal?: AbortSignal
 }): Promise<Change> {
-  const bucket = req.bucket.trim()
-  if (!bucket) throw new ChangeError('invalid', 'A bucket is required.')
-  const driver = getDriver(req.connectionId)
-  const resolved = await resolveIntent(req.intent, {
-    driver,
-    bucket,
-    connect: getDriver,
-    signal: req.signal,
-  })
-  return record(resolved, { driver, bucket, actor: req.actor })
+  if (req.steps.length > 1 && !req.goal?.trim()) {
+    throw new ChangeError('invalid', 'A plan needs a goal.')
+  }
+  const { steps, notes } = await freezeSteps(req.steps, req.signal)
+  return record(steps, { ...req, notes })
+}
+
+export function proposeChange(
+  req: StepRequest & { actor: Actor; signal?: AbortSignal },
+): Promise<Change> {
+  const { actor, signal, ...step } = req
+  return proposePlan({ steps: [step], actor, signal })
 }
 
 /**
@@ -146,7 +122,13 @@ export async function proposeChange(req: {
  */
 export async function applyChange(
   id: string,
-  opts: { confirmed: boolean; body?: PutBody; background?: boolean },
+  opts: {
+    confirmed: boolean
+    body?: PutBody
+    background?: boolean
+    /** Plans: 0-based steps the person took out. */
+    drop?: number[]
+  },
 ): Promise<Change> {
   const proposed = getChange(id)
   if (!proposed) throw new ChangeError('not_found', `Change "${id}" not found.`)
@@ -156,6 +138,11 @@ export async function applyChange(
   if (proposed.op.kind === 'put' && !opts.body) {
     throw new ChangeError('invalid', 'This change needs the object content.')
   }
+  const drop = new Set(opts.drop)
+  const total = proposed.op.kind === 'plan' ? proposed.op.steps.length : 0
+  if (drop.size > 0 && (drop.size >= total || [...drop].some((i) => !(i in unitsOf(proposed))))) {
+    throw new ChangeError('invalid', 'These steps cannot be taken out: at least one must stay.')
+  }
   let change = claimChange(id)
   const publish = (next: Change) => {
     change = saveChange(next)
@@ -164,36 +151,29 @@ export async function applyChange(
     return change
   }
 
-  const execute = async (onJob?: (job: TransferJob) => void) => {
-    try {
-      assertSameTarget(change)
-      return await executeChange(change, {
-        driver: getDriver(change.connectionId),
-        bucket: change.bucket,
-        connect: getDriver,
-        body: opts.body,
-        onJob: (job) => {
-          publish({ ...change, jobId: job.id })
-          onJob?.(job)
-        },
-      })
-    } catch (err) {
-      const conflict = err instanceof ChangeError && err.code === 'conflict'
-      return {
-        status: conflict ? ('conflict' as const) : ('failed' as const),
-        receipt: {
-          finishedAt: new Date().toISOString(),
-          itemsTotal: 1,
-          itemsDone: 0,
-          problems: [],
-          problemsTotal: 0,
-          error: describeError(err),
-        },
-      }
+  const execute = async (started?: (job: TransferJob) => void) => {
+    const onJob = (job: TransferJob) => {
+      publish({ ...change, jobId: job.id })
+      started?.(job)
     }
+    const { op } = change
+    if (op.kind !== 'plan') return runUnit(id, { ...change, op }, { body: opts.body, onJob })
+    const steps = op.steps.map((s, i) => (drop.has(i) ? { ...s, status: 'dropped' as const } : s))
+    return runSteps(id, steps, (now) => publish({ ...change, op: { ...op, steps: now } }), onJob)
   }
   const run = async (onJob?: (job: TransferJob) => void): Promise<Change> => {
-    const { status, receipt } = await execute(onJob)
+    const stop = keepAlive(id)
+    let result: Awaited<ReturnType<typeof execute>>
+    try {
+      result = await execute(onJob)
+      const ran = unitsOf(change).filter((u) => u.status !== 'dropped')
+      if (result.receipt.itemsDone > 0 && ran.some((u) => u.solves)) {
+        result.receipt.checks = await checkGoals(ran)
+      }
+    } finally {
+      stop()
+    }
+    const { status, receipt } = result
     let done: Change
     try {
       done = publish({ ...change, status, receipt })
@@ -203,9 +183,13 @@ export async function applyChange(
       )
     }
     // After a partial undo the rest can still be undone.
-    if (done.undoOf && status === 'applied') {
-      const original = getChange(done.undoOf)
-      if (original) publishOriginal({ ...original, undoneBy: done.id })
+    const original = done.undoOf && status === 'applied' ? getChange(done.undoOf) : null
+    if (original) {
+      const could = unitsOf(original).filter((u) => !unitBlocker(u)).length
+      const undone = unitsOf(done).filter((u) => u.status === 'applied').length
+      if (undone >= could || original.op.kind !== 'plan') {
+        publishOriginal({ ...original, undoneBy: done.id })
+      }
     }
     return done
   }
@@ -226,22 +210,14 @@ export function rejectChange(id: string): Change {
   return change
 }
 
-/** Why this change cannot be undone, or undefined if it can. */
+/** Why this change cannot be undone, or undefined if it can, at least in part. */
 export function undoBlocker(change: Change): string | undefined {
-  if (change.status !== 'applied' && change.status !== 'partial') return 'It was not applied.'
   if (change.undoneBy) return 'It has already been undone.'
-  const { op, receipt } = change
-  if (op.kind === 'config') {
-    if (receipt?.verified === 'verified' && receipt.observedVersion) return undefined
-    return 'Reading it back did not show what was written, so undoing could discard something else.'
+  const { op, status } = change
+  if (op.kind !== 'plan' || (status !== 'applied' && status !== 'partial')) {
+    return unitBlocker({ ...change, op: unitsOf(change)[0]!.op })
   }
-  if (op.kind === 'tags') return undefined
-  if (op.kind === 'delete') {
-    return receipt?.deleted?.some((d) => d.deleteMarkerVersionId)
-      ? undefined
-      : 'The objects were deleted permanently.'
-  }
-  return 'This kind of change has no automatic undo.'
+  return op.steps.some((s) => !unitBlocker(s)) ? undefined : 'None of its steps can be undone.'
 }
 
 /** Propose the reverse of an applied change. Refused if someone has changed the target since. */
@@ -250,53 +226,13 @@ export async function proposeUndo(id: string, actor: Actor): Promise<Change> {
   if (!original) throw new ChangeError('not_found', `Change "${id}" not found.`)
   const blocker = undoBlocker(original)
   if (blocker) throw new ChangeError('state', `This change cannot be undone: ${blocker}`)
-  assertSameTarget(original, true)
-  const driver = getDriver(original.connectionId)
-  const { op, bucket, receipt } = original
-  const target = { driver, bucket, actor, undoOf: original.id }
-  const title = `Undo: ${original.title}`
-
-  if (op.kind === 'config') {
-    const gov = await driver.getBucketGovernance(bucket)
-    const now = sectionFrom(gov, op.section)
-    if (sectionVersion(op.section, now) !== receipt!.observedVersion) {
-      throw new ChangeError(
-        'conflict',
-        `The ${op.section} of "${bucket}" was changed again after this. Undoing would discard that, so edit it by hand.`,
-      )
-    }
-    const back = configOp(op.section, now, op.before as ConfigValues[typeof op.section])
-    return record(
-      { title, op: back, notes: [], keepsVersions: gov.versioning === 'Enabled' },
-      target,
-    )
-  }
-  const intent: Intent =
-    op.kind === 'tags'
-      ? { type: 'tags', key: op.key, tags: op.before, baseTags: op.after }
-      : {
-          type: 'undelete',
-          keys: receipt!.deleted!.flatMap((d) => (d.deleteMarkerVersionId ? [d.key] : [])),
-        }
-  const ownMarkers = new Map(
-    receipt?.deleted?.flatMap((d) =>
-      d.deleteMarkerVersionId ? [[d.key, d.deleteMarkerVersionId] as const] : [],
-    ),
-  )
-  const resolved = await resolveIntent(intent, { driver, bucket, connect: getDriver, ownMarkers })
-  return record({ ...resolved, title }, target)
+  const { steps, notes } = await reverseUnits(unitsOf(original))
+  return record(steps, { actor, notes, undoOf: original })
 }
 
 /** What an API caller, the agent or an MCP client sees. Long item lists are cut unless `full`. */
 export function changeView(change: Change, full = false) {
-  const op = { ...change.op } as ChangeOp & { items?: unknown[]; uploads?: unknown[] }
-  let itemsTotal: number | undefined
-  for (const field of ['items', 'uploads'] as const) {
-    const list = op[field]
-    if (!list) continue
-    itemsTotal = list.length
-    if (!full && list.length > 50) (op as Record<string, unknown>)[field] = list.slice(0, 50)
-  }
+  const { op, itemsTotal } = shortOp(change.op, full)
   const blocker = undoBlocker(change)
   return {
     ...change,
@@ -307,3 +243,19 @@ export function changeView(change: Change, full = false) {
   }
 }
 export type ChangeView = ReturnType<typeof changeView>
+
+function shortOp(source: ChangeOp, full: boolean): { op: ChangeOp; itemsTotal?: number } {
+  if (source.kind === 'plan') {
+    const steps = source.steps.map((s) => ({ ...s, ...shortOp(s.op, full) }) as PlanStep)
+    return { op: { ...source, steps } }
+  }
+  const op = { ...source } as ChangeOp & { items?: unknown[]; uploads?: unknown[] }
+  let itemsTotal: number | undefined
+  for (const field of ['items', 'uploads'] as const) {
+    const list = op[field]
+    if (!list) continue
+    itemsTotal = list.length
+    if (!full && list.length > 50) (op as Record<string, unknown>)[field] = list.slice(0, 50)
+  }
+  return { op, itemsTotal }
+}

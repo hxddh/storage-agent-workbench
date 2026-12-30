@@ -194,6 +194,32 @@ test.describe('approving a change', () => {
   })
 })
 
+test('a step of a plan can be taken out before it is approved', async ({ page, api }) => {
+  const remove = (key: string) => ({
+    bucket: 'prod-datalake',
+    intent: { type: 'delete', items: [{ key }] },
+  })
+  const change = await api.plan('Clean up', [
+    remove('reports/storage-cost-summary.csv'),
+    remove('raw-iot-tiny/device-00/msg-0000.json'),
+  ])
+  await agent.ask('Clean up')
+  await agent.send(1, 'approval_request', {
+    id: 'approval-3',
+    tool: 'propose_change',
+    reason: 'Clean up',
+    preview: '',
+    change,
+  })
+  await expect(button(page, 'allow-once')).toContainText('执行 2 步')
+  await card(page).getByRole('checkbox', { name: '执行第 1 步' }).uncheck()
+  await expect(button(page, 'allow-once')).toContainText('执行 1 步')
+  await button(page, 'allow-once').click()
+  await expect(card(page)).toHaveCount(0)
+  expect(await agent.decisions()).toEqual([{ id: 'approval-3', decision: 'allow-once', drop: [0] }])
+  await agent.finish(1)
+})
+
 test('a command can be allowed for the session', async ({ page }) => {
   await agent.ask('Run something')
   await agent.send(1, 'approval_request', {
@@ -218,6 +244,7 @@ test('a fix card from the agent uses the same dialog', async ({ page, api }) => 
       connectionId: 'sandbox',
       bucket: 'prod-datalake',
       fix: 'enable_bpa',
+      code: 'BPA_INCOMPLETE',
       title: 'Turn on Block Public Access',
       severity: 'critical',
     },

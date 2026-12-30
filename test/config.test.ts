@@ -68,7 +68,6 @@ describe('model settings', () => {
     const back = updateUserConfig({ provider: 'openai', model: 'openai/some-model' })
     expect(back.apiKeys).toEqual({ openai: 'k1', compatible: 'k2' })
     expect(back.baseUrls).toEqual({ compatible: 'https://models.example.com/v1' })
-    expect(back.baseUrl).toBeUndefined()
   })
 
   it('keeps the vendor in the model ID of an OpenAI-compatible router', () => {

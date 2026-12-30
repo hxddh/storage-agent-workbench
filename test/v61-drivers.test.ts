@@ -45,7 +45,11 @@ const server = http.createServer((q, s) => {
     log.push(req)
     const reply = handler(req)
     if (reply === 'hang') return
-    s.writeHead(reply.status || 200, { 'content-type': 'application/xml', ...reply.headers })
+    s.writeHead(reply.status || 200, {
+      'content-type': 'application/xml',
+      etag: '"e"',
+      ...reply.headers,
+    })
     s.end(q.method === 'HEAD' ? undefined : reply.body)
   })
 })
@@ -75,7 +79,9 @@ const profile = (provider: any, extra = {}) => ({
 })
 const s3 = (provider = 'aws') => new S3StorageDriver(profile(provider))
 const oss = () => new OssStorageDriver(profile('oss', { region: 'oss-cn-hangzhou' }))
-const cos = () => new CosStorageDriver(profile('cos', { region: 'ap-guangzhou' }))
+// The endpoint is an IP address, which serves one bucket only.
+const cos = () =>
+  new CosStorageDriver(profile('cos', { region: 'ap-guangzhou', defaultBucket: 'bkt-125' }))
 const clouds: Array<[string, () => StorageDriver, string]> = [
   ['s3', s3, 'bkt'],
   ['oss', oss, 'bkt'],

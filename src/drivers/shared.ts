@@ -54,6 +54,14 @@ export function encodeTags(tags: Record<string, string>): string {
     .join('&')
 }
 
+/**
+ * The entry a listing has for the prefix itself. Only a folder marker is hidden: a file can be named
+ * exactly like the prefix that was asked for.
+ */
+export function isFolderMarker(key: string, size: number, prefix: string): boolean {
+  return key === prefix && prefix.endsWith('/') && size === 0
+}
+
 /** Object attributes as the request headers OSS (`x-oss-`) and COS (`x-cos-`) use. */
 export function objectHeaders(prefix: string, o: PutObjectOptions = {}): Record<string, string> {
   const h: Record<string, string> = {}
@@ -70,9 +78,9 @@ export function objectHeaders(prefix: string, o: PutObjectOptions = {}): Record<
 }
 
 /** Node reads response headers as latin1, but OSS and COS send UTF-8, e.g. Chinese file names. */
-function fromWire(value: string): string
-function fromWire(value: string | undefined): string | undefined
-function fromWire(value: string | undefined): string | undefined {
+export function fromWire(value: string): string
+export function fromWire(value: string | undefined): string | undefined
+export function fromWire(value: string | undefined): string | undefined {
   if (!value || !/[\x80-\xff]/.test(value)) return value
   const text = Buffer.from(value, 'latin1').toString('utf8')
   return text.includes('\ufffd') ? value : text
@@ -275,25 +283,36 @@ export async function deleteInBatches(
 
 /**
  * Reads governance sections independently. `absent` codes mean "not configured" (null); anything
- * else marks the section unreadable, except a missing bucket, which fails the whole read.
+ * else marks the section unsupported or unreadable, except a missing bucket, which fails the whole
+ * read. `never` lists the sections this driver has no way to read.
  */
-export function sectionReader(isUnsupported: (err: unknown) => boolean = () => false) {
+export function sectionReader(
+  never: GovernanceSection[] = [],
+  isUnsupported: (err: unknown) => boolean = () => false,
+) {
   const unreadable = new Set<GovernanceSection>()
+  const unsupported = new Set<GovernanceSection>(never)
   const read = async <T>(
     sections: GovernanceSection | GovernanceSection[],
     load: () => Promise<T>,
     absent?: RegExp,
   ): Promise<T | null> => {
+    const all = [sections].flat()
+    if (all.every((s) => unsupported.has(s))) return null
     try {
       return await load()
     } catch (err) {
       if (classifyStorageError(err) === 'bucket_not_found') throw err
-      if (absent?.test(storageErrorCode(err)) || isUnsupported(err)) return null
-      for (const s of [sections].flat()) unreadable.add(s)
+      if (absent?.test(storageErrorCode(err))) return null
+      for (const s of all) (isUnsupported(err) ? unsupported : unreadable).add(s)
       return null
     }
   }
-  return { unreadable, read }
+  const report = () => ({
+    ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
+    ...(unsupported.size > 0 ? { unsupportedSections: [...unsupported] } : {}),
+  })
+  return { unreadable, unsupported, read, report }
 }
 
 /** A rule read from the provider is written back from `raw`, so edited fields would be lost. */

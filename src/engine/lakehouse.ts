@@ -495,7 +495,9 @@ async function inspectDelta(ctx: Ctx, root: string): Promise<LakehouseTableRepor
   const sizes = [...state.files.values()]
   const smallFiles = sizes.filter((s) => s < SMALL_FILE_BYTES).length
   const recs: string[] = []
-  if (smallFiles > 0 && smallFiles / sizes.length >= 0.5) {
+  // Few small files are normal: every write makes some.
+  const needsCompaction = smallFiles > 2 && smallFiles / sizes.length >= 0.5
+  if (needsCompaction) {
     recs.push(
       `${smallFiles}/${sizes.length} active files are < 32 MiB — schedule OPTIMIZE compaction to reduce List/Get request costs and speed up scans.`,
     )
@@ -508,7 +510,7 @@ async function inspectDelta(ctx: Ctx, root: string): Promise<LakehouseTableRepor
     activeDataFiles: sizes.length,
     activeBytes: sizes.reduce((s, n) => s + n, 0),
     smallFilesUnder32MiB: smallFiles,
-    healthStatus: smallFiles > 2 ? 'needs-compaction' : 'healthy',
+    healthStatus: needsCompaction ? 'needs-compaction' : 'healthy',
     recommendations: recs,
     safeSqlCommands: [
       `OPTIMIZE delta.\`${location}\`;`,

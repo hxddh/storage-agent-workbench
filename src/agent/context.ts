@@ -5,12 +5,12 @@ import type { ResolvedModel } from './model.js'
 
 const SUMMARISE_ABOVE = 140_000
 /** Within one turn: above this, older tool results give way to newer ones. */
-const TRIM_ABOVE = 400_000
+export const TRIM_ABOVE = 400_000
 const KEEP_RECENT_MESSAGES = 4
 const CHUNK = 60_000
 const MAX_PART = 6_000
 
-const sizeOf = (messages: ModelMessage[]) =>
+export const sizeOf = (messages: ModelMessage[]) =>
   messages.reduce((sum, m) => sum + JSON.stringify(m.content).length, 0)
 
 /** What the model is given: the summary so far, then everything it does not cover. */
@@ -54,9 +54,15 @@ export async function summariseIfLong(
 ): Promise<boolean> {
   if (sizeOf(modelMessages(session)) <= SUMMARISE_ABOVE) return false
   const start = session.summary?.upTo ?? 0
-  // Cut only where a user message starts, so no tool call is separated from its result.
+  // Cut where a user message starts or right after tool results, so no call loses its result.
   let upTo = session.messages.length - KEEP_RECENT_MESSAGES
-  while (upTo > start && session.messages[upTo]?.role !== 'user') upTo--
+  while (
+    upTo > start &&
+    session.messages[upTo]?.role !== 'user' &&
+    (session.messages[upTo]?.role === 'tool' || session.messages[upTo - 1]?.role !== 'tool')
+  ) {
+    upTo--
+  }
   if (upTo <= start) return false
 
   const chunks: string[] = []
@@ -94,11 +100,11 @@ ${chunk}
 }
 
 /** Replaces the oldest tool results of a running turn once it grows too large. */
-export function trimToolResults(messages: ModelMessage[]): ModelMessage[] {
+export function trimToolResults(messages: ModelMessage[], above = TRIM_ABOVE): ModelMessage[] {
   let size = sizeOf(messages)
-  if (size <= TRIM_ABOVE) return messages
+  if (size <= above) return messages
   const out = [...messages]
-  for (let i = 0; i < out.length - 4 && size > TRIM_ABOVE / 2; i++) {
+  for (let i = 0; i < out.length - 4 && size > above / 2; i++) {
     const m = out[i]!
     if (m.role !== 'tool') continue
     const before = sizeOf([m])

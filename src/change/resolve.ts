@@ -1,6 +1,8 @@
 /** Turns an Intent into a frozen ChangeOp by reading everything it touches. Writes nothing. */
 import { classifyStorageError, isNotFound } from '../drivers/errors.js'
 import type { ListPage, ObjectStat, ObjectVersion, StorageDriver } from '../drivers/types.js'
+import { lifecycleImpact } from '../engine/rule-impact.js'
+import { resolveStorageProfile } from '../state/files.js'
 import { publicStatements } from '../storage/policy-eval.js'
 import {
   canonicalStatement,
@@ -13,7 +15,15 @@ import {
 } from './config.js'
 import { ChangeError } from './errors.js'
 import { eachLimit } from './jobs.js'
-import type { ChangeOp, ConfigSection, ConfigValues, CopyItem, FixId, Intent } from './types.js'
+import type {
+  ConfigSection,
+  ConfigValues,
+  CopyItem,
+  FixId,
+  Intent,
+  Risk,
+  SingleOp,
+} from './types.js'
 
 export const MAX_ITEMS = 1000
 export const MAX_SYNC_OBJECTS = 20_000
@@ -22,8 +32,10 @@ const PARALLEL_READS = 12
 
 export interface Resolved {
   title: string
-  op: ChangeOp
+  op: SingleOp
   notes: string[]
+  /** Found while reading, on top of what the op itself implies. */
+  risks?: Risk[]
   /** Versioning of the bucket that is written to. */
   keepsVersions: boolean
 }
@@ -35,9 +47,11 @@ export interface ResolveContext {
   signal?: AbortSignal
   /** When undoing a delete: the markers it made. A later delete by someone else is left alone. */
   ownMarkers?: ReadonlyMap<string, string>
+  /** What an earlier step of the same plan leaves in this section of this bucket. */
+  planned?: (section: ConfigSection) => { value: unknown } | undefined
 }
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 
 export async function statOrNull(
   driver: StorageDriver,
@@ -98,7 +112,7 @@ export function configOp<S extends ConfigSection>(
   section: S,
   before: ConfigValues[S],
   after: ConfigValues[S],
-): Extract<ChangeOp, { kind: 'config' }> {
+): Extract<SingleOp, { kind: 'config' }> {
   const beforeVersion = sectionVersion(section, before)
   const afterVersion = sectionVersion(section, after)
   if (beforeVersion === afterVersion) {
@@ -201,14 +215,16 @@ async function markersToRemove(
   bucket: string,
   key: string,
   own?: string,
+  signal?: AbortSignal,
 ): Promise<{ markers: string[] } | { reason: string }> {
   const mine: ObjectVersion[] = []
   let cursor: string | undefined
   do {
+    signal?.throwIfAborted()
     const page = await driver.listObjectVersions(bucket, { prefix: key, cursor, maxKeys: 1000 })
     mine.push(...page.versions.filter((v) => v.key === key))
-    // Keys are listed in order, so once other keys show up after ours we have all of ours.
-    if (mine.length > 0 && page.versions.some((v) => v.key > key)) break
+    // The exact key sorts before every longer one, so once those show up we have all of ours.
+    if (page.versions.some((v) => v.key !== key)) break
     cursor = page.truncated ? page.nextCursor : undefined
   } while (cursor)
   if (!mine.some((v) => v.isLatest && v.isDeleteMarker)) return { reason: 'is not deleted' }
@@ -231,15 +247,17 @@ async function listAll(
   prefix: string,
   cap: number,
   signal?: AbortSignal,
-): Promise<{ objects: ListPage['objects']; capped: boolean }> {
+): Promise<{ objects: ListPage['objects']; folders: number; capped: boolean }> {
   const objects: ListPage['objects'] = []
+  let folders = 0
   let cursor: string | undefined
   for (;;) {
     signal?.throwIfAborted()
     const page = await driver.listObjects(bucket, { prefix, delimiter: '', cursor, maxKeys: 1000 })
     objects.push(...page.objects.filter((o) => !o.isFolder))
-    if (!page.truncated || !page.nextCursor) return { objects, capped: false }
-    if (objects.length >= cap) return { objects: objects.slice(0, cap), capped: true }
+    folders += page.objects.filter((o) => o.isFolder && o.key !== prefix).length
+    if (!page.truncated || !page.nextCursor) return { objects, folders, capped: false }
+    if (objects.length >= cap) return { objects: objects.slice(0, cap), folders, capped: true }
     cursor = page.nextCursor
   }
 }
@@ -289,6 +307,47 @@ function classNote(from: StorageDriver, to: StorageDriver, storageClass?: string
   ]
 }
 
+/** Exact versions that are really there. Deleting an unknown one would be reported as done. */
+async function existingVersions(
+  driver: StorageDriver,
+  bucket: string,
+  asked: Array<{ key: string; versionId?: string }>,
+  notes: string[],
+  signal?: AbortSignal,
+): Promise<ObjectVersion[]> {
+  if (asked.length === 0) return []
+  const found: ObjectVersion[] = []
+  await eachLimit([...new Set(asked.map((i) => i.key))], PARALLEL_READS, async (key) => {
+    const wanted = new Set(asked.flatMap((i) => (i.key === key ? [i.versionId] : [])))
+    let cursor: string | undefined
+    do {
+      signal?.throwIfAborted()
+      const page = await driver.listObjectVersions(bucket, { prefix: key, cursor, maxKeys: 1000 })
+      for (const v of page.versions) {
+        if (v.key === key && wanted.delete(v.versionId)) found.push(v)
+      }
+      const past = page.versions.some((v) => v.key !== key)
+      cursor = wanted.size > 0 && !past && page.truncated ? page.nextCursor : undefined
+    } while (cursor)
+  })
+  if (found.length === 0) throw new ChangeError('not_found', 'None of these versions exist.')
+  if (found.length < asked.length) {
+    notes.push(
+      `${plural(asked.length - found.length, 'version')} no longer exist and are left out.`,
+    )
+  }
+  const markers = found.filter((v) => v.isDeleteMarker)
+  if (markers.length > 0) {
+    notes.push(
+      `${plural(markers.length, 'of these is a delete marker', 'of these are delete markers')}. Removing the latest one makes the deleted object visible again: ${markers
+        .slice(0, 5)
+        .map((v) => v.key)
+        .join(', ')}`,
+    )
+  }
+  return found
+}
+
 export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promise<Resolved> {
   const { driver, bucket } = ctx
   const notes: string[] = []
@@ -312,34 +371,63 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           `The ${section} of "${bucket}" changed after you read it. Reload it and make your change again.`,
         )
       }
+      const planned = ctx.planned?.(section)
+      if (planned && intent.type === 'config') {
+        throw new ChangeError(
+          'invalid',
+          `An earlier step already changes the ${section} of "${bucket}". Put the complete new ${section} in one step.`,
+        )
+      }
       const { title, value } =
         intent.type === 'fix'
-          ? fixValue(intent, (s) => sectionFrom(gov, s))
+          ? fixValue(intent, (s) =>
+              planned ? (planned.value as ConfigValues[typeof s]) : sectionFrom(gov, s),
+            )
           : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
+      const op = configOp(section, before, value as ConfigValues[typeof section])
+      let risks: Risk[] = []
+      if (section === 'lifecycle') {
+        const old = (before as ConfigValues['lifecycle']).rules
+        const impact = await lifecycleImpact(
+          driver,
+          bucket,
+          (value as ConfigValues['lifecycle']).rules.filter(
+            (r) => r.status === 'Enabled' && !old.some((o) => sameJson(o, r)),
+          ),
+          ctx.signal,
+        )
+        notes.push(...impact.notes)
+        risks = impact.risks
+      }
       return {
         title: `${title} ${where}`,
-        op: configOp(section, before, value as ConfigValues[typeof section]),
+        op,
         notes,
+        risks,
         keepsVersions: gov.versioning === 'Enabled',
       }
     }
 
     case 'delete': {
       const versioned = await keepsVersions(driver, bucket)
-      const exact = intent.items.filter((i) => i.versionId)
+      const asked = new Map(
+        intent.items.flatMap((i) =>
+          i.versionId ? [[`${i.versionId}\0${i.key}`, i] as const] : [],
+        ),
+      )
       const keys = intent.items.filter((i) => !i.versionId).map((i) => i.key)
-      if (exact.length > MAX_ITEMS)
-        throw new ChangeError('invalid', `At most ${MAX_ITEMS} versions.`)
-      const items: Extract<ChangeOp, { kind: 'delete' }>['items'] = exact.map((i) => ({
-        key: i.key,
-        versionId: i.versionId,
+      if (asked.size > MAX_ITEMS) throw new ChangeError('invalid', `At most ${MAX_ITEMS} versions.`)
+      const exact = await existingVersions(driver, bucket, [...asked.values()], notes, ctx.signal)
+      const items: Extract<SingleOp, { kind: 'delete' }>['items'] = exact.map((v) => ({
+        key: v.key,
+        versionId: v.versionId,
       }))
-      if (keys.length > 0 || exact.length === 0) {
+      if (keys.length > 0 || asked.size === 0) {
         const found = await presentOnly(driver, bucket, requireKeys(keys), notes)
         items.push(...found.map((s) => ({ key: s.key, etag: s.etag, size: s.size })))
       }
       return {
-        title: `Delete ${plural(items.length, exact.length > 0 ? 'version' : 'object')} ${where}`,
+        title: `Delete ${plural(items.length, asked.size > 0 ? 'version' : 'object')} ${where}`,
         op: { kind: 'delete', items, versioned },
         notes,
         keepsVersions: versioned,
@@ -350,7 +438,8 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       const keys = requireKeys(intent.keys)
       const items: Array<{ key: string; markerVersionIds: string[] }> = []
       await eachLimit(keys, PARALLEL_READS, async (key) => {
-        const found = await markersToRemove(driver, bucket, key, ctx.ownMarkers?.get(key))
+        const own = ctx.ownMarkers?.get(key)
+        const found = await markersToRemove(driver, bucket, key, own, ctx.signal)
         if ('markers' in found) items.push({ key, markerVersionIds: found.markers })
         else notes.push(`"${key}" ${found.reason}, so it is left out.`)
       })
@@ -453,6 +542,9 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           'unsupported',
           `The ${src.capped ? 'source' : 'destination'} prefix holds more than ${MAX_LISTING} objects, which is too many to compare. Use a narrower prefix.`,
         )
+      }
+      if (src.folders > 0) {
+        notes.push(`${plural(src.folders, 'empty folder marker')} at the source are not copied.`)
       }
       if (src.objects.length === 0)
         throw new ChangeError('not_found', `No objects under "${srcPrefix}".`)
@@ -622,6 +714,11 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       notes.push(
         'Anyone who has the link can use it until it expires. It cannot be listed or revoked here.',
       )
+      if (driver.id !== 'sandbox' && resolveStorageProfile(driver.id).sessionToken) {
+        notes.push(
+          'This connection uses temporary credentials. The link stops working when they expire, even if that is sooner.',
+        )
+      }
       return {
         title: `Create a ${method === 'GET' ? 'download' : 'upload'} link for ${intent.key} ${where}`,
         op: { kind: 'share', key: intent.key, expiresInSec, method },

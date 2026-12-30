@@ -19,7 +19,6 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, messageOf, serverText } from '../api'
-import { ChangeBody, changeTitle } from '../changes'
 import { type Lang, t } from '../i18n'
 import type {
   ActiveTab,
@@ -31,6 +30,7 @@ import type {
 } from '../types'
 import { AgentActionCardView } from './AgentActionCard'
 import { BrandMark } from './BrandMark'
+import { applyLabel, ChangeBody, changeTitle } from './ChangeBody'
 import { MarkdownView } from './MarkdownView'
 
 interface ChatMessage {
@@ -186,15 +186,22 @@ export function CopilotSidebar(props: {
     ((text: string, opts?: { followUp?: WorkbenchContext }) => Promise<void>) | null
   >(null)
   const [approving, setApproving] = useState(false)
+  /** Steps of the plan in the approval card that the person took out. */
+  const [dropped, setDropped] = useState<number[]>([])
+  const nothingLeft = dropped.length > 0 && dropped.length === approval?.change?.op.steps?.length
 
   const submitApproval = useCallback(
     async (decision: 'allow-once' | 'allow-session' | 'deny') => {
-      if (!approval || approving) return
+      if (!approval || approving || (decision !== 'deny' && nothingLeft)) return
       setApproving(true)
       try {
         await apiJson('/api/approve', {
           method: 'POST',
-          body: JSON.stringify({ id: approval.id, decision }),
+          body: JSON.stringify({
+            id: approval.id,
+            decision,
+            ...(dropped.length > 0 ? { drop: dropped } : {}),
+          }),
         })
         setApproval(null)
       } catch (err) {
@@ -210,7 +217,7 @@ export function CopilotSidebar(props: {
         setApproving(false)
       }
     },
-    [approval, approving],
+    [approval, approving, dropped, nothingLeft],
   )
 
   // Always bring newly mounted approval card + action buttons into the visible viewport post-commit
@@ -498,6 +505,7 @@ export function CopilotSidebar(props: {
             outTok: Number(payload.outputTokens || 0),
           })
         } else if (curEvent === 'approval_request') {
+          setDropped([])
           setApproval(payload as PendingApproval)
           scrollToBottom()
         } else if (curEvent === 'done') {
@@ -1230,7 +1238,12 @@ export function CopilotSidebar(props: {
                       {approval.change.connectionId} / {approval.change.bucket}
                     </div>
                   </div>
-                  <ChangeBody lang={props.lang} change={approval.change} />
+                  <ChangeBody
+                    lang={props.lang}
+                    change={approval.change}
+                    dropped={dropped}
+                    onDrop={setDropped}
+                  />
                 </>
               ) : (
                 <>
@@ -1254,7 +1267,7 @@ export function CopilotSidebar(props: {
                       key={id}
                       type="button"
                       data-approval-action={id}
-                      disabled={approving}
+                      disabled={approving || (id !== 'deny' && nothingLeft)}
                       onClick={() => void submitApproval(id)}
                       className={`rounded-lg px-3 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
                         id === 'deny'
@@ -1267,9 +1280,7 @@ export function CopilotSidebar(props: {
                         : id === 'allow-session'
                           ? t(props.lang, 'allowSession')
                           : approval.change
-                            ? zh
-                              ? '确认执行'
-                              : 'Apply'
+                            ? applyLabel(props.lang, approval.change, dropped)
                             : t(props.lang, 'allowOnce')}
                     </button>
                   ))}

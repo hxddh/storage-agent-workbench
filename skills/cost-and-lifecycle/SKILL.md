@@ -5,11 +5,11 @@ description: Find storage cost problems (small objects in cold classes, unfinish
 
 # Storage cost and lifecycle
 
-Measure first, then propose. State whether each number comes from a sample, an inventory or the whole bucket, and never extrapolate a dollar figure from a sample.
+Measure first, then propose. State where each number comes from: the provider's monitoring, an inventory or a folder that was read. Never extrapolate from a part to the whole.
 
 ## Measure (`inspect_storage`)
 1. `audit` on the bucket: unfinished uploads, old versions, small objects in cold classes. `?` means part of the bucket was not read; say which part.
-2. `inventory_discover`, then `inventory_analyze` if an inventory exists. This covers the whole bucket as of the inventory date. Otherwise use `space`, and say how far its listing got.
+2. `inventory_discover`, then `inventory_analyze` if an inventory exists. This covers the whole bucket as of the inventory date. Otherwise use `space`: without a prefix it gives whole-bucket totals from monitoring, at any size; with a prefix it reads that folder within a fixed number of requests. If a folder was not read to the end, its numbers are "at least"; pick a smaller folder instead of paging through a large bucket.
 3. `bucket_config` for the current lifecycle rules. Read them before you suggest any change.
 4. `cost` with the measured object count and average size to compare classes. Prices are list prices for one region; the user's contract may differ.
 
@@ -27,6 +27,8 @@ Other clouds:
 - Cloudflare R2 aborts unfinished uploads after 7 days by default. Its Infrequent Access class has a 30-day minimum.
 
 ## Propose (`propose_change`)
+- Put everything the goal needs into one plan, so the user approves once. Name the audit codes each step solves; they are checked again afterwards.
+- The notes and risks on the returned change say what a rule would match and what moving the objects costs. Repeat them to the user.
 - `add_abort_multipart_rule` for unfinished uploads; `abort_multiparts` for the old ones that exist now. Other tools may still be writing recent uploads, so keep an age limit.
 - `add_noncurrent_expiration_rule` permanently removes old versions, which are also the undo for deletes and overwrites. Ask about retention needs first.
 - For other lifecycle changes, send the complete rule list based on the version you just read. Keep every rule you were not asked to change.

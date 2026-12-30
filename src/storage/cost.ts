@@ -32,6 +32,8 @@ export interface TierSpec {
   minDays: number
   transitionPer1kUsd: number
   monitoringPer1kUsd: number
+  /** Charged per GB read. Set only where it was checked. */
+  retrievalPerGbUsd?: number
   /** `list-price` was checked against the provider's published price; `estimate` was not. */
   basis: 'list-price' | 'estimate'
   asOf: string
@@ -145,8 +147,10 @@ export const TIER_PRICING: Readonly<Record<StorageTier, TierSpec>> = {
     overheadBytes: 0,
     standardOverheadBytes: 0,
     minDays: 30,
-    transitionPer1kUsd: 0,
+    // A transition is a Class A operation. This is the Infrequent Access rate; Standard's is 0.0045.
+    transitionPer1kUsd: 0.009,
     monitoringPer1kUsd: 0,
+    retrievalPerGbUsd: 0.01,
     ...R2,
   },
   OSS_STANDARD: {
@@ -214,8 +218,9 @@ export const TIER_PRICING: Readonly<Record<StorageTier, TierSpec>> = {
 export interface TransitionSimulationInput {
   objectCount: number
   avgObjectBytes: number
-  fromTier?: StorageTier
-  toTier: StorageTier
+  /** A StorageTier, or GLACIER as S3 itself calls Flexible Retrieval. Default STANDARD. */
+  fromTier?: string
+  toTier: string
   expectedRetentionDays?: number
 }
 
@@ -248,7 +253,54 @@ export function minimumBillableBytes(provider: CloudProvider, storageClass = '')
     return /^(IA|ARCHIVE|COLD_?ARCHIVE|DEEP_?COLD_?ARCHIVE)$/.test(sc) ? 64 * KIB : 0
   }
   if (provider === 'cos') return /^(STANDARD_IA|ARCHIVE|DEEP_ARCHIVE)$/.test(sc) ? 64 * KIB : 0
+  // BOS bills its other classes by real size (cloud.baidu.com/doc/BOS/s/Bk24ffn89).
+  if (provider === 'bos') return sc === 'ARCHIVE' ? 64 * KIB : 0
   return 0
+}
+
+/** Storage class names as each cloud reports them, without case and underscores. */
+const AWS_TIERS: Record<string, StorageTier> = {
+  STANDARD: 'STANDARD',
+  STANDARDIA: 'STANDARD_IA',
+  ONEZONEIA: 'ONEZONE_IA',
+  GLACIERIR: 'GLACIER_IR',
+  GLACIER: 'GLACIER_FLEXIBLE',
+  DEEPARCHIVE: 'DEEP_ARCHIVE',
+}
+const CLASS_TIERS: Partial<Record<CloudProvider, Record<string, StorageTier>>> = {
+  aws: AWS_TIERS,
+  sandbox: AWS_TIERS,
+  r2: { STANDARD: 'R2_STANDARD', STANDARDIA: 'R2_IA' },
+  oss: { STANDARD: 'OSS_STANDARD', IA: 'OSS_IA', ARCHIVE: 'OSS_ARCHIVE' },
+  cos: { STANDARD: 'COS_STANDARD', STANDARDIA: 'COS_IA', ARCHIVE: 'COS_ARCHIVE' },
+}
+const plainClass = (storageClass: string) =>
+  (storageClass || 'STANDARD').toUpperCase().replaceAll('_', '')
+
+/**
+ * The price of a storage class, or undefined where this table has none. INTELLIGENT_TIERING has
+ * none either: a listing does not show which of its tiers an object is in.
+ */
+export function classPricing(provider: CloudProvider, storageClass = ''): TierSpec | undefined {
+  const tier = CLASS_TIERS[provider]?.[plainClass(storageClass)]
+  return tier && TIER_PRICING[tier]
+}
+
+/** Classes whose objects must be restored before anyone can read them. */
+export function needsRestore(provider: CloudProvider, storageClass = ''): boolean {
+  const sc = plainClass(storageClass)
+  if (provider === 'aws' || provider === 'sandbox') return /^(GLACIER|DEEPARCHIVE)$/.test(sc)
+  if (provider === 'oss') return /^(ARCHIVE|COLDARCHIVE|DEEPCOLDARCHIVE)$/.test(sc)
+  return (provider === 'cos' || provider === 'bos') && /^(ARCHIVE|DEEPARCHIVE)$/.test(sc)
+}
+
+/** The shortest time an object in this class is billed for. Undefined when not known here. */
+export function minimumStorageDays(provider: CloudProvider, storageClass = ''): number | undefined {
+  if (provider === 'bos') {
+    const days: Record<string, number> = { STANDARD: 0, STANDARDIA: 30, COLD: 60, ARCHIVE: 180 }
+    return days[plainClass(storageClass)]
+  }
+  return classPricing(provider, storageClass)?.minDays
 }
 
 /** Metadata that AWS archive classes add to every object: at the class's own rate, and at STANDARD's. */
@@ -262,11 +314,21 @@ export function archiveOverhead(provider: CloudProvider, storageClass = '') {
 const GIB = 1024 ** 3
 const round2 = (n: number) => Math.round(n * 100) / 100
 
+/** Throws with the list of names, because people type these by hand. */
+function parseTier(value: string): StorageTier {
+  const name = value.trim().toUpperCase()
+  const tier = name === 'GLACIER' ? 'GLACIER_FLEXIBLE' : name
+  if (Object.hasOwn(TIER_PRICING, tier)) return tier as StorageTier
+  throw new Error(
+    `Unknown storage tier "${value.slice(0, 40)}". Use one of: ${Object.keys(TIER_PRICING).join(', ')}.`,
+  )
+}
+
 export function simulateStorageTransition(
   input: TransitionSimulationInput,
 ): TransitionSimulationResult {
-  const fromTier: StorageTier = input.fromTier || 'STANDARD'
-  const toTier = input.toTier
+  const fromTier = parseTier(input.fromTier || 'STANDARD')
+  const toTier = parseTier(input.toTier)
   const fromSpec = TIER_PRICING[fromTier]
   const toSpec = TIER_PRICING[toTier]
 
@@ -303,6 +365,11 @@ export function simulateStorageTransition(
   if (overhead > avgBytes / 10) {
     warnings.push(
       `${toTier} adds ${overhead / KIB} KiB of billed metadata to every object (average object: ${Math.round(avgBytes / KIB)} KiB).`,
+    )
+  }
+  if (toSpec.retrievalPerGbUsd) {
+    warnings.push(
+      `Reading data back from ${toTier} costs $${toSpec.retrievalPerGbUsd} per GB, which is not in these numbers.`,
     )
   }
   const estimated = [fromSpec, toSpec].find((spec) => spec.basis === 'estimate')
@@ -367,10 +434,6 @@ export function simulateStorageTransition(
     verdict,
     warnings,
   }
-}
-
-export function estimateMonthlyWasteUsd(bytes: number, tier: StorageTier = 'STANDARD'): number {
-  return round2((Math.max(0, bytes) / GIB) * TIER_PRICING[tier].gbMonthUsd)
 }
 
 export function formatCostTerminal(sim: TransitionSimulationResult): string {

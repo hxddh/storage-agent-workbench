@@ -10,7 +10,15 @@ import type { Readable } from 'node:stream'
 import OSS from 'ali-oss'
 import { assertSafeExternalUrl } from '../safety/url.js'
 import type { StorageProfile } from '../state/files.js'
-import { classifyStorageError, storageErrorCode } from './errors.js'
+import {
+  classifyStorageError,
+  explainError,
+  isStoreAnswer,
+  isWebPage,
+  notAStore,
+  requireEtag,
+  storageErrorCode,
+} from './errors.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
@@ -22,6 +30,7 @@ import {
   deleteInBatches,
   encodeMarkers,
   encodeTags,
+  isFolderMarker,
   objectHeaders,
   parseObjectHeaders,
   runMultipart,
@@ -32,6 +41,7 @@ import {
 import type {
   BucketGovernance,
   BucketInfo,
+  BucketTotals,
   CloudProvider,
   ConnectionTestResult,
   CopyObjectOptions,
@@ -41,7 +51,6 @@ import type {
   LifecycleRuleView,
   ListPage,
   MultipartUploadPage,
-  NativeBucketStat,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
@@ -61,6 +70,13 @@ const TRANSFER_TIMEOUT = [60_000, 15 * 60_000]
 function normalizeOssRegion(region?: string): string {
   const r = (region || 'oss-cn-hangzhou').trim()
   return r.startsWith('oss-') ? r : `oss-${r}`
+}
+
+/** `oss-cn-beijing` for `https://b.oss-cn-beijing-internal.aliyuncs.com`. Not every host names one. */
+export function ossRegionOfHost(endpoint: string): string | undefined {
+  return /(?:^|[./])(oss-(?!accelerate)[a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com(?:[:/]|$)/i
+    .exec(endpoint)?.[1]
+    ?.toLowerCase()
 }
 
 type Xml = Record<string, unknown>
@@ -83,9 +99,12 @@ function toXml(name: string, value: unknown): string {
   return `<${name}>${inner}</${name}>`
 }
 
-/** ali-oss silently drops a leading slash, which would act on a different object. */
+/** ali-oss silently rewrites these names, which would act on a different object. */
 function checkKey(key: string): string {
   if (key.startsWith('/')) throw new Error(`OSS object names cannot start with "/": ${key}`)
+  if (/(^|\/)\.\.?(\/|$)/.test(key)) {
+    throw new Error(`Object names with "." or ".." as a folder are not supported for OSS: ${key}`)
+  }
   return key
 }
 
@@ -114,13 +133,18 @@ export class OssStorageDriver implements StorageDriver {
   readonly region: string
   readonly endpoint?: string
   readonly defaultBucket?: string
+  readonly getBucketTotals?: StorageDriver['getBucketTotals']
   private readonly profile: StorageProfile
   private readonly regions = new Map<string, Promise<string>>()
 
   constructor(profile: StorageProfile) {
     this.id = profile.name
-    this.region = normalizeOssRegion(profile.region)
     this.endpoint = profile.endpoint?.trim() || undefined
+    // V4 signs the region, so it has to be the one of the endpoint.
+    this.region = normalizeOssRegion(ossRegionOfHost(this.endpoint ?? '') ?? profile.region)
+    if (!this.endpoint || /\.aliyuncs\.com(?:[:/]|$)/i.test(this.endpoint)) {
+      this.getBucketTotals = (bucket) => this.readBucketStat(bucket)
+    }
     if (this.endpoint) {
       assertSafeExternalUrl(
         this.endpoint.includes('://') ? this.endpoint : `https://${this.endpoint}`,
@@ -132,7 +156,7 @@ export class OssStorageDriver implements StorageDriver {
   }
 
   private newClient(region: string, bucket?: string, agents?: Record<string, http.Agent>): any {
-    return new OSS({
+    const client: any = new OSS({
       region,
       ...(this.endpoint ? { endpoint: this.endpoint } : {}),
       accessKeyId: this.profile.accessKeyId,
@@ -147,6 +171,22 @@ export class OssStorageDriver implements StorageDriver {
       timeout: 60_000,
       ...agents,
     } as OSS.Options)
+    // Without this the SDK reads a web page as a result with nothing in it.
+    const { parseXML, request } = client
+    client.parseXML = async (body: unknown) => {
+      if (!isStoreAnswer(String(body ?? ''))) throw notAStore()
+      return parseXML.call(client, body)
+    }
+    client.request = async (params: { method: string }) => {
+      const result = await request.call(client, params).catch((err: unknown) => {
+        throw explainError(err)
+      })
+      if (params.method !== 'GET' && Buffer.isBuffer(result.data)) {
+        if (isWebPage(result.data.toString())) throw notAStore()
+      }
+      return result
+    }
+    return client
   }
 
   /** OSS serves a bucket only from its own region's endpoint, and buckets can be in any region. */
@@ -191,11 +231,11 @@ export class OssStorageDriver implements StorageDriver {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       let hint: string | undefined
-      if (/InvalidAccessKeyId|SignatureDoesNotMatch/i.test(msg)) {
+      if (/InvalidAccessKeyId|SignatureDoesNotMatch/i.test(`${storageErrorCode(err)} ${msg}`)) {
+        hint = 'Check the AccessKey ID, its secret and the region (e.g. oss-cn-hangzhou).'
+      } else if (classifyStorageError(err) === 'forbidden' && !this.defaultBucket) {
         hint =
-          '阿里云 AccessKey ID / Secret 校验失败，请检查 RAM 密钥或 Region (如 oss-cn-hangzhou)。'
-      } else if (/AccessDenied|403/i.test(msg)) {
-        hint = '凭证有效，但 RAM 策略未授予 oss:ListBuckets，请填写 Default Bucket 后直连目标桶。'
+          'If the key is right, it may lack oss:ListBuckets. Set a Default Bucket name in the connection settings.'
       }
       return { ok: false, latencyMs: Date.now() - start, error: msg, hint }
     }
@@ -256,7 +296,7 @@ export class OssStorageDriver implements StorageDriver {
       return { key: p, name: trimmed || p, isFolder: true, size: 0 }
     })
     const objects: ObjectEntry[] = (res.objects || [])
-      .filter((o: Xml) => o.name !== prefix)
+      .filter((o: any) => !isFolderMarker(o.name, Number(o.size || 0), prefix))
       .map((o: any) => ({
         key: o.name,
         name: o.name.slice(prefix.length) || o.name.split('/').pop() || o.name,
@@ -283,6 +323,7 @@ export class OssStorageDriver implements StorageDriver {
       c.getObjectTagging(key).catch(() => null),
     ])
     const h = head.res.headers
+    requireEtag(h.etag)
     return {
       key,
       ...parseObjectHeaders('x-oss-', h),
@@ -302,6 +343,7 @@ export class OssStorageDriver implements StorageDriver {
     const res = await c.get(checkKey(key), {
       headers: { Range: `bytes=${Math.max(0, start)}-${Math.max(start, endInclusive)}` },
     })
+    requireEtag(res.res.headers.etag)
     const buf = Buffer.isBuffer(res.content) ? res.content : Buffer.from(res.content || [])
     return new Uint8Array(buf)
   }
@@ -311,8 +353,23 @@ export class OssStorageDriver implements StorageDriver {
     key: string,
   ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
     const c = await this.clientFor(bucket)
-    const res = await c.getStream(checkKey(key))
+    const res = await c.getStream(checkKey(key)).catch(async (err: unknown) => {
+      // The SDK throws away the reason of a failed streamed read. Archived objects are the common one.
+      const head =
+        classifyStorageError(err) === 'forbidden' &&
+        (await c.head(key).catch(() => undefined))?.res.headers
+      if (
+        head &&
+        /archive/i.test(head['x-oss-storage-class'] ?? '') &&
+        !/ongoing-request="false"/.test(head['x-oss-restore'] ?? '')
+      ) {
+        throw explainError(Object.assign(err as Error, { code: 'InvalidObjectState' }))
+      }
+      throw err
+    })
     const h = (res.res.headers || {}) as Record<string, string>
+    if (!h.etag) (res.stream as Readable).destroy()
+    requireEtag(h.etag)
     return {
       stream: res.stream as Readable,
       size: Number(h['content-length'] || 0),
@@ -380,7 +437,7 @@ export class OssStorageDriver implements StorageDriver {
               contentLength: first.length,
             })
       opts?.onProgress?.(first.length, first.length)
-      return { etag: cleanEtag(res.res.headers.etag) }
+      return { etag: cleanEtag(requireEtag(res.res.headers.etag)) }
     }
 
     const { uploadId } = await c.initMultipartUpload(name, { headers })
@@ -565,7 +622,7 @@ export class OssStorageDriver implements StorageDriver {
 
   async getBucketGovernance(bucket: string): Promise<BucketGovernance> {
     const c = await this.clientFor(bucket)
-    const { unreadable, read } = sectionReader()
+    const { read, report } = sectionReader(['publicAccessBlock', 'ownership'])
     const [info, acl, cors, lc, ref, log, policy, mpu] = await Promise.all([
       read(['versioning', 'encryption'], async () => {
         const res = await c.getBucketInfo(bucket)
@@ -617,7 +674,7 @@ export class OssStorageDriver implements StorageDriver {
       loggingEnabled: log?.enable,
       incompleteMultiparts: mpu?.uploads || [],
       incompleteMultipartsTruncated: mpu?.truncated,
-      ...(unreadable.size > 0 ? { unreadableSections: [...unreadable] } : {}),
+      ...report(),
     }
   }
 
@@ -680,66 +737,45 @@ export class OssStorageDriver implements StorageDriver {
     })
   }
 
-  async getBucketStat(bucket: string): Promise<NativeBucketStat | null> {
+  /** https://www.alibabacloud.com/help/en/oss/developer-reference/getbucketstat */
+  private async readBucketStat(bucket: string): Promise<BucketTotals> {
     const c = await this.clientFor(bucket)
-    const res = await c.getBucketStat(bucket)
-    const st = res?.stat
-    if (!st) return null
-    const num = (k: string) => {
-      const v = Number(st[k] ?? 0)
-      return Number.isFinite(v) && v >= 0 ? v : 0
+    const { stat } = await c.getBucketStat(bucket).catch((err: unknown) => {
+      if (classifyStorageError(err) !== 'forbidden') throw err
+      throw new Error(
+        'OSS refused the request. Allow oss:GetBucketStat for this key to see bucket totals.',
+      )
+    })
+    const num = (name: string) => toFiniteNumber(stat[name])
+    const totalBytes = num('Storage')
+    const measured = num('LastModifiedTime')
+    if (totalBytes === undefined || !measured) {
+      throw new Error('OSS has not measured this bucket yet.')
     }
-    const classes: NativeBucketStat['storageClasses'] = []
-    const pushClass = (
-      storageClass: string,
-      countKey: string,
-      billableKey: string,
-      realKey?: string,
-    ) => {
-      const count = num(countKey)
-      const billableBytes = num(billableKey)
-      const bytes = realKey && st[realKey] !== undefined ? num(realKey) : billableBytes
-      if (count > 0 || billableBytes > 0 || bytes > 0) {
-        classes.push({ storageClass, count, bytes, billableBytes })
-      }
-    }
-    pushClass('STANDARD', 'StandardObjectCount', 'StandardStorage')
-    pushClass(
-      'IA',
-      'InfrequentAccessObjectCount',
-      'InfrequentAccessStorage',
-      'InfrequentAccessRealStorage',
-    )
-    pushClass('ARCHIVE', 'ArchiveObjectCount', 'ArchiveStorage', 'ArchiveRealStorage')
-    pushClass(
-      'COLD_ARCHIVE',
-      'ColdArchiveObjectCount',
-      'ColdArchiveStorage',
-      'ColdArchiveRealStorage',
-    )
-    pushClass(
-      'DEEP_COLD_ARCHIVE',
-      'DeepColdArchiveObjectCount',
-      'DeepColdArchiveStorage',
-      'DeepColdArchiveRealStorage',
-    )
-
-    const storageTotal = num('Storage')
-    const totalBillableBytes = Math.max(
-      classes.reduce((s, x) => s + x.billableBytes, 0),
-      storageTotal,
-    )
-    const totalBytes = classes.reduce((s, x) => s + x.bytes, 0) || storageTotal
-    const lmSec = num('LastModifiedTime')
-
+    const classes = [
+      ['Standard', 'Standard'],
+      ['IA', 'InfrequentAccess'],
+      ['Archive', 'Archive'],
+      ['ColdArchive', 'ColdArchive'],
+      ['DeepColdArchive', 'DeepColdArchive'],
+    ].map(([storageClass, name]) => ({
+      storageClass: storageClass!,
+      // `<name>Storage` is the billed size, which counts small objects as 64 KB.
+      bytes: num(`${name}RealStorage`) ?? num(`${name}Storage`) ?? 0,
+      objectCount: num(`${name}ObjectCount`) ?? 0,
+    }))
+    const parts = num('MultipartPartStorage')
     return {
-      source: 'oss-bucket-stat',
+      source: 'OSS GetBucketStat',
+      asOf: new Date(measured * 1000).toISOString(),
       totalBytes,
-      totalBillableBytes,
       objectCount: num('ObjectCount'),
-      multipartUploadCount: num('MultipartUploadCount'),
-      lastModifiedAt: lmSec > 0 ? new Date(lmSec * 1000).toISOString() : undefined,
-      storageClasses: classes,
+      classes: classes.filter((x) => x.bytes > 0 || x.objectCount > 0),
+      trend: [],
+      notes: [
+        'OSS keeps no history of these numbers, and they can be more than an hour old.',
+        ...(parts ? [`The parts of unfinished uploads hold ${parts} bytes.`] : []),
+      ],
     }
   }
 }

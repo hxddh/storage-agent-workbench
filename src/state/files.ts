@@ -58,9 +58,11 @@ export function getSessionsDir(): string {
   return dir
 }
 
+export class InvalidSessionError extends Error {}
+
 function sessionPath(id: string): string {
   if (!/^[a-zA-Z0-9_-]{4,64}$/.test(id)) {
-    throw new Error(`Invalid session ID: "${id}"`)
+    throw new InvalidSessionError(`Invalid session ID: "${id}"`)
   }
   return join(getSessionsDir(), `${id}.jsonl`)
 }
@@ -229,7 +231,7 @@ export function loadMemory(cwd: string): { globalMemory: string; projectContext:
 
 export interface StorageProfile {
   name: string
-  provider: 'aws' | 'r2' | 'oss' | 'cos' | 'minio' | 's3-compatible'
+  provider: 'aws' | 'r2' | 'oss' | 'cos' | 'bos' | 'minio' | 's3-compatible'
   region: string
   endpoint?: string
   accessKeyId: string
@@ -242,9 +244,9 @@ export interface StorageProfile {
 export interface UserConfig {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'compatible'
   model?: string
-  baseUrl?: string
   baseUrls?: Partial<Record<'anthropic' | 'openai' | 'gemini' | 'compatible', string>>
-  apiKeys?: Partial<Record<'anthropic' | 'openai' | 'gemini' | 'compatible', string>>
+  /** By `apiKeySlot`, so that a key is only ever sent to the host it was entered for. */
+  apiKeys?: Record<string, string>
   storageProfiles?: StorageProfile[]
   defaultStorageProfile?: string
   /** Privacy-first opt-in for automatic GitHub Releases update checks (default: false). */
@@ -262,6 +264,16 @@ function registerConfigSecrets(cfg: UserConfig): void {
 }
 
 type Settings = Omit<UserConfig, 'storageProfiles'>
+
+/** Where the key for a provider at this base URL is kept. */
+export function apiKeySlot(provider: string, baseUrl?: string): string {
+  if (!baseUrl?.trim()) return provider
+  try {
+    return `${provider} ${new URL(baseUrl.trim()).origin}`
+  } catch {
+    return `${provider} ${baseUrl.trim()}`
+  }
+}
 
 export function readUserConfig(): UserConfig {
   const db = getDb()
@@ -291,22 +303,22 @@ function writeSettings(next: Settings): void {
   })
 }
 
-/** Update settings. Connections are changed only by upsertStorageProfile / removeStorageProfile. */
-export function updateUserConfig(patch: Settings): UserConfig {
+/**
+ * Update settings. `baseUrl` is the one of the provider in effect; empty means the standard one.
+ * Connections are changed only by upsertStorageProfile / removeStorageProfile.
+ */
+export function updateUserConfig({
+  baseUrl,
+  ...patch
+}: Settings & { baseUrl?: string }): UserConfig {
   return transact(() => {
     const cur = readUserConfig()
     const provider = patch.provider ?? cur.provider
-    const switched = Boolean(patch.provider && cur.provider && patch.provider !== cur.provider)
     const baseUrls = { ...cur.baseUrls, ...patch.baseUrls }
     const next: Settings = { ...patch }
-    if (patch.baseUrl !== undefined && provider) {
-      const url = patch.baseUrl.trim()
-      if (url) baseUrls[provider] = url
+    if (baseUrl !== undefined && provider) {
+      if (baseUrl.trim()) baseUrls[provider] = baseUrl.trim()
       else delete baseUrls[provider]
-      next.baseUrl = url || undefined
-    } else if (switched) {
-      // The top-level base URL belongs to the provider it was entered for.
-      next.baseUrl = undefined
     }
     next.baseUrls = Object.keys(baseUrls).length > 0 ? baseUrls : undefined
     if (patch.apiKeys) next.apiKeys = { ...cur.apiKeys, ...patch.apiKeys }

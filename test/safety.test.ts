@@ -196,6 +196,34 @@ describe('secret redaction', () => {
   })
 })
 
+describe('secret redaction in unusual text', () => {
+  const secret = String.raw`ab\cd"SuperSecretRest123`
+
+  it('hides a whole value that has backslashes and quotes in it, also as JSON inside JSON', () => {
+    const plain = JSON.stringify({ password: secret, after: 'kept' })
+    for (const text of [plain, JSON.stringify(plain), JSON.stringify(JSON.stringify(plain))]) {
+      const out = redactSecrets(text)
+      expect(out).not.toMatch(/SuperSecret/)
+      expect(out).toContain('kept')
+    }
+    expect(redactSecrets(String.raw`DB_PASSWORD=abcdef\ghiSuperSecret`)).not.toMatch(/SuperSecret/)
+    expect(redactSecrets('DB_PASSWORD=abcdef1\nNEXT=kept')).toBe(
+      'DB_PASSWORD=[REDACTED]\nNEXT=kept',
+    )
+  })
+
+  it('takes no quadratic time on long runs of one kind of character', () => {
+    const started = performance.now()
+    for (const run of [
+      'ACGT'.repeat(75_000),
+      '\\'.repeat(300_000),
+      '-----BEGIN PRIVATE KEY-----'.repeat(2_000),
+    ])
+      redactSecrets(run)
+    expect(performance.now() - started).toBeLessThan(1500)
+  })
+})
+
 describe('reading local files', () => {
   const cwd = mkdtempSync(join(homedir(), 'work-'))
 
@@ -290,11 +318,13 @@ describe('permission gate', () => {
   it('never offers to allow cloud changes for the session, and leaves them pending in plan mode', async () => {
     const { asked, prompter } = answers('allow-once', 'deny')
     const gate = new PermissionGate('default', prompter)
-    expect(await gate.askChange(change)).toBe('yes')
-    expect(await gate.askChange(change)).toBe('no')
+    expect(await gate.askChange(change)).toMatchObject({ answer: 'yes' })
+    expect(await gate.askChange(change)).toEqual({ answer: 'no' })
     expect(asked[0]).toMatchObject({ sessionGrant: false, preview: change.diff })
-    expect(await new PermissionGate('plan', prompter).askChange(change)).toBe('later')
-    expect(await new PermissionGate('default').askChange(change)).toBe('later')
+    expect(await new PermissionGate('plan', prompter).askChange(change)).toEqual({
+      answer: 'later',
+    })
+    expect(await new PermissionGate('default').askChange(change)).toEqual({ answer: 'later' })
     expect(asked).toHaveLength(2)
   })
 

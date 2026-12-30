@@ -231,6 +231,8 @@ export function ObjectInspector(props: {
   onClose: () => void
   onAskCopilot: (prompt: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
+  /** Goes up when a change may have touched this object. */
+  refreshNonce?: number
 }) {
   const [inspectorTab, setInspectorTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
     props.initialTab || 'preview',
@@ -244,6 +246,8 @@ export function ObjectInspector(props: {
   const [versionsNote, setVersionsNote] = useState('')
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
+  /** Only the content failed, e.g. an archived object. The rest of the inspector still works. */
+  const [previewError, setPreviewError] = useState('')
 
   const [presignedUrl, setPresignedUrl] = useState<string | null>(null)
   const [presignTtl, setPresignTtl] = useState(3600)
@@ -386,6 +390,35 @@ export function ObjectInspector(props: {
   const initialSqlRef = useRef(props.initialSql)
   initialSqlRef.current = props.initialSql
 
+  const fetchStat = useCallback(
+    (key: string) =>
+      apiJson<{
+        stat: ObjectStat
+        versions: ObjectVersion[]
+        versionsTruncated?: boolean
+        versionsUnreadable?: string
+      }>(`/api/objects/stat${qs({ conn: props.conn, bucket: props.bucket, key })}`),
+    [props.conn, props.bucket],
+  )
+  const fetchPreview = useCallback(
+    (key: string) =>
+      apiJson<ObjectPreviewResult>(
+        `/api/objects/preview${qs({ conn: props.conn, bucket: props.bucket, key, maxRows: 100 })}`,
+      ),
+    [props.conn, props.bucket],
+  )
+  const showStat = useCallback((res: Awaited<ReturnType<typeof fetchStat>>) => {
+    setStat(res.stat)
+    setVersions(res.versions)
+    setVersionsNote(
+      res.versionsUnreadable
+        ? serverText(res.versionsUnreadable)
+        : res.versionsTruncated
+          ? VERSIONS_CUT[langRef.current]
+          : '',
+    )
+  }, [])
+
   const loadObject = useCallback(
     async (key: string, tab: 'preview' | 'sql' | 'meta' | 'versions' = 'preview') => {
       const seq = ++loadSeqRef.current
@@ -403,6 +436,7 @@ export function ObjectInspector(props: {
       setVersions([])
       setVersionsNote('')
       setLoadError('')
+      setPreviewError('')
       setEditing(false)
       setEditDraft('')
       setTagDraftKey('')
@@ -423,39 +457,25 @@ export function ObjectInspector(props: {
       setSqlText(defaultSql)
       sqlTextRef.current = defaultSql
       setLoading(true)
-      try {
-        const [statRes, prevRes] = await Promise.all([
-          apiJson<{
-            stat: ObjectStat
-            versions: ObjectVersion[]
-            versionsTruncated?: boolean
-            versionsUnreadable?: string
-          }>(`/api/objects/stat${qs({ conn: props.conn, bucket: props.bucket, key })}`),
-          apiJson<ObjectPreviewResult>(
-            `/api/objects/preview${qs({ conn: props.conn, bucket: props.bucket, key, maxRows: 100 })}`,
-          ),
-        ])
-        if (seq !== loadSeqRef.current) return
-        setStat(statRes.stat)
-        setVersions(statRes.versions)
-        setVersionsNote(
-          statRes.versionsUnreadable ??
-            (statRes.versionsTruncated ? VERSIONS_CUT[langRef.current] : ''),
-        )
-        setPreview(prevRes)
-        if (tab === 'sql' && (prevRes.kind === 'parquet' || prevRes.kind === 'table')) {
-          void runSql(key, defaultSql)
-        }
-      } catch (err) {
-        if (seq !== loadSeqRef.current) return
-        const msg = messageOf(err)
-        setLoadError(msg)
-        onNotifyRef.current(msg, 'err')
-      } finally {
-        if (seq === loadSeqRef.current) setLoading(false)
+      const [statRes, prevRes] = await Promise.allSettled([fetchStat(key), fetchPreview(key)])
+      if (seq !== loadSeqRef.current) return
+      setLoading(false)
+      if (statRes.status === 'rejected') {
+        setLoadError(messageOf(statRes.reason))
+        onNotifyRef.current(messageOf(statRes.reason), 'err')
+        return
+      }
+      showStat(statRes.value)
+      if (prevRes.status === 'rejected') {
+        setPreviewError(messageOf(prevRes.reason))
+        return
+      }
+      setPreview(prevRes.value)
+      if (tab === 'sql' && ['parquet', 'table'].includes(prevRes.value.kind)) {
+        void runSql(key, defaultSql)
       }
     },
-    [props.conn, props.bucket, runSql],
+    [props.conn, props.bucket, runSql, fetchStat, fetchPreview, showStat],
   )
 
   const initialTabRef = useRef(props.initialTab || 'preview')
@@ -545,6 +565,36 @@ export function ObjectInspector(props: {
       void handlePresign()
     }
   }, [props.presignRequest, props.objectKey, handlePresign])
+
+  /** After a change elsewhere, e.g. Undo. Leaves the tab, the SQL and an open editor as they are. */
+  const refresh = async () => {
+    const key = props.objectKey
+    const seq = loadSeqRef.current
+    if (loading) return
+    try {
+      const res = await fetchStat(key)
+      if (seq !== loadSeqRef.current) return
+      const changed = res.stat.etag !== stat?.etag
+      showStat(res)
+      setLoadError('')
+      if (!changed || editing) return
+      const next = await fetchPreview(key)
+      if (seq !== loadSeqRef.current) return
+      setPreview(next)
+      setPreviewError('')
+    } catch (err) {
+      // An unsaved edit is worth more than this message; saving will report the problem.
+      if (seq === loadSeqRef.current && !editing) setLoadError(messageOf(err))
+    }
+  }
+  const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
+  const lastNonceRef = useRef(props.refreshNonce)
+  useEffect(() => {
+    if (lastNonceRef.current === props.refreshNonce) return
+    lastNonceRef.current = props.refreshNonce
+    void refreshRef.current()
+  }, [props.refreshNonce])
 
   const isOpen = (target: { conn: string; bucket: string; key: string }) =>
     activeObjRef.current.conn === target.conn &&
@@ -888,10 +938,19 @@ export function ObjectInspector(props: {
             <div className="h-5 w-52 animate-pulse rounded-lg bg-current opacity-10" />
             <div className="h-44 w-full animate-pulse rounded-xl bg-current opacity-5" />
           </div>
-        ) : loadError ? (
+        ) : loadError ||
+          (previewError && (inspectorTab === 'preview' || inspectorTab === 'sql')) ? (
           <div className="rounded-xl border border-rose-500/25 bg-rose-500/8 p-4 text-xs text-rose-700 dark:text-rose-300">
-            <div className="font-semibold">{zh ? '对象加载失败' : 'Failed to load object'}</div>
-            <div className="mt-1 break-words opacity-85">{loadError}</div>
+            <div className="font-semibold">
+              {loadError
+                ? zh
+                  ? '对象加载失败'
+                  : 'Failed to load object'
+                : zh
+                  ? '内容无法预览'
+                  : 'The content cannot be shown'}
+            </div>
+            <div className="mt-1 break-words opacity-85">{loadError || previewError}</div>
             <button
               type="button"
               onClick={() => void loadObject(props.objectKey, inspectorTab)}

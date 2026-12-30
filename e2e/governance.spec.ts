@@ -1,5 +1,14 @@
 import type { Page } from '@playwright/test'
-import { bucket, changeDialog, expect, fail, openGovernance, patchJson, test } from './fixtures'
+import {
+  browse,
+  bucket,
+  changeDialog,
+  expect,
+  fail,
+  openGovernance,
+  patchJson,
+  test,
+} from './fixtures'
 
 const BUCKET = 'prod-datalake'
 const policy = (page: Page) => page.getByLabel('存储桶策略 (Bucket Policy JSON)')
@@ -208,4 +217,69 @@ test('a blocked CORS request can be fixed from the probe', async ({ page }) => {
   await page.getByRole('button', { name: '执行跨域探测' }).click()
   await expect(page.getByRole('button', { name: '预览并应用建议 CORS 规则' })).toHaveCount(0)
   await expect(page.getByText(/规则模拟/)).toBeVisible()
+})
+
+test('no fix is offered for the CORS rules of another bucket', async ({ page }) => {
+  await openGovernance(page, 'tools')
+  await page.getByRole('button', { name: 'CORS 探针' }).click()
+  await page.getByPlaceholder('https://your-frontend.com').fill('https://new.example.com')
+  await page.route('**/api/cors-probe', (route) =>
+    route.fulfill({
+      json: { allowed: false, mode: 'live', diagnosis: 'No rule matches', suggestedRule: {} },
+    }),
+  )
+  await page
+    .getByPlaceholder(/实际对象 URL/)
+    .fill('https://elsewhere.s3.us-east-1.amazonaws.com/a.txt')
+  await page.getByRole('button', { name: '执行跨域探测' }).click()
+  await expect(page.getByText(/这个地址不属于当前打开的桶/)).toBeVisible()
+  await expect(page.getByRole('button', { name: '预览并应用建议 CORS 规则' })).toHaveCount(0)
+})
+
+test('the scan for deleted objects names its folder and can cover the bucket', async ({ page }) => {
+  await browse(page, 'reports')
+  await openGovernance(page, 'tools')
+  await expect(page.getByTestId('undelete-scope')).toContainText('prod-datalake/reports/')
+  const gone = page.getByRole('row').filter({ hasText: 'finance/2026-Q4-tax-export.json' })
+  await expect(gone).toHaveCount(0)
+  await page.getByRole('button', { name: '扫描整个桶' }).click()
+  await expect(gone).toBeVisible()
+})
+
+test('an old draft can be compared with the newest settings and saved', async ({ page, api }) => {
+  await openGovernance(page, 'config')
+  await policy(page).fill(DRAFT)
+  await api.change(BUCKET, { type: 'fix', fix: 'remove_public_policy' })
+  await page.getByRole('button', { name: /和最新的对比后保存/ }).click()
+  await savePolicy(page).click()
+  await page.getByTestId('change-confirm').click()
+  await expect(page.getByText('已完成: 修改桶策略')).toBeVisible()
+})
+
+test('a setting the storage does not have is neither off nor editable', async ({ page }) => {
+  await patchJson(page, '**/api/governance?**', (gov) => {
+    gov.unsupportedSections = ['policy', 'encryption', 'versioning']
+    gov.policy = null
+    gov.encryption = null
+    delete gov.versions.policy
+    delete gov.versions.encryption
+    // Can be read, but not written.
+    delete gov.versions.cors
+  })
+  await openGovernance(page, 'config')
+  await expect(page.getByText('此存储不提供这项设置')).toHaveCount(3)
+  await expect(policy(page)).toHaveCount(0)
+  await expect(savePolicy(page)).toHaveCount(0)
+  await expect(cors(page)).not.toBeEditable()
+  await expect(page.getByText('只能查看，不能在这里修改')).toHaveCount(1)
+})
+
+test('says that an audit without findings saw only the first objects', async ({ page }) => {
+  await patchJson(page, '**/api/audit', (audit) => {
+    audit.bucketsSampled = 1
+    audit.complete = true
+    for (const b of audit.buckets) b.findings = []
+  })
+  await openGovernance(page)
+  await expect(page.getByTestId('audit-sampled')).toContainText('1 个桶没有看完')
 })

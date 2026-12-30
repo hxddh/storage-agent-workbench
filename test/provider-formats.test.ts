@@ -97,6 +97,7 @@ describe('COS', () => {
     [undefined, 'https://b-125.cos.ap-guangzhou.myqcloud.com'],
     ['https://cos.ap-guangzhou.myqcloud.com', 'https://b-125.cos.ap-guangzhou.myqcloud.com'],
     ['https://cos.accelerate.myqcloud.com', 'https://b-125.cos.accelerate.myqcloud.com'],
+    ['b-125.cos.ap-guangzhou.myqcloud.com', 'https://b-125.cos.ap-guangzhou.myqcloud.com'],
     ['https://cdn.example.com', 'https://cdn.example.com'],
     ['http://{Bucket}.cos.internal.example.com', 'http://b-125.cos.internal.example.com'],
   ])('signs URLs for endpoint %s', async (endpoint, origin) => {
@@ -106,6 +107,7 @@ describe('COS', () => {
       region: 'ap-guangzhou',
       // A bucket in another region is looked up over the network, so name the region's endpoint.
       endpoint: endpoint ?? 'cos.ap-guangzhou.myqcloud.com',
+      defaultBucket: 'b-125',
       accessKeyId: 'AK',
       secretAccessKey: 'SK',
     })

@@ -10,7 +10,6 @@ import { applyChange, changeView, proposeChange, proposeUndo } from '../src/chan
 import * as store from '../src/change/store.js'
 import type { Intent } from '../src/change/types.js'
 import { getDriver, getSandboxDriver } from '../src/drivers/registry.js'
-import { SpaceAggregator } from '../src/engine/analytics.js'
 import { analyzeBucketInventory, discoverBucketInventories } from '../src/engine/inventory.js'
 import { queryCloudObjectSql } from '../src/engine/sql.js'
 import { parseJsonExact, toJsonText } from '../src/engine/tabular.js'
@@ -395,17 +394,6 @@ describe('analysis', () => {
   it('keeps every digit wherever the decimal point is', () => {
     const text = '{"n":123456789.12345678901}'
     expect(toJsonText(parseJsonExact(text))).toBe(text)
-  })
-
-  it('bills small objects in archive classes as the providers do', () => {
-    const billed = (provider: 'aws' | 'oss', storageClass: string) => {
-      const a = new SpaceAggregator('b', '', provider)
-      a.addObject('k', 10 * 1024, storageClass)
-      return a.totalBillableBytes / 1024
-    }
-    expect(billed('aws', 'GLACIER_IR')).toBe(128)
-    expect(billed('aws', 'DEEP_ARCHIVE')).toBe(50)
-    expect(billed('oss', 'Archive')).toBe(64)
   })
 
   it('does not recommend a move that never pays back in time', () => {

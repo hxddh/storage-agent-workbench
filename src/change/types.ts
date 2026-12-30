@@ -144,6 +144,52 @@ export type ChangeOp =
       destEtag: string | null
       preserve: boolean
     }
+  /** Several changes that serve one goal, approved together and run in order. */
+  | { kind: 'plan'; steps: PlanStep[] }
+
+/** An op that writes something itself. A plan only holds these. */
+export type SingleOp = Exclude<ChangeOp, { kind: 'plan' }>
+
+export type PlanStepStatus =
+  | 'pending'
+  | 'applying'
+  | 'applied'
+  | 'partial'
+  | 'conflict'
+  | 'failed'
+  /** The person took it out before approving. */
+  | 'dropped'
+  /** Not run, because an earlier step did not succeed. */
+  | 'skipped'
+
+/** One step, frozen like a change of its own. */
+export interface PlanStep {
+  connectionId: string
+  provider: string
+  bucket: string
+  title: string
+  op: SingleOp
+  targets: ConnectionTarget[]
+  notes: string[]
+  risks: Risk[]
+  diff: string
+  terraformHcl?: string
+  status: PlanStepStatus
+  receipt?: ChangeReceipt
+  /** As in `Change`. */
+  solves?: string[]
+  /** Why it cannot be undone, if that is known before it runs. */
+  permanent?: string
+}
+
+/** What a fresh audit said after the plan ran. `unknown`: it could not be checked. */
+export interface GoalCheck {
+  connectionId: string
+  bucket: string
+  code: string
+  result: 'solved' | 'open' | 'unknown'
+  message: string
+}
 
 export type RiskCode =
   /** Data or versions are removed, now or later by a lifecycle rule. */
@@ -154,6 +200,8 @@ export type RiskCode =
   | 'lockout'
   /** Existing objects are replaced and the bucket keeps no old versions. */
   | 'overwrite'
+  /** It can cost a lot, or make objects slow or expensive to read. */
+  | 'cost'
 
 export interface Risk {
   code: RiskCode
@@ -190,6 +238,8 @@ export interface ChangeReceipt {
   /** Written, but with something the reader should know, e.g. tags that could not be read. */
   warnings?: string[]
   error?: string
+  /** Whether the audit findings it was made for are gone. */
+  checks?: GoalCheck[]
 }
 
 export interface ConnectionTarget {
@@ -208,6 +258,11 @@ export interface Change {
   provider: string
   bucket: string
   title: string
+  /** What the proposer wants to achieve, and what they found. Their words, not checked facts. */
+  goal?: string
+  reason?: string
+  /** Audit finding codes of this bucket that were there when it was proposed and that it should clear. */
+  solves?: string[]
   op: ChangeOp
   /** The accounts it was prepared for. Not the names: a connection can be edited to point elsewhere. */
   targets: ConnectionTarget[]

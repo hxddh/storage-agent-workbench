@@ -45,10 +45,9 @@ test.describe('a change proposed by another process', () => {
     await open()
     await expect(page.getByTestId('open-changes')).toHaveText('')
     await proposeElsewhere(server, {
-      type: 'delete',
-      connection: 'sandbox',
-      bucket: BUCKET,
-      keys: [KEY],
+      goal: 'Remove the old report',
+      reason: 'It is out of date',
+      steps: [{ type: 'delete', connection: 'sandbox', bucket: BUCKET, keys: [KEY] }],
     })
     // Without a reload.
     await expect(page.getByTestId('open-changes')).toHaveText('1')
@@ -60,14 +59,17 @@ test.describe('a change proposed by another process', () => {
       '删除 1 个对象。这个桶保留历史版本，所以可以撤销。',
     )
     await expect(changeDialog(page).getByTestId('change-diff')).toContainText(`- ${KEY}`)
+    const purpose = changeDialog(page).getByTestId('change-purpose')
+    await expect(purpose).toContainText('It is out of date')
+    await expect(purpose).toContainText('未经核实')
   })
 
-  test('can be applied from the list', async ({ page, api }) => {
-    expect(await api.read(BUCKET, KEY)).not.toBeNull()
+  test('is not applied to the demo data of this window', async ({ page, api }) => {
     await page.getByTestId('change-confirm').click()
-    await expect(changeDialog(page).getByTestId('change-receipt')).toContainText('已执行')
-    await expect(page.getByTestId('open-changes')).toHaveText('')
-    expect(await api.read(BUCKET, KEY)).toBeNull()
+    await expect(changeDialog(page).getByTestId('change-receipt')).toContainText(
+      '演示数据只存在于提议它的那个程序里',
+    )
+    expect(await api.read(BUCKET, KEY)).not.toBeNull()
   })
 
   test('can be rejected from the list', async ({ page, api }) => {
@@ -84,6 +86,17 @@ test.describe('a change proposed by another process', () => {
     await expect(rows(page)).toContainText('待确认')
     expect((await api.changes())[0]!.status).toBe('pending')
   })
+})
+
+test('a waiting change can be applied from the list', async ({ page, api, open }) => {
+  await api.propose(BUCKET, { type: 'delete', items: [{ key: KEY }] })
+  await open()
+  await page.getByTestId('open-changes').click()
+  await rows(page).getByRole('button', { name: '查看并决定' }).click()
+  await page.getByTestId('change-confirm').click()
+  await expect(changeDialog(page).getByTestId('change-receipt')).toContainText('已执行')
+  await expect(page.getByTestId('open-changes')).toHaveText('')
+  expect(await api.read(BUCKET, KEY)).toBeNull()
 })
 
 test('a config fix can be undone, which asks because it widens access', async ({

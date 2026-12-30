@@ -89,7 +89,10 @@ export async function connectMcpServers(
       const connected = client
       const listed = await connected.listTools()
       for (const t of listed.tools) {
-        const name = `mcp_${serverName}_${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)
+        // Names lose other alphabets and get cut, so two tools can end up alike.
+        const full = `mcp_${serverName}_${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_')
+        let name = full.slice(0, 64)
+        for (let n = 2; name in tools; n++) name = `${full.slice(0, 60)}_${n}`
         // Hints come from a server the user chose. Anything it does not call read-only needs approval.
         const readOnly = t.annotations?.readOnlyHint === true
         tools[name] = tool({

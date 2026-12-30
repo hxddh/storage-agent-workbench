@@ -9,6 +9,8 @@ export type StorageErrorKind =
   | 'network'
   | 'other'
 
+const NOT_A_STORE = 'NotObjectStorage'
+
 interface ErrorShape {
   name?: unknown
   code?: unknown
@@ -38,6 +40,8 @@ export function storageErrorCode(err: unknown): string {
 export function classifyStorageError(err: unknown): StorageErrorKind {
   const code = storageErrorCode(err)
   const status = storageErrorStatus(err)
+  // Both can carry a 403, but no permission would help.
+  if (code === 'InvalidObjectState' || code === NOT_A_STORE) return 'other'
   if (code === 'NoSuchBucket') return 'bucket_not_found'
   if (/^(BucketAlreadyExists|BucketAlreadyOwnedByYou)$/.test(code)) return 'exists'
   if (
@@ -66,4 +70,67 @@ export function classifyStorageError(err: unknown): StorageErrorKind {
 
 export function isNotFound(err: unknown): boolean {
   return classifyStorageError(err) === 'not_found'
+}
+
+/** For a success answer that no object store would give, e.g. the web page of a console or proxy. */
+export function notAStore(): Error {
+  return Object.assign(
+    new Error(
+      'The endpoint answered, but not as an object store. Check the endpoint address and port.',
+    ),
+    { code: NOT_A_STORE },
+  )
+}
+
+export const isNotAStore = (err: unknown): boolean => storageErrorCode(err) === NOT_A_STORE
+
+/** True for the XML documents S3, OSS and COS answer with, false for web pages and empty bodies. */
+export function isStoreAnswer(body: string): boolean {
+  const root = /^\s*(?:<\?[^>]*\?>\s*|<!--[\s\S]*?-->\s*)*<(?:[\w-]+:)?(\w+)/.exec(
+    body.replace(/^\uFEFF/, ''),
+  )?.[1]
+  return /(Result|Configuration|Policy|Controls|Status|Tagging|Info|Stat|Constraint|Error)$/.test(
+    root ?? '',
+  )
+}
+
+/** What a finished write answers does not matter, unless it shows that no store received it. */
+export const isWebPage = (body: string): boolean =>
+  /^\s*(?:<\?[^>]*>\s*)?<(!doctype )?html/i.test(body)
+
+/** Every store sends an ETag with an object and with the answer to an upload. */
+export function requireEtag(etag: string | undefined): string {
+  if (!etag) throw notAStore()
+  return etag
+}
+
+/** Gives errors that arrive without a reason, as every failed HEAD request does, a clear message. */
+export function explainError(raw: unknown): unknown {
+  // The COS SDK fails with plain objects when the answer has no body.
+  const isObject = !(raw instanceof Error) && raw !== null && typeof raw === 'object'
+  const err = isObject
+    ? Object.assign(new Error(String((raw as { message?: unknown }).message ?? '')), raw)
+    : raw
+  if (!(err instanceof Error)) return err
+  if (storageErrorCode(err) === 'InvalidObjectState') {
+    err.message = 'The object is archived. Restore it first, then read it again.'
+    return err
+  }
+  // ali-oss appends the whole page it could not parse.
+  err.message = err.message.split('\nraw xml:')[0]!
+  const status = storageErrorStatus(err)
+  const bare =
+    /^(|UnknownError|Unknown|Unknow error, status: \d+|Object not exists|Not Found|Forbidden|Bad Request|Moved Permanently|Temporary Redirect)$/i
+  if (!status || !bare.test(err.message.trim())) return err
+  err.message =
+    status === 404
+      ? 'Not found: this object or bucket does not exist.'
+      : status === 403
+        ? 'Access denied. Check the access key, the secret and their permissions here.'
+        : status === 400
+          ? 'The store refused the request. Check the region, and that temporary credentials have not expired.'
+          : status === 301 || status === 307
+            ? 'The bucket is in another region or needs another endpoint.'
+            : `The store answered with status ${status} and no reason.`
+  return err
 }

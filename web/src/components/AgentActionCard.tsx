@@ -1,16 +1,10 @@
 import { ArrowUpRight, BarChart3, Database, Wrench } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { fetchChange, messageOf } from '../api'
-import {
-  CHANGE_EVENT,
-  ChangeBadge,
-  ChangeBody,
-  type ChangeEventDetail,
-  changeTitle,
-  useChanges,
-} from '../changes'
+import { fetchChange, messageOf, serverText } from '../api'
+import { CHANGE_EVENT, type ChangeEventDetail, useChanges } from '../changes'
 import type { Lang } from '../i18n'
 import type { AgentActionCard, ChangeView, FixCard, InsightCard, SqlCard } from '../types'
+import { ChangeBadge, ChangeBody, changeTitle } from './ChangeBody'
 
 function formatCell(v: unknown): string {
   if (v === null || v === undefined) return '—'
@@ -88,6 +82,13 @@ function ChangeCardView(props: { lang: Lang; changeId: string }) {
   )
 }
 
+const SEVERITY: Record<string, { zh: string; en: string }> = {
+  critical: { zh: '严重', en: 'critical' },
+  high: { zh: '高危', en: 'high' },
+  medium: { zh: '中危', en: 'medium' },
+  info: { zh: '提示', en: 'info' },
+}
+
 const VIEW_TITLE: Record<InsightCard['view'], { zh: string; en: string }> = {
   space: { zh: '空间洞察', en: 'Insights' },
   lakehouse: { zh: '数据湖透视', en: 'Lakehouse' },
@@ -119,11 +120,11 @@ export function AgentActionCardView(props: {
           <span
             className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase ${sevCls}`}
           >
-            {card.severity}
+            {SEVERITY[card.severity]?.[props.lang] ?? card.severity}
           </span>
           <span className="truncate font-mono-num text-[10.5px] opacity-70">{card.bucket}</span>
         </div>
-        <div className="font-semibold leading-snug">{card.title}</div>
+        <div className="font-semibold leading-snug">{serverText(card.title)}</div>
         <button
           type="button"
           onClick={() => props.onFix(card)}

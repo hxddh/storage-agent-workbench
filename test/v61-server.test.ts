@@ -85,7 +85,7 @@ describe('access', () => {
 
   it('refuses a write that another website sends with the cookie', async () => {
     const { srv } = await boot()
-    const cookie = `sagent_auth=${srv.token}`
+    const cookie = `sagent_auth_${new URL(srv.url).port}=${srv.token}`
     const post = (origin: string) =>
       fetch(`${srv.url}/api/changes`, {
         method: 'POST',
@@ -360,7 +360,10 @@ describe('reads over HTTP', () => {
 describe('chat', () => {
   const del = {
     tool: 'propose_change',
-    input: { type: 'delete', connection: 'sandbox', bucket: LAKE, keys: [CSV] },
+    input: {
+      goal: 'g',
+      steps: [{ type: 'delete', connection: 'sandbox', bucket: LAKE, keys: [CSV] }],
+    },
   }
 
   it('asks the page, applies on yes, and replays the card later', async () => {

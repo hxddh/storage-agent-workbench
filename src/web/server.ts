@@ -8,6 +8,7 @@ import { runAgentTurn } from '../agent/loop.js'
 import {
   describeModelError,
   hasConfiguredModel,
+  modelAccess,
   type ProviderName,
   parseModelSpec,
   type ResolvedModel,
@@ -23,11 +24,12 @@ import {
   changeEvents,
   changeView,
   proposeChange,
+  proposePlan,
   proposeUndo,
   rejectChange,
 } from '../change/kernel.js'
 import { externalWriteCounter, getChange, listChanges } from '../change/store.js'
-import type { Change } from '../change/types.js'
+import type { Change, ChangeOp } from '../change/types.js'
 import {
   clearDriverCache,
   createDriverFromProfile,
@@ -37,7 +39,6 @@ import {
   listConnections,
   PROVIDER_CATALOG,
 } from '../drivers/registry.js'
-import { analyzeBucketSpace } from '../engine/analytics.js'
 import { type AuditReport, renderAuditHtml, runAudit, runDemoAudit } from '../engine/audit.js'
 import { probeCors } from '../engine/cors.js'
 import { scanDeletedObjects } from '../engine/deleted.js'
@@ -45,10 +46,11 @@ import { analyzeBucketInventory, discoverBucketInventories } from '../engine/inv
 import { inspectCloudLakehouseDetailed } from '../engine/lakehouse.js'
 import { previewObject } from '../engine/preview.js'
 import { searchBucketObjects } from '../engine/search.js'
+import { MAX_FOLDER_REQUESTS, readSpace } from '../engine/space.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { APP_VERSION } from '../generated/assets.js'
 import {
-  type ApprovalDecision,
+  type ApprovalAnswer,
   type ApprovalRequest,
   PermissionGate,
   SAFETY_MODES,
@@ -62,12 +64,14 @@ import {
 } from '../safety/url.js'
 import { findLegacyHome } from '../state/db.js'
 import {
+  apiKeySlot,
   createSession,
   deleteSession,
   getMaxUploadBytes,
   listSessions,
   loadSession,
   probeEnvironment,
+  readUserConfig,
   removeStorageProfile,
   type SessionData,
   type StorageProfile,
@@ -85,6 +89,7 @@ import {
   readJson,
   sendJson,
   serveAsset,
+  withIdleLimit,
 } from './http.js'
 import { ScanCache } from './scan-cache.js'
 import {
@@ -102,19 +107,29 @@ export interface WebServerOptions {
   token?: string
   /** Used only by tests. */
   testModel?: ResolvedModel
+  uploadIdleMs?: number
 }
 
-const COOKIE = 'sagent_auth'
+/** An upload that receives nothing for this long is given up. A slow one may take as long as it needs. */
+const UPLOAD_IDLE_MS = 120_000
 const MODEL_PROVIDERS = ['anthropic', 'openai', 'gemini', 'compatible'] as const
-const STORAGE_PROVIDERS = ['aws', 'r2', 'oss', 'cos', 'minio', 's3-compatible'] as const
+const STORAGE_PROVIDERS = ['aws', 'r2', 'oss', 'cos', 'bos', 'minio', 's3-compatible'] as const
 const DEFAULT_REGION: Record<StorageProfile['provider'], string> = {
   aws: 'us-east-1',
   r2: 'auto',
   oss: 'oss-cn-hangzhou',
   cos: 'ap-guangzhou',
+  bos: 'bj',
   minio: 'us-east-1',
   's3-compatible': 'us-east-1',
 }
+
+/**
+ * Browsers share cookies between ports, so the name holds the port the browser uses. Otherwise a
+ * second workbench would log out the first.
+ */
+const cookieName = (req: IncomingMessage) =>
+  `sagent_auth_${/:(\d+)$/.exec(req.headers.host ?? '')?.[1] ?? '80'}`
 
 /** Returned by a route that wrote the response itself. */
 const DONE = Symbol('done')
@@ -153,6 +168,31 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[], name: st
   const found = allowed.find((a) => a === value)
   if (!found) throw new HttpError(400, `${name} must be one of: ${allowed.join(', ')}`)
   return found
+}
+
+/** Indexes of plan steps to leave out. */
+function stepIndexes(raw: unknown): number[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.some((n) => !Number.isInteger(n) || n < 0)) {
+    throw new HttpError(400, 'drop must be a list of step indexes')
+  }
+  return raw as number[]
+}
+
+/** Every bucket a change can write to, so that open pages reload the right ones. */
+function placesOf(
+  conn: string,
+  bucket: string,
+  op: ChangeOp,
+): Array<{ conn: string; bucket: string }> {
+  const all =
+    op.kind === 'plan'
+      ? op.steps.flatMap((s) => placesOf(s.connectionId, s.bucket, s.op))
+      : [
+          { conn, bucket },
+          ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
+        ]
+  return [...new Map(all.map((p) => [JSON.stringify(p), p])).values()]
 }
 
 function profileFrom(body: Record<string, unknown>): StorageProfile {
@@ -258,14 +298,19 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const matches = (candidate: string) =>
     timingSafeEqual(createHash('sha256').update(candidate).digest(), tokenHash)
 
+  /** The page's own address, which behind a forwarded port differs from the one we listen on. */
   const sameOrigin = (req: IncomingMessage): boolean => {
     const { origin } = req.headers
     if (!origin) return true
     try {
       const u = new URL(origin)
       if (u.protocol === 'tauri:') return true
-      if ((host === '0.0.0.0' || host === '::') && u.host === req.headers.host) return true
-      return ['127.0.0.1', 'localhost', host].includes(u.hostname) && u.port === String(port)
+      if (u.host !== req.headers.host) return false
+      return (
+        host === '0.0.0.0' ||
+        host === '::' ||
+        ['127.0.0.1', 'localhost', '[::1]', host].includes(u.hostname)
+      )
     } catch {
       return false
     }
@@ -274,15 +319,16 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const authorised = (req: IncomingMessage): boolean => {
     const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')
     if (bearer && matches(bearer[1]!.trim())) return true
-    const cookie = parseCookies(req.headers.cookie)[COOKIE]
+    const cookie = parseCookies(req.headers.cookie)[cookieName(req)]
     if (!cookie || !matches(cookie)) return false
     return req.method === 'GET' || req.method === 'HEAD' || sameOrigin(req)
   }
-  const authCookie = `${COOKIE}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`
+  const authCookie = (req: IncomingMessage) =>
+    `${cookieName(req)}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`
 
   const scans = new ScanCache()
   const audits = new Map<string, AuditReport>()
-  const approvals = new Map<string, (decision: ApprovalDecision) => void>()
+  const approvals = new Map<string, (answer: ApprovalAnswer) => void>()
   const turns = new Map<
     string,
     { abort: AbortController; steerQueue: string[]; context?: string }
@@ -301,8 +347,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
   const modelState = () => {
     const parsed = parseModelSpec(modelSpec)
+    const access = parsed && modelAccess(parsed.provider)
     return {
       mode,
+      /** What is really in effect, for the settings form. Never the key itself. */
+      modelSettings: parsed && {
+        provider: parsed.provider,
+        model: parsed.modelId,
+        baseUrl: access!.baseUrl,
+        keySource: access!.keySource,
+      },
+      /** `<provider>` or `<provider> <origin>` for every saved key. */
+      savedKeys: Object.keys(readUserConfig().apiKeys ?? {}),
       model: parsed ? `${parsed.provider}/${parsed.modelId}` : null,
       configured: Boolean(opts.testModel) || hasConfiguredModel(modelSpec),
       autoUpdateCheck: autoUpdateCheckEnabled(),
@@ -332,10 +388,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     return { ...value, cached }
   }
 
-  const apply = async (id: string, confirmed: boolean, background: boolean) => {
-    const change = await applyChange(id, { confirmed, background })
-    return changeView(change)
-  }
+  const apply = async (id: string, confirmed: boolean, drop?: number[]) =>
+    changeView(await applyChange(id, { confirmed, background: true, drop }))
 
   const chat: Handler = async (c) => {
     const body = await c.json()
@@ -357,7 +411,9 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     if (body.steerOnly) throw new HttpError(409, 'No active turn to steer', { steered: false })
     const loaded = wantedId ? loadSession(wantedId) : null
     if (wantedId && !loaded) throw new HttpError(404, 'Session not found')
-    const session = loaded ?? createSession(opts.cwd, prompt.slice(0, 60), modelSpec)
+    // What Settings show, even if the session was started with another model.
+    const spec = modelState().model ?? undefined
+    const session = loaded ?? createSession(opts.cwd, prompt.slice(0, 60), spec)
     const { id } = session.meta
 
     const abort = new AbortController()
@@ -371,18 +427,18 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     })
 
     const prompter = (req: ApprovalRequest) =>
-      new Promise<ApprovalDecision>((resolve) => {
-        const settle = (decision: ApprovalDecision) => {
+      new Promise<ApprovalAnswer>((resolve) => {
+        const settle = (answer: ApprovalAnswer) => {
           approvals.delete(req.id)
           abort.signal.removeEventListener('abort', cancel)
           changeEvents.off('change', decidedElsewhere)
-          resolve(decision)
+          resolve(answer)
         }
-        const cancel = () => settle('deny')
+        const cancel = () => settle('dismissed')
         const decidedElsewhere = (change: Change) => {
           if (change.id === req.change?.id && change.status !== 'pending') settle('deny')
         }
-        if (abort.signal.aborted) return resolve('deny')
+        if (abort.signal.aborted) return resolve('dismissed')
         approvals.set(req.id, settle)
         abort.signal.addEventListener('abort', cancel, { once: true })
         changeEvents.on('change', decidedElsewhere)
@@ -401,7 +457,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           cwd: opts.cwd,
           mode,
           model: opts.testModel,
-          modelSpec,
+          modelSpec: spec,
           gate,
           signal: abort.signal,
           extraTools: mcp.tools,
@@ -686,19 +742,18 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         const driver = getDriver(c.query.get('conn') ?? undefined)
         const bucket = required(c.query, 'bucket')
         const prefix = c.query.get('prefix') ?? ''
-        const scanMode = oneOf(
-          c.query.get('mode') ?? 'quick',
-          ['quick', 'standard', 'deep'] as const,
-          'mode',
+        const folder = c.query.get('folder') === '1'
+        const requestBudget = intParam(
+          c.query,
+          'budget',
+          MAX_FOLDER_REQUESTS,
+          1,
+          MAX_FOLDER_REQUESTS,
         )
-        return scan(c, ['space', driver.id, bucket, prefix, scanMode], async (signal) => {
-          const inventoryProblems: string[] = []
-          const [report, inventories] = await Promise.all([
-            analyzeBucketSpace(driver, bucket, { prefix, mode: scanMode, signal }),
-            discoverBucketInventories(driver, bucket, signal, inventoryProblems),
-          ])
-          return { ...report, discoveredInventories: inventories, inventoryProblems }
-        })
+        const key = folder ? ['folder', prefix, String(requestBudget)] : ['totals']
+        return scan(c, ['space', driver.id, bucket, ...key], (signal) =>
+          readSpace(driver, bucket, { prefix, folder, requestBudget, signal }),
+        )
       },
     ],
     [
@@ -844,6 +899,28 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       async (c) => {
         // A copy of a thousand selected keys can be large.
         const body = await readJson(c.req, 8 * 1024 * 1024)
+        if (body.steps !== undefined) {
+          if (!Array.isArray(body.steps)) throw new HttpError(400, 'steps must be a list')
+          const plan = await proposePlan({
+            goal: required(body, 'goal'),
+            reason: optional(body.reason),
+            steps: body.steps.map((raw: unknown, i) => {
+              if (!raw || typeof raw !== 'object') {
+                throw new HttpError(400, `steps[${i}] must be an object`)
+              }
+              const step = raw as Record<string, unknown>
+              return {
+                connectionId: optional(step.conn),
+                bucket: required(step, 'bucket'),
+                intent: parseIntent(step.intent),
+                solves: Array.isArray(step.solves) ? step.solves.map(String) : undefined,
+              }
+            }),
+            actor: 'human',
+            signal: untilClosed(c.res),
+          })
+          return changeView(plan)
+        }
         const change = await proposeChange({
           connectionId: optional(body.conn),
           bucket: required(body, 'bucket'),
@@ -853,7 +930,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         })
         // `apply` means: do it at once if there is nothing to confirm. Otherwise the UI shows the diff.
         if (body.apply === true && !change.needsConfirm && change.op.kind !== 'put') {
-          return apply(change.id, false, true)
+          return apply(change.id, false)
         }
         return changeView(change)
       },
@@ -870,7 +947,10 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
     [
       'POST',
       '/api/changes/:id/apply',
-      async (c) => apply(c.params[0]!, (await c.json()).confirm === true, true),
+      async (c) => {
+        const { confirm, drop } = await c.json()
+        return apply(c.params[0]!, confirm === true, stepIndexes(drop))
+      },
     ],
     [
       'PUT',
@@ -891,15 +971,25 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
             { code: 'too_large', maxUploadBytes: maxBytes },
           )
         }
-        const applied = await applyChange(id, {
-          confirmed: c.query.get('confirm') === '1',
-          body: { data: length === 0 ? Buffer.alloc(0) : c.req, length, maxBytes },
-        })
-        if (!c.req.readableEnded) {
-          c.res.setHeader('connection', 'close')
-          c.res.once('finish', () => c.req.destroy())
+        try {
+          const applied = await applyChange(id, {
+            confirmed: c.query.get('confirm') === '1',
+            body: {
+              data:
+                length === 0
+                  ? Buffer.alloc(0)
+                  : withIdleLimit(c.req, opts.uploadIdleMs ?? UPLOAD_IDLE_MS),
+              length,
+              maxBytes,
+            },
+          })
+          return changeView(applied)
+        } finally {
+          if (!c.req.readableEnded) {
+            if (!c.res.headersSent) c.res.setHeader('connection', 'close')
+            c.res.once('finish', () => c.req.destroy())
+          }
         }
-        return changeView(applied)
       },
     ],
     ['POST', '/api/changes/:id/reject', ({ params: [id] }) => changeView(rejectChange(id!))],
@@ -931,10 +1021,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
             id,
             status,
             kind: op.kind,
-            places: [
-              { conn, bucket },
-              ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
-            ],
+            places: placesOf(conn, bucket, op),
           })
         jobs.on('update', onJob)
         jobs.on('cleared', onCleared)
@@ -972,10 +1059,13 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       '/api/test-model',
       async (c) => {
         const body = await c.json()
+        const provider = oneOf(body.provider, MODEL_PROVIDERS, 'provider')
+        const baseUrl = optional(body.baseUrl)
         return verifyModelConnection({
-          provider: oneOf(body.provider, MODEL_PROVIDERS, 'provider'),
-          apiKey: optional(body.apiKey),
-          baseUrl: optional(body.baseUrl),
+          provider,
+          // Without a typed key, test the one that would be used at this address.
+          apiKey: optional(body.apiKey) ?? modelAccess(provider, baseUrl ?? '').apiKey,
+          baseUrl,
         })
       },
     ],
@@ -1009,8 +1099,11 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
               : model
         }
         const apiKey = optional(body.apiKey)
-        if (provider && apiKey) patch.apiKeys = { [provider]: apiKey }
         if (provider && baseUrl !== undefined) patch.baseUrl = baseUrl
+        if (provider && apiKey) {
+          const at = modelAccess(provider, baseUrl ?? readUserConfig().baseUrls?.[provider] ?? '')
+          patch.apiKeys = { [apiKeySlot(provider, at.baseUrl)]: apiKey }
+        }
         if (typeof body.autoUpdateCheck === 'boolean') patch.autoUpdateCheck = body.autoUpdateCheck
         if (Object.keys(patch).length > 0) updateUserConfig(patch)
         if (nextMode) mode = nextMode
@@ -1048,9 +1141,10 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
           ['allow-once', 'allow-session', 'deny'] as const,
           'decision',
         )
+        const drop = stepIndexes(body.drop)
         const settle = approvals.get(required(body, 'id'))
         if (!settle) throw new HttpError(404, 'This question was already answered.')
-        settle(decision)
+        settle({ decision, drop })
         return { ok: true }
       },
     ],
@@ -1086,8 +1180,8 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
           location: '/',
           'referrer-policy': 'no-referrer',
           'set-cookie': ['macos', 'windows', 'linux'].includes(desktop)
-            ? [authCookie, `sagent_desktop=${desktop}; SameSite=Strict; Path=/`]
-            : [authCookie],
+            ? [authCookie(req), `sagent_desktop=${desktop}; SameSite=Strict; Path=/`]
+            : [authCookie(req)],
         })
         res.end()
         return
@@ -1108,7 +1202,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
     }
     if (method === 'POST' && path === '/api/auth') {
       if (!matches(text((await readJson(req)).token))) throw new HttpError(401, 'Invalid token')
-      sendJson(res, 200, { ok: true }, { 'set-cookie': authCookie })
+      sendJson(res, 200, { ok: true }, { 'set-cookie': authCookie(req) })
       return
     }
     if (!authorised(req)) throw new HttpError(401, 'Unauthorized')
@@ -1150,6 +1244,9 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
     })
   })
 
+  // It counts the whole request, so a large upload over a slow line would be cut off after 5 minutes.
+  server.requestTimeout = 0
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(port, host, () => {
@@ -1176,7 +1273,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       changeEvents.off('change', onChange)
       for (const close of [...streams]) close()
       for (const { abort } of turns.values()) abort.abort(new Error('Shutting down'))
-      for (const settle of [...approvals.values()]) settle('deny')
+      for (const settle of [...approvals.values()]) settle('dismissed')
       scans.close()
       await mcp.close().catch(() => {})
       server.closeAllConnections()

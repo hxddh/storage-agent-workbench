@@ -9,6 +9,7 @@ import {
   parquetMetadataAsync,
   parquetReadObjects,
   parquetSchema,
+  type SchemaElement,
 } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
 import type { ObjectStat, StorageDriver } from '../drivers/types.js'
@@ -333,12 +334,25 @@ export function textTableFormat(key: string): TextTableFormat | undefined {
   return undefined
 }
 
+/** Excel and Windows tools write UTF-16 text, always with one of these marks at the start. */
+export function utf16Encoding(bytes: Uint8Array): 'utf-16le' | 'utf-16be' | undefined {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le'
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be'
+  return undefined
+}
+
+/** UTF-16 without its mark: about every second byte of plain text is zero. */
+const looksUtf16 = (bytes: Uint8Array) => {
+  const head = bytes.subarray(0, 1000)
+  return head.filter((b) => b === 0).length > head.length / 4
+}
+
 export async function readTextTable(
   source: ByteSource,
   format: TextTableFormat,
   maxRows: number,
 ): Promise<TableData> {
-  const decoder = new TextDecoder('utf-8')
+  let decoder: TextDecoder | undefined
   const csv = format === 'jsonl' ? null : new CsvRecordParser(format === 'tsv' ? '\t' : ',')
   const warnings: string[] = []
   let header: string[] | undefined
@@ -400,12 +414,21 @@ export async function readTextTable(
   }
 
   for await (const chunk of source.chunks) {
+    if (!decoder) {
+      const utf16 = utf16Encoding(chunk)
+      if (!utf16 && looksUtf16(chunk)) {
+        throw new Error(
+          'This file is not UTF-8 text: it holds many zero bytes. It may be UTF-16 without a byte order mark. Convert it to UTF-8 first.',
+        )
+      }
+      decoder = new TextDecoder(utf16 ?? 'utf-8')
+    }
     addText(decoder.decode(chunk, { stream: true }))
     if (more) break
   }
   const cut = source.state.truncated || source.state.damaged
   if (!more && !cut) {
-    addText(decoder.decode())
+    addText(decoder?.decode() ?? '')
     if (csv) {
       const last = csv.end()
       addRecords(last.records)
@@ -516,6 +539,74 @@ function decimalText(raw: unknown, scale: number): string | null {
     : `${sign}${digits.slice(0, -scale)}.${digits.slice(-scale)}`
 }
 
+type SchemaNode = ReturnType<typeof parquetSchema>
+
+const isAnnotated = ({ element }: SchemaNode, name: 'DECIMAL' | 'LIST' | 'MAP') =>
+  element.converted_type === name || element.logical_type?.type === name
+
+/**
+ * Decodes the decimals anywhere inside a column. Follows the shapes hyparquet builds for lists,
+ * maps and structs, and adds every decimal it handles to `found`. Undefined when there are none.
+ */
+function decimalDecoder(
+  node: SchemaNode,
+  found: Set<SchemaElement>,
+  unwrap = false,
+): ((value: unknown) => unknown) | undefined {
+  const { element, children } = node
+  const [only] = children
+  let decode: ((value: unknown) => unknown) | undefined
+  if (!only) {
+    if (isAnnotated(node, 'DECIMAL')) {
+      found.add(element)
+      const { logical_type: ltype } = element
+      const scale = (ltype?.type === 'DECIMAL' ? ltype.scale : element.scale) ?? 0
+      decode = (value) => {
+        const text = decimalText(value, scale)
+        return text === null ? null : new ExactNumber(text)
+      }
+    }
+  } else if (unwrap && children.length === 1) decode = decimalDecoder(only, found)
+  else if (
+    isAnnotated(node, 'LIST') &&
+    children.length === 1 &&
+    only.children.length <= 1 &&
+    only.element.repetition_type === 'REPEATED'
+  ) {
+    decode = decimalDecoder(only, found, true)
+  } else if (
+    isAnnotated(node, 'MAP') &&
+    children.length === 1 &&
+    only.children.length === 2 &&
+    only.element.repetition_type === 'REPEATED'
+  ) {
+    // Keys become property names and are left alone.
+    const inner = decimalDecoder(only.children[1]!, found)
+    decode =
+      inner &&
+      ((value) =>
+        Object.fromEntries(Object.entries(value as object).map(([k, v]) => [k, inner(v)])))
+  } else {
+    const fields = children.flatMap((child) => {
+      const inner = decimalDecoder(child, found)
+      return inner ? [[child.element.name, inner] as const] : []
+    })
+    if (fields.length > 0) {
+      decode = (value) => {
+        const struct = { ...(value as Record<string, unknown>) }
+        for (const [name, inner] of fields) struct[name] = inner(struct[name])
+        return struct
+      }
+    }
+  }
+  if (!decode) return undefined
+  const inner = decode
+  const known = (value: unknown) => (value === null || value === undefined ? null : inner(value))
+  return element.repetition_type === 'REPEATED'
+    ? (value) => (Array.isArray(value) ? value.map(known) : value)
+    : known
+}
+
 function bytesOrText(raw: Uint8Array): string | Uint8Array {
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw)
@@ -550,12 +641,13 @@ export async function openParquet(ref: ObjectRef, maxFetchBytes: number): Promis
   const meta = await parquetMetadataAsync(file)
 
   const top = parquetSchema(meta).children
+  const decimals = new Set<SchemaElement>()
   const names = uniqueColumnNames(top.map((c) => c.element.name))
   const columns = top.map((child, i) => {
-    const { type, converted_type: ctype, logical_type: ltype, scale } = child.element
+    const { type, converted_type: ctype, logical_type: ltype } = child.element
     const leaf = child.children.length === 0
     const flat = leaf && child.element.repetition_type !== 'REPEATED'
-    const isDecimal = flat && (ctype === 'DECIMAL' || ltype?.type === 'DECIMAL')
+    const decodeDecimals = decimalDecoder(child, decimals)
     const isTimestamp =
       leaf && (type === 'INT96' || ltype?.type === 'TIMESTAMP' || /^TIMESTAMP/.test(ctype ?? ''))
     const isLocal = ltype?.type === 'TIMESTAMP' && ltype.isAdjustedToUTC === false
@@ -563,7 +655,6 @@ export async function openParquet(ref: ObjectRef, maxFetchBytes: number): Promis
       name: names[i]!,
       source: child.element.name,
       element: child.element,
-      isDecimal,
       rawBytes: flat && type === 'BYTE_ARRAY' && !ctype && !ltype,
       hint: (leaf && (type === 'DOUBLE' || type === 'FLOAT' || ltype?.type === 'FLOAT16')
         ? 'float'
@@ -572,10 +663,7 @@ export async function openParquet(ref: ObjectRef, maxFetchBytes: number): Promis
           : undefined) as ColumnHint,
       convert(value: unknown): Cell {
         if (value === undefined || value === null) return null
-        if (isDecimal) {
-          const text = decimalText(value, (ltype?.type === 'DECIMAL' ? ltype.scale : scale) ?? 0)
-          return text === null ? null : new ExactNumber(text)
-        }
+        if (decodeDecimals) return decodeDecimals(value) as Cell
         if (isLocal && typeof value === 'string') return value.replace(/Z$/, '')
         if (this.rawBytes && value instanceof Uint8Array) return bytesOrText(value)
         return value as Cell
@@ -585,8 +673,7 @@ export async function openParquet(ref: ObjectRef, maxFetchBytes: number): Promis
 
   // hyparquet turns decimals into doubles and unannotated bytes into lossy text. Hiding those
   // annotations makes it hand over the raw values, which `convert` then decodes exactly.
-  const decimals = new Set(columns.filter((c) => c.isDecimal).map((c) => c.element))
-  const raw = new Set(columns.filter((c) => c.isDecimal || c.rawBytes).map((c) => c.element))
+  const raw = new Set(columns.filter((c) => c.rawBytes).map((c) => c.element))
   const readMeta: FileMetaData = {
     ...meta,
     schema: meta.schema.map((el) => {

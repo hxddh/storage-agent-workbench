@@ -16,6 +16,7 @@ import {
   readTextTable,
   type TextTableFormat,
   textTableFormat,
+  utf16Encoding,
 } from './tabular.js'
 
 export type { ParquetColumnSchema } from './tabular.js'
@@ -88,6 +89,8 @@ export type ObjectPreviewResult =
 
 /** Values as they are shown: numbers JSON would round become text. */
 function display(v: Cell | unknown): unknown {
+  // JSON would turn these into null, which reads as "no value".
+  if (typeof v === 'number' && !Number.isFinite(v)) return String(v)
   if (typeof v === 'bigint') return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString()
   if (v instanceof ExactNumber) return String(Number(v.text)) === v.text ? Number(v.text) : v.text
   if (v instanceof Uint8Array) return `<bytes:${v.byteLength}>`
@@ -146,14 +149,17 @@ function describeText(
   read: { truncated: boolean; gzip: boolean },
 ): EditableText {
   const hasBom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
-  let valid = !bytes.includes(0)
+  const utf16 = utf16Encoding(bytes)
+  let valid = !utf16 && !bytes.includes(0)
   let text: string
   try {
     // `stream` tolerates a character split by the cut, which is not an encoding problem.
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: read.truncated })
+    text = new TextDecoder(utf16 ?? 'utf-8', { fatal: true }).decode(bytes, {
+      stream: read.truncated,
+    })
   } catch {
     valid = false
-    text = new TextDecoder('utf-8').decode(bytes)
+    text = new TextDecoder(utf16 ?? 'utf-8').decode(bytes)
   }
   const crlf = text.match(/\r\n/g)?.length ?? 0
   const lf = (text.match(/\n/g)?.length ?? 0) - crlf
@@ -256,7 +262,7 @@ export async function previewObject(
   const bytes = Buffer.concat(parts)
   const { truncated: cut, damaged, gzip } = source.state
 
-  if (bytes.subarray(0, 4096).includes(0)) {
+  if (bytes.subarray(0, 4096).includes(0) && !utf16Encoding(bytes)) {
     return {
       kind: 'binary',
       ...base,

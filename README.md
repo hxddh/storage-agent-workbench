@@ -4,7 +4,7 @@
 
 # Storage Agent (`sagent`)
 
-A workbench and an agent for object storage: AWS S3, Alibaba Cloud OSS (阿里云), Tencent Cloud COS (腾讯云), Cloudflare R2, MinIO / Ceph and other S3-compatible stores, through the official SDKs. It runs on your computer and talks to your clouds directly.
+A workbench and an agent for object storage: AWS S3, Alibaba Cloud OSS (阿里云), Tencent Cloud COS (腾讯云), Cloudflare R2, MinIO / Ceph and other S3-compatible stores, through the official SDKs. Baidu BOS (百度云) is experimental. It runs on your computer and talks to your clouds directly.
 
 **Anyone, person or agent, can read without worry. Every write takes the same path: you see it first, it does not overwrite newer data unasked, and it leaves a receipt.**
 
@@ -72,11 +72,13 @@ The workbench, the agent, MCP clients and the CLI never write to your storage th
 
 A change can be undone only when the old state was kept, such as bucket settings, tags or a versioned delete. The receipt says so when it cannot.
 
+One goal can need several steps, such as fixing every finding of a bucket. They are shown as **one plan** that you approve once, and you can take steps out first. The steps run in order and stop at the first failure. Afterwards the audit findings the plan was meant to clear are checked again.
+
 ## What it does
 
 - **Files:** browse, search, upload folders, copy and sync within and across clouds, edit text in place, share links, tags, storage classes, restore deleted objects in versioned buckets.
 - **Look inside data:** Parquet, CSV, TSV and JSON Lines previews, and SQL (SQLite) on them without downloading the whole file.
-- **Insights:** what takes the space, object sizes, old versions and unfinished uploads. It also reads Delta Lake, Iceberg and Lance table metadata.
+- **Insights:** size, cost and trend of a bucket from the provider's own monitoring (AWS, OSS, COS, BOS), whatever its size. For a folder you choose: what takes the space, object sizes, storage classes and the largest objects, read within a fixed number of requests. It also reads Delta Lake, Iceberg and Lance table metadata.
 - **Governance:** an audit of access, encryption and lifecycle rules, an editor for bucket settings, Terraform for the result, a CORS check and an offline explanation of failing presigned URLs.
 - **Agent:** knows the bucket, folder and selection you are looking at. It reads freely and proposes changes. Works with Anthropic, OpenAI, Google Gemini, DeepSeek, Qwen, GLM, SiliconFlow, OpenRouter, local Ollama and OpenAI-compatible endpoints.
 - **MCP:** `sagent mcp config` prints the setup for Claude Code, Cursor or Codex. They get the same read tools and the same proposals. Only a person can apply one.

@@ -23,13 +23,18 @@ import type {
   ModelPreset,
   ProviderCatalogItem,
   TransferJob,
+  WorkbenchState,
 } from '../types'
 import { Dialog } from './Dialog'
+import { getStorageClassOptions } from './ObjectExplorer'
 
 const INPUT_CLS =
   'rounded-lg border px-3 py-2 text-xs outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15'
 
 // ── 1. Connect Cloud Storage + Auto-Import Modal ─────────────────────────────────────────────
+/** Regions of Baidu BOS that have no HTTPS: https://cloud.baidu.com/doc/BOS/s/xjwvyq9l4 */
+const BOS_HTTP_ONLY = ['fwh', 'hkg']
+
 export function ConnectCloudModal(props: {
   lang: Lang
   open: boolean
@@ -42,6 +47,7 @@ export function ConnectCloudModal(props: {
   const [tab, setTab] = useState<'new' | 'discover'>(props.initialTab)
   const [provider, setProvider] = useState<ProviderCatalogItem['id']>('oss')
   const [name, setName] = useState('prod-oss')
+  const nameTyped = useRef(false)
   const [region, setRegion] = useState('oss-cn-hangzhou')
   const [endpoint, setEndpoint] = useState('')
   const [accessKeyId, setAccessKeyId] = useState('')
@@ -64,6 +70,7 @@ export function ConnectCloudModal(props: {
 
   useEffect(() => {
     setTab(props.initialTab)
+    nameTyped.current = false
     setSecretAccessKey('')
     setTestRes(null)
     if (!props.open) return
@@ -94,7 +101,7 @@ export function ConnectCloudModal(props: {
     const item = props.catalog.find((c) => c.id === id)
     if (item) {
       setRegion(item.defaultRegion)
-      setName(`prod-${id}`)
+      if (!nameTyped.current || !name.trim()) setName(`prod-${id}`)
       setEndpoint('')
       setTestRes(null)
       setAdvancedOpen(false)
@@ -127,10 +134,11 @@ export function ConnectCloudModal(props: {
       setTestRes({
         ok: r.ok,
         msg: r.ok
-          ? props.lang === 'zh'
-            ? `连接成功 (${r.latencyMs}ms) · 发现 ${r.buckets?.length ?? 0} 个存储桶`
-            : `Connected in ${r.latencyMs}ms · ${r.buckets?.length ?? 0} bucket(s) visible`
-          : `${r.error || 'Failed'}${r.hint ? ` — ${r.hint}` : ''}`,
+          ? (props.lang === 'zh'
+              ? `连接成功 (${r.latencyMs}ms) · 发现 ${r.buckets?.length ?? 0} 个存储桶`
+              : `Connected in ${r.latencyMs}ms · ${r.buckets?.length ?? 0} bucket(s) visible`) +
+            (r.hint ? ` · ${serverText(r.hint)}` : '')
+          : testError(r),
       })
     } catch (err) {
       if (!openRef.current) return
@@ -235,7 +243,7 @@ export function ConnectCloudModal(props: {
                     </span>
                   </div>
                   <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    {d.detail}
+                    {serverText(d.detail)}
                   </div>
                 </div>
                 <button
@@ -310,8 +318,9 @@ export function ConnectCloudModal(props: {
                     style={{ color: active ? undefined : 'var(--text-muted)' }}
                   >
                     {c.badge}
+                    {c.id === 'bos' && (props.lang === 'zh' ? ' · 试验' : ' · Experimental')}
                   </div>
-                  <div className="truncate">{c.label}</div>
+                  <div className="truncate">{c.label.replace(' (experimental)', '')}</div>
                 </button>
               )
             })}
@@ -320,7 +329,10 @@ export function ConnectCloudModal(props: {
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <input
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                nameTyped.current = true
+                setName(e.target.value)
+              }}
               placeholder={props.lang === 'zh' ? '连接名称' : 'Connection name'}
               className={INPUT_CLS}
               style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
@@ -341,6 +353,24 @@ export function ConnectCloudModal(props: {
               ))}
             </datalist>
           </div>
+
+          {provider === 'bos' && (
+            <div className="text-[11.5px] text-amber-700 dark:text-amber-300">
+              {props.lang === 'zh'
+                ? '试验性支持：接口按官方文档实现，还没有在真实账号上充分验证。写入前请先用测试桶确认。'
+                : 'Experimental: built from the official documentation, not yet proven on a real account. Try a test bucket before you write.'}
+            </div>
+          )}
+          {provider === 'bos' && BOS_HTTP_ONLY.includes(region.trim()) && (
+            <div
+              data-testid="http-only"
+              className="text-[11.5px] text-amber-700 dark:text-amber-300"
+            >
+              {props.lang === 'zh'
+                ? '这个地域只提供 HTTP：传输的内容不加密，网络上的其他人可能看到或改动。'
+                : 'This region only offers HTTP: transfers are not encrypted, so others on the network could read or change them.'}
+            </div>
+          )}
 
           {curCat?.requiresEndpoint && (
             <input
@@ -493,11 +523,24 @@ export function ConnectCloudModal(props: {
   )
 }
 
+const testError = (r: { error?: string; message?: string; hint?: string }) =>
+  serverText(r.error || r.message || 'Failed') + (r.hint ? ` — ${serverText(r.hint)}` : '')
+
+const originOf = (url: string) => {
+  try {
+    return new URL(url.trim()).origin
+  } catch {
+    return url.trim()
+  }
+}
+
 // ── 2. AI Model & Preferences Modal (China + Global + Local Ollama + Privacy) ────────────────
 export function ModelSetupModal(props: {
   lang: Lang
   open: boolean
   presets: ModelPreset[]
+  current: WorkbenchState['modelSettings']
+  savedKeys: string[]
   autoUpdateCheck?: boolean
   updateCheckDisabledByEnv?: boolean
   availableUpdate?: { version: string; url: string } | null
@@ -507,9 +550,9 @@ export function ModelSetupModal(props: {
   onSaved: () => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
-  const [selectedId, setSelectedId] = useState('deepseek')
-  const [modelId, setModelId] = useState('deepseek-chat')
-  const [baseUrl, setBaseUrl] = useState('https://api.deepseek.com/v1')
+  const [selectedId, setSelectedId] = useState('')
+  const [modelId, setModelId] = useState('')
+  const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [testRes, setTestRes] = useState<{ ok: boolean; msg: string } | null>(null)
   const [testing, setTesting] = useState(false)
@@ -519,6 +562,29 @@ export function ModelSetupModal(props: {
   const [updateCheckRes, setUpdateCheckRes] = useState<UpdateCheckResponse | null>(null)
   const openRef = useRef(props.open)
   openRef.current = props.open
+  const { presets, current } = props
+  const latest = useRef({ presets, current })
+  latest.current = { presets, current }
+
+  // Opens on what is configured, not on a suggestion.
+  useEffect(() => {
+    if (!props.open) return
+    const { presets, current } = latest.current
+    const p = current
+      ? (presets.find(
+          (x) =>
+            x.provider === current.provider &&
+            (x.provider !== 'compatible' ||
+              originOf(x.baseUrl ?? '') === originOf(current.baseUrl)),
+        ) ??
+        presets.find((x) => x.id === 'custom') ??
+        presets[0])
+      : presets[0]
+    if (!p) return
+    setSelectedId(p.id)
+    setModelId(current?.model ?? p.defaultModel)
+    setBaseUrl(current ? current.baseUrl : p.baseUrl || '')
+  }, [props.open])
 
   useEffect(() => {
     if (!props.open) {
@@ -538,6 +604,15 @@ export function ModelSetupModal(props: {
   if (!props.open) return null
   const preset = props.presets.find((p) => p.id === selectedId) || props.presets[0]
   const zh = props.lang === 'zh'
+  // A key belongs to one address: it must never go to another vendor.
+  const slot =
+    preset && (baseUrl.trim() ? `${preset.provider} ${originOf(baseUrl)}` : preset.provider)
+  const hasKey =
+    current?.keySource === 'env' && current.provider === preset?.provider
+      ? true
+      : Boolean(slot && props.savedKeys.includes(slot))
+  // The keys of the other providers can also come from the environment, so only the server knows.
+  const needsKey = preset?.provider === 'compatible' && preset.needsKey && !hasKey && !apiKey.trim()
 
   const pickPreset = (p: ModelPreset) => {
     setSelectedId(p.id)
@@ -563,12 +638,12 @@ export function ModelSetupModal(props: {
         body: JSON.stringify({
           provider: preset.provider,
           apiKey: apiKey.trim() || undefined,
-          baseUrl: preset.provider === 'compatible' ? baseUrl.trim() || undefined : undefined,
+          baseUrl: baseUrl.trim() || undefined,
         }),
       })
       if (!openRef.current) return
       const okMsg =
-        r.message ||
+        (r.message && serverText(r.message)) ||
         (zh
           ? `连通性校验通过${typeof r.latencyMs === 'number' ? ` (${r.latencyMs}ms)` : ''}${
               r.models && r.models.length > 0 ? ` · 可用模型 ${r.models.length} 个` : ''
@@ -578,7 +653,7 @@ export function ModelSetupModal(props: {
             }`)
       setTestRes({
         ok: r.ok,
-        msg: r.ok ? okMsg : `${r.error || r.message || 'Failed'}${r.hint ? ` — ${r.hint}` : ''}`,
+        msg: r.ok ? okMsg : testError(r),
       })
     } catch (err) {
       if (!openRef.current) return
@@ -589,7 +664,7 @@ export function ModelSetupModal(props: {
   }
 
   const handleSave = async () => {
-    if (!preset || saving) return
+    if (!preset || saving || needsKey) return
     setSaving(true)
     const finalModel = modelId.trim() || preset.defaultModel
     try {
@@ -599,7 +674,7 @@ export function ModelSetupModal(props: {
           provider: preset.provider,
           model: finalModel,
           apiKey: apiKey.trim() || undefined,
-          baseUrl: preset.provider === 'compatible' ? baseUrl.trim() : '',
+          baseUrl: baseUrl.trim(),
         }),
       })
       setApiKey('')
@@ -671,7 +746,7 @@ export function ModelSetupModal(props: {
 
         {preset && (
           <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            {preset.hint}
+            {serverText(preset.hint)}
           </div>
         )}
 
@@ -694,20 +769,24 @@ export function ModelSetupModal(props: {
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={
-              preset?.needsKey
+              hasKey
                 ? zh
-                  ? 'API Key（保存在本机，仅当前用户可读）'
-                  : 'API Key (kept on this computer, readable only by you)'
-                : zh
-                  ? '可选（本地 Ollama 无需 Key）'
-                  : 'Optional (Ollama needs no key)'
+                  ? '已保存密钥，留空则继续使用'
+                  : 'A key is saved. Leave empty to keep it'
+                : preset?.needsKey
+                  ? zh
+                    ? 'API Key（保存在本机，仅当前用户可读）'
+                    : 'API Key (kept on this computer, readable only by you)'
+                  : zh
+                    ? '可选（本地 Ollama 无需 Key）'
+                    : 'Optional (Ollama needs no key)'
             }
             className={`font-mono-num ${INPUT_CLS}`}
             style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
           />
         </div>
 
-        {preset?.provider === 'compatible' && (
+        {(preset?.provider === 'compatible' || baseUrl) && (
           <input
             value={baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
@@ -715,6 +794,17 @@ export function ModelSetupModal(props: {
             className={`w-full font-mono-num ${INPUT_CLS}`}
             style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
           />
+        )}
+
+        {needsKey && (
+          <div
+            data-testid="model-needs-key"
+            className="text-[11.5px] text-amber-700 dark:text-amber-300"
+          >
+            {zh
+              ? `还没有为 ${originOf(baseUrl) || preset?.label} 保存过密钥，请填写。其他地址的密钥不会发给它。`
+              : `No key is saved for ${originOf(baseUrl) || preset?.label}. Enter one: keys of other addresses are never sent to it.`}
+          </div>
         )}
 
         {testRes && (
@@ -741,9 +831,9 @@ export function ModelSetupModal(props: {
           </button>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || needsKey}
             onClick={() => void handleSave()}
-            className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium"
+            className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-50"
           >
             {saving ? t(props.lang, 'saving') : t(props.lang, 'saveModel')}
           </button>
@@ -985,6 +1075,8 @@ export function CopySyncModal(props: {
               const nextConn = e.target.value
               destBucketEditedRef.current = false
               setDestConn(nextConn)
+              // Every provider names its classes differently.
+              setStorageClass('')
               props.onEnsureBuckets?.(nextConn)
               const list = props.bucketsByConn[nextConn] || []
               const nextBucket =
@@ -1035,11 +1127,21 @@ export function CopySyncModal(props: {
             style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
           >
             <option value="">
-              {props.lang === 'zh' ? '保留原存储类型' : 'Keep original StorageClass'}
+              {destConn === props.sourceConn
+                ? props.lang === 'zh'
+                  ? '保留原存储类型'
+                  : 'Keep the storage class'
+                : props.lang === 'zh'
+                  ? '目标的默认存储类型'
+                  : 'Default storage class there'}
             </option>
-            <option value="STANDARD">STANDARD</option>
-            <option value="STANDARD_IA">STANDARD_IA</option>
-            <option value="GLACIER_IR">GLACIER_IR</option>
+            {getStorageClassOptions(props.connections.find((c) => c.id === destConn)?.provider).map(
+              (c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ),
+            )}
           </select>
         </div>
 
@@ -1147,7 +1249,7 @@ export function TransfersDrawer(props: {
                 style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-semibold">{j.title}</span>
+                  <span className="truncate font-semibold">{serverText(j.title)}</span>
                   <span
                     className={`shrink-0 font-mono-num text-[10.5px] font-semibold uppercase ${
                       j.status === 'completed'
@@ -1211,7 +1313,7 @@ export function TransfersDrawer(props: {
                 </div>
                 {j.error && (
                   <div className="mt-1 text-[10.5px] text-rose-600 dark:text-rose-400">
-                    {j.error}
+                    {serverText(j.error)}
                   </div>
                 )}
               </div>

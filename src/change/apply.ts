@@ -1,13 +1,13 @@
 /** Carries out a frozen ChangeOp. The only module allowed to call a driver's write methods. */
 import { createHash } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
-import { classifyStorageError } from '../drivers/errors.js'
+import { classifyStorageError, isNotFound } from '../drivers/errors.js'
 import type { ObjectStat, StorageDriver, WritePrecondition } from '../drivers/types.js'
 import { matchesWritten, sectionFrom, sectionVersion, writeSection } from './config.js'
 import { ChangeError } from './errors.js'
 import { eachLimit, jobs, type TransferJob } from './jobs.js'
 import { assertNoSuchBucket, describeError, statOrNull } from './resolve.js'
-import type { Change, ChangeOp, ChangeReceipt, ChangeStatus, CopyItem } from './types.js'
+import type { ChangeReceipt, ChangeStatus, CopyItem, SingleOp } from './types.js'
 
 const PARALLEL_WRITES = 6
 const MAX_REPORTED_PROBLEMS = 200
@@ -28,7 +28,12 @@ export interface ApplyContext {
   onJob?: (job: TransferJob) => void
 }
 
-type Outcome = { status: ChangeStatus; receipt: ChangeReceipt }
+export type Outcome = {
+  status: ChangeStatus
+  receipt: ChangeReceipt
+  /** A person asked to stop. Everything in flight was still finished. */
+  cancelled?: boolean
+}
 
 class Tally {
   done = 0
@@ -162,7 +167,7 @@ async function ownAcl(
 }
 
 async function applyConfig(
-  op: Extract<ChangeOp, { kind: 'config' }>,
+  op: Extract<SingleOp, { kind: 'config' }>,
   ctx: ApplyContext,
 ): Promise<Outcome> {
   const { driver, bucket } = ctx
@@ -217,8 +222,20 @@ async function applyConfig(
   return { status: 'applied', receipt: { ...receipt, finishedAt: new Date().toISOString() } }
 }
 
+/** The delete marker that hides a key now, if it can be found. */
+async function latestMarker(
+  driver: StorageDriver,
+  bucket: string,
+  key: string,
+): Promise<string | undefined> {
+  const page = await driver
+    .listObjectVersions(bucket, { prefix: key, maxKeys: 100 })
+    .catch(() => null)
+  return page?.versions.find((v) => v.key === key && v.isLatest && v.isDeleteMarker)?.versionId
+}
+
 async function applyDelete(
-  op: Extract<ChangeOp, { kind: 'delete' }>,
+  op: Extract<SingleOp, { kind: 'delete' }>,
   { driver, bucket }: ApplyContext,
 ): Promise<Outcome> {
   const tally = new Tally(op.items.length)
@@ -257,7 +274,13 @@ async function applyDelete(
         (await statOrNull(driver, bucket, e.key).catch(() => undefined)) === null
       if (gone) {
         tally.done++
-        deleted.push({ key: e.key })
+        const marker = op.versioned ? await latestMarker(driver, bucket, e.key) : undefined
+        if (op.versioned && !marker) {
+          tally.warn(
+            'The answer to some deletes was lost, so they cannot be undone from here. Look under deleted objects to restore them.',
+          )
+        }
+        deleted.push({ key: e.key, deleteMarkerVersionId: marker })
         continue
       }
       tally.problem(e.key, /precondition/i.test(e.message) ? 'conflict' : 'error', e.message)
@@ -267,7 +290,7 @@ async function applyDelete(
 }
 
 async function applyUndelete(
-  op: Extract<ChangeOp, { kind: 'undelete' }>,
+  op: Extract<SingleOp, { kind: 'undelete' }>,
   { driver, bucket }: ApplyContext,
 ): Promise<Outcome> {
   const tally = new Tally(op.items.length)
@@ -285,7 +308,7 @@ async function applyUndelete(
           if (v.isLatest) latest = v.versionId
         }
         cursor =
-          page.truncated && !page.versions.some((v) => v.key > item.key)
+          page.truncated && !page.versions.some((v) => v.key !== item.key)
             ? page.nextCursor
             : undefined
       } while (cursor)
@@ -352,7 +375,7 @@ function limitBody(
 }
 
 async function applyPut(
-  op: Extract<ChangeOp, { kind: 'put' }>,
+  op: Extract<SingleOp, { kind: 'put' }>,
   ctx: ApplyContext,
   job: TransferJob,
   signal: AbortSignal,
@@ -429,7 +452,7 @@ const SOURCE_CHANGED = 'The source object changed or was deleted after this was 
 
 async function copyOne(
   item: CopyItem,
-  op: Extract<ChangeOp, { kind: 'copy' }>,
+  op: Extract<SingleOp, { kind: 'copy' }>,
   { driver, bucket, connect }: ApplyContext,
   tally: Tally,
   signal: AbortSignal,
@@ -462,8 +485,12 @@ async function copyOne(
       })
     return writeObject(at, copy, ours)
   }
-  if (source.tagsUnreadable)
-    tally.warnings.push(`${item.key}: tags could not be read and were not copied.`)
+  if (source.tagsUnreadable) tally.warn(`${item.key}: tags could not be read and were not copied.`)
+  if (Object.keys(source.native ?? {}).some((k) => /^(expires|websiteredirect)/i.test(k))) {
+    tally.warn(
+      'The expiry date or website redirect of some objects was not copied: another connection may not support it.',
+    )
+  }
   const { stream, etag } = await driver.getObjectStream(bucket, item.key)
   // The read can fail before the writer attaches; the writer reports it, this only stops a crash.
   stream.on('error', () => {})
@@ -511,10 +538,11 @@ async function applyBatch<T extends { key: string; size: number }>(
     }
   })
   const out = tally.outcome()
-  if (signal.aborted) {
+  if (!signal.aborted) return out
+  if (out.status !== 'applied') {
     out.receipt.error = `Cancelled: ${tally.done} of ${tally.total} were written.`
   }
-  return out
+  return { ...out, cancelled: true }
 }
 
 /** Runs `work` as a visible job whose final state always matches the receipt. */
@@ -527,13 +555,14 @@ async function asJob(
   ctx.onJob?.(job)
   try {
     const out = await work(job, signal)
-    const status = signal.aborted
-      ? 'cancelled'
-      : out.status === 'applied'
+    const status =
+      out.status === 'applied'
         ? 'completed'
-        : out.status === 'partial'
-          ? 'partial'
-          : 'failed'
+        : signal.aborted
+          ? 'cancelled'
+          : out.status === 'partial'
+            ? 'partial'
+            : 'failed'
     jobs.finish(job, status, out.receipt.error)
     return out
   } catch (err) {
@@ -542,7 +571,29 @@ async function asJob(
   }
 }
 
-export async function executeChange(change: Change, ctx: ApplyContext): Promise<Outcome> {
+/**
+ * For a write without an ETag to prove it: after a failure that does not say whether the write
+ * happened, look, and only report failure when it did not.
+ */
+async function orSeen(write: () => Promise<unknown>, seen: () => Promise<boolean>): Promise<void> {
+  try {
+    await write()
+  } catch (err) {
+    const kind = classifyStorageError(err)
+    if (err instanceof ChangeError || kind === 'forbidden') throw err
+    const there = await seen().catch(() => undefined)
+    if (there) return
+    throw there === undefined
+      ? new Error(`${describeError(err)} It is unknown whether it was written.`)
+      : err
+  }
+}
+
+/** Carries out one change, or one step of a plan. */
+export async function executeOp(
+  change: { id: string; title: string; op: SingleOp },
+  ctx: ApplyContext,
+): Promise<Outcome> {
   const { op } = change
   const { driver, bucket } = ctx
   const single = async (
@@ -575,7 +626,17 @@ export async function executeChange(change: Change, ctx: ApplyContext): Promise<
     case 'abort_multiparts': {
       const tally = new Tally(op.uploads.length)
       await eachLimit(op.uploads, PARALLEL_WRITES, (u) =>
-        guard(tally, u.key, () => driver.abortMultipartUpload(bucket, u.key, u.uploadId)),
+        guard(tally, u.key, () =>
+          driver.abortMultipartUpload(bucket, u.key, u.uploadId).catch(async (err) => {
+            // Already gone, or the answer to an abort that worked was lost: ask again to find out.
+            if (isNotFound(err)) return
+            const again = await driver.abortMultipartUpload(bucket, u.key, u.uploadId).then(
+              () => true,
+              (e) => isNotFound(e),
+            )
+            if (!again) throw err
+          }),
+        ),
       )
       return tally.outcome()
     }
@@ -629,23 +690,38 @@ export async function executeChange(change: Change, ctx: ApplyContext): Promise<
             `The tags of "${op.key}" changed after this was proposed.`,
           )
         }
-        await driver.setObjectTags(bucket, op.key, op.after)
+        await orSeen(
+          () => driver.setObjectTags(bucket, op.key, op.after),
+          async () => {
+            const now = await driver.statObject(bucket, op.key)
+            if (now.tagsUnreadable) throw new Error('unreadable')
+            return JSON.stringify(sorted(now.tags)) === JSON.stringify(sorted(op.after))
+          },
+        )
         return undefined
       })
     case 'folder':
       return single(async () => {
         const { condition } = await checkDestination(driver, bucket, op.prefix, null)
-        await driver.putObject(bucket, op.prefix, Buffer.alloc(0), {
-          ...condition,
-          contentType: 'application/x-directory',
-        })
+        await orSeen(
+          () =>
+            driver.putObject(bucket, op.prefix, Buffer.alloc(0), {
+              ...condition,
+              contentType: 'application/x-directory',
+            }),
+          async () => (await statOrNull(driver, bucket, op.prefix)) !== null,
+        )
         return undefined
       })
     case 'create_bucket':
       return single(async () => {
         // us-east-1 answers a repeated CreateBucket with success and resets the bucket's ACL.
         await assertNoSuchBucket(driver, bucket)
-        await driver.createBucket!(bucket)
+        await orSeen(
+          () => driver.createBucket!(bucket),
+          // Only a bucket of this account counts: the name can belong to someone else.
+          async () => (await driver.listBuckets()).some((b) => b.name === bucket),
+        )
         return undefined
       })
     case 'share':

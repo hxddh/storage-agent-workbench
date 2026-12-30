@@ -6,10 +6,15 @@ import type { Change, ChangeStatus } from './types.js'
 
 const PENDING_TTL_MS = 24 * 3600_000
 const INSTANCE = `${process.pid}:${randomUUID()}`
+/** Another program can get the pid of one that died, so a running change also shows signs of life. */
+const BEAT_MS = 60_000
+const BEATS_MISSED = 5
 
 function ownerAlive(owner: string): boolean {
-  if (owner === INSTANCE) return true
-  const pid = Number(owner.split(':')[0])
+  if (owner.startsWith(INSTANCE)) return true
+  const [pidText, , beat] = owner.split(':')
+  if (Date.now() - Number(beat) > BEATS_MISSED * BEAT_MS) return false
+  const pid = Number(pidText)
   // Same pid but another instance: the earlier process died and its pid was reused by us.
   if (!Number.isInteger(pid) || pid === process.pid) return false
   try {
@@ -48,8 +53,11 @@ export function listChanges(
   return getDb()
     .prepare(
       `SELECT * FROM change
-       WHERE (?1 IS NULL OR json_extract(body, '$.connectionId') = ?1)
-         AND (?2 IS NULL OR json_extract(body, '$.bucket') = ?2)
+       WHERE ((?1 IS NULL OR lower(json_extract(body, '$.connectionId')) = lower(?1))
+           AND (?2 IS NULL OR json_extract(body, '$.bucket') = ?2))
+         OR EXISTS (SELECT 1 FROM json_each(body, '$.op.steps') s
+           WHERE (?1 IS NULL OR lower(json_extract(s.value, '$.connectionId')) = lower(?1))
+             AND (?2 IS NULL OR json_extract(s.value, '$.bucket') = ?2))
        ORDER BY created_at DESC, rowid DESC LIMIT ?3`,
     )
     .all(opts.connectionId ?? null, opts.bucket ?? null, opts.limit ?? 100)
@@ -72,9 +80,27 @@ export function claimChange(id: string): Change {
         `This change ${why[change.status] ?? `is already ${change.status}`}.`,
       )
     }
-    db.prepare("UPDATE change SET status = 'applying', owner = ? WHERE id = ?").run(INSTANCE, id)
+    db.prepare("UPDATE change SET status = 'applying', owner = ? WHERE id = ?").run(
+      `${INSTANCE}:${Date.now()}`,
+      id,
+    )
     return { ...change, status: 'applying' }
   })
+}
+
+/** Call the result when the change has ended. */
+export function keepAlive(id: string): () => void {
+  const timer = setInterval(() => {
+    try {
+      getDb()
+        .prepare("UPDATE change SET owner = ? WHERE id = ? AND status = 'applying'")
+        .run(`${INSTANCE}:${Date.now()}`, id)
+    } catch {
+      // Busy database: the next beat is soon enough.
+    }
+  }, BEAT_MS)
+  timer.unref()
+  return () => clearInterval(timer)
 }
 
 export function rejectPending(id: string): Change {

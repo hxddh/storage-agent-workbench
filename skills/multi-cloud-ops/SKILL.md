@@ -20,6 +20,7 @@ You reach AWS S3, OSS, COS, R2, MinIO and S3-compatible stores through the user'
 
 ## Copy (`propose_change`)
 - `copy` for listed keys, `sync` for a prefix. Neither deletes extra files in the destination.
+- To move objects, use one plan with a copy step and then a delete step. The run stops when the copy fails, so nothing is deleted that was not copied.
 - Before proposing, `stat` a few objects on both sides and tell the user the object count, the total size and what already exists in the destination.
 - Read the notes on the returned change. If the source listing stopped early, the copy is partial.
 - After it is applied, check the receipt in `changes`, then `stat` a few copied objects. Report conflicts and failures by key.

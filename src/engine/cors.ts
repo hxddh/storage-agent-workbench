@@ -82,6 +82,11 @@ export async function probeCors(
         `The CORS rules of "${bucket}" could not be read, so nothing can be concluded.`,
       )
     }
+    if (gov.unsupportedSections?.includes('cors')) {
+      throw new Error(
+        'This storage does not report CORS rules. Give the address of an object to test it directly.',
+      )
+    }
     const matched = gov.corsRules.find(
       (r) =>
         matchesPattern(r.allowedOrigins, origin) &&

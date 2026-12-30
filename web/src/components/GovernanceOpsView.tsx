@@ -13,9 +13,9 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react'
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, messageOf, qs, serverText } from '../api'
-import { useChanges } from '../changes'
+import { CHANGE_EVENT, type ChangeEventDetail, useChanges } from '../changes'
 import { guard, useDirty } from '../dirty'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
@@ -73,6 +73,18 @@ function localizeFinding(lang: Lang, f: AuditFinding) {
     title: serverText(f.title),
     detail: serverText(f.detail),
     remediation: serverText(f.remediation),
+  }
+}
+
+const MAX_STEPS = 20
+
+/** Whether an object address, virtual-hosted or path style, is of this bucket. */
+function isUrlOf(url: string, bucket: string): boolean {
+  try {
+    const { host, pathname } = new URL(url)
+    return host.startsWith(`${bucket}.`) || `${pathname}/`.startsWith(`/${bucket}/`)
+  } catch {
+    return true
   }
 }
 
@@ -148,28 +160,54 @@ function HealthScoreRing(props: {
   )
 }
 
+const notOffered = (lang: Lang) =>
+  lang === 'zh' ? '此存储不提供这项设置' : 'Not offered by this storage'
+
 /** Save and revert for one setting, or why it cannot be edited. */
 function SectionActions(props: {
   lang: Lang
   label: string
   unreadable: boolean
+  /** The storage has this setting. */
+  offered: boolean
   writable: boolean
   dirty: boolean
   busy: boolean
   saving: boolean
+  /** The setting changed after the draft was started. */
+  stale: boolean
   onRevert: () => void
+  onRebase: () => void
   onSave: () => void
 }) {
   const zh = props.lang === 'zh'
   return (
-    <div className="flex items-center gap-2 text-xs">
+    <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+      {props.dirty && props.stale && (
+        <button
+          type="button"
+          onClick={props.onRebase}
+          title={
+            zh
+              ? '保存前会显示你的草稿和最新设置的差别'
+              : 'Before saving you see how your draft differs from the newest settings'
+          }
+          className="font-medium text-amber-700 underline dark:text-amber-300"
+        >
+          {zh
+            ? '别人改了这项设置，和最新的对比后保存'
+            : 'Someone changed this. Compare with the newest'}
+        </button>
+      )}
       {props.unreadable ? (
         <span className="font-medium text-amber-700 dark:text-amber-300">
           {zh ? '无法读取，不能编辑' : 'Unreadable, so it cannot be edited'}
         </span>
+      ) : !props.offered ? (
+        <span style={{ color: 'var(--text-muted)' }}>{notOffered(props.lang)}</span>
       ) : !props.writable ? (
         <span style={{ color: 'var(--text-muted)' }}>
-          {zh ? '此服务商不支持在这里修改' : 'Not editable for this provider'}
+          {zh ? '只能查看，不能在这里修改' : 'Can be read but not changed here'}
         </span>
       ) : props.dirty ? (
         <button
@@ -182,15 +220,17 @@ function SectionActions(props: {
           {zh ? '放弃修改' : 'Revert'}
         </button>
       ) : null}
-      <button
-        type="button"
-        disabled={props.busy || !props.writable || !props.dirty}
-        onClick={props.onSave}
-        className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 font-medium disabled:cursor-not-allowed disabled:opacity-45"
-      >
-        <Save className="h-3.5 w-3.5" />
-        {props.saving ? t(props.lang, 'saving') : props.label}
-      </button>
+      {props.offered && (
+        <button
+          type="button"
+          disabled={props.busy || !props.writable || !props.dirty}
+          onClick={props.onSave}
+          className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 font-medium disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Save className="h-3.5 w-3.5" />
+          {props.saving ? t(props.lang, 'saving') : props.label}
+        </button>
+      )}
     </div>
   )
 }
@@ -202,6 +242,8 @@ export function GovernanceOpsView(props: {
   prefix: string
   refreshNonce?: number
   focusTool?: { tool: 'undelete' | 'cors' | 'xray'; xrayUrl?: string; nonce: number } | null
+  /** The tool was opened. Coming back later starts at the audit again. */
+  onConsumeFocusTool?: () => void
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onAskCopilot?: (prompt: string) => void
@@ -215,6 +257,9 @@ export function GovernanceOpsView(props: {
   const [audit, setAudit] = useState<AuditReport | null>(null)
   const [auditLoading, setAuditLoading] = useState(false)
   const [auditError, setAuditError] = useState('')
+  /** Audits every bucket of the connection instead of the open one. */
+  const [auditAll, setAuditAll] = useState(false)
+  const [fixingAll, setFixingAll] = useState(false)
   const [sevFilter, setSevFilter] = useState<'all' | 'critical' | 'high' | 'medium'>('all')
 
   // Bucket Config Editor state
@@ -227,6 +272,7 @@ export function GovernanceOpsView(props: {
 
   // Undelete state
   const [deleted, setDeleted] = useState<DeletedObject[]>([])
+  const [delWhole, setDelWhole] = useState(false)
   const [delTruncated, setDelTruncated] = useState(false)
   const [delLoading, setDelLoading] = useState(false)
   const [delError, setDelError] = useState('')
@@ -238,6 +284,8 @@ export function GovernanceOpsView(props: {
   const [corsMethod, setCorsMethod] = useState('GET')
   const [corsUrl, setCorsUrl] = useState('')
   const [corsResult, setCorsResult] = useState<CorsProbeResult | null>(null)
+  /** False when the tested address is not of the open bucket, so a fix here would not help. */
+  const [corsHere, setCorsHere] = useState(true)
   const [corsLoading, setCorsLoading] = useState(false)
 
   // Presigned URL X-Ray state
@@ -250,6 +298,8 @@ export function GovernanceOpsView(props: {
   const delSeqRef = useRef(0)
   const corsSeqRef = useRef(0)
   const xraySeqRef = useRef(0)
+  const onConsumeFocusToolRef = useRef(props.onConsumeFocusTool)
+  onConsumeFocusToolRef.current = props.onConsumeFocusTool
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
 
@@ -261,7 +311,7 @@ export function GovernanceOpsView(props: {
     try {
       const data = await apiJson<AuditReport>('/api/audit', {
         method: 'POST',
-        body: JSON.stringify({ conn: props.conn, bucket: props.bucket }),
+        body: JSON.stringify({ conn: props.conn, bucket: auditAll ? undefined : props.bucket }),
       })
       if (auditSeqRef.current !== seq) return
       setAudit(data)
@@ -273,7 +323,7 @@ export function GovernanceOpsView(props: {
     } finally {
       if (auditSeqRef.current === seq) setAuditLoading(false)
     }
-  }, [props.conn, props.bucket])
+  }, [props.conn, props.bucket, auditAll])
 
   const loadGovernance = useCallback(async () => {
     if (!props.bucket) return
@@ -297,6 +347,7 @@ export function GovernanceOpsView(props: {
     }
   }, [props.conn, props.bucket])
 
+  const delPrefix = delWhole ? '' : props.prefix
   const loadDeleted = useCallback(async () => {
     if (!props.bucket) return
     const seq = ++delSeqRef.current
@@ -304,7 +355,7 @@ export function GovernanceOpsView(props: {
     setDelError('')
     try {
       const res = await apiJson<{ deleted: DeletedObject[]; truncated: boolean }>(
-        `/api/deleted${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })}`,
+        `/api/deleted${qs({ conn: props.conn, bucket: props.bucket, prefix: delPrefix })}`,
       )
       if (delSeqRef.current !== seq) return
       setDeleted(res.deleted)
@@ -317,7 +368,7 @@ export function GovernanceOpsView(props: {
     } finally {
       if (delSeqRef.current === seq) setDelLoading(false)
     }
-  }, [props.conn, props.bucket, props.prefix])
+  }, [props.conn, props.bucket, delPrefix])
 
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const subTabRef = useRef(subTab)
@@ -341,7 +392,7 @@ export function GovernanceOpsView(props: {
   }, [runAudit])
 
   // Clear stale undelete candidates & restore indicators when conn/bucket/prefix changes
-  const delScopeKey = `${props.conn}\0${props.bucket}\0${props.prefix}`
+  const delScopeKey = `${props.conn}\0${props.bucket}\0${delPrefix}`
   const lastDelScopeRef = useRef(delScopeKey)
   useEffect(() => {
     if (lastDelScopeRef.current === delScopeKey) return
@@ -363,6 +414,19 @@ export function GovernanceOpsView(props: {
     }
   }, [props.refreshNonce, runAudit, loadGovernance, loadDeleted])
 
+  // The app only reports changes of the open bucket.
+  useEffect(() => {
+    if (!auditAll) return
+    const onChange = (ev: Event) => {
+      const { status, places } = (ev as CustomEvent<ChangeEventDetail>).detail
+      if (!status || ['pending', 'rejected', 'applying'].includes(status)) return
+      const elsewhere = places?.every((p) => p.bucket !== props.bucket)
+      if (elsewhere && places?.some((p) => p.conn === props.conn)) void runAudit()
+    }
+    window.addEventListener(CHANGE_EVENT, onChange)
+    return () => window.removeEventListener(CHANGE_EVENT, onChange)
+  }, [auditAll, props.conn, props.bucket, runAudit])
+
   useEffect(() => {
     if (subTab === 'config') void loadGovernance()
   }, [subTab, loadGovernance])
@@ -374,6 +438,7 @@ export function GovernanceOpsView(props: {
   useEffect(() => {
     if (!props.focusTool) return
     const { tool } = props.focusTool
+    onConsumeFocusToolRef.current?.()
     setLastTool(tool)
     setSubTab(tool)
     if (props.focusTool.tool === 'xray' && props.focusTool.xrayUrl) {
@@ -400,6 +465,11 @@ export function GovernanceOpsView(props: {
     }
   }, [props.focusTool])
 
+  const isStale = (section: Editable) =>
+    Boolean(drafts[section]) && gov !== null && drafts[section]!.base !== gov.versions[section]
+  /** Keeps the text. Saving then shows how it differs from the settings of now. */
+  const rebase = (section: Editable) =>
+    setDrafts((d) => ({ ...d, [section]: { ...d[section], base: gov?.versions[section] } }))
   const dropDraft = (section: Editable) => setDrafts(({ [section]: _, ...rest }) => rest)
 
   const policyText =
@@ -408,6 +478,7 @@ export function GovernanceOpsView(props: {
   const accessBlock = drafts.publicAccessBlock?.value ?? gov?.publicAccessBlock ?? NO_BLOCK
   const unreadable = (section: string) => Boolean(gov?.unreadableSections?.includes(section))
   const writable = (section: ConfigSection) => gov?.versions[section] !== undefined
+  const offered = (section: string) => !gov?.unsupportedSections?.includes(section)
 
   const save = async (section: Editable) => {
     const draft = drafts[section]
@@ -433,6 +504,8 @@ export function GovernanceOpsView(props: {
       })
       // The app reloads the settings after every applied change.
       if (done?.status === 'applied') dropDraft(section)
+      // It may have been refused because the setting changed. The newest version offers a way on.
+      else void loadGovernance()
     } finally {
       setSavingKind(null)
     }
@@ -445,6 +518,45 @@ export function GovernanceOpsView(props: {
       intent: { type: 'fix', fix, corsRule },
     })
     if (done?.status === 'applied' && fix === 'add_cors_rule') setCorsResult(null)
+  }
+
+  /** One plan for all of these findings. The same fix for the same bucket is one step. */
+  const fixAll = async (from: AuditFinding[]) => {
+    if (fixingAll) return
+    const steps = new Map<string, { bucket: string; fix: FixId; solves: string[] }>()
+    const order = ['critical', 'high', 'medium', 'info']
+    for (const f of [...from].sort(
+      (a, b) => order.indexOf(a.severity) - order.indexOf(b.severity),
+    )) {
+      if (!f.fix) continue
+      const id = `${f.bucket}\0${f.fix}`
+      const step = steps.get(id)
+      if (!step) steps.set(id, { bucket: f.bucket, fix: f.fix, solves: [f.code] })
+      else if (!step.solves.includes(f.code)) step.solves.push(f.code)
+    }
+    const all = [...steps.values()]
+    const now = all.slice(0, MAX_STEPS)
+    const zh = props.lang === 'zh'
+    setFixingAll(true)
+    try {
+      await changes.plan({
+        goal: zh ? `修复体检发现的 ${now.length} 项问题` : `Fix ${now.length} audit findings`,
+        reason:
+          all.length > now.length
+            ? zh
+              ? `一次最多 ${MAX_STEPS} 步，这里是最严重的 ${MAX_STEPS} 项。完成后还剩 ${all.length - now.length} 项，可以再来一次。`
+              : `At most ${MAX_STEPS} steps at once, so these are the most severe. ${all.length - now.length} more are left for the next round.`
+            : undefined,
+        steps: now.map(({ bucket, fix, solves }) => ({
+          conn: props.conn,
+          bucket,
+          intent: { type: 'fix', fix },
+          solves,
+        })),
+      })
+    } finally {
+      setFixingAll(false)
+    }
   }
 
   const restore = async (keys: string[]) => {
@@ -463,6 +575,7 @@ export function GovernanceOpsView(props: {
 
   const handleCorsProbe = async () => {
     const seq = ++corsSeqRef.current
+    const here = !corsUrl.trim() || isUrlOf(corsUrl.trim(), props.bucket)
     setCorsLoading(true)
     try {
       const res = await apiJson<CorsProbeResult>('/api/cors-probe', {
@@ -477,6 +590,7 @@ export function GovernanceOpsView(props: {
       })
       if (corsSeqRef.current !== seq) return
       setCorsResult(res)
+      setCorsHere(here)
     } catch (err) {
       if (corsSeqRef.current === seq) {
         props.onNotify(messageOf(err), 'err')
@@ -517,6 +631,12 @@ export function GovernanceOpsView(props: {
     medium: t(props.lang, 'mediumSev'),
   }
 
+  const fixes = (list: AuditFinding[]) =>
+    new Set(list.filter((f) => f.fix).map((f) => `${f.bucket}\0${f.fix}`)).size
+  const groups = [...new Set(findings.map((f) => f.bucket))].map(
+    (bucket) => [bucket, findings.filter((f) => f.bucket === bucket)] as const,
+  )
+  const allFixes = fixes(findings)
   const isToolTab = subTab === 'undelete' || subTab === 'cors' || subTab === 'xray'
 
   return (
@@ -581,6 +701,17 @@ export function GovernanceOpsView(props: {
               <ExternalLink className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{t(props.lang, 'printPdf')}</span>
             </a>
+          )}
+          {subTab === 'audit' && (
+            <label className="mr-1 flex cursor-pointer items-center gap-1.5 text-[12px]">
+              <input
+                type="checkbox"
+                checked={auditAll}
+                onChange={(e) => setAuditAll(e.target.checked)}
+                className="accent-indigo-500"
+              />
+              {props.lang === 'zh' ? '所有桶' : 'All buckets'}
+            </label>
           )}
           {subTab === 'audit' && (
             <button
@@ -710,6 +841,18 @@ export function GovernanceOpsView(props: {
                 </div>
               </div>
 
+              {allFixes > 0 && (
+                <button
+                  type="button"
+                  data-testid="fix-all"
+                  disabled={fixingAll || auditLoading}
+                  onClick={() => void fixAll(findings)}
+                  className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium disabled:opacity-50"
+                >
+                  <Wrench className="h-3.5 w-3.5" />
+                  {props.lang === 'zh' ? `一次修复 ${allFixes} 项` : `Fix all ${allFixes}`}
+                </button>
+              )}
               <div
                 className="inline-flex items-center gap-0.5 rounded-xl p-1 text-[11.5px]"
                 style={{ backgroundColor: 'var(--bg-elevated)' }}
@@ -753,13 +896,25 @@ export function GovernanceOpsView(props: {
               </div>
             )}
 
+            {audit.bucketsSampled > 0 && (
+              <div
+                data-testid="audit-sampled"
+                className="px-1 text-[11.5px]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {props.lang === 'zh'
+                  ? `对象只看了每个桶最前面的一部分（${audit.bucketsSampled} 个桶没有看完）。分数只反映设置。`
+                  : `Only the first objects were looked at in ${audit.bucketsSampled} ${audit.bucketsSampled === 1 ? 'bucket' : 'buckets'}. The score is about settings only.`}
+              </div>
+            )}
+
             {/* Findings List with 100% Localized Titles, Explanations & 1-Click Safe Fix */}
             {findings.length === 0 ? (
               totalIssues === 0 && audit.complete ? (
                 <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
                   <CheckCircle2 className="h-9 w-9 text-emerald-500" />
                   <div className="text-[13.5px] font-semibold">
-                    {t(props.lang, 'zeroIssues')} ({props.bucket})
+                    {t(props.lang, 'zeroIssues')} ({auditAll ? props.conn : props.bucket})
                   </div>
                   <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                     {t(props.lang, 'allPassed')}
@@ -801,78 +956,104 @@ export function GovernanceOpsView(props: {
               )
             ) : (
               <div className="space-y-3">
-                {findings.map((f, idx) => {
-                  const loc = localizeFinding(props.lang, f)
-                  return (
-                    <div
-                      key={`${f.bucket}-${f.code}-${idx}`}
-                      className="surface-card relative flex flex-col gap-3.5 overflow-hidden rounded-2xl py-4 pl-5 pr-4 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
-                    >
-                      <span
-                        className={`absolute inset-y-0 left-0 w-[3px] ${SEV_BAR[f.severity] || SEV_BAR.info}`}
-                      />
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
-                              SEV_CLS[f.severity] || SEV_CLS.info
-                            }`}
-                          >
-                            {loc.sev}
-                          </span>
-                          <span
-                            className="font-mono-num text-[11px]"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            {loc.cat}
-                          </span>
-                          <span className="font-semibold text-[13px] tracking-tight">
-                            {loc.title}
-                          </span>
-                        </div>
-                        <p
-                          className="text-[12.5px] leading-relaxed"
-                          style={{ color: 'var(--text-secondary)' }}
-                        >
-                          {loc.detail}
-                        </p>
-                        <div className="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
-                          → {loc.remediation}
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {props.onAskCopilot && (
+                {groups.map(([bucket, list]) => (
+                  <Fragment key={bucket}>
+                    {auditAll && (
+                      <div className="flex items-center justify-between gap-2 pt-1.5">
+                        <span className="min-w-0 truncate font-mono-num text-[12.5px] font-semibold">
+                          {bucket}
+                        </span>
+                        {fixes(list) > 0 && (
                           <button
                             type="button"
-                            onClick={() =>
-                              props.onAskCopilot?.(
-                                props.lang === 'zh'
-                                  ? `针对存储桶 ${f.bucket} 的审计问题「${loc.title}」(${f.code})：${f.title} ${f.detail} 请给出零中断的最小权限整改方案和验证步骤。`
-                                  : `For bucket ${f.bucket} audit finding "${loc.title}" (${f.code}): ${loc.detail} Provide a zero-downtime least-privilege remediation plan and verification steps.`,
-                              )
-                            }
-                            className="btn-ghost flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium"
+                            disabled={fixingAll || auditLoading}
+                            onClick={() => void fixAll(list)}
+                            className="btn-ghost shrink-0 rounded-xl border px-2.5 py-1 text-[12px] font-medium"
                             style={{ borderColor: 'var(--border-subtle)' }}
                           >
-                            <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
-                            {t(props.lang, 'askAi')}
-                          </button>
-                        )}
-                        {f.fix && (
-                          <button
-                            type="button"
-                            onClick={() => void fixIt(f.bucket, f.fix!)}
-                            className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
-                          >
-                            <Wrench className="h-3.5 w-3.5" />
-                            {props.lang === 'zh' ? ZH_FIX[f.fix] : t(props.lang, 'previewSafeFix')}
+                            {props.lang === 'zh'
+                              ? `修复这个桶的 ${fixes(list)} 项`
+                              : `Fix ${fixes(list)} here`}
                           </button>
                         )}
                       </div>
-                    </div>
-                  )
-                })}
+                    )}
+                    {list.map((f, idx) => {
+                      const loc = localizeFinding(props.lang, f)
+                      return (
+                        <div
+                          key={`${f.bucket}-${f.code}-${idx}`}
+                          className="surface-card relative flex flex-col gap-3.5 overflow-hidden rounded-2xl py-4 pl-5 pr-4 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
+                        >
+                          <span
+                            className={`absolute inset-y-0 left-0 w-[3px] ${SEV_BAR[f.severity] || SEV_BAR.info}`}
+                          />
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
+                                  SEV_CLS[f.severity] || SEV_CLS.info
+                                }`}
+                              >
+                                {loc.sev}
+                              </span>
+                              <span
+                                className="font-mono-num text-[11px]"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                {loc.cat}
+                              </span>
+                              <span className="font-semibold text-[13px] tracking-tight">
+                                {loc.title}
+                              </span>
+                            </div>
+                            <p
+                              className="text-[12.5px] leading-relaxed"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              {loc.detail}
+                            </p>
+                            <div className="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
+                              → {loc.remediation}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {props.onAskCopilot && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  props.onAskCopilot?.(
+                                    props.lang === 'zh'
+                                      ? `针对存储桶 ${f.bucket} 的审计问题「${loc.title}」(${f.code})：${f.title} ${f.detail} 请给出零中断的最小权限整改方案和验证步骤。`
+                                      : `For bucket ${f.bucket} audit finding "${loc.title}" (${f.code}): ${loc.detail} Provide a zero-downtime least-privilege remediation plan and verification steps.`,
+                                  )
+                                }
+                                className="btn-ghost flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium"
+                                style={{ borderColor: 'var(--border-subtle)' }}
+                              >
+                                <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                                {t(props.lang, 'askAi')}
+                              </button>
+                            )}
+                            {f.fix && (
+                              <button
+                                type="button"
+                                onClick={() => void fixIt(f.bucket, f.fix!)}
+                                className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
+                              >
+                                <Wrench className="h-3.5 w-3.5" />
+                                {props.lang === 'zh'
+                                  ? ZH_FIX[f.fix]
+                                  : t(props.lang, 'previewSafeFix')}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </Fragment>
+                ))}
               </div>
             )}
           </div>
@@ -888,6 +1069,27 @@ export function GovernanceOpsView(props: {
                 </h3>
                 <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
                   {t(props.lang, 'undeleteSubtitle')}
+                </p>
+                <p data-testid="undelete-scope" className="mt-1 text-[12px]">
+                  {props.lang === 'zh' ? '扫描范围：' : 'Scanned: '}
+                  <span className="break-all font-mono-num font-medium">
+                    {props.bucket}/{delPrefix}
+                  </span>
+                  {props.prefix && (
+                    <button
+                      type="button"
+                      onClick={() => setDelWhole((v) => !v)}
+                      className="ml-2 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
+                      {delWhole
+                        ? props.lang === 'zh'
+                          ? '只看当前目录'
+                          : 'Only the open folder'
+                        : props.lang === 'zh'
+                          ? '扫描整个桶'
+                          : 'Scan the whole bucket'}
+                    </button>
+                  )}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1121,7 +1323,7 @@ export function GovernanceOpsView(props: {
                       )
                     </span>
                   </div>
-                  {!corsResult.allowed && (
+                  {!corsResult.allowed && corsHere && (
                     <button
                       type="button"
                       onClick={() =>
@@ -1140,6 +1342,13 @@ export function GovernanceOpsView(props: {
                 >
                   {serverText(corsResult.diagnosis)}
                 </div>
+                {!corsResult.allowed && !corsHere && (
+                  <div className="text-[12.5px] text-amber-700 dark:text-amber-300">
+                    {props.lang === 'zh'
+                      ? `这个地址不属于当前打开的桶 ${props.bucket}。要修复，请先打开它所在的桶。`
+                      : `This address is not of the open bucket ${props.bucket}. Open its bucket to fix it.`}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1359,19 +1568,27 @@ export function GovernanceOpsView(props: {
                   {[
                     [
                       props.lang === 'zh' ? '版本控制' : 'Versioning',
-                      unreadable('versioning')
-                        ? props.lang === 'zh'
-                          ? '无法读取'
-                          : 'Unreadable'
-                        : String(gov.versioning || (props.lang === 'zh' ? '未开启' : 'Disabled')),
+                      !offered('versioning')
+                        ? notOffered(props.lang)
+                        : unreadable('versioning')
+                          ? props.lang === 'zh'
+                            ? '无法读取'
+                            : 'Unreadable'
+                          : String(gov.versioning || (props.lang === 'zh' ? '未开启' : 'Disabled')),
                     ],
                     [
                       props.lang === 'zh' ? '默认加密' : 'Encryption',
-                      unreadable('encryption')
-                        ? props.lang === 'zh'
-                          ? '无法读取'
-                          : 'Unreadable'
-                        : String(gov.encryption || (props.lang === 'zh' ? '无' : 'None')),
+                      !offered('encryption')
+                        ? notOffered(props.lang)
+                        : unreadable('encryption')
+                          ? props.lang === 'zh'
+                            ? '无法读取'
+                            : 'Unreadable'
+                          : gov.encryption
+                            ? String(gov.encryption)
+                            : props.lang === 'zh'
+                              ? '无'
+                              : 'None',
                     ],
                     [
                       props.lang === 'zh' ? 'ACL / 所有权' : 'ACL / Ownership',
@@ -1381,15 +1598,19 @@ export function GovernanceOpsView(props: {
                           ? props.lang === 'zh'
                             ? '无法读取'
                             : 'Unreadable'
-                          : '—'),
+                          : offered('acl') || offered('ownership')
+                            ? '—'
+                            : notOffered(props.lang)),
                     ],
                     [
                       props.lang === 'zh' ? '生命周期规则' : 'Lifecycle Rules',
-                      unreadable('lifecycle')
-                        ? props.lang === 'zh'
-                          ? '无法读取'
-                          : 'Unreadable'
-                        : `${gov.lifecycleRules.length}`,
+                      !offered('lifecycle')
+                        ? notOffered(props.lang)
+                        : unreadable('lifecycle')
+                          ? props.lang === 'zh'
+                            ? '无法读取'
+                            : 'Unreadable'
+                          : `${gov.lifecycleRules.length}`,
                     ],
                   ].map(([k, v]) => (
                     <div
@@ -1413,26 +1634,27 @@ export function GovernanceOpsView(props: {
                   ))}
                 </div>
 
-                {(writable('publicAccessBlock') ||
-                  unreadable('publicAccessBlock') ||
-                  gov.publicAccessBlock) && (
-                  <div className="surface-card space-y-3.5 rounded-2xl p-5">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-[13.5px] font-semibold tracking-tight">
-                        {t(props.lang, 'blockPublicAccess')}
-                      </h3>
-                      <SectionActions
-                        lang={props.lang}
-                        label={t(props.lang, 'saveBpa')}
-                        unreadable={unreadable('publicAccessBlock')}
-                        writable={writable('publicAccessBlock')}
-                        dirty={Boolean(drafts.publicAccessBlock)}
-                        busy={Boolean(savingKind)}
-                        saving={savingKind === 'publicAccessBlock'}
-                        onRevert={() => dropDraft('publicAccessBlock')}
-                        onSave={() => void save('publicAccessBlock')}
-                      />
-                    </div>
+                <div className="surface-card space-y-3.5 rounded-2xl p-5">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[13.5px] font-semibold tracking-tight">
+                      {t(props.lang, 'blockPublicAccess')}
+                    </h3>
+                    <SectionActions
+                      lang={props.lang}
+                      label={t(props.lang, 'saveBpa')}
+                      unreadable={unreadable('publicAccessBlock')}
+                      offered={offered('publicAccessBlock')}
+                      writable={writable('publicAccessBlock')}
+                      dirty={Boolean(drafts.publicAccessBlock)}
+                      busy={Boolean(savingKind)}
+                      saving={savingKind === 'publicAccessBlock'}
+                      stale={isStale('publicAccessBlock')}
+                      onRevert={() => dropDraft('publicAccessBlock')}
+                      onRebase={() => rebase('publicAccessBlock')}
+                      onSave={() => void save('publicAccessBlock')}
+                    />
+                  </div>
+                  {offered('publicAccessBlock') && (
                     <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
                       {(
                         [
@@ -1494,8 +1716,8 @@ export function GovernanceOpsView(props: {
                         </label>
                       ))}
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
 
                 <div className="surface-card space-y-3 rounded-2xl p-5">
                   <div className="flex items-center justify-between">
@@ -1506,39 +1728,44 @@ export function GovernanceOpsView(props: {
                       lang={props.lang}
                       label={t(props.lang, 'savePolicy')}
                       unreadable={unreadable('policy')}
+                      offered={offered('policy')}
                       writable={writable('policy')}
                       dirty={Boolean(drafts.policy)}
                       busy={Boolean(savingKind)}
                       saving={savingKind === 'policy'}
+                      stale={isStale('policy')}
                       onRevert={() => dropDraft('policy')}
+                      onRebase={() => rebase('policy')}
                       onSave={() => void save('policy')}
                     />
                   </div>
-                  <textarea
-                    rows={8}
-                    value={policyText}
-                    aria-label={t(props.lang, 'bucketPolicyJson')}
-                    readOnly={!writable('policy')}
-                    onChange={(e) => {
-                      const { value } = e.target
-                      setDrafts((d) => ({
-                        ...d,
-                        policy: { value, base: d.policy?.base ?? gov.versions.policy },
-                      }))
-                    }}
-                    placeholder={
-                      unreadable('policy')
-                        ? ''
-                        : props.lang === 'zh'
-                          ? '（空 — 当前未附加存储桶策略）'
-                          : '(Empty — no bucket policy attached)'
-                    }
-                    className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  />
+                  {offered('policy') && (
+                    <textarea
+                      rows={8}
+                      value={policyText}
+                      aria-label={t(props.lang, 'bucketPolicyJson')}
+                      readOnly={!writable('policy')}
+                      onChange={(e) => {
+                        const { value } = e.target
+                        setDrafts((d) => ({
+                          ...d,
+                          policy: { value, base: d.policy?.base ?? gov.versions.policy },
+                        }))
+                      }}
+                      placeholder={
+                        unreadable('policy')
+                          ? ''
+                          : props.lang === 'zh'
+                            ? '（空 — 当前未附加存储桶策略）'
+                            : '(Empty — no bucket policy attached)'
+                      }
+                      className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    />
+                  )}
                 </div>
 
                 <div className="surface-card space-y-3 rounded-2xl p-5">
@@ -1550,32 +1777,37 @@ export function GovernanceOpsView(props: {
                       lang={props.lang}
                       label={t(props.lang, 'saveCors')}
                       unreadable={unreadable('cors')}
+                      offered={offered('cors')}
                       writable={writable('cors')}
                       dirty={Boolean(drafts.cors)}
                       busy={Boolean(savingKind)}
                       saving={savingKind === 'cors'}
+                      stale={isStale('cors')}
                       onRevert={() => dropDraft('cors')}
+                      onRebase={() => rebase('cors')}
                       onSave={() => void save('cors')}
                     />
                   </div>
-                  <textarea
-                    rows={6}
-                    value={unreadable('cors') ? '' : corsText}
-                    aria-label={t(props.lang, 'corsRulesJson')}
-                    readOnly={!writable('cors')}
-                    onChange={(e) => {
-                      const { value } = e.target
-                      setDrafts((d) => ({
-                        ...d,
-                        cors: { value, base: d.cors?.base ?? gov.versions.cors },
-                      }))
-                    }}
-                    className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  />
+                  {offered('cors') && (
+                    <textarea
+                      rows={6}
+                      value={unreadable('cors') ? '' : corsText}
+                      aria-label={t(props.lang, 'corsRulesJson')}
+                      readOnly={!writable('cors')}
+                      onChange={(e) => {
+                        const { value } = e.target
+                        setDrafts((d) => ({
+                          ...d,
+                          cors: { value, base: d.cors?.base ?? gov.versions.cors },
+                        }))
+                      }}
+                      className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    />
+                  )}
                 </div>
               </>
             ) : null}

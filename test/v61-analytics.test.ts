@@ -1,16 +1,8 @@
 import { Readable } from 'node:stream'
 import { parquetWriteBuffer } from 'hyparquet-writer'
 import { describe, expect, it } from 'vitest'
-import type { ObjectVersion, StorageDriver } from '../src/drivers/types.js'
-import {
-  analyzeBucketSpace,
-  getProviderPricing,
-  SpaceAggregator,
-  unitPriceForClass,
-} from '../src/engine/analytics.js'
+import type { StorageDriver } from '../src/drivers/types.js'
 import { analyzeBucketInventory, InventoryValidationError } from '../src/engine/inventory.js'
-
-const GB = 1024 ** 3
 
 function fakeDriver(overrides: Partial<StorageDriver> = {}): StorageDriver {
   return {
@@ -26,108 +18,6 @@ function fakeDriver(overrides: Partial<StorageDriver> = {}): StorageDriver {
     ...overrides,
   } as unknown as StorageDriver
 }
-
-const denied = async () => {
-  throw Object.assign(new Error('AccessDenied'), { statusCode: 403 })
-}
-
-/** `total` noncurrent 1 GB versions, in pages. */
-const versions = (total: number) => async (_b: string, opts?: { cursor?: string }) => {
-  const start = Number(opts?.cursor ?? 0)
-  const end = Math.min(total, start + 1000)
-  const page: ObjectVersion[] = []
-  for (let i = start; i < end; i++) {
-    page.push({
-      key: 'a.bin',
-      versionId: `v${i}`,
-      isLatest: false,
-      isDeleteMarker: false,
-      size: GB,
-      lastModified: '',
-    })
-  }
-  return {
-    versions: page,
-    truncated: end < total,
-    nextCursor: end < total ? String(end) : undefined,
-  }
-}
-
-async function analyze(overrides: Partial<StorageDriver>, opts = {}) {
-  const report = await analyzeBucketSpace(fakeDriver(overrides), 'b', opts)
-  return report
-}
-
-describe('v61 Space Lens', () => {
-  it('pages through old versions and is exact only when everything was read', async () => {
-    const full = await analyze({ listObjectVersions: versions(5000) })
-    expect(full.coverage).toBe('exact')
-    expect(full.hiddenWaste).toMatchObject({
-      versionsRead: 'full',
-      noncurrentVersionCount: 5000,
-      noncurrentMonthlyUsd: 115,
-    })
-
-    const partial = await analyze({ listObjectVersions: versions(50_000) })
-    expect(partial.coverage).toBe('objects-only')
-    expect(partial.truncated).toBe(false)
-    expect(partial.hiddenWaste).toMatchObject({
-      versionsRead: 'partial',
-      noncurrentVersionCount: 5000,
-    })
-  })
-
-  it('reports denied or timed-out reads as unknown, not zero', async () => {
-    const report = await analyze({ listObjectVersions: denied, listMultipartUploads: denied })
-    expect(report.coverage).toBe('objects-only')
-    expect(report.hiddenWaste).toEqual({ versionsRead: 'unreadable', multipartsRead: 'unreadable' })
-
-    const slow = await analyze(
-      { listObjectVersions: () => new Promise(() => {}) },
-      { versionsTimeoutMs: 20 },
-    )
-    expect(slow.hiddenWaste.versionsRead).toBe('unreadable')
-    expect(slow.hiddenWaste.noncurrentVersionCount).toBeUndefined()
-  })
-
-  it('counts incomplete uploads without inventing a cost for them', async () => {
-    const report = await analyze({
-      listMultipartUploads: async () => ({
-        uploads: [{ key: 'x', uploadId: '1' }],
-        truncated: true,
-      }),
-    })
-    expect(report.hiddenWaste).toMatchObject({
-      multipartsRead: 'partial',
-      incompleteMultipartCount: 1,
-      noncurrentMonthlyUsd: 0,
-    })
-  })
-
-  it('prices DEEP_ARCHIVE separately from the other archive classes on AWS', () => {
-    const aws = getProviderPricing('aws')
-    expect(unitPriceForClass('DEEP_ARCHIVE', aws)).toBe(0.00099)
-    expect(unitPriceForClass('GLACIER', aws)).toBe(0.004)
-  })
-
-  it('never drops a prefix from the treemap', () => {
-    const agg = new SpaceAggregator('b', '', 'aws')
-    for (let i = 0; i < 25_000; i++) agg.addObject(`p${String(i).padStart(6, '0')}/x`, 10)
-    agg.addObject('zz-last/huge', 1024 * GB)
-    const report = agg.finalize({
-      coverage: 'inventory',
-      scanMode: 'inventory',
-      truncated: false,
-      versionsRead: 'unreadable',
-      multiparts: { read: 'unreadable', count: 0 },
-      apiCost: { listCalls: 0, getCalls: 0, elapsedMs: 0, estimatedUsd: 0 },
-    })
-    expect(report.treemap[0]!.name).toBe('zz-last')
-    expect(report.treemap.reduce((s, n) => s + n.bytes, 0)).toBe(report.totalBytes)
-    expect(report.treemap.reduce((s, n) => s + n.objectCount, 0)).toBe(25_001)
-    expect(report.treemap.at(-1)!.name).toBe('(other)')
-  })
-})
 
 describe('v61 inventory', () => {
   const inventory = (files: Record<string, string | Uint8Array>, key: string, opts = {}) => {
@@ -154,8 +44,9 @@ describe('v61 inventory', () => {
   it('does not URL-decode keys from Parquet', async () => {
     const files = { 'i.parquet': parquet(['key', 'size'], ['c++/a%20b.txt'], [5]) }
     const report = await inventory(files, 'i.parquet', { prefix: 'c++/' })
-    expect(report.topLargestObjects[0]!.key).toBe('c++/a%20b.txt')
-    expect(report.hiddenWaste).toEqual({ versionsRead: 'unreadable', multipartsRead: 'unreadable' })
+    expect(report.largest[0]!.key).toBe('c++/a%20b.txt')
+    expect(report.oldVersions).toEqual({ state: 'unreadable' })
+    expect(report.unfinishedUploads).toEqual({ state: 'unreadable' })
   })
 
   it('refuses inventories without usable sizes instead of reporting 0 bytes', async () => {
@@ -185,11 +76,7 @@ describe('v61 inventory', () => {
       },
       'm.json',
     )
-    expect(report.totalBytes).toBe(5)
-    expect(report.hiddenWaste).toMatchObject({
-      versionsRead: 'full',
-      noncurrentVersionBytes: 7,
-      deleteMarkerCount: 1,
-    })
+    expect(report.bytes).toBe(5)
+    expect(report.oldVersions).toMatchObject({ state: 'complete', bytes: 7, deleteMarkers: 1 })
   })
 })

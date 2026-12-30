@@ -61,12 +61,7 @@ const dict = {
     undeleteAction: '恢复',
     // Space Analytics
     rescan: '重新扫描',
-    actualBillable: '实际 / 计费容量',
-    billable: '计费',
-    estMonthlyCost: '预估月费用',
     smallFiles: '小文件 (<128 KiB)',
-    iaPenalty: '低频最小计费额外开销',
-    hiddenWaste: '隐藏浪费 (旧版本 & 分片)',
     treemapTitle: '前缀空间热图',
     treemapSubtitle: '点击任意目录色块下钻子前缀，快速定位容量与小文件热点',
     smallFilesTag: '小文件密集',
@@ -104,9 +99,7 @@ const dict = {
     unreadable: '未能读取',
     notInInventory: '此清单不包含',
     atLeast: '至少',
-    uploadSizeUnknown: '占用大小未知',
     otherPrefixes: '其余目录与文件',
-    objectsOnly: '对象已全量统计 · 旧版本或未完成上传未读全',
     inventoryPartial: '只分析了清单的一部分，数字偏低',
     safeMaintenanceSql: '引擎原生安全维护命令',
     // Governance & Ops
@@ -170,7 +163,7 @@ const dict = {
     bootingEngine: '正在唤醒本地存储引擎...',
     bootRetry: '重新连接',
     connectModalTitle: '连接云对象存储',
-    connectModalSub: '官方多云 SDK 直连 · 密钥仅加密保存于本机',
+    connectModalSub: '官方多云 SDK 直连 · 密钥保存在本机，仅当前用户可读',
     newConnTab: '新建连接',
     discoverTab: '自动导入本机凭证',
     noCredsFound: '未在 ~/.aws、~/.ossutilconfig、~/.cos.yaml、rclone.conf 或 ~/.mc 中发现凭证。',
@@ -253,12 +246,7 @@ const dict = {
     undeleteAction: 'Undelete',
     // Space Analytics
     rescan: 'Rescan',
-    actualBillable: 'Actual / Billable Size',
-    billable: 'Billable',
-    estMonthlyCost: 'Est. Monthly Cost',
     smallFiles: 'Small Files (<128 KiB)',
-    iaPenalty: 'IA min-size penalty',
-    hiddenWaste: 'Hidden Waste (Versions & MPU)',
     treemapTitle: 'Prefix Space Treemap',
     treemapSubtitle:
       'Click any folder tile to drill down and pinpoint storage & small-file hotspots',
@@ -297,9 +285,7 @@ const dict = {
     unreadable: 'could not be read',
     notInInventory: 'not in this inventory',
     atLeast: 'at least',
-    uploadSizeUnknown: 'size unknown',
     otherPrefixes: 'All other folders and files',
-    objectsOnly: 'All objects counted · old versions or uploads not fully read',
     inventoryPartial: 'Only part of the inventory was read; numbers are too low',
     safeMaintenanceSql: 'Engine-Native Safe Maintenance Commands',
     // Governance & Ops
@@ -363,7 +349,7 @@ const dict = {
     bootingEngine: 'Waking local storage engine...',
     bootRetry: 'Reconnect',
     connectModalTitle: 'Connect Cloud Object Storage',
-    connectModalSub: 'Official SDK connections · credentials stay local',
+    connectModalSub: 'Official SDK connections · keys stay on this computer, readable only by you',
     newConnTab: 'New Connection',
     discoverTab: 'Auto-Import Local Creds',
     noCredsFound:

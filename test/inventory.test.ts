@@ -30,13 +30,12 @@ describe('inventory of a demo bucket', () => {
     const report = await analyzeBucketInventory(sandbox, 'prod-datalake', key)
     // 10 rows: 8 live objects, 1 old version, 1 delete marker. 2 GETs: the manifest and its CSV.
     expect(report).toMatchObject({
-      coverage: 'inventory',
-      scannedObjects: 8,
-      truncated: false,
-      apiCost: { listCalls: 0, getCalls: 2 },
-      hiddenWaste: { noncurrentVersionCount: 1, deleteMarkerCount: 1 },
+      state: 'complete',
+      objectCount: 8,
+      requests: 2,
+      oldVersions: { count: 1, deleteMarkers: 1 },
     })
-    expect(report.treemap.map((n) => n.name)).toContain('archive-cold')
+    expect(report.folders.map((n) => n.name)).toContain('archive-cold')
   })
 })
 
@@ -49,7 +48,7 @@ describe('CSV inventory', () => {
       'b,a/%E4%B8%AD%E6%96%87+file.parquet,4,STANDARD_IA',
     ].join('\n')
     const report = await analyze({ 'm.json': manifest('d.csv'), 'd.csv': csv }, 'm.json')
-    expect(report.topLargestObjects.map((o) => o.key).sort()).toEqual([
+    expect(report.largest.map((o) => o.key).sort()).toEqual([
       'a/b c space.txt',
       'a/hello world/sub.json',
       'a/中文 file.parquet',
@@ -60,24 +59,23 @@ describe('CSV inventory', () => {
   it('skips a header row, but not a data row whose key is called "size"', async () => {
     const header = 'Bucket,Key,Size,StorageClass\nb,x,5,STANDARD\n'
     const withSchema = await analyze({ 'm.json': manifest('d.csv'), 'd.csv': header }, 'm.json')
-    expect(withSchema).toMatchObject({ scannedObjects: 1, totalBytes: 5 })
-    expect((await analyze({ 'd.csv': header }, 'd.csv')).totalBytes).toBe(5)
+    expect(withSchema).toMatchObject({ objectCount: 1, bytes: 5 })
+    expect((await analyze({ 'd.csv': header }, 'd.csv')).bytes).toBe(5)
     const headerless = 'b,size,100,2026-01-01,STANDARD\nb,other.bin,200,2026-01-01,STANDARD\n'
     expect(await analyze({ 'd.csv': headerless }, 'd.csv')).toMatchObject({
-      scannedObjects: 2,
-      totalBytes: 300,
+      objectCount: 2,
+      bytes: 300,
     })
   })
 
   it('is truncated only when a row beyond the limit exists', async () => {
     const files = { 'm.json': manifest('d.csv'), 'd.csv': rows(1000) }
     const exact = await analyze(files, 'm.json', { maxRows: 1000 })
-    expect(exact).toMatchObject({ scannedObjects: 1000, truncated: false })
-    expect(exact.inventorySource?.truncated).toBe(false)
+    expect(exact).toMatchObject({ objectCount: 1000, state: 'complete' })
     const over = await analyze({ ...files, 'd.csv': rows(1001) }, 'm.json', { maxRows: 1000 })
-    expect(over).toMatchObject({ scannedObjects: 1000, truncated: true })
+    expect(over).toMatchObject({ objectCount: 1000, state: 'stopped' })
     const few = await analyze(files, 'm.json', { maxRows: 5 })
-    expect(few).toMatchObject({ scannedObjects: 5, truncated: true })
+    expect(few).toMatchObject({ objectCount: 5, state: 'stopped' })
   })
 
   it('says so when it reads only some of the files', async () => {
@@ -86,10 +84,10 @@ describe('CSV inventory', () => {
       '1.csv': rows(3),
       '2.csv': rows(4),
     }
-    expect((await analyze(files, 'm.json')).scannedObjects).toBe(7)
+    expect((await analyze(files, 'm.json')).objectCount).toBe(7)
     const one = await analyze(files, 'm.json', { maxFiles: 1 })
-    expect(one).toMatchObject({ scannedObjects: 3, truncated: true })
-    expect(one.inventorySource).toMatchObject({ filesProcessed: 1, totalFiles: 2 })
+    expect(one).toMatchObject({ objectCount: 3, state: 'stopped' })
+    expect(one.source).toMatchObject({ filesProcessed: 1, totalFiles: 2 })
   })
 
   it.each([Number.NaN, Number.POSITIVE_INFINITY, -1, 0, 'bad'])(
@@ -97,7 +95,7 @@ describe('CSV inventory', () => {
     async (bad) => {
       const files = { 'm.json': manifest('d.csv'), 'd.csv': rows(20) }
       const report = await analyze(files, 'm.json', { maxRows: bad, maxFiles: bad })
-      expect(report).toMatchObject({ scannedObjects: 20, totalBytes: 200, truncated: false })
+      expect(report).toMatchObject({ objectCount: 20, bytes: 200, state: 'complete' })
     },
   )
 })
@@ -115,11 +113,69 @@ describe('Parquet inventory', () => {
     })
     const report = await analyze({ 'i.parquet': new Uint8Array(parquet) }, 'i.parquet')
     expect(report).toMatchObject({
-      scannedObjects: 3,
-      totalBytes: 800_004_096,
-      apiCost: { listCalls: 0 },
-      hiddenWaste: { noncurrentVersionCount: 1, noncurrentVersionBytes: 7 },
+      objectCount: 3,
+      bytes: 800_004_096,
+      oldVersions: { count: 1, bytes: 7 },
     })
+  })
+})
+
+describe('data files that cannot be read', () => {
+  const parquet = (names: string[], rowGroupSize?: number) =>
+    new Uint8Array(
+      parquetWriteBuffer({
+        columnData: [
+          { name: 'key', data: names },
+          { name: 'size', data: names.map(() => 5n), type: 'INT64' },
+        ],
+        rowGroupSize,
+      }),
+    )
+  const parts = (...keys: string[]) =>
+    JSON.stringify({ fileFormat: 'Parquet', files: keys.map((key) => ({ key })) })
+
+  it('reads Parquet by ranges, whatever the size of the file', async () => {
+    const body = parquet(
+      Array.from({ length: 3000 }, (_, i) => `d/${i}`),
+      1000,
+    )
+    // A 200 GiB file: only its end and the needed columns may be asked for.
+    const pad = 200 * 1024 ** 3
+    const footer = body.length - 8 - new DataView(body.buffer).getUint32(body.length - 8, true)
+    const driver = bucketOf({ 'm.json': parts('big.parquet') })
+    const json = driver.getObjectRange.bind(driver)
+    const shift = (at: number) => (at >= pad ? at - pad + footer : at)
+    driver.statObject = async (_b, key) => ({
+      key,
+      size: pad + body.length - footer,
+      metadata: {},
+      tags: {},
+    })
+    driver.getObjectRange = async (b, key, start, end) =>
+      key === 'm.json'
+        ? json(b, key, start, end)
+        : start < pad && end >= pad
+          ? Uint8Array.from({ length: end - start + 1 }, (_, i) =>
+              start + i >= pad ? body[shift(start + i)]! : 0,
+            )
+          : body.slice(shift(start), shift(end) + 1)
+    const report = await analyzeBucketInventory(driver, 'b', 'm.json')
+    expect(report).toMatchObject({ state: 'complete', objectCount: 3000, bytes: 15_000 })
+  })
+
+  it('names a file it had to skip', async () => {
+    const files = { 'm.json': parts('a.parquet', 'gone.parquet'), 'a.parquet': parquet(['x']) }
+    const report = await analyze(files, 'm.json')
+    expect(report).toMatchObject({ state: 'stopped', objectCount: 1 })
+    expect(report.reason).toMatch(/1 of 2 data files.*gone\.parquet/)
+    expect(report.source.skippedFiles).toEqual([
+      { key: 'gone.parquet', reason: expect.stringMatching(/NoSuchKey/) },
+    ])
+  })
+
+  it('fails when it read none', async () => {
+    const files = { 'm.json': parts('x.parquet', 'y.parquet') }
+    await expect(analyze(files, 'm.json')).rejects.toThrow(/None of the 2/)
   })
 })
 

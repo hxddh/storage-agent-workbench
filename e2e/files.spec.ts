@@ -1,4 +1,14 @@
-import { browse, bucket, changeDialog, expect, fail, inspector, row, test } from './fixtures'
+import {
+  browse,
+  bucket,
+  changeDialog,
+  expect,
+  fail,
+  inspector,
+  patchJson,
+  row,
+  test,
+} from './fixtures'
 
 const file = (name: string, content: string) => ({
   name,
@@ -19,6 +29,41 @@ test('searches the whole bucket and returns to the folder view', async ({ page }
   await page.locator(search).fill('')
   await page.getByRole('button', { name: '全桶' }).click()
   await expect(row(page, 'events')).toBeVisible()
+})
+
+test('a search is dropped when the text changes, and its late answer too', async ({ page }) => {
+  await page.locator(search).click()
+  await page.getByRole('button', { name: '全桶' }).click()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/api/objects/search**', async (route) => {
+    await gate
+    await route.continue()
+  })
+  const late = page.waitForResponse('**/api/objects/search**')
+  await page.locator(search).fill('.parquet')
+  await page.locator(search).press('Enter')
+  await page.locator(search).fill('.parquetx')
+  release()
+  await (await late).finished()
+  await page.evaluate(() => new Promise(requestAnimationFrame))
+  await expect(page.locator('main header').getByText(/命中/)).toHaveCount(0)
+  await expect(page.locator('main header').getByText('按回车搜索')).toBeVisible()
+})
+
+test('a search that stopped says how far it got', async ({ page }) => {
+  await patchJson(page, '**/api/objects/search**', (res) => {
+    res.truncated = true
+    res.coverage =
+      'Only part was searched: 20,000 objects in the bucket, up to the key "m/9". Later keys were not looked at. Search inside a folder to go further.'
+  })
+  await page.locator(search).click()
+  await page.getByRole('button', { name: '全桶' }).click()
+  await page.locator(search).fill('.parquet')
+  await page.locator(search).press('Enter')
+  await expect(page.getByTestId('search-coverage')).toContainText('到 "m/9" 为止')
 })
 
 test('creates a folder at once, without a question', async ({ page, api }) => {
@@ -121,6 +166,25 @@ test('dropped files upload even when the browser gives no file entries', async (
   expect(await api.read('prod-datalake', 'dropped.txt')).toBe('dropped')
 })
 
+test('says which dropped entries could not be read', async ({ page, api }) => {
+  await page.evaluate(() => {
+    const dt = new DataTransfer()
+    dt.items.add(new File(['x'], 'locked.txt'))
+    const entry = {
+      isFile: true,
+      name: 'locked.txt',
+      fullPath: '/locked.txt',
+      file: (_ok: unknown, no: (e: Error) => void) => no(new Error('locked')),
+    }
+    Object.defineProperty(DataTransferItem.prototype, 'webkitGetAsEntry', { value: () => entry })
+    document
+      .querySelector('main > div')!
+      .dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }))
+  })
+  await expect(page.getByText('1 项无法读取，没有上传：locked.txt')).toBeVisible()
+  expect(await api.read('prod-datalake', 'locked.txt')).toBeNull()
+})
+
 test.describe('uploading over existing objects', () => {
   const files = [file('a.txt', 'new a'), file('b.txt', 'new b'), file('c.txt', 'new c')]
 
@@ -184,6 +248,31 @@ test('a failed preview shows the error and Retry loads it', async ({ page, expec
   await page.unroute('**/api/objects/preview**')
   await inspector(page).getByRole('button', { name: '重试加载' }).click()
   await expect(inspector(page).getByText(/^CSV/)).toBeVisible()
+})
+
+test('a failed preview keeps the facts and the tags', async ({ page, expectFailure }) => {
+  expectFailure(/objects\/preview/)
+  await browse(page, 'reports')
+  await fail(page, '**/api/objects/preview**', 'Simulated preview failure')
+  await row(page, 'storage-cost-summary.csv').click()
+  await expect(inspector(page).getByText('Simulated preview failure')).toBeVisible()
+  await inspector(page).getByRole('button', { name: '元数据', exact: true }).click()
+  await expect(inspector(page).getByText('text/csv')).toBeVisible()
+  await expect(inspector(page).getByText('Simulated preview failure')).toHaveCount(0)
+})
+
+test('the open object shows its tags as they are after an undo', async ({ page, api }) => {
+  const done = await api.change('prod-datalake', {
+    type: 'tags',
+    key: 'reports/storage-cost-summary.csv',
+    tags: { e2e: 'new' },
+  })
+  await browse(page, 'reports', 'storage-cost-summary.csv')
+  await inspector(page).getByRole('button', { name: '元数据', exact: true }).click()
+  await expect(inspector(page).getByText('e2e=new')).toBeVisible()
+  const undo = await api.post<{ id: string }>(`/api/changes/${done.id}/undo`, {})
+  await api.post(`/api/changes/${undo.id}/apply`, { confirm: true })
+  await expect(inspector(page).getByText('e2e=new')).toHaveCount(0)
 })
 
 test('running SQL again clears the old result first', async ({ page }) => {

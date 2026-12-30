@@ -2,13 +2,14 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { ChangeError, type ChangeErrorCode } from '../change/errors.js'
 import { classifyStorageError, type StorageErrorKind } from '../drivers/errors.js'
 import { InventoryValidationError } from '../engine/inventory.js'
 import { EMBEDDED_WEB_ASSETS } from '../generated/assets.js'
 import { redactSecrets } from '../safety/redact.js'
-import { NoConnectionError } from '../state/files.js'
+import { InvalidSessionError, NoConnectionError } from '../state/files.js'
 
 export class HttpError extends Error {
   constructor(
@@ -48,6 +49,7 @@ export function errorResponse(err: unknown): { status: number; body: Record<stri
   if (err instanceof ChangeError) {
     return { status: CHANGE_STATUS[err.code], body: { error, code: err.code } }
   }
+  if (err instanceof InvalidSessionError) return { status: 400, body: { error } }
   if (err instanceof InventoryValidationError) return { status: 400, body: { error } }
   if (err instanceof NoConnectionError) return { status: 404, body: { error, code: 'connection' } }
   const kind = classifyStorageError(err)
@@ -91,6 +93,34 @@ export async function readJson(
     throw new HttpError(400, 'Request body must be a JSON object')
   }
   return parsed as Record<string, unknown>
+}
+
+/** The request body, given up when the sender is silent for `ms`. Time spent on our side is free. */
+export function withIdleLimit(req: IncomingMessage, ms: number): PassThrough {
+  const out = new PassThrough()
+  // A refused change never reads it, and an error nobody listens to ends the process.
+  out.on('error', () => {})
+  let last = Date.now()
+  const timer = setInterval(() => {
+    // A full buffer means the storage is slow, not the sender.
+    if (out.writableNeedDrain || req.readableLength > 0) last = Date.now()
+    else if (Date.now() - last > ms) {
+      out.destroy(new Error(`The upload was given up: no data arrived for ${ms / 1000} seconds.`))
+    }
+  }, ms / 10)
+  const interrupted = () => out.destroy(new Error('The upload was interrupted by the sender.'))
+  req.on('data', () => {
+    last = Date.now()
+  })
+  req.on('aborted', interrupted)
+  req.on('error', interrupted)
+  req.on('end', () => clearInterval(timer))
+  out.on('close', () => {
+    clearInterval(timer)
+    req.unpipe(out)
+  })
+  req.pipe(out)
+  return out
 }
 
 /** Opens a server-sent event stream. */

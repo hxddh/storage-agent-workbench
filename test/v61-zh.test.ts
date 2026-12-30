@@ -5,14 +5,37 @@ import { describe, expect, it } from 'vitest'
 import { toChinese } from '../web/src/zh.js'
 
 const FILES = [
-  ...['apply', 'config', 'intent', 'jobs', 'kernel', 'resolve', 'risk', 'store'].map(
-    (f) => `change/${f}`,
+  ...[
+    'apply',
+    'config',
+    'freeze',
+    'intent',
+    'jobs',
+    'kernel',
+    'resolve',
+    'plan',
+    'risk',
+    'store',
+  ].map((f) => `change/${f}`),
+  ...[
+    'audit',
+    'cors',
+    'inventory',
+    'lakehouse',
+    'preview',
+    'rule-impact',
+    'search',
+    'space',
+    'sql',
+    'tabular',
+  ].map((f) => `engine/${f}`),
+  ...['cos', 'errors', 'monitoring', 'oss', 'registry', 's3', 'sandbox', 'shared'].map(
+    (f) => `drivers/${f}`,
   ),
-  ...['audit', 'cors', 'inventory', 'lakehouse', 'preview', 'sql', 'tabular'].map(
-    (f) => `engine/${f}`,
-  ),
+  'agent/loop',
   'agent/model',
   'storage/presigned',
+  'web/http',
   'web/server',
 ]
 /** Answers to a client that is not the workbench, and wrapped text that is not shown there. */
@@ -90,6 +113,16 @@ describe('Chinese texts', () => {
     )
     expect(toChinese('Access denied: socket hang up It is unknown whether it was written.')).toBe(
       '没有权限：socket hang up 不确定是否已写入。',
+    )
+    expect(
+      toChinese(
+        'Rule "r" moves objects to GLACIER after 30 days: request fee $0.03 per 1,000 objects; the total is not known. This covers the whole bucket.',
+      ),
+    ).toBe(
+      '规则 "r" 会在 30 天后把对象转为 GLACIER：请求费为每 1,000 个对象 $0.03；总费用未知。这会影响整个桶。',
+    )
+    expect(toChinese('Only the first 5 rows were read. Scan aborted')).toBe(
+      '只读了前 5 行。扫描已停止',
     )
     expect(toChinese('b: not checked: policy, acl.')).toBe('b：没有检查：桶策略、ACL。')
     expect(toChinese('A provider error with $1 in it')).toBe('A provider error with $1 in it')

@@ -5,7 +5,7 @@ import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { APICallError, type LanguageModel, LoadAPIKeyError, RetryError } from 'ai'
 import { isMetadataOrLinkLocalHost } from '../safety/url.js'
-import { readUserConfig } from '../state/files.js'
+import { apiKeySlot, readUserConfig } from '../state/files.js'
 
 export type ProviderName = 'anthropic' | 'openai' | 'gemini' | 'compatible'
 
@@ -192,37 +192,42 @@ const DEFAULT_MODELS: Record<ProviderName, string> = {
   compatible: 'qwen2.5-coder:14b',
 }
 
-function getProviderApiKey(provider: ProviderName, baseURL?: string): string {
+const localOllamaUrl = () =>
+  `${(process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '')}/v1`
+
+/** The base URL as the SDK needs it. Anthropic gateways are often given without their /v1. */
+function normaliseBaseUrl(provider: ProviderName, raw: string): string {
+  const url = raw.trim().replace(/\/+$/, '')
+  return url && provider === 'anthropic' && !/\/v\d\w*$/.test(url) ? `${url}/v1` : url
+}
+
+export interface ModelAccess {
+  /** Empty: the standard one of the provider. */
+  baseUrl: string
+  apiKey: string
+  keySource: 'env' | 'saved' | null
+}
+
+/** Where a provider is reached and with which key: the environment first, then the settings. */
+export function modelAccess(provider: ProviderName, baseUrlOverride?: string): ModelAccess {
   const cfg = readUserConfig()
-  const saved = cfg.apiKeys?.[provider]?.trim() || ''
-  if (provider === 'anthropic') {
-    return process.env.SAGENT_API_KEY || process.env.ANTHROPIC_API_KEY || saved
-  }
-  if (provider === 'openai') {
-    return process.env.SAGENT_API_KEY || process.env.OPENAI_API_KEY || saved
-  }
-  if (provider === 'gemini') {
-    return (
-      process.env.SAGENT_API_KEY ||
-      process.env.GEMINI_API_KEY ||
-      process.env.GOOGLE_API_KEY ||
-      saved
-    )
-  }
-  // For OpenAI-compatible third-party gateways (DeepSeek / Qwen / OpenRouter / Ollama),
-  // prefer explicit SAGENT_API_KEY or saved compatible key; never leak OPENAI_API_KEY to foreign hosts.
-  if (process.env.SAGENT_API_KEY) return process.env.SAGENT_API_KEY
-  if (saved) return saved
-  const targetUrl = (baseURL || cfg.baseUrls?.compatible || cfg.baseUrl || '').trim()
-  let isOfficialOpenAi = !targetUrl
-  if (targetUrl) {
-    try {
-      isOfficialOpenAi = new URL(targetUrl).hostname.toLowerCase() === 'api.openai.com'
-    } catch {
-      isOfficialOpenAi = false
-    }
-  }
-  return isOfficialOpenAi ? process.env.OPENAI_API_KEY || '' : ''
+  const custom = baseUrlOverride ?? (process.env.SAGENT_BASE_URL || cfg.baseUrls?.[provider] || '')
+  const baseUrl =
+    normaliseBaseUrl(provider, custom) || (provider === 'compatible' ? localOllamaUrl() : '')
+  const { env } = process
+  const own = {
+    anthropic: env.ANTHROPIC_API_KEY,
+    openai: env.OPENAI_API_KEY,
+    gemini: env.GEMINI_API_KEY || env.GOOGLE_API_KEY,
+    // Never give the OpenAI key to another vendor that merely speaks the same protocol.
+    compatible: /^https:\/\/api\.openai\.com(?:[:/]|$)/i.test(baseUrl)
+      ? env.OPENAI_API_KEY
+      : undefined,
+  }[provider]
+  const fromEnv = env.SAGENT_API_KEY || own
+  if (fromEnv) return { baseUrl, apiKey: fromEnv, keySource: 'env' }
+  const saved = cfg.apiKeys?.[apiKeySlot(provider, baseUrl)]?.trim()
+  return { baseUrl, apiKey: saved ?? '', keySource: saved ? 'saved' : null }
 }
 
 export function parseModelSpec(
@@ -246,7 +251,6 @@ export function parseModelSpec(
     if (
       process.env.SAGENT_BASE_URL ||
       userCfg.baseUrls?.compatible ||
-      userCfg.baseUrl ||
       userCfg.provider === 'compatible'
     ) {
       return { provider: 'compatible', modelId: spec }
@@ -267,12 +271,7 @@ export function parseModelSpec(
   if (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || userCfg.apiKeys?.gemini) {
     return { provider: 'gemini', modelId: spec || DEFAULT_MODELS.gemini }
   }
-  if (
-    process.env.SAGENT_BASE_URL ||
-    process.env.OLLAMA_HOST ||
-    userCfg.baseUrls?.compatible ||
-    userCfg.baseUrl
-  ) {
+  if (process.env.SAGENT_BASE_URL || process.env.OLLAMA_HOST || userCfg.baseUrls?.compatible) {
     return { provider: 'compatible', modelId: spec || DEFAULT_MODELS.compatible }
   }
   return null
@@ -283,7 +282,7 @@ export function hasConfiguredModel(rawSpec?: string): boolean {
   const parsed = parseModelSpec(rawSpec)
   if (!parsed) return false
   if (parsed.provider === 'compatible') return true
-  return Boolean(getProviderApiKey(parsed.provider))
+  return Boolean(modelAccess(parsed.provider).apiKey)
 }
 
 export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
@@ -294,22 +293,11 @@ export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
     )
   }
 
-  const userCfg = readUserConfig()
   const { provider, modelId } = parsed
-  const hasScopedBase = Boolean(userCfg.baseUrls && Object.keys(userCfg.baseUrls).length > 0)
-  const legacyBaseForProvider =
-    !hasScopedBase && userCfg.baseUrl && (userCfg.provider || 'compatible') === provider
-      ? userCfg.baseUrl
-      : undefined
-  const baseURL =
-    process.env.SAGENT_BASE_URL ||
-    userCfg.baseUrls?.[provider] ||
-    legacyBaseForProvider ||
-    undefined
+  const { apiKey, baseUrl: baseURL } = modelAccess(provider)
   const spec = `${provider}/${modelId}`
 
   if (provider === 'anthropic') {
-    const apiKey = getProviderApiKey('anthropic')
     if (!apiKey) {
       throw new Error('Anthropic API key missing. Run "sagent setup" or set ANTHROPIC_API_KEY.')
     }
@@ -326,7 +314,6 @@ export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
   }
 
   if (provider === 'openai') {
-    const apiKey = getProviderApiKey('openai')
     if (!apiKey) {
       throw new Error('OpenAI API key missing. Run "sagent setup" or set OPENAI_API_KEY.')
     }
@@ -340,7 +327,6 @@ export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
   }
 
   if (provider === 'gemini') {
-    const apiKey = getProviderApiKey('gemini')
     if (!apiKey) {
       throw new Error('Gemini API key missing. Run "sagent setup" or set GEMINI_API_KEY.')
     }
@@ -356,10 +342,11 @@ export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
     }
   }
 
-  const compatUrl =
-    baseURL || `${(process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '')}/v1`
-  const apiKey = getProviderApiKey('compatible', compatUrl) || 'ollama'
-  const compat = createOpenAICompatible({ name: 'compatible', baseURL: compatUrl, apiKey })
+  const compat = createOpenAICompatible({
+    name: 'compatible',
+    baseURL,
+    apiKey: apiKey || 'ollama',
+  })
   return {
     provider: 'compatible',
     modelId,
@@ -419,7 +406,7 @@ export async function verifyModelConnection(opts: {
 }): Promise<ModelVerifyResult> {
   const started = Date.now()
   const key = (opts.apiKey || '').trim()
-  const rawBase = (opts.baseUrl || '').trim().replace(/\/$/, '')
+  const rawBase = normaliseBaseUrl(opts.provider, opts.baseUrl || '')
 
   if (rawBase) {
     const urlError = validateModelEndpointUrl(rawBase)
@@ -446,8 +433,7 @@ export async function verifyModelConnection(opts: {
         }
       }
       const base = rawBase || 'https://api.anthropic.com/v1'
-      const url = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`
-      const res = await fetch(url, {
+      const res = await fetch(`${base}/models`, {
         headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
         signal: AbortSignal.timeout(8000),
       })
@@ -535,8 +521,7 @@ export async function verifyModelConnection(opts: {
     }
 
     // OpenAI-compatible / Ollama / DeepSeek / OpenRouter
-    const base =
-      rawBase || `${(process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '')}/v1`
+    const base = rawBase || localOllamaUrl()
     const ollamaModels = base.includes('11434') ? await discoverOllamaModels(base) : []
     const headers: Record<string, string> = {}
     if (key) headers.authorization = `Bearer ${key}`
@@ -580,6 +565,15 @@ export async function verifyModelConnection(opts: {
   }
 }
 
+/** The conversation was longer than the model can read. Providers word this differently. */
+export function isContextLengthError(err: unknown): boolean {
+  if (RetryError.isInstance(err)) return isContextLengthError(err.lastError)
+  if (!APICallError.isInstance(err) || ![400, 413, 422].includes(err.statusCode ?? 0)) return false
+  return /context.{0,20}(?:length|window|limit|size)|(?:prompt|input|request).{0,40}too (?:long|large)|too many (?:input )?tokens|maximum.{0,40}tokens|exceeds?.{0,40}tokens/i.test(
+    `${err.message} ${err.responseBody ?? ''}`,
+  )
+}
+
 /** Turns an AI provider failure into advice. Any other error keeps its own message. */
 export function describeModelError(err: unknown): string {
   if (RetryError.isInstance(err)) return describeModelError(err.lastError)
@@ -589,6 +583,9 @@ export function describeModelError(err: unknown): string {
   }
   if (!APICallError.isInstance(err)) return message
   const detail = message.slice(0, 300)
+  if (isContextLengthError(err)) {
+    return `The conversation is longer than this model can read (${detail}). Start a new conversation, or pick a model with a larger context.`
+  }
   if (err.statusCode === 401 || err.statusCode === 403) {
     return `The AI provider rejected the API key (${detail}). Update it in Settings, or run "sagent setup".`
   }

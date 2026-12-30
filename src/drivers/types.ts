@@ -9,7 +9,8 @@
  */
 import type { Readable } from 'node:stream'
 
-export type CloudProvider = 'aws' | 'oss' | 'cos' | 'r2' | 'minio' | 's3-compatible' | 'sandbox'
+export type CloudProvider =
+  'aws' | 'oss' | 'cos' | 'r2' | 'minio' | 'bos' | 's3-compatible' | 'sandbox'
 
 export interface BucketInfo {
   name: string
@@ -159,6 +160,11 @@ export interface BucketGovernance {
    * Their value here is a placeholder: never show it as empty, never score it, never overwrite it.
    */
   unreadableSections?: GovernanceSection[]
+  /**
+   * Sections this store does not have, does not document, or that cannot be read here. Their value
+   * is a placeholder too: it is neither a failed read nor a sign that the bucket is safe.
+   */
+  unsupportedSections?: GovernanceSection[]
 }
 
 export interface ConnectionTestResult {
@@ -299,25 +305,28 @@ export interface StorageDriver {
   putBucketEncryption?(bucket: string, cfg: EncryptionConfig | null): Promise<void>
   /** `null` restores the provider default (no referer restriction). */
   putBucketReferer?(bucket: string, cfg: RefererConfig | null): Promise<void>
-  /** O(1) cloud-native bucket statistics (e.g. Aliyun OSS getBucketStat) for billion-object buckets. */
-  getBucketStat?(bucket: string): Promise<NativeBucketStat | null>
+  /**
+   * Whole-bucket totals from the provider's own monitoring, without listing. Costs the same for any
+   * bucket size. Throws when they cannot be read (no permission, no data yet): that is "unknown".
+   */
+  getBucketTotals?(bucket: string, signal?: AbortSignal): Promise<BucketTotals>
   /** Discover configured offline bucket inventory exports (e.g. AWS S3 Inventory). */
   listBucketInventories?(bucket: string): Promise<BucketInventoryConfig[]>
 }
 
-export interface NativeBucketStat {
+export interface BucketTotals {
+  /** e.g. "Amazon CloudWatch", "OSS GetBucketStat". */
   source: string
+  /** When the provider measured this. Usually hours, sometimes a day or two, ago. */
+  asOf: string
   totalBytes: number
-  totalBillableBytes: number
-  objectCount: number
-  multipartUploadCount: number
-  lastModifiedAt?: string
-  storageClasses: Array<{
-    storageClass: string
-    count: number
-    bytes: number
-    billableBytes: number
-  }>
+  /** Absent when the provider does not report it. */
+  objectCount?: number
+  classes: Array<{ storageClass: string; bytes: number; objectCount?: number }>
+  /** One point per day, oldest first. Empty when the provider keeps no history. */
+  trend: Array<{ date: string; bytes: number; objectCount?: number }>
+  /** What the numbers include or leave out, e.g. "includes old versions". */
+  notes: string[]
 }
 
 export interface BucketInventoryConfig {

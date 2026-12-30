@@ -73,7 +73,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       ctx.gate.assertAllowed('propose_change', input)
       const proposed = await propose(input, 'agent', abortSignal ?? ctx.signal)
       ctx.onChange?.(proposed)
-      const answer = await ctx.gate.askChange(proposed)
+      const { answer, drop } = await ctx.gate.askChange(proposed)
       if (answer === 'later') {
         return toolText({
           ...changeForModel(proposed),
@@ -97,7 +97,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       if (current.status !== 'pending') {
         return toolText({ ...changeForModel(changeView(current)), next: 'Decided elsewhere.' })
       }
-      const work = applyChange(proposed.id, { confirmed: true })
+      const work = applyChange(proposed.id, { confirmed: true, drop })
       let timer: NodeJS.Timeout | undefined
       const done = await Promise.race([
         work,

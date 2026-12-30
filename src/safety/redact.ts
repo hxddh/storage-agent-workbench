@@ -7,9 +7,11 @@ import { homedir } from 'node:os'
 import { dirname, resolve, sep } from 'node:path'
 import { getHomeDir } from '../state/db.js'
 
+// Text may be JSON inside a JSON string, so every quote can have backslashes before it. A pattern must
+// not start with an unbounded repeat: on a long run of such characters that takes quadratic time.
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
     '[REDACTED_PRIVATE_KEY]',
   ],
   [
@@ -22,8 +24,13 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
     '[REDACTED_API_KEY]',
   ],
   [
-    /((?:aws_secret_access_key|secretAccessKey|secret_access_key|accessKeySecret|access_key_secret|secretkey|secret_key|aws_session_token|sessionToken|session_token|x-amz-security-token)["']?\s*[:=]\s*["']?)[^\s"',}\r\n]{12,}/gi,
+    /((?:secret[\s_-]?access[\s_-]?key|access[\s_-]?key[\s_-]?secret|secret[\s_-]?key|session[\s_-]?token|x-amz-security-token)(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)[^\s"',}\\]{12,}/gi,
     '$1[REDACTED_SECRET]',
+  ],
+  // .env style: DB_PASSWORD="..."
+  [
+    /((?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY)\s*=\s*(?:\\*["'])?)(?:[^\s"'\\]|\\\\|\\(?![nrt"'\\])){6,}/g,
+    '$1[REDACTED]',
   ],
   [/\b((?:AKIA|ASIA)[0-9A-Z]{16}\s*[,:=]\s*)([A-Za-z0-9/+=]{40})\b/g, '$1[REDACTED_AWS_SECRET]'],
   [
@@ -31,8 +38,9 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
     '$1[REDACTED_SIG]',
   ],
   [
-    /("(?:apiKey|api_key|clientSecret|client_secret|accessToken|access_token|refreshToken|refresh_token|sasToken|sas_token|signingSecret|password|private_key)"\s*:\s*")[^"]+(")/gi,
-    '$1[REDACTED]$2',
+    // The value ends at a quote with as many backslashes as the one it began with.
+    /((\\{0,8}")(?:apiKey|api_key|clientSecret|client_secret|accessToken|access_token|refreshToken|refresh_token|sasToken|sas_token|signingSecret|password|private_key)\2\s*:\s*\2)(?:[^"\\]|(?!\2)\\+"?)+/gi,
+    '$1[REDACTED]',
   ],
   [/(AccountKey=)[^;\s"']+/gi, '$1[REDACTED_KEY]'],
 ]
@@ -63,6 +71,7 @@ const AMBIENT_SECRET_ENV_KEYS = [
   'ALIBABA_CLOUD_ACCESS_KEY_SECRET',
   'COS_SECRET_KEY',
   'TENCENTCLOUD_SECRET_KEY',
+  'BCE_SECRET_ACCESS_KEY',
 ]
 
 const literalSecrets = new Set<string>()
@@ -116,6 +125,25 @@ export function redactSecrets(input: string): string {
   return out
 }
 
+/** The name of a field or table column that holds a secret, e.g. "Secret access key". */
+const SECRET_NAME =
+  /(?:secret(?:access)?key|accesskeysecret|clientsecret|signingsecret|password|passwd|apikey|(?:access|refresh|session|security|sas|auth)token|privatekey|accountkey)$/
+
+/** The same value with secrets removed from every string in it, and from fields named like one. */
+export function redactValue(value: unknown): unknown {
+  if (typeof value === 'string') return redactSecrets(value)
+  if (Array.isArray(value)) return value.map(redactValue)
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(
+    Object.entries(value).map(([name, v]) => {
+      const secret =
+        ((typeof v === 'string' && v !== '') || typeof v === 'number') &&
+        SECRET_NAME.test(name.toLowerCase().replace(/[^a-z]/g, ''))
+      return [name, secret ? '[REDACTED_SECRET]' : redactValue(v)]
+    }),
+  )
+}
+
 const PROTECTED_PATH_REGEXES: RegExp[] = [
   // /proc/<pid>/environ and friends hold the keys this process was started with.
   /^\/proc\//,
@@ -124,6 +152,7 @@ const PROTECTED_PATH_REGEXES: RegExp[] = [
   /(^|[\\/])\.aws[\\/](credentials$|config$|(sso|cli|login)[\\/])/i,
   /(^|[\\/])\.ossutilconfig$/i,
   /(^|[\\/])\.cos\.(yaml|conf)$/i,
+  /(^|[\\/])\.(?:go-bcecli|bce)[\\/]/i,
   /(^|[\\/])\.ssh[\\/]/i,
   /(^|[\\/])\.netrc$/i,
   /(^|[\\/])rclone\.conf$/i,

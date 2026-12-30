@@ -26,6 +26,13 @@ export interface Change {
   receipt?: { shareUrl?: string }
 }
 
+export interface Step {
+  conn: string
+  bucket: string
+  intent: Record<string, unknown>
+  solves?: string[]
+}
+
 async function start(env: Record<string, string>, cwd: string) {
   const child: ChildProcess = spawn(process.execPath, [ENTRY, '--port', '0', '--no-open'], {
     env,
@@ -67,6 +74,13 @@ export class Api {
 
   propose = (bucket: string, intent: Record<string, unknown>) =>
     this.post<Change>('/api/changes', { conn: 'sandbox', bucket, intent })
+
+  plan = (goal: string, steps: Array<Omit<Step, 'conn'>>, reason?: string) =>
+    this.post<Change>('/api/changes', {
+      goal,
+      reason,
+      steps: steps.map((s) => ({ conn: 'sandbox', ...s })),
+    })
 
   async change(bucket: string, intent: Record<string, unknown>): Promise<Change> {
     const { id } = await this.propose(bucket, intent)
