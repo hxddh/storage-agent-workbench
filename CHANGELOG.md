@@ -6,7 +6,7 @@ Make data safer, make numbers right, and make the workbench behave like an app i
 
 ### Before you upgrade
 
-- **Not tested with a real cloud account or a real AI model.** Tested against real MinIO and Versity Gateway servers. The keyboard, menus and look were tested in Chromium, the desktop windows on macOS and Windows were not tried by hand.
+- **Not tested with a real cloud account or a real AI model.** Tested against real MinIO and Versity Gateway servers. The keyboard, menus and look were tested in Chromium, the desktop app on macOS was not tried by hand.
 - **Your choice of dark or light is asked for again.** The look now follows the system until you choose. "Follow the System Appearance" in the command palette goes back to that.
 - **The MCP server no longer reads local tables outside the folder it was started in.** The agent asks first, as for files.
 - A retention goal that only says how long to keep something, and not when to delete it, no longer counts as looking after a folder. Such a folder is shown again under "Data without a rule".
@@ -32,7 +32,7 @@ Make data safer, make numbers right, and make the workbench behave like an app i
 - **The Back key of the browser** goes to the previous place instead of leaving the app.
 - **Files like in a file manager:** Shift and Cmd/Ctrl click to choose, Shift with the arrow keys, Cmd/Ctrl+A for all, Delete to delete. A delete is still confirmed.
 - Right click also works on folders, on several chosen files and on buckets in the sidebar. The arrow keys work in every one of these menus.
-- The look follows the system. Shortcuts are written for your system, and a finished download is shown in "Explorer" on Windows.
+- The look follows the system. Shortcuts are written for your system: `Ctrl` instead of `⌘` on Windows and Linux.
 - The sidebar can be made wider.
 - Five text sizes instead of twelve, one main button on a page, a lighter shade behind dialogs.
 - Errors are shown once, and more of them in Chinese.
