@@ -706,7 +706,14 @@ async function runUnmanaged(
       `${plain(`${f.connection}/${f.bucket}/${f.prefix}`)}  ${dim(`from ${f.since} ${until}`)}${mixed}`,
     )
   }
-  if (found.folders.length === 0) console.log('No dated folder without a rule was found.')
+  const whole = found.partly + found.never + unread.length === 0
+  if (found.folders.length === 0) {
+    console.log(
+      whole
+        ? 'No dated folder without a rule was found.'
+        : 'No dated folder without a rule was found in what could be looked at.',
+    )
+  }
   if (found.undated > 0) {
     console.log(dim(`${found.undated} more folders have no rule and no date in their names.`))
   }

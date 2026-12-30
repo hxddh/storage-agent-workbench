@@ -156,15 +156,15 @@ const PROTECTED_PATH_REGEXES: RegExp[] = [
   /(^|[\\/])\.ssh[\\/]/i,
   /(^|[\\/])\.netrc$/i,
   /(^|[\\/])rclone\.conf$/i,
-  /(^|[\\/])\.mc[\\/]config\.json/i,
+  /(^|[\\/])\.(mc|mcli|docker|config[\\/]containers)[\\/](config|auth)\.json/i,
   /(^|[\\/])\.azure[\\/]/i,
   /(^|[\\/])gcloud[\\/](credentials|access_tokens|legacy_credentials|application_default_credentials)/i,
-  /(^|[\\/])\.(kube|docker|aliyun|tccli|gnupg|password-store|terraform\.d|huggingface)([\\/]|$)/i,
+  /(^|[\\/])\.(kube|aliyun|tccli|gnupg|password-store|oci|terraform\.d|huggingface)([\\/]|$)/i,
   /(^|[\\/])\.config[\\/](gh|glab-cli|hub|doctl|op)([\\/]|$)/i,
   /(^|[\\/])\.?(git-credentials|npmrc|yarnrc(\.yml)?|pypirc|pgpass|my\.cnf|s3cfg|boto|vault-token|terraformrc|passwd-s3fs|htpasswd)$/i,
   /(^|[\\/])\.(cargo[\\/]credentials|claude[\\/]\.credentials|codex[\\/]auth\.json)/i,
   /(^|[\\/])\.(m2[\\/]settings|gradle[\\/]gradle)[\w-]*\.(xml|properties)$/i,
-  /(^|[\\/])(id_(rsa|dsa|ecdsa|ed25519)[^\\/]*|[^\\/]+\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk))$/i,
+  /(^|[\\/])(id_(rsa|dsa|ecdsa|ed25519)(?![^\\/]*\.pub$)[^\\/]*|[^\\/]+\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk))$/i,
   /(^|[\\/])Library[\\/](Keychains|Cookies)([\\/]|$)/i,
 ]
 

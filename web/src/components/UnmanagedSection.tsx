@@ -34,7 +34,9 @@ function groupsOf(folders: UnmanagedFolder[]): Group[] {
     }
     g.folders.push(f)
     if (f.since < g.since) g.since = f.since
-    g.until = g.until && f.until ? [g.until, f.until].sort()[1] : undefined
+    // A year alone goes on until its end, so it counts as later than a day in it.
+    const later = `${f.until}~` > `${g.until}~` ? f.until : g.until
+    g.until = g.until && f.until ? later : undefined
     g.mixed ||= Boolean(f.mixed)
   }
   return [...found.values()]
@@ -65,6 +67,7 @@ export function UnmanagedSection(props: {
   const zh = lang === 'zh'
   const groups = groupsOf(data.folders)
   const looked = data.readAt !== undefined
+  const whole = data.partly + data.never + data.notRead.length === 0
   const notes = [
     data.undated > 0 &&
       (zh
@@ -72,8 +75,8 @@ export function UnmanagedSection(props: {
         : `${data.undated} more folders have no rule, but their names carry no date.`),
     data.partly > 0 &&
       (zh
-        ? `${data.partly} 个桶的目录太多，只看了一部分。`
-        : `${data.partly} buckets have too many folders. Only a part was looked at.`),
+        ? `${data.partly} 个桶只看了一部分：目录太多、太深，或没有权限。`
+        : `${data.partly} buckets were looked at only in part: too many or too deep folders, or no permission.`),
     looked &&
       data.never > 0 &&
       !data.running &&
@@ -221,8 +224,12 @@ export function UnmanagedSection(props: {
       {looked && !data.running && groups.length === 0 && (
         <div className="surface-card rounded-2xl px-4 py-3 text-[12.5px]" style={muted}>
           {zh
-            ? '没有找到按日期积累、又没有规则的目录。'
-            : 'No folder that grows by date is without a rule.'}
+            ? whole
+              ? '没有找到按日期积累、又没有规则的目录。'
+              : '在看过的部分里，没有找到按日期积累、又没有规则的目录。'
+            : whole
+              ? 'No folder that grows by date is without a rule.'
+              : 'In what was looked at, no folder that grows by date is without a rule.'}
         </div>
       )}
       <div className="mt-2 space-y-0.5 text-[11.5px]" style={muted}>

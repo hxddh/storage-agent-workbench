@@ -32,6 +32,8 @@ import {
 
 const MiB = 1024 * 1024
 const TIMEOUT_MS = 10_000
+const FEW_ROWS = 5000
+const MAX_CELLS = 3_000_000
 const MAX_CONCURRENT = 2
 const MAX_WAITING = 16
 const MAX_MEMORY_BYTES = 768 * MiB
@@ -549,15 +551,29 @@ export async function queryCloudObjectSql(
       key.toLowerCase().endsWith('.parquet') || Boolean(ref.stat.contentType?.includes('parquet'))
     let source: LoadedSource
     if (isParquet) {
-      source = await loadParquet(ref, tokens, maxScanRows, signal)
+      try {
+        source = await loadParquet(ref, tokens, maxScanRows, signal)
+      } catch (err) {
+        // Wide rows can be too much to read all at once. The first ones are still worth something.
+        if (maxScanRows <= FEW_ROWS || !/read budget/.test(String(err))) throw err
+        source = await loadParquet(ref, tokens, FEW_ROWS, signal)
+      }
       await assertUnchanged(ref)
     } else {
       const loaded = await loadText(ref, maxScanRows, signal)
       if (loaded.requests > 1) await assertUnchanged(ref)
       source = loaded
     }
-    if (source.table.columns.length > 2000) {
+    const width = source.table.columns.length
+    if (width > 2000) {
       throw new Error('This object has more than 2,000 columns. Name the columns you need.')
+    }
+    // Filling a very wide table takes longer than a query may.
+    const most = Math.max(FEW_ROWS, Math.floor(MAX_CELLS / Math.max(1, width)))
+    if (source.table.rows.length > most) {
+      source.table.rows.length = most
+      source.scannedRows = most
+      source.truncated = true
     }
 
     const res = await runChild(

@@ -10,7 +10,7 @@ import { getDriver, listConnections } from '../drivers/registry.js'
 import type { BucketGovernance, CloudProvider } from '../drivers/types.js'
 import { growthOf, judgeAccess, judgeLifecycle, perPrefix } from './evaluate.js'
 import { covers, exceptionsFor, goalText, reachesKey } from './scope.js'
-import { factsOf, historyOf, keyOf, listGoals, loadFacts, placeOf, storeOf } from './store.js'
+import { factsOf, historyOf, keyOf, listGoals, placeOf, storeOf, wasListed } from './store.js'
 import type { Goal, GoalException, Problem } from './types.js'
 
 const DAY = 86_400_000
@@ -91,22 +91,26 @@ interface At {
  */
 function exceptionsAt(goal: Goal, at: At): GoalException[] | undefined {
   const store = storeOf(at.connection)
-  const names = [
-    at.connection,
-    ...listConnections()
-      .map((c) => c.id)
-      .filter((id) => id !== at.connection && storeOf(id) === store),
-  ].filter(
-    (id) =>
-      id === at.connection ||
-      goal.scope.buckets.includes(at.bucket) ||
-      keyOf(id) === keyOf(at.connection) ||
-      factsOf(keyOf(id), at.bucket) ||
-      loadFacts(keyOf(id)).size === 0,
-  )
-  if (!names.some((id) => covers(goal, id, at.bucket))) return undefined
-  const found = names.flatMap((id) => exceptionsFor(goal, id, at.bucket))
-  return found.some((e) => !e.prefix) ? undefined : found
+  const others = listConnections()
+    .map((c) => c.id)
+    .filter((id) => id !== at.connection && storeOf(id) === store)
+  const has = (id: string) =>
+    goal.scope.buckets.includes(at.bucket) ||
+    keyOf(id) === keyOf(at.connection) ||
+    Boolean(factsOf(keyOf(id), at.bucket))
+  const judge = (names: string[]) => {
+    if (!names.some((id) => covers(goal, id, at.bucket))) return undefined
+    const found = names.flatMap((id) => exceptionsFor(goal, id, at.bucket))
+    return found.some((e) => !e.prefix) ? null : found
+  }
+  const known = judge([at.connection, ...others.filter(has)])
+  if (known !== undefined) return known ?? undefined
+  // One that may have the bucket can bring the goal here, but its exceptions excuse nobody else.
+  for (const id of others) {
+    const found = !has(id) && !wasListed(keyOf(id)) ? judge([id]) : undefined
+    if (found) return found
+  }
+  return undefined
 }
 
 const SECTIONS: Partial<Record<Goal['rule']['kind'], ConfigSection[]>> = {

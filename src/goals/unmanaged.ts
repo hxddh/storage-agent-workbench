@@ -4,15 +4,17 @@
  * stored, so the first page can show it. Rules and goals are compared again each time it is shown.
  */
 import { eachLimit } from '../change/jobs.js'
-import { getDriver } from '../drivers/registry.js'
+import { getDriver, listConnections } from '../drivers/registry.js'
 import type { LifecycleRuleView } from '../drivers/types.js'
 import { type DatedFolder, findDatedFolders } from '../engine/dated-folders.js'
+import { waitFor } from '../engine/space.js'
 import { redactSecrets } from '../safety/redact.js'
-import { deletesUnseen, perPrefix } from './evaluate.js'
+import { certain, deletesUnseen, perPrefix } from './evaluate.js'
 import {
   connectionsInUse,
   failuresOf,
   listConnection,
+  listingFailed,
   once,
   rereadBuckets,
   storedFacts,
@@ -26,12 +28,18 @@ import {
   placeOf,
   type StoredFacts,
   saveFacts,
+  storeOf,
 } from './store.js'
 import type { GoalSpec } from './types.js'
 
 const BUCKETS = 4
+const SETTINGS_TIMEOUT_MS = 60_000
+const LISTING_TIMEOUT_MS = 30_000
 
-/** A rule that deletes or moves everything under the prefix, even one with a filter: somebody decided. */
+/**
+ * A rule that deletes or moves what is under the prefix. One with a filter counts too, because
+ * somebody decided, but not when it is about the whole bucket: *.tmp says nothing about logs.
+ */
 const looksAfter = (rules: LifecycleRuleView[], prefix: string) =>
   rules
     .flatMap(perPrefix)
@@ -39,16 +47,28 @@ const looksAfter = (rules: LifecycleRuleView[], prefix: string) =>
       (r) =>
         r.status === 'Enabled' &&
         prefix.startsWith(r.prefix ?? '') &&
+        (r.prefix || certain(r)) &&
         (r.expirationDays !== undefined || r.transitions?.length || deletesUnseen(r)),
     )
 
-const decided = (goals: GoalSpec[], f: StoredFacts, prefix: string) =>
-  goals.some(
+/** A goal that names another connection to the same bucket counts as well. */
+const decided = (goals: GoalSpec[], f: StoredFacts, prefix: string) => {
+  const about = goals.filter(
     (g) =>
       (g.rule.kind === 'retention' || g.rule.kind === 'tiering') &&
-      covers(g, f.connection, f.bucket) &&
       prefixesOf(g).some((p) => prefix.startsWith(p)),
   )
+  if (about.length === 0) return false
+  const store = storeOf(f.connection)
+  const names = [
+    f.connection,
+    ...listConnections()
+      .map((c) => c.id)
+      .filter((id) => id !== f.connection && storeOf(id) === store)
+      .filter((id) => factsOf(keyOf(id), f.bucket)),
+  ]
+  return about.some((g) => names.some((id) => covers(g, id, f.bucket)))
+}
 
 const rulesOf = (f: StoredFacts): LifecycleRuleView[] | { error: string } => {
   const s = f.settings
@@ -65,7 +85,8 @@ let runs = 0
 let done = 0
 let total = 0
 
-async function look(facts: StoredFacts, goals: GoalSpec[], signal?: AbortSignal) {
+/** False when it failed, so that another connection to the same bucket can be tried. */
+async function look(facts: StoredFacts, goals: GoalSpec[], signal?: AbortSignal): Promise<boolean> {
   const { connection, bucket } = facts
   const at = new Date().toISOString()
   const keep = (dated: NonNullable<StoredFacts['dated']>) => {
@@ -74,7 +95,11 @@ async function look(facts: StoredFacts, goals: GoalSpec[], signal?: AbortSignal)
     if (stored) saveFacts({ ...stored, dated })
   }
   try {
-    const [now] = await rereadBuckets([{ connection, bucket }])
+    const [now] = await waitFor(
+      rereadBuckets([{ connection, bucket }]),
+      SETTINGS_TIMEOUT_MS,
+      signal,
+    )
     const rules = rulesOf(now!)
     if (!Array.isArray(rules)) throw new Error(rules.error)
     keep({
@@ -84,9 +109,11 @@ async function look(facts: StoredFacts, goals: GoalSpec[], signal?: AbortSignal)
         signal,
       })),
     })
+    return true
   } catch (err) {
-    if (signal?.aborted) return
+    if (signal?.aborted) return true
     keep({ at, error: redactSecrets(err instanceof Error ? err.message : String(err)) })
+    return false
   }
 }
 
@@ -105,7 +132,9 @@ const chosen = (which: Which) => (f: { connection: string; bucket: string }) =>
 
 /** Everything that is known, narrowed first, so that a chosen connection is not hidden by its twin. */
 const factsFor = (goals: GoalSpec[], which: Which) =>
-  once(storedFacts(goals, which.connection).filter(chosen(which)), (f) => !f.dated)
+  once(allFacts(goals, which), (f) => !f.dated || 'error' in f.dated)
+const allFacts = (goals: GoalSpec[], which: Which) =>
+  storedFacts(goals, which.connection).filter(chosen(which))
 
 /** Looks into these buckets, or all. Buckets that `signal` cuts off keep what was known before. */
 export async function findUnmanaged(which: Which & { signal?: AbortSignal } = {}): Promise<void> {
@@ -118,13 +147,25 @@ export async function findUnmanaged(which: Which & { signal?: AbortSignal } = {}
     await eachLimit(
       which.connection ? [which.connection] : connectionsInUse(goals),
       BUCKETS,
-      async (connection) => void (await listConnection(connection)),
+      async (connection) => {
+        try {
+          await waitFor(listConnection(connection), LISTING_TIMEOUT_MS, which.signal)
+        } catch (err) {
+          // One connection that does not work does not stop the others.
+          if (!which.signal?.aborted) listingFailed(connection, err)
+        }
+      },
     )
     const facts = factsFor(goals, which)
     total += facts.length
     await eachLimit(facts, BUCKETS, async (f) => {
       if (which.signal?.aborted) return
-      await look(f, goals, which.signal)
+      const store = storeOf(f.connection)
+      const twins = allFacts(goals, which).filter(
+        (t) =>
+          t.bucket === f.bucket && t.connection !== f.connection && storeOf(t.connection) === store,
+      )
+      for (const one of [f, ...twins]) if (await look(one, goals, which.signal)) break
       done++
     })
   } finally {
@@ -132,7 +173,7 @@ export async function findUnmanaged(which: Which & { signal?: AbortSignal } = {}
   }
 }
 
-export interface UnmanagedFolder extends DatedFolder {
+export interface UnmanagedFolder extends Omit<DatedFolder, 'start'> {
   connection: string
   bucket: string
 }
@@ -188,12 +229,12 @@ export function unmanaged(which: Which = {}): Unmanaged {
     out.folders.push(
       ...dated.folders
         .filter(
-          ({ prefix }) =>
-            !(Array.isArray(rules) && looksAfter(rules, prefix)) &&
-            !decided(goals, f, prefix) &&
+          ({ prefix, start = prefix }) =>
+            !(Array.isArray(rules) && looksAfter(rules, start)) &&
+            !decided(goals, f, start) &&
             !hidden.get(connection)!.has(`${bucket}\0${dismissCode(prefix)}`),
         )
-        .map((d) => ({ connection, bucket, ...d })),
+        .map(({ start: _start, ...d }) => ({ connection, bucket, ...d })),
     )
   }
   out.folders.sort((a, b) => a.since.localeCompare(b.since))

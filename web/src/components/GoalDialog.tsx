@@ -73,7 +73,7 @@ function draftOf(g: GoalInput, except?: { connection: string; bucket: string }):
     maxGrowthUnit,
     connections: g.connections ?? [],
     buckets: (g.buckets ?? []).join(', '),
-    prefixes: (g.prefixes ?? []).join(', '),
+    prefixes: listText(g.prefixes),
     exceptions: [
       ...(g.exceptions ?? []).map((e) => ({ ...e, prefix: e.prefix ?? '' })),
       ...(except ? [{ ...except, prefix: '', reason: '' }] : []),
@@ -82,6 +82,7 @@ function draftOf(g: GoalInput, except?: { connection: string; bucket: string }):
 }
 
 const MAX_DAYS = 36_500
+const listText = (items: string[] = []) => items.join(', ')
 
 /** Null while something needed is missing. `was`: the goal that is changed. */
 function goalOf(d: Draft, was: GoalInput): GoalInput | null {
@@ -121,7 +122,15 @@ function goalOf(d: Draft, was: GoalInput): GoalInput | null {
     ...own,
     connections: d.connections,
     buckets: words(d.buckets, /[,，、\s]+/),
-    ...(d.kind === 'capacity' ? {} : { prefixes: words(d.prefixes).map(folder) }),
+    ...(d.kind === 'capacity'
+      ? {}
+      : {
+          // Not typed again, so a comma or a space in a name stays a part of it.
+          prefixes:
+            d.prefixes === listText(was.prefixes)
+              ? (was.prefixes ?? [])
+              : words(d.prefixes).map(folder),
+        }),
     exceptions: d.exceptions.map((e) => ({
       ...(e.connection ? { connection: e.connection } : {}),
       bucket: e.bucket.trim(),

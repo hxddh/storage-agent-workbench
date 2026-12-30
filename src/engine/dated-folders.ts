@@ -13,17 +13,24 @@ const CONCURRENCY = 4
 /** A folder of folders, such as logs/app-1/2024-01-01/, is looked into this far. */
 const MAX_CHILDREN = 12
 const DAY_MS = 864e5
+/** app-2024-01-01, web-2024-01-01: so many different starts in one folder. */
+const MAX_GROUPS = 8
 /** Younger than this, there is nothing that has piled up. */
 const MIN_AGE_DAYS = 30
 
 export interface DatedFolder {
-  /** A folder, or the start of the dated names when other names are next to them. Empty: the bucket. */
+  /**
+   * A folder, or the start of the dated names, such as logs/gw-20, when other names are next to them
+   * or not all names were seen. Empty: the bucket.
+   */
   prefix: string
+  /** What all dated names in the folder start with. A rule for this covers them as well. */
+  start?: string
   /** Oldest and newest date in the names that were seen: a day, a month or a year. */
   since: string
   /** Absent when there are too many names to see the newest. */
   until?: string
-  /** It also holds names without a date. A rule for the folder would reach them too. */
+  /** Names without a date start like this too. A rule would reach them. */
   mixed?: boolean
 }
 
@@ -31,7 +38,7 @@ export interface DatedReport {
   folders: DatedFolder[]
   /** Folders without a rule whose names say nothing about time. */
   undated: number
-  /** Folders that were not looked into: the budget or the time ran out. */
+  /** Folders not looked into: too deep, not allowed, or the budget or the time ran out. */
   notRead: number
   /** The top of the bucket has more names than one page. */
   moreAtTop?: boolean
@@ -49,31 +56,31 @@ const ONLY_YEAR = new RegExp(`^(?:[A-Za-z_]+=)?${YEAR}$`)
 const PART = /^(?:[A-Za-z_]+=)?(\d{1,2})$/
 
 /** The date in one name, as far as it goes. */
-export function dateIn(name: string, today = new Date().toISOString().slice(0, 10)) {
+export function dateIn(name: string): string | undefined {
   const full = FULL.exec(name)
   const month = full ? null : (TO_MONTH.exec(name) ?? COMPACT_MONTH.exec(name))
-  const date = full
+  return full
     ? `${full[1]}-${full[3]}-${full[4]}`
     : month
       ? `${month[1]}-${month[2]}`
       : ONLY_YEAR.exec(name)?.[1]
-  // A date to come is an expiry date or not a date at all.
-  return date && date <= today ? date : undefined
 }
 
 const beforeDate = (name: string) =>
   name.slice(0, (FULL.exec(name) ?? TO_MONTH.exec(name) ?? /20\d\d/.exec(name))?.index ?? 0)
 
 interface Names {
-  names: Array<{ key: string; name: string; isFolder: boolean }>
+  names: Name[]
   truncated: boolean
 }
-interface Dated {
-  prefix: string
-  since: string
-  until?: string
-  mixed: boolean
+interface Name {
+  key: string
+  name: string
+  isFolder: boolean
 }
+/** A year alone goes on until its end, so it counts as later than a day in it. */
+export const laterDate = (a: string, b: string) => (`${a}~` > `${b}~` ? a : b)
+
 const OUT_OF_BUDGET = Symbol('out of budget')
 
 export async function findDatedFolders(
@@ -88,7 +95,8 @@ export async function findDatedFolders(
 ): Promise<DatedReport> {
   const { managed, signal } = opts
   const now = opts.now ?? new Date()
-  const today = now.toISOString().slice(0, 10)
+  // It can be tomorrow already where the names are written.
+  const today = new Date(now.getTime() + DAY_MS).toISOString().slice(0, 10)
   const recent = new Date(now.getTime() - MIN_AGE_DAYS * DAY_MS).toISOString().slice(0, 10)
   const deadline = Date.now() + TIME_LIMIT_MS
   let requests = 0
@@ -125,34 +133,28 @@ export async function findDatedFolders(
       .sort((a, b) => a.date.localeCompare(b.date))
   }
 
-  const datesOf = async (
+  /** One group of dated names with the same start. Undefined: only numbers, or nothing old enough. */
+  const groupOf = async (
     folder: string,
+    start: string,
+    group: Array<Name & { date: string }>,
     { names, truncated }: Names,
-  ): Promise<Dated | undefined> => {
-    const found = names
-      .flatMap((n) => {
-        const date = dateIn(n.name, today)
-        return date ? [{ ...n, date }] : []
-      })
-      .sort((a, b) => a.date.localeCompare(b.date))
-    let oldest = found[0]
-    let newest = found.at(-1)
+    alone: boolean,
+  ): Promise<DatedFolder | undefined> => {
+    const past = group.filter((n) => n.date <= today).sort((a, b) => a.date.localeCompare(b.date))
+    let oldest = past[0]
+    let newest = past.at(-1)
     if (!oldest || !newest) return undefined
-    // Next to other names, only the dated ones are meant: logs/gateway- and not all of logs/.
-    const start = beforeDate(oldest.name)
-    const others = names.filter((n) => !dateIn(n.name, today))
-    const own =
-      start !== '' &&
-      (others.length > 0 || truncated) &&
-      found.every((n) => beforeDate(n.name) === start) &&
-      !others.some((n) => n.name.startsWith(start))
-    const mixed = others.length > 0 && !own
     // 2023/12/27/: two more steps to the oldest day.
     let since = oldest.date
     let until: string | undefined = newest.date
     while (oldest.isFolder && since.length < 10) {
       const inside = await parts(oldest.key, since)
-      if (inside.length === 0) break
+      if (inside.length === 0) {
+        // users/2001/ is a number, unless something says that it is a year.
+        if (since.length === 4 && !oldest.name.includes('=')) return undefined
+        break
+      }
       // With a single year or month, its own parts say how long it goes on.
       const single: boolean = until === since
       oldest = { ...oldest, ...inside[0]! }
@@ -163,40 +165,63 @@ export async function findDatedFolders(
       }
       if (!oldest.key.endsWith('/')) break
     }
-    if (truncated) {
+    if (truncated && group.at(-1)!.key === names.at(-1)!.key) {
       // The newest names are on some later page. The names of this month are asked for directly.
       until = undefined
-      const text = FULL.exec(names.at(-1)!.name) ?? undefined
+      const text = FULL.exec(group.at(-1)!.name)
       if (text) {
-        const month = `${today.slice(0, 4)}${text[2]}${today.slice(5, 7)}`
-        const before = names.at(-1)!.name.slice(0, text.index)
-        const page = await list(`${folder}${before}${month}`)
-        until = page.names
-          .map((n) => dateIn(n.key.slice(folder.length).split('/')[0]!, today))
-          .filter((d) => d !== undefined)
+        const month = now.toISOString().slice(0, 7)
+        const page = await list(`${folder}${start}${month.replace('-', text[2]!)}`)
+        const last = page.names
+          .map((n) => dateIn(n.key.slice(folder.length).split('/')[0]!))
+          .filter((d) => d !== undefined && d <= today)
           .sort()
           .at(-1)
+        until = last && page.truncated ? month : last
       }
     }
-    return { prefix: own ? folder + start : folder, since, until, mixed }
+    if (since > recent.slice(0, since.length) || since === until) return undefined
+    // All dates here are in this century. Only these names are meant when there are or may be others.
+    const prefix = alone ? folder : `${folder}${start}20`
+    const mixed =
+      !alone && names.some((n) => !dateIn(n.name) && `${folder}${n.name}`.startsWith(prefix))
+    return {
+      prefix,
+      ...(alone && start ? { start: `${folder}${start}` } : {}),
+      since,
+      ...(until ? { until } : {}),
+      ...(mixed ? { mixed: true } : {}),
+    }
   }
-  const piledUp = (d: Dated) => d.since <= recent.slice(0, d.since.length) && d.since !== d.until
-  const entry = (d: Dated): DatedFolder => ({
-    prefix: d.prefix,
-    since: d.since,
-    ...(d.until ? { until: d.until } : {}),
-    ...(d.mixed ? { mixed: true } : {}),
-  })
 
-  const top = await list('')
-  const out: DatedReport = { folders: [], undated: 0, notRead: 0, requests: 0 }
-  if (top.truncated) out.moreAtTop = true
-  const finish = () => {
-    out.requests = requests
-    out.folders.sort((a, b) => a.since.localeCompare(b.since) || a.prefix.localeCompare(b.prefix))
-    return out
+  /** What piles up directly in a folder. `dates`: there are some, old enough or not. */
+  const datesOf = async (folder: string, inside: Names) => {
+    const groups = new Map<string, Array<Name & { date: string }>>()
+    for (const n of inside.names) {
+      const date = dateIn(n.name)
+      if (!date) continue
+      const start = beforeDate(n.name)
+      groups.set(start, [...(groups.get(start) ?? []), { ...n, date }])
+    }
+    const all = [...groups]
+    const open = all.filter(([start]) => !managed(`${folder}${start}20`))
+    const alone =
+      !inside.truncated &&
+      open.length === 1 &&
+      all.length === 1 &&
+      inside.names.every((n) => dateIn(n.name))
+    const found: DatedFolder[] = []
+    for (const [start, group] of open.slice(0, MAX_GROUPS)) {
+      const one = await groupOf(folder, start, group, inside, alone)
+      // A goal cannot name such a folder: a star stands for any text.
+      if (one?.prefix.includes('*')) out.notRead++
+      else if (one) found.push(one)
+    }
+    if (open.length > MAX_GROUPS) out.notRead++
+    return { found, dates: all.length > 0 }
   }
-  if (managed('')) return finish()
+
+  const out: DatedReport = { folders: [], undated: 0, notRead: 0, requests: 0 }
   const guarded = async (work: () => Promise<void>) => {
     try {
       await work()
@@ -206,63 +231,65 @@ export async function findDatedFolders(
       out.notRead++
     }
   }
-  await guarded(async () => {
-    const dates = await datesOf('', top)
-    // A rule for the whole bucket would reach everything else in it.
-    if (dates && piledUp(dates) && !(dates.prefix === '' && dates.mixed)) {
-      out.folders.push(entry(dates))
-    }
-  })
+  const byAge = (a: DatedFolder, b: DatedFolder) =>
+    a.since.localeCompare(b.since) || a.prefix.localeCompare(b.prefix)
+  const plainFolders = ({ names }: Names) =>
+    names.filter((n) => n.isFolder && !dateIn(n.name) && !managed(n.key))
 
-  const folders = top.names.filter((n) => n.isFolder && !dateIn(n.name, today) && !managed(n.key))
-  // First every folder once, then one level deeper with what is left of the budget.
-  const deeper: Array<{ key: string; inside: Names }> = []
-  await eachLimit(folders, CONCURRENCY, ({ key }) =>
-    guarded(async () => {
-      const inside = await list(key)
-      const dates = await datesOf(key, inside)
-      if (dates) {
-        if (piledUp(dates)) out.folders.push(entry(dates))
-      } else if (inside.names.some((n) => n.isFolder)) deeper.push({ key, inside })
-      else out.undated++
-    }),
-  )
-  for (const { key, inside } of deeper) {
-    const children = inside.names.filter((n) => n.isFolder && !managed(n.key))
-    const read = children.slice(0, MAX_CHILDREN)
-    const found: DatedFolder[] = []
-    let whole = children.length === inside.names.length && read.length === children.length
-    let stopped = false
-    await eachLimit(read, CONCURRENCY, (child) =>
+  const top = await list('')
+  if (top.truncated) out.moreAtTop = true
+  if (!managed('')) {
+    await guarded(async () => void out.folders.push(...(await datesOf('', top)).found))
+    // First every folder once, then one level deeper with what is left of the budget.
+    const deeper: Array<{ key: string; inside: Names; counted: boolean }> = []
+    await eachLimit(plainFolders(top), CONCURRENCY, ({ key }) =>
       guarded(async () => {
-        let dates: Dated | undefined
-        try {
-          dates = await datesOf(child.key, await list(child.key))
-        } catch (err) {
-          whole = false
-          stopped = true
-          throw err
-        }
-        if (dates && piledUp(dates)) found.push(entry(dates))
-        if (dates?.prefix !== child.key || !piledUp(dates)) whole = false
+        const inside = await list(key)
+        const { found, dates } = await datesOf(key, inside)
+        out.folders.push(...found)
+        if (plainFolders(inside).length > 0) deeper.push({ key, inside, counted: dates })
+        else if (!dates && !inside.names.every((n) => managed(n.key))) out.undated++
       }),
     )
-    if (whole && !inside.truncated && found.length > 1) {
-      // All of it is dated, so one rule for the parent is enough.
-      const last = found.map((f) => f.until)
-      out.folders.push(
-        entry({
-          prefix: key,
-          since: found.map((f) => f.since).sort()[0]!,
-          until: last.some((d) => !d) ? undefined : (last.sort().at(-1) as string),
-          mixed: found.some((f) => f.mixed),
+    for (const { key, inside, counted } of deeper) {
+      const children = plainFolders(inside)
+      const read = children.slice(0, MAX_CHILDREN)
+      const found: DatedFolder[] = []
+      let whole = children.length === inside.names.length && read.length === children.length
+      let dates = counted
+      const before = out.notRead
+      await eachLimit(read, CONCURRENCY, (child) =>
+        guarded(async () => {
+          let own: Awaited<ReturnType<typeof datesOf>> | undefined
+          try {
+            const names = await list(child.key)
+            own = await datesOf(child.key, names)
+            // Deeper than this nothing is read.
+            if (plainFolders(names).length > 0) out.notRead++
+          } finally {
+            if (own?.found.length !== 1 || own.found[0]!.prefix !== child.key) whole = false
+          }
+          found.push(...own.found)
+          dates ||= own.dates
         }),
       )
-    } else {
-      out.folders.push(...found)
-      if (found.length === 0 && !stopped) out.undated++
       if (children.length > read.length || inside.truncated) out.notRead++
+      if (whole && !inside.truncated && found.length > 1) {
+        // All of it is dated, so one rule for the parent is enough.
+        const last = found.map((f) => f.until)
+        const until = last.every((d) => d !== undefined) ? last.reduce(laterDate) : undefined
+        out.folders.push({
+          prefix: key,
+          since: found.map((f) => f.since).sort()[0]!,
+          ...(until ? { until } : {}),
+        })
+      } else {
+        out.folders.push(...found)
+        if (!dates && out.notRead === before) out.undated++
+      }
     }
   }
-  return finish()
+  out.requests = requests
+  out.folders.sort(byAge)
+  return out
 }

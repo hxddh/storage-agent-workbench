@@ -1,20 +1,24 @@
 /** What leaves this computer, what the agent may read, and who may show the workbench. */
 
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { parquetWriteBuffer } from 'hyparquet-writer'
 import { describe, expect, it } from 'vitest'
 import { ProxyAgent, proxyFor } from '../src/drivers/proxy.js'
 import { asBosProfile, S3StorageDriver } from '../src/drivers/s3.js'
 import { SandboxStorageDriver } from '../src/drivers/sandbox.js'
 import type { StorageDriver } from '../src/drivers/types.js'
 import { checkConnection } from '../src/engine/checkup.js'
+import { queryCloudObjectSql } from '../src/engine/sql.js'
 import { PermissionGate } from '../src/safety/policy.js'
 import { isProtectedCredentialPath } from '../src/safety/redact.js'
 import { buildCoreTools } from '../src/tools/index.js'
 import { startWebServer } from '../src/web/server.js'
+import { bucketOf } from './helpers/bucket.js'
 
 describe('a connection check that is passed on', () => {
   const check = (over: Partial<StorageDriver>, bucket?: string) => {
@@ -45,11 +49,30 @@ describe('a connection check that is passed on', () => {
     ['connect ECONNREFUSED 192.168.7.20:9000', /192/],
     ['arn:aws:s3:::ops/hr records/2026 salary (new).parquet', /salary|ops|hr/],
     ['acs:ram::1234567890123456:user/jane', /jane|1234/],
+    ['not authorized for account 123456789012.', /1234/],
+    ['connect to 192.168.7.20.', /192/],
+    ['account_123456789012 is closed', /1234/],
+    ['bucket=%2Fops%2Fhr%20records%2F2026%20salary%20(new).parquet', /ops|hr/],
+    ['see %2Fpayroll-2026%2Fx', /payroll/],
+    ['host acme-1250000000.cos.ap-guangzhou.myqcloud.com', /acme|1250/],
+    ['id STS.NUabcdefghijklmnop', /NUabc/],
+    ['connect to fd12:3456::9 failed', /3456/],
   ])('hides what is private in "%s"', async (message, secret) => {
     const { items } = await check(fails(message))
     const said = items.find((i) => i.what === 'Read an object')!.detail
     expect(said).toMatch(/<\w[\w ]*>/)
     expect(said).not.toMatch(secret)
+  })
+
+  it('names neither a path nor a region of your own', async () => {
+    const report = await check({
+      ...fails('bad region acme-dc1 at /tenant-acme'),
+      provider: 'minio',
+      region: 'acme-dc1',
+      endpoint: 'https://minio.corp.internal:9000/tenant-acme',
+    })
+    expect(JSON.stringify(report)).not.toMatch(/acme|corp/)
+    expect(report.endpoint).toBe('https://<own host>/<own path>')
   })
 
   it('leaves ordinary words alone', async () => {
@@ -96,6 +119,17 @@ describe('local files', () => {
     await read(gate, tmpdir())
     expect(asked).toHaveLength(3)
   })
+  it('are refused before anybody is asked, when they can never be read', async () => {
+    const gate = new PermissionGate('default', async () => {
+      throw new Error('asked')
+    })
+    await expect(read(gate, '~/.ssh/id_rsa')).rejects.toThrow(/not readable/)
+    await expect(read(gate, join(other, 'nothing.txt'))).rejects.toThrow(/File not found/)
+    const link = `${cwd}-link`
+    symlinkSync(cwd, link)
+    await expect(read(gate, 'missing.txt', link)).rejects.toThrow(/File not found/)
+    expect(await read(gate, 'a.txt', link)).toContain('inside')
+  })
   it('stay unread when nobody can be asked', async () => {
     await expect(read(new PermissionGate('default'), join(other, 'b.txt'))).rejects.toThrow(
       /nobody can be asked/,
@@ -123,12 +157,16 @@ describe('local files', () => {
   ])('%s is never read', (path) => {
     expect(isProtectedCredentialPath(path, cwd)).toBe(true)
   })
-  it.each(['main.tf', 'notes/keys.md', 'docker/compose.yml', '.github/workflows/ci.yml'])(
-    '%s can be read',
-    (path) => {
-      expect(isProtectedCredentialPath(path, cwd)).toBe(false)
-    },
-  )
+  it.each([
+    'main.tf',
+    'notes/keys.md',
+    'docker/compose.yml',
+    '.github/workflows/ci.yml',
+    '.docker/nginx.conf',
+    'id_rsa.pub',
+  ])('%s can be read', (path) => {
+    expect(isProtectedCredentialPath(path, cwd)).toBe(false)
+  })
   it('finds the own folder under any spelling', () => {
     const home = process.env.SAGENT_HOME!
     mkdirSync(home, { recursive: true })
@@ -208,6 +246,49 @@ describe('a proxy', () => {
   })
 })
 
+describe('a proxy that is slow or set wrongly', () => {
+  const through = async (value: string, run: (agent: ProxyAgent) => Promise<void>) => {
+    const saved = { ...process.env }
+    for (const k of Object.keys(process.env)) {
+      if (/^(no|https?|all)_proxy$/i.test(k)) delete process.env[k]
+    }
+    process.env.HTTPS_PROXY = value
+    try {
+      await run(new ProxyAgent())
+    } finally {
+      process.env = saved
+    }
+  }
+  const open = (agent: ProxyAgent) =>
+    new Promise<string>((resolve) => {
+      agent.createConnection({ host: 'oss-cn-beijing.aliyuncs.com', port: 443 }, (err: any) =>
+        resolve(err ? err.message : 'open'),
+      )
+    })
+
+  it('ends a tunnel that is not open yet', async () => {
+    const proxy = createServer()
+    const asked = new Promise<void>((r) => proxy.on('connect', () => r()))
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r))
+    await through(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, async (agent) => {
+      const result = open(agent)
+      await asked
+      agent.destroy()
+      expect(await result).toMatch(/Cancelled/)
+    })
+    proxy.closeAllConnections()
+    proxy.close()
+  })
+  it('is an error, and never a way around it', async () => {
+    await through('socks5://127.0.0.1:1', async (agent) => {
+      expect(await open(agent)).toMatch(/must be an http/)
+    })
+    await through('http://user:p%ss@127.0.0.1:1', async (agent) => {
+      expect(await open(agent)).toMatch(/The proxy .* failed/)
+    })
+  })
+})
+
 describe('BOS addresses', () => {
   const at = (endpoint: string) =>
     asBosProfile({ name: 'b', provider: 's3-compatible', region: '', endpoint } as never).endpoint
@@ -216,5 +297,32 @@ describe('BOS addresses', () => {
     expect(at('https://s3.hkg.bcebos.com')).toBe('http://s3.hkg.bcebos.com')
     expect(at('https://bj.bcebos.com')).toBe('https://s3.bj.bcebos.com')
     expect(at('http://bj.bcebos.com')).toBe('http://s3.bj.bcebos.com')
+  })
+})
+
+describe('SQL on rows that are too wide to read all at once', () => {
+  it('reads the first ones and says so', async () => {
+    const n = 60_000
+    const column = (name: string, type: string, data: unknown[]) => ({
+      name,
+      type,
+      data,
+      offsetIndex: 'always',
+    })
+    const text = Array.from({ length: n }, () => randomBytes(1200).toString('base64'))
+    const file = parquetWriteBuffer({
+      columnData: [column('id', 'INT32', [...text.keys()]), column('t', 'STRING', text)] as never,
+      codec: 'UNCOMPRESSED',
+      rowGroupSize: n,
+      pageSize: 1 << 20,
+    } as never)
+    const driver = bucketOf(new Map([['a.parquet', Buffer.from(file)]]))
+    const res = await queryCloudObjectSql(
+      driver,
+      'b',
+      'a.parquet',
+      'SELECT MAX(length(t)) FROM data',
+    )
+    expect(res).toMatchObject({ scannedRows: 5000, truncatedSource: true })
   })
 })

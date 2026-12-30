@@ -42,14 +42,13 @@ describe('a date in a name', () => {
     ['year=2023', '2023'],
     ['2023', '2023'],
     ['v2023', undefined],
-    ['2027-01-01', undefined],
     ['order-202312271234567', undefined],
     ['invoice-202312', undefined],
     ['2023-13-01', undefined],
     ['1920x2023', undefined],
     ['part-00012023', undefined],
   ])('%s: %s', (name, want) => {
-    expect(dateIn(name, '2026-12-30')).toBe(want)
+    expect(dateIn(name)).toBe(want)
   })
 })
 
@@ -60,7 +59,7 @@ describe('dated folders', () => {
       ...['2019-01-01', '2020-05-01'].map((d) => `old/${d}/a`),
       'images/a.png',
     ])
-    expect(folders).toEqual([
+    expect(folders).toMatchObject([
       { prefix: 'old/', since: '2019-01-01', until: '2020-05-01' },
       { prefix: 'logs/', since: '2026-01-01', until: '2026-12-29' },
     ])
@@ -70,7 +69,7 @@ describe('dated folders', () => {
 
   it('with more names than a page still show the newest date', async () => {
     const { folders } = await look(days('2023-01-01', '2026-12-29').map((d) => `logs/dt=${d}/a`))
-    expect(folders).toEqual([{ prefix: 'logs/dt=', since: '2023-01-01', until: '2026-12-29' }])
+    expect(folders).toEqual([{ prefix: 'logs/dt=20', since: '2023-01-01', until: '2026-12-29' }])
   })
 
   it('split in years, months and days are followed to the oldest day', async () => {
@@ -82,7 +81,7 @@ describe('dated folders', () => {
       const [y, m, x] = d.split('-')
       return `t/year=${y}/month=${Number(m)}/day=${Number(x)}/a`
     })
-    expect((await look(hive)).folders).toEqual([
+    expect((await look(hive)).folders).toMatchObject([
       { prefix: 't/', since: '2026-02-03', until: '2026-12' },
     ])
   })
@@ -90,13 +89,17 @@ describe('dated folders', () => {
   it('next to other names mean only the dated ones', async () => {
     const dates = ['2024-01-01', '2026-12-01']
     expect((await look([...dates.map((d) => `logs/gw-${d}.gz`), 'logs/README'])).folders).toEqual([
-      expect.objectContaining({ prefix: 'logs/gw-' }),
+      expect.objectContaining({ prefix: 'logs/gw-20' }),
     ])
     expect((await look([...dates.map((d) => `logs/${d}.gz`), 'logs/keep/a'])).folders).toEqual([
-      expect.objectContaining({ prefix: 'logs/', mixed: true }),
+      expect.objectContaining({ prefix: 'logs/20' }),
     ])
-    // At the top, a rule for the dates would be a rule for everything.
-    expect((await look([...dates.map((d) => `${d}/a`), 'images/a'])).folders).toEqual([])
+    expect((await look([...dates.map((d) => `${d}/a`), 'images/a'])).folders).toEqual([
+      expect.objectContaining({ prefix: '20' }),
+    ])
+    expect((await look([...dates.map((d) => `x/${d}.gz`), 'x/2024-plan'])).folders).toEqual([
+      expect.objectContaining({ prefix: 'x/20', mixed: true }),
+    ])
     expect((await look(dates.map((d) => `${d}/a`))).folders).toEqual([
       expect.objectContaining({ prefix: '' }),
     ])
@@ -121,6 +124,46 @@ describe('dated folders', () => {
     const young = days('2026-12-10', '2026-12-29').map((d) => `logs/${d}/x`)
     expect((await look(young)).folders).toEqual([])
     expect((await look(['reports/2024-01-01.pdf'])).folders).toEqual([])
+  })
+
+  it('never reach what was not seen', async () => {
+    const many = days('2023-01-01', '2026-12-29')
+    const prefixes = async (keys: string[]) => (await look(keys)).folders.map((f) => f.prefix)
+    expect(await prefixes([...many.map((d) => `logs/${d}/a`), 'logs/users.db'])).toEqual([
+      'logs/20',
+    ])
+    expect(await prefixes([...many.map((d) => `${d}/a`), 'customers/a'])).toEqual(['20'])
+    expect(await prefixes([...many.map((d) => `l/app-${d}`), 'l/app-users.db'])).toEqual([
+      'l/app-20',
+    ])
+    expect(await prefixes(Array.from({ length: 26 }, (_, i) => `users/${2001 + i}/photo`))).toEqual(
+      [],
+    )
+  })
+
+  it('are not hidden by other names, and depth that was not read is said', async () => {
+    const dates = ['2024-01-01', '2026-12-01']
+    const below = dates.map((d) => `logs/app/${d}/x`)
+    expect((await look([...below, 'logs/README-2024-01-01.txt'])).folders).toEqual([
+      expect.objectContaining({ prefix: 'logs/app/' }),
+    ])
+    const deep = await look(dates.map((d) => `a/b/c/${d}/x`))
+    expect(deep).toMatchObject({ folders: [], undated: 0, notRead: 1 })
+    expect(
+      (await look([...dates, '2026-12-31', '2027-05-01'].map((d) => `l/${d}/x`))).folders,
+    ).toEqual([{ prefix: 'l/', since: '2024-01-01', until: '2026-12-31' }])
+    const own = dates.map((d) => `logs/dt=${d}/x`)
+    expect((await look(own, ['logs/dt='])).folders).toEqual([])
+    const each = ['a', 'b'].flatMap((n) => dates.map((d) => `logs/${n}/${d}/x`))
+    expect(await look(each, ['logs/a/', 'logs/b/'])).toMatchObject({ folders: [], undated: 0 })
+  })
+
+  it('with a newest month of many names tell only the month', async () => {
+    const files = days('2026-12-01', '2026-12-29').flatMap((d) =>
+      Array.from({ length: 60 }, (_, i) => `logs/${d}-${100 + i}`),
+    )
+    const old = days('2024-01-01', '2026-11-30').map((d) => `logs/${d}-1`)
+    expect((await look([...old, ...files])).folders[0]).toMatchObject({ until: '2026-12' })
   })
 
   it('cost the same few requests however many folders there are', async () => {
@@ -238,6 +281,75 @@ describe('data without a rule', () => {
       folders: [],
       notRead: [{ ...lake, error: 'Could not be read: lifecycle.' }],
     })
+  })
+
+  it('comes from another connection when the first may not read it', async () => {
+    const add = (name: string, accessKeyId: string) =>
+      upsertStorageProfile({
+        name,
+        provider: 'minio',
+        region: 'us-east-1',
+        endpoint: 'http://127.0.0.1:9',
+        accessKeyId,
+        secretAccessKey: 's',
+      })
+    add('one', 'k1')
+    add('two', 'k2')
+    add('stuck', 'k3')
+    try {
+      const demo = getDriver('sandbox')
+      const real = await demo.getBucketGovernance('prod-datalake')
+      for (const name of ['one', 'two']) {
+        const d = getDriver(name)
+        vi.spyOn(d, 'listBuckets').mockResolvedValue([{ name: 'prod-datalake' }] as never)
+        vi.spyOn(d, 'listObjects').mockImplementation((b, o) => demo.listObjects(b, o))
+        vi.spyOn(d, 'getBucketGovernance').mockResolvedValue({
+          ...real,
+          ...(name === 'one' ? { unreadableSections: ['lifecycle'] } : {}),
+        })
+      }
+      // This one never answers. It ends with the time limit and does not stop the others.
+      vi.spyOn(getDriver('stuck'), 'listBuckets').mockImplementation(async () => {
+        throw new Error('cannot be built')
+      })
+      await findUnmanaged()
+      expect(unmanaged()).toMatchObject({
+        notRead: [],
+        folders: [{ connection: 'two', prefix: 'logs/' }],
+        failures: [{ connection: 'stuck' }],
+      })
+      // A goal through the other connection is a decision about the same bucket.
+      await setGoal({ kind: 'retention', deleteAfterDays: 9, connections: ['one'] })
+      expect(unmanaged().folders).toEqual([])
+      getDb().exec('DELETE FROM goal')
+
+      vi.spyOn(getDriver('two'), 'getBucketGovernance').mockReturnValue(new Promise(() => {}))
+      const began = Date.now()
+      await findUnmanaged({ connection: 'two', signal: AbortSignal.timeout(200) })
+      expect(Date.now() - began).toBeLessThan(2000)
+      expect(unmanaged().running).toBe(false)
+    } finally {
+      for (const name of ['one', 'two', 'stuck']) removeStorageProfile(name)
+    }
+  })
+
+  it('is not hidden by a rule for some files of the whole bucket', async () => {
+    const driver = getDriver('sandbox')
+    const real = await driver.getBucketGovernance('prod-datalake')
+    vi.spyOn(driver, 'getBucketGovernance').mockResolvedValue({
+      ...real,
+      lifecycleRules: [
+        {
+          id: 'tmp',
+          status: 'Enabled',
+          prefix: '',
+          expirationDays: 1,
+          raw: { ID: 'tmp', Filter: { Tag: { Key: 'temp', Value: '1' } }, Expiration: { Days: 1 } },
+        },
+      ],
+    })
+    await findUnmanaged({ buckets: [lake] })
+    expect(unmanaged({ buckets: [lake] }).folders).toHaveLength(1)
   })
 
   it('names a connection that cannot be listed', async () => {

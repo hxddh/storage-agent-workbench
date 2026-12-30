@@ -179,7 +179,7 @@ function onlyPlain(raw: unknown): boolean {
       (PLAIN.has(k.toLowerCase()) && onlyPlain(v)),
   )
 }
-const certain = (r: LifecycleRuleView) =>
+export const certain = (r: LifecycleRuleView) =>
   fullyDescribed(r) || (r.minObjectSizeBytes === undefined && onlyPlain(r.raw))
 
 /** A BOS rule can name several places in the bucket, and patterns. Each gets a rule of its own here. */

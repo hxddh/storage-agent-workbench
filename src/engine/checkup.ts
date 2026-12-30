@@ -3,12 +3,14 @@
  * Nothing is written. Keys, names of buckets, objects, people and own hosts, and account numbers are
  * replaced in the result, so it can be passed on.
  */
+
 import { isNotFound } from '../drivers/errors.js'
 import { providerWords } from '../drivers/shared.js'
 import type { GovernanceSection, StorageDriver } from '../drivers/types.js'
 import { APP_VERSION } from '../generated/assets.js'
 import { OWN_HOSTS } from '../goals/store.js'
 import { redactSecrets } from '../safety/redact.js'
+import { resolveStorageProfile } from '../state/files.js'
 
 export interface CheckupItem {
   what: string
@@ -58,13 +60,23 @@ const escaped = (s: string) => s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')
 
 /** What providers and SDKs put into messages about who asked for what. */
 const PRIVATE: Array<[RegExp, string]> = [
+  // A bucket in front of the address of its cloud.
+  [
+    /[a-z0-9][a-z0-9.-]*(?=\.(?:cos\.[a-z0-9-]+\.(?:myqcloud|tencentcos)\.|s3(?:[.-][a-z0-9-]+)*\.amazonaws\.|oss-[a-z0-9-]+\.aliyuncs\.|(?:s3\.)?[a-z-]+\.bcebos\.))/gi,
+    '<other bucket>',
+  ],
   [/\b(?:arn|acs|qcs):[\w-]*:(?:<[^<>]*>|[^\s"'<>,;])*/g, '<resource>'],
   [/[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}/gi, '<email>'],
+  [/\bSTS\.\w{8,}/g, '<key id>'],
   [/\b(?:AKIA|ASIA|AROA|AIDA|LTAI|AKID|ALTAK)[\w-]{8,}/g, '<key id>'],
   // Account numbers have 10 to 20 digits, or are 32 or 64 hex digits.
-  [/(?<![\w.])\d{10,20}(?![\w.])/g, '<account>'],
+  [/(?<!\d|\d\.)\d{10,20}(?!\d|\.\d)/g, '<account>'],
   [/(?<![0-9a-z])(?:[0-9a-f]{64}|[0-9a-f]{32})(?![0-9a-z])/gi, '<account>'],
-  [/(?<![\d.])(?!127\.)\d{1,3}(?:\.\d{1,3}){3}(?![\d.])/g, '<address>'],
+  [/(?<![\d.])(?!127\.)\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)/g, '<address>'],
+  [
+    /(?<![\w:])(?!::1\b)(?=[0-9a-f:]*::|(?:[0-9a-f]{1,4}:){7})[0-9a-f:]{3,}(?![\w:])/gi,
+    '<address>',
+  ],
 ]
 
 /** Every way an object name appears in a URL or a message. */
@@ -82,7 +94,10 @@ function hider() {
   return {
     add(name: string | undefined, label: string) {
       for (const text of name ? spellingsOf(name) : []) {
-        const find = new RegExp(`(?<![A-Za-z0-9])${escaped(text)}(?![A-Za-z0-9])`, 'gi')
+        const find = new RegExp(
+          `(?:(?<![A-Za-z0-9])|(?<=%[0-9a-f]{2}))${escaped(text)}(?![A-Za-z0-9])`,
+          'gi',
+        )
         names.push({ find, name: text, label })
       }
       names.sort((a, b) => b.name.length - a.name.length)
@@ -110,9 +125,19 @@ function publicHost(driver: StorageDriver): { host: string; own: boolean } {
 export async function checkConnection(driver: StorageDriver, bucket?: string): Promise<Checkup> {
   const { add, hide } = hider()
   const { host, own } = publicHost(driver)
+  const address = (driver.endpoint ?? '').replace(/^(https?:\/\/)?([^@/]*@)?/i, '')
+  // Your own server can have a region with a name of yours.
+  const publicRegion = own || /^(auto|default|local|[a-z]{2}(-[a-z]+)+-\d)?$/.test(driver.region)
+  try {
+    add(resolveStorageProfile(driver.id).accessKeyId, '<key id>')
+  } catch {
+    // Not saved, such as the demo.
+  }
   if (!own) {
     add(host, '<own host>')
     add(host.replace(/:\d+$/, ''), '<own host>')
+    add(address.split('/').slice(1).join('/').replace(/\/+$/, ''), '<own path>')
+    if (!publicRegion) add(driver.region, '<own region>')
   }
   const items: CheckupItem[] = []
   const attempt = async (what: string, run: () => Promise<string>): Promise<void> => {
@@ -195,7 +220,7 @@ export async function checkConnection(driver: StorageDriver, bucket?: string): P
     version: APP_VERSION,
     checkedAt: new Date().toISOString(),
     provider: driver.provider,
-    region: driver.region,
+    region: publicRegion ? driver.region : '<own region>',
     endpoint: hide((driver.endpoint ?? '').replace(/^(https?:\/\/)?[^@/]*@/i, '$1')),
     items,
   }

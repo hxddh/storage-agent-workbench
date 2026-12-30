@@ -30,11 +30,18 @@ export function proxyFor(host: string, env: Env = process.env): URL | undefined 
     .map((entry) => entry.replace(/:\d+$/, '').replace(/^\*?\./, ''))
     .filter(Boolean)
   if (direct.some((d) => d === '*' || name === d || name.endsWith(`.${d}`))) return undefined
+  const url = URL.parse(value.includes('://') ? value : `http://${value}`)
+  if (url?.protocol === 'http:' || url?.protocol === 'https:') return url
+  // Going around the proxy without a word would be worse than an error.
+  throw new Error('HTTPS_PROXY must be an http:// or https:// address.')
+}
+
+/** A "%" in a password need not be the start of a code. */
+const decoded = (text: string) => {
   try {
-    const url = new URL(value.includes('://') ? value : `http://${value}`)
-    return url.protocol === 'http:' ? url : undefined
+    return decodeURIComponent(text)
   } catch {
-    return undefined
+    return text
   }
 }
 
@@ -42,24 +49,46 @@ type Done = (err: Error | null, socket?: unknown) => void
 
 /** Opens a tunnel for the hosts that need one, and an ordinary connection for the others. */
 export class ProxyAgent extends https.Agent {
+  /** Tunnels that are not open yet. The agent does not know them, so it could not end them. */
+  private readonly opening = new Set<http.ClientRequest>()
+
+  override destroy() {
+    for (const request of this.opening) request.destroy(new Error('Cancelled.'))
+    super.destroy()
+  }
+
   override createConnection(options: https.RequestOptions, done?: unknown) {
-    const callback = done as Done
+    let answered = false
+    const callback: Done = (err, socket) => {
+      if (answered) return
+      answered = true
+      ;(done as Done)(err, socket)
+    }
     const host = String(options.host ?? options.hostname)
-    const proxy = proxyFor(host)
+    let proxy: URL | undefined
+    try {
+      proxy = proxyFor(host)
+    } catch (err) {
+      setImmediate(callback, err as Error)
+      return undefined as never
+    }
     if (!proxy) return super.createConnection(options, callback as never)
     const login = proxy.username
-      ? `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}`
+      ? `Basic ${Buffer.from(`${decoded(proxy.username)}:${decoded(proxy.password)}`).toString('base64')}`
       : undefined
     const target = `${host}:${options.port || 443}`
-    const request = http.request({
+    const secure = proxy.protocol === 'https:'
+    const request = (secure ? https : http).request({
       host: proxy.hostname,
-      port: proxy.port || 80,
+      port: proxy.port || (secure ? 443 : 80),
       method: 'CONNECT',
       path: target,
       headers: { host: target, ...(login ? { 'proxy-authorization': login } : {}) },
       agent: false,
       timeout: CONNECT_TIMEOUT_MS,
     })
+    this.opening.add(request)
+    request.on('close', () => this.opening.delete(request))
     const fail = (err: Error) => {
       request.destroy()
       callback(err)
@@ -69,6 +98,7 @@ export class ProxyAgent extends https.Agent {
       callback(new Error(`The proxy ${proxy.host} failed: ${err.message}`)),
     )
     request.on('connect', (response, socket) => {
+      this.opening.delete(request)
       if (response.statusCode !== 200) {
         return fail(new Error(`The proxy ${proxy.host} refused ${host} (${response.statusCode}).`))
       }

@@ -347,6 +347,8 @@ export function report(goal: Goal, facts = storedFacts([goal])): GoalReport {
   return { goal, text: goalText(goal), counts, buckets }
 }
 
+export const listingFailed = (connection: string, err: unknown) =>
+  void failures.set(connection, wordsOf(err))
 export const failuresOf = (connections: string[]) =>
   connections.flatMap((connection) => {
     const error = failures.get(connection)

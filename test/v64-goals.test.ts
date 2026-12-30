@@ -159,6 +159,28 @@ describe('another connection to the same store', () => {
     await setGoal({ kind: 'retention', keepDays: 30, connections: ['prod'] })
     await expect(del()).resolves.toMatchObject({ status: 'pending' })
   })
+
+  it('is free when the named connection was listed and has no bucket', async () => {
+    connect('prod')
+    connect('second')
+    young()
+    const { keepFacts, keyOf } = await import('../src/goals/store.js')
+    keepFacts(keyOf('prod'), [])
+    await setGoal({ kind: 'retention', keepDays: 30, connections: ['prod'] })
+    await expect(del()).resolves.toMatchObject({ status: 'pending' })
+  })
+
+  it('that was never listed excuses nobody else', async () => {
+    connect('unlisted')
+    connect('second')
+    young()
+    await setGoal({
+      kind: 'retention',
+      keepDays: 30,
+      exceptions: [{ connection: 'unlisted', bucket: '*', reason: 'r' }],
+    })
+    await expect(del()).rejects.toMatchObject({ code: 'goal' })
+  })
 })
 
 describe('which connections share bucket names', () => {
@@ -210,6 +232,15 @@ describe('goals that contradict each other before any bucket is known', () => {
       keep(except('logs-*', { connection: 'x' })),
       gone({ buckets: ['logs-*'] }),
       true,
+    ],
+    [
+      'one exception for each connection',
+      keep({
+        connections: ['x', 'y'],
+        exceptions: ['x', 'y'].map((connection) => ({ connection, bucket: 'logs', reason: 'r' })),
+      }),
+      gone({ connections: ['x', 'y'], buckets: ['logs'] }),
+      false,
     ],
     [
       'an exception for the folder',

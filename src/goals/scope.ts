@@ -107,30 +107,31 @@ export function goalText(goal: GoalSpec): string {
   return `${ruleText(goal.rule)}: ${where}${except ? `, except ${except}` : ''}`
 }
 
-/** Exceptions for every bucket that both goals are about, or undefined if they need not share one. */
-function sharedExceptions(a: GoalSpec, b: GoalSpec): GoalException[] | undefined {
+/** The exceptions at each place that both goals are about. Places left out as a whole are not listed. */
+function sharedPlaces(a: GoalSpec, b: GoalSpec): GoalException[][] {
   const [x, y] = [a.scope.connections, b.scope.connections]
   const demo = (c: string) => same(c, 'sandbox')
   const connections =
     x.length > 0 && y.length > 0
       ? x.filter((c) => y.some((d) => same(c, d)))
       : [...x, ...y].filter((c) => !demo(c))
-  if (x.length + y.length > 0 && connections.length === 0) return undefined
+  if (x.length + y.length > 0 && connections.length === 0) return []
   const all = (g: GoalSpec) => (g.scope.buckets.length > 0 ? g.scope.buckets : ['*'])
   // Names that one goal has and a pattern of the other takes in. Patterns that only cross are left
   // to the buckets that are known.
   const names = all(a).flatMap((p) =>
     all(b).flatMap((q) => (matches(p, q) ? [q] : matches(q, p) ? [p] : [])),
   )
-  const about = (name: string) =>
-    [...a.exceptions, ...b.exceptions].filter(
-      (e) =>
-        matches(e.bucket, name) &&
-        (!e.connection ||
-          (connections.length > 0 && connections.every((c) => same(c, e.connection!)))),
-    )
-  const lists = names.map(about).filter((list) => list.every((e) => e.prefix))
-  return lists.sort((l, m) => l.length - m.length)[0]
+  const places = names.flatMap((name) =>
+    (connections.length > 0 ? connections : [undefined]).map((connection) =>
+      [...a.exceptions, ...b.exceptions].filter(
+        (e) =>
+          matches(e.bucket, name) &&
+          (!e.connection || (connection !== undefined && same(connection, e.connection))),
+      ),
+    ),
+  )
+  return places.filter((list) => list.every((e) => e.prefix))
 }
 
 /** Two goals that a bucket cannot meet at once. Exceptions count: they can keep the goals apart. */
@@ -146,14 +147,15 @@ export function contradiction(
   if (at && !(covers(a, at.connection, at.bucket) && covers(b, at.connection, at.bucket))) {
     return false
   }
-  const out = at
-    ? [a, b].flatMap((g) => exceptionsFor(g, at.connection, at.bucket))
-    : sharedExceptions(a, b)
-  if (!out) return false
-  return prefixesOf(a).some((p) =>
-    prefixesOf(b).some((q) => {
-      const both = p.length > q.length ? p : q
-      return overlap(p, q) && !out.some((e) => both.startsWith(e.prefix ?? ''))
-    }),
+  const places = at
+    ? [[a, b].flatMap((g) => exceptionsFor(g, at.connection, at.bucket))]
+    : sharedPlaces(a, b)
+  return places.some((out) =>
+    prefixesOf(a).some((p) =>
+      prefixesOf(b).some((q) => {
+        const both = p.length > q.length ? p : q
+        return overlap(p, q) && !out.some((e) => both.startsWith(e.prefix ?? ''))
+      }),
+    ),
   )
 }
