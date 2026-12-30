@@ -8,7 +8,6 @@ Find the data nobody looks after, say how long it may stay, and let a rule do th
 
 - **Not tested with a real cloud account or a real AI model.** New in this version: automatic tests against real MinIO and Versity Gateway servers.
 - **The agent asks before it reads a local file outside the folder you started it in.** Before, it could read everything except known credential files.
-- **SQL reads at most 50,000 rows** of one file. The result says when it stopped there.
 
 ### New
 
@@ -37,6 +36,7 @@ Find the data nobody looks after, say how long it may stay, and let a rule do th
 - **MinIO:** changing the storage class and editing a file in place failed. A cleanup goal for unfinished uploads was offered a rule MinIO refuses; it now says that MinIO does this itself.
 - MinIO and R2: an edited file is only saved when nobody else has changed it, where the service supports the check.
 - The filter and the print button of the exported audit report did nothing. In the desktop app the report opens in the browser.
+- SQL on a file read only its first 5,000 rows. It now reads up to 50,000, and says when there are more.
 - BOS in Wuhan (`fwh`) and Hong Kong (`hkg`) is reached over http, because their S3 address has no https. Errors of BOS that are not JSON are shown with their code.
 - AWS China and GovCloud count as places of their own, so two buckets with the same name are not mixed up.
 
