@@ -370,7 +370,7 @@ describe('MCP', () => {
       const { versions } = JSON.parse(
         (
           await call('inspect_storage', {
-            operation: 'config',
+            operation: 'bucket_config',
             connection: 'sandbox',
             bucket: 'media-cdn-assets',
           })
