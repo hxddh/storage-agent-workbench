@@ -16,6 +16,7 @@ const DAY = 86_400_000
 
 interface Judged {
   problems: Problem[]
+  early?: Problem[]
   unknown: string[]
 }
 
@@ -46,14 +47,15 @@ const within = (a: string, b: string) =>
 
 /** Only what gets worse counts: a change may improve a bucket that does not meet the goal yet. */
 function worse(before: Judged, after: Judged): string | undefined {
+  const had = [...before.problems, ...(before.early ?? [])]
   const known = (p: Problem) =>
-    before.problems.some(
+    had.some(
       (q) =>
         q.key === p.key &&
         (q.size ?? 0) >= (p.size ?? 0) &&
         (p.reach ?? ['*']).every((r) => (q.reach ?? ['*']).some((old) => within(r, old))),
     )
-  const problem = after.problems.find((p) => !known(p))
+  const problem = [...after.problems, ...(after.early ?? [])].find((p) => !known(p))
   if (problem) return problem.message
   const clean = before.problems.length === 0 && before.unknown.length === 0
   return clean ? after.unknown[0] : undefined
@@ -200,13 +202,16 @@ function addedBytes({ op, risks }: Step): number {
 export async function assertGoalsKept(steps: Step[]): Promise<void> {
   const goals = listGoals()
   if (goals.length === 0) return
+  // A bucket is the same one through every connection that reaches it.
   const asked = steps.flatMap((step) => {
     const at = writtenPlace(step)
     const about = goals.flatMap((goal) => {
       const exceptions = exceptionsAt(goal, at)
       return exceptions ? [{ goal, exceptions }] : []
     })
-    return about.length > 0 ? [{ step, at, id: JSON.stringify(at), about }] : []
+    return about.length > 0
+      ? [{ step, at, id: JSON.stringify([storeOf(at.connection), at.bucket]), about }]
+      : []
   })
   const places = new Map(
     asked

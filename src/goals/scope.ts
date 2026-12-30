@@ -1,5 +1,5 @@
 /** Which buckets and keys a goal is about, and the goal as one fixed sentence. */
-import type { Goal, GoalException, GoalRule, GoalSpec } from './types.js'
+import type { GoalException, GoalRule, GoalSpec } from './types.js'
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
@@ -107,11 +107,24 @@ export function goalText(goal: GoalSpec): string {
   return `${ruleText(goal.rule)}: ${where}${except ? `, except ${except}` : ''}`
 }
 
-/** Two goals that no bucket can meet at once, if they are about the same objects. */
-export function contradiction(a: Goal | GoalSpec, b: Goal | GoalSpec): boolean {
+/** Two goals that this bucket cannot meet at once. Exceptions count: they can keep the goals apart. */
+export function contradiction(
+  a: GoalSpec,
+  b: GoalSpec,
+  at?: { connection: string; bucket: string },
+): boolean {
   const keep = (g: GoalSpec) => (g.rule.kind === 'retention' ? (g.rule.keepDays ?? 0) : 0)
   const gone = (g: GoalSpec) =>
     g.rule.kind === 'retention' ? (g.rule.deleteAfterDays ?? Infinity) : Infinity
   if (keep(a) <= gone(b) && keep(b) <= gone(a)) return false
-  return prefixesOf(a).some((p) => prefixesOf(b).some((q) => overlap(p, q)))
+  if (at && !(covers(a, at.connection, at.bucket) && covers(b, at.connection, at.bucket))) {
+    return false
+  }
+  const out = at ? [a, b].flatMap((g) => exceptionsFor(g, at.connection, at.bucket)) : []
+  return prefixesOf(a).some((p) =>
+    prefixesOf(b).some((q) => {
+      const both = p.length > q.length ? p : q
+      return overlap(p, q) && !out.some((e) => both.startsWith(e.prefix ?? ''))
+    }),
+  )
 }

@@ -170,8 +170,8 @@ function recordGoal(
     const clash = listGoals().find(
       (g) =>
         g.id !== after.id &&
-        contradiction(g, after) &&
-        (places.some((p) => covers(g, p.connection, p.bucket)) || sameJson(g.scope, after.scope)),
+        (places.some((p) => contradiction(g, after, p)) ||
+          (places.length === 0 && sameJson(g.scope, after.scope) && contradiction(g, after))),
     )
     if (clash) {
       throw new ChangeError(
@@ -281,11 +281,15 @@ export async function applyChange(
   if (drop.size > 0 && (drop.size >= total || [...drop].some((i) => !(i in unitsOf(proposed))))) {
     throw new ChangeError('invalid', 'These steps cannot be taken out: at least one must stay.')
   }
-  // A goal can have been added since this was proposed.
+  // A goal can have been added since this was proposed, and only now the real size of an upload is
+  // known. Without a length it can become as large as is allowed.
+  const { body } = opts
+  const size =
+    body && (body.length ?? (Buffer.isBuffer(body.data) ? body.data.length : body.maxBytes))
   await assertGoalsKept(
     proposed.op.kind === 'plan'
       ? proposed.op.steps.filter((_s, i) => !drop.has(i))
-      : [{ ...proposed, op: proposed.op }],
+      : [{ ...proposed, op: proposed.op.kind === 'put' ? { ...proposed.op, size } : proposed.op }],
   )
   let change = claimChange(id)
   const publish = (next: Change) => {

@@ -24,6 +24,8 @@ export interface BucketFacts {
 
 interface Found {
   problems: Problem[]
+  /** Fine for a verdict, because nothing is lost yet, but no change may add one. */
+  early?: Problem[]
   unknown: string[]
   notes: string[]
 }
@@ -283,9 +285,11 @@ export function lifecycleProblems(
           out.unknown.push(`It is not clear when rule "${r.id}" deletes objects.`)
         }
         if (versioned && r.status === 'Enabled' && (r.noncurrentExpirationDays ?? keep) < keep) {
-          out.notes.push(
-            `Rule "${r.id}" removes old versions after ${days(r.noncurrentExpirationDays!)}, so an object that is overwritten or deleted elsewhere is gone then.`,
-          )
+          const message = `Rule "${r.id}" removes old versions after ${days(r.noncurrentExpirationDays!)}, so an object that is overwritten or deleted elsewhere is gone then.`
+          out.notes.push(message)
+          const size = keep - r.noncurrentExpirationDays!
+          out.early ??= []
+          out.early.push({ key: 'early-versions', reach: [`${r.prefix ?? ''}*`], size, message })
         }
       }
     }
@@ -446,5 +450,6 @@ export function evaluate(goal: GoalSpec, f: BucketFacts): Verdict {
   else if (goal.rule.kind === 'private') found = judgeAccess(goal, exceptions, f, f.settings)
   else found = judgeLifecycle(goal, exceptions, f.settings)
   const status = found.problems.length > 0 ? 'unmet' : found.unknown.length > 0 ? 'unknown' : 'met'
-  return { status, ...found }
+  const { problems, unknown, notes } = found
+  return { status, problems, unknown, notes }
 }

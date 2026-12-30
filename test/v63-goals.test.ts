@@ -440,6 +440,43 @@ describe('ways around a goal', () => {
     await expect(propose({ type: 'put', key: 'new', size: 1001 })).rejects.toThrow(/larger/)
   })
 
+  it('measures an upload by what arrives, not by what was said', async () => {
+    await setGoal({ kind: 'capacity', maxBytes: 1000 })
+    const data = Buffer.alloc(2000)
+    for (const size of [undefined, 10]) {
+      const change = await propose({ type: 'put', key: 'new', size })
+      const apply = applyChange(change.id, { confirmed: true, body: { data, maxBytes: 5000 } })
+      await expect(apply).rejects.toMatchObject({ code: 'goal' })
+    }
+  })
+
+  it('refuses a rule that removes the old version of a kept object, unless it makes it better', async () => {
+    await sandbox().putBucketLifecycle(BUCKET, [])
+    await setGoal({ kind: 'retention', keepDays: 90 })
+    const to = (days: number) =>
+      config('lifecycle', { rules: [rule({ noncurrentExpirationDays: days })] })
+    await expect(to(1)).rejects.toThrow(/removes old versions after 1 day/)
+    expect((await to(90)).status).toBe('pending')
+    await sandbox().putBucketLifecycle(BUCKET, [rule({ noncurrentExpirationDays: 1 })])
+    expect((await to(30)).status).toBe('pending')
+  })
+
+  it('does not see a contradiction where an exception keeps two goals apart', async () => {
+    const reason = 'test data'
+    await setGoal({
+      kind: 'retention',
+      keepDays: 90,
+      exceptions: [{ bucket: BUCKET, prefix: 'tmp/', reason }],
+    })
+    const gone = (prefixes: string[]) =>
+      proposeGoal({
+        spec: parseGoal({ kind: 'retention', deleteAfterDays: 30, ...here, prefixes }),
+        actor: 'human',
+      })
+    expect(gone(['tmp/']).op.kind).toBe('goal')
+    expect(() => gone(['logs/'])).toThrow(/same time/)
+  })
+
   it('refuses to drop grants that a standard ACL does not have', () => {
     const gov = settings({ acl: 'public-read', aclHasMore: true })
     expect(() => sectionFrom(gov, 'acl')).toThrow(/would be lost/)
@@ -533,6 +570,34 @@ describe('two connections to one account', () => {
           baseVersion: versions.publicAccessBlock!,
         },
         actor: 'human',
+      }),
+    ).rejects.toMatchObject({ code: 'goal' })
+  })
+
+  it('are one bucket within a plan too', async () => {
+    await goal()
+    const real = { block: BLOCKED as typeof BLOCKED | null }
+    vi.spyOn(S3StorageDriver.prototype, 'getBucketGovernance').mockImplementation(async () =>
+      settings({ ownership: 'BucketOwnerEnforced', publicAccessBlock: real.block, policy: null }),
+    )
+    const { versions } = await readBucket(getDriver('prod'), 'b')
+    const step = (
+      connectionId: string,
+      section: 'publicAccessBlock' | 'policy',
+      value: unknown,
+    ) => ({
+      connectionId,
+      bucket: 'b',
+      intent: { type: 'config' as const, section, value, baseVersion: versions[section]! },
+    })
+    await expect(
+      proposePlan({
+        goal: 'g',
+        actor: 'human',
+        steps: [
+          step('prod', 'publicAccessBlock', null),
+          step('second', 'policy', allow('arn:aws:s3:::b/*')),
+        ],
       }),
     ).rejects.toMatchObject({ code: 'goal' })
   })
