@@ -99,7 +99,7 @@ export const placeText = (c: ChangeView) =>
 export function ChangeBadge(props: { lang: Lang; status: ChangeStatus }) {
   const s = STATUS[props.status]
   return (
-    <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${s.cls}`}>
+    <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${s.cls}`}>
       {props.lang === 'zh' ? s.zh : s.en}
     </span>
   )
@@ -110,7 +110,7 @@ function DiffView(props: { diff: string }) {
   return (
     <pre
       data-testid="change-diff"
-      className="max-h-64 overflow-auto rounded-xl border p-3.5 font-mono-num text-[11.5px] leading-relaxed"
+      className="max-h-64 overflow-auto rounded-xl border p-3.5 font-mono-num text-[12px] leading-relaxed"
       style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
     >
       {props.diff.split('\n').map((line, i) => (
@@ -163,7 +163,7 @@ function Diff(props: { lang: Lang; diff: string; hcl?: string }) {
             <CopyButton lang={props.lang} text={props.hcl} label={zh ? '复制 HCL' : 'Copy HCL'} />
           </div>
           <pre
-            className="mt-1 max-h-56 overflow-auto rounded-xl border p-3.5 font-mono-num text-[11.5px] leading-relaxed"
+            className="mt-1 max-h-56 overflow-auto rounded-xl border p-3.5 font-mono-num text-[12px] leading-relaxed"
             style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
           >
             {props.hcl}
@@ -360,7 +360,7 @@ function PlanSteps(props: {
                 </div>
                 {STEP[s.status][lang] && (
                   <span
-                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${STEP[s.status].cls}`}
+                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${STEP[s.status].cls}`}
                   >
                     {STEP[s.status][lang]}
                   </span>

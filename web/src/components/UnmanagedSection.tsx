@@ -86,10 +86,10 @@ export function UnmanagedSection(props: {
   return (
     <section data-testid="unmanaged">
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[14.5px] font-semibold tracking-tight">
+        <h2 className="text-[14px] font-semibold tracking-tight">
           {zh ? '没有规则管的数据' : 'Data without a rule'}
           {looked && !data.running && (
-            <span className="ml-2 font-mono-num text-[11.5px] font-normal" style={muted}>
+            <span className="ml-2 font-mono-num text-[12px] font-normal" style={muted}>
               {zh
                 ? `${formatTimeAgo(data.readAt!, lang)}查找`
                 : `looked ${formatTimeAgo(data.readAt!, lang)}`}
@@ -139,7 +139,7 @@ export function UnmanagedSection(props: {
       </div>
       {!looked && !data.running && (
         <div
-          className="surface-card rounded-2xl px-4 py-4 text-[12.5px] leading-relaxed"
+          className="surface-card rounded-2xl px-4 py-4 text-[13px] leading-relaxed"
           style={{ color: 'var(--text-secondary)' }}
         >
           {zh
@@ -156,7 +156,7 @@ export function UnmanagedSection(props: {
               <li
                 key={JSON.stringify([g.connection, g.prefix])}
                 data-testid="unmanaged-folder"
-                className={`flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5 text-[12.5px] ${i > 0 ? 'border-t' : ''}`}
+                className={`flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5 text-[13px] ${i > 0 ? 'border-t' : ''}`}
                 style={edge}
               >
                 <div className="min-w-0 flex-1 basis-64">
@@ -173,7 +173,7 @@ export function UnmanagedSection(props: {
                     {spanOf(g, zh)}
                     {zh ? '，没有清理规则。' : '. No rule cleans it up.'}
                   </div>
-                  <div className="break-all text-[11.5px]" style={muted}>
+                  <div className="break-all text-[12px]" style={muted}>
                     {[
                       props.many && g.connection,
                       buckets.slice(0, NAMES).join(zh ? '、' : ', ') +
@@ -183,7 +183,7 @@ export function UnmanagedSection(props: {
                       .join(' · ')}
                   </div>
                   {g.mixed && (
-                    <div className="text-[11.5px] text-amber-700 dark:text-amber-300">
+                    <div className="text-[12px] text-amber-700 dark:text-amber-300">
                       {zh
                         ? '里面还有名称不带日期的内容，规则会一起处理。'
                         : 'It also holds names without a date. A rule reaches them too.'}
@@ -222,7 +222,7 @@ export function UnmanagedSection(props: {
         </ul>
       )}
       {looked && !data.running && groups.length === 0 && (
-        <div className="surface-card rounded-2xl px-4 py-3 text-[12.5px]" style={muted}>
+        <div className="surface-card rounded-2xl px-4 py-3 text-[13px]" style={muted}>
           {zh
             ? whole
               ? '没有找到按日期积累、又没有规则的目录。'
@@ -232,7 +232,7 @@ export function UnmanagedSection(props: {
               : 'In what was looked at, no folder that grows by date is without a rule.'}
         </div>
       )}
-      <div className="mt-2 space-y-0.5 text-[11.5px]" style={muted}>
+      <div className="mt-2 space-y-0.5 text-[12px]" style={muted}>
         {groups.length > ROWS && (
           <div>
             {zh

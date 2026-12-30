@@ -191,9 +191,10 @@ export const test = base.extend<Fixtures>({
       }, lang)
       await page.goto(`/?token=${TOKEN}`)
       const files = page.locator('nav').getByRole('button', { name: /^(文件|Files)/ })
-      await expect(page.locator('main header')).toBeVisible()
+      await expect(page.locator('main header:visible')).toBeVisible()
       // On a phone the list of views is folded away.
-      if (!(await files.isVisible())) await page.locator('main header button').first().click()
+      if (!(await files.isVisible()))
+        await page.locator('main header:visible button').first().click()
       await files.click()
       await expect(row(page, 'events')).toBeVisible()
     })
@@ -218,7 +219,7 @@ export async function browse(page: Page, ...names: string[]) {
 export async function openGovernance(page: Page, tab: 'audit' | 'config' | 'tools' = 'audit') {
   await page.locator('nav').getByRole('button', { name: '治理' }).click()
   const name = { audit: '安全与成本体检', config: '桶配置', tools: '诊断工具' }[tab]
-  await page.locator('main header').getByRole('button', { name }).click()
+  await page.locator('main header:visible').getByRole('button', { name }).click()
 }
 
 /** Replaces the JSON answer of a GET route, starting from the real one. */

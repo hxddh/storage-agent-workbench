@@ -12,7 +12,7 @@ interface Running {
 
 export class ScanCache {
   private epoch = 0
-  private readonly done = new Map<string, { expiresAt: number; value: unknown }>()
+  private readonly done = new Map<string, { at: number; value: unknown }>()
   private readonly running = new Map<string, Running>()
 
   /** Results may describe storage that has just been written to. */
@@ -32,10 +32,10 @@ export class ScanCache {
     key: string,
     opts: { force: boolean; res: ServerResponse },
     scan: (signal: AbortSignal) => Promise<T>,
-  ): Promise<{ value: T; cached: boolean }> {
+  ): Promise<{ value: T; readAt: string }> {
     const hit = this.done.get(key)
-    if (!opts.force && hit && hit.expiresAt > Date.now()) {
-      return { value: hit.value as T, cached: true }
+    if (!opts.force && hit && hit.at + TTL_MS > Date.now()) {
+      return { value: hit.value as T, readAt: new Date(hit.at).toISOString() }
     }
     const existing = this.running.get(key)
     const entry = existing ?? this.start(key, scan)
@@ -49,7 +49,8 @@ export class ScanCache {
     }
     opts.res.once('close', leave)
     try {
-      return { value: (await entry.promise) as T, cached: Boolean(existing) }
+      const value = (await entry.promise) as T
+      return { value, readAt: new Date().toISOString() }
     } finally {
       opts.res.off('close', leave)
     }
@@ -65,7 +66,7 @@ export class ScanCache {
       .then((value) => {
         if (this.epoch !== epoch) return
         this.done.delete(key)
-        this.done.set(key, { expiresAt: Date.now() + TTL_MS, value })
+        this.done.set(key, { at: Date.now(), value })
         const oldest = this.done.keys().next().value
         if (this.done.size > MAX_ENTRIES && oldest !== undefined) this.done.delete(oldest)
       })

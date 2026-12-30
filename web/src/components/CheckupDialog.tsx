@@ -63,7 +63,7 @@ export function CheckupDialog(props: {
       width="max-w-xl"
       onClose={props.onClose}
     >
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]" aria-live="polite">
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[13px]" aria-live="polite">
         {error && <div className="text-rose-500">{serverText(error)}</div>}
         {!error && !report && (
           <div style={{ color: 'var(--text-muted)' }}>
@@ -107,7 +107,7 @@ export function CheckupDialog(props: {
       </div>
       {report && (
         <div
-          className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3 text-[11.5px]"
+          className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3 text-[12px]"
           style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
         >
           <span>

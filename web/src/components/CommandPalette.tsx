@@ -1,9 +1,10 @@
 import { Search, Sparkles } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { type Lang, t } from '../i18n'
+import { mod } from '../platform'
 import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
 
-// Raycast-Grade Unified Command + URI + Presigned URL X-Ray + AI Intent Bar (⌘K)
+// Raycast-Grade Unified Command + URI + Presigned URL X-Ray + AI Intent Bar (Cmd/Ctrl+K)
 export function CommandPaletteModal(props: {
   lang: Lang
   open: boolean
@@ -20,6 +21,7 @@ export function CommandPaletteModal(props: {
   onOpenModel: () => void
   onOpenChanges: () => void
   onToggleTheme: () => void
+  onFollowSystem: () => void
   onToggleCopilot: () => void
   onToggleSidebar: () => void
 }) {
@@ -50,21 +52,21 @@ export function CommandPaletteModal(props: {
     {
       id: 'tab-home',
       label: zh ? '首页：目标与所有桶' : 'Home: Goals and All Buckets',
-      kbd: '⌘1',
+      kbd: mod('1'),
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('home'),
     },
     {
       id: 'tab-objects',
       label: zh ? '文件浏览 (Files)' : 'Switch to Files',
-      kbd: '⌘2',
+      kbd: mod('2'),
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('objects'),
     },
     {
       id: 'tab-analytics',
       label: zh ? '洞察：空间与成本热图' : 'Insights: Space & Cost Treemap',
-      kbd: '⌘3',
+      kbd: mod('3'),
       group: zh ? '视图' : 'Views',
       run: () => {
         props.onOpenInsightsMode('space')
@@ -83,7 +85,7 @@ export function CommandPaletteModal(props: {
     {
       id: 'tab-gov',
       label: zh ? '治理：安全与成本体检' : 'Guard: Security & Cost Audit',
-      kbd: '⌘4',
+      kbd: mod('4'),
       group: zh ? '视图' : 'Views',
       run: () => props.onSelectTab('governance'),
     },
@@ -116,7 +118,7 @@ export function CommandPaletteModal(props: {
       label: zh
         ? '连接云存储 (AWS / OSS / COS / R2 / MinIO)'
         : 'Connect Cloud Storage (AWS / OSS / COS / R2 / MinIO)',
-      kbd: '⌘N',
+      kbd: mod('N'),
       group: zh ? '操作' : 'Actions',
       run: props.onOpenConnect,
     },
@@ -125,7 +127,7 @@ export function CommandPaletteModal(props: {
       label: zh
         ? '配置 Agent 模型 (DeepSeek / Qwen / Claude / Ollama)'
         : 'Configure Agent Model (DeepSeek / Qwen / Claude / Ollama)',
-      kbd: '⌘,',
+      kbd: mod(','),
       group: zh ? '操作' : 'Actions',
       run: props.onOpenModel,
     },
@@ -138,14 +140,14 @@ export function CommandPaletteModal(props: {
     {
       id: 'act-agent',
       label: zh ? '展开 / 收起 Agent 面板' : 'Toggle Agent Panel',
-      kbd: '⌘L',
+      kbd: mod('L'),
       group: zh ? '操作' : 'Actions',
       run: props.onToggleCopilot,
     },
     {
       id: 'act-sidebar',
       label: zh ? '展开 / 收起左侧边栏' : 'Toggle Left Sidebar',
-      kbd: '⌘B',
+      kbd: mod('B'),
       group: zh ? '操作' : 'Actions',
       run: props.onToggleSidebar,
     },
@@ -154,6 +156,12 @@ export function CommandPaletteModal(props: {
       label: zh ? '切换深色 / 浅色外观' : 'Toggle Dark / Light Theme',
       group: zh ? '操作' : 'Actions',
       run: props.onToggleTheme,
+    },
+    {
+      id: 'act-theme-system',
+      label: zh ? '外观跟随系统' : 'Follow the System Appearance',
+      group: zh ? '操作' : 'Actions',
+      run: props.onFollowSystem,
     },
   ]
   for (const c of props.connections) {
@@ -226,7 +234,7 @@ export function CommandPaletteModal(props: {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-20 backdrop-blur-md sm:pt-24"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/25 p-4 pt-20 dark:bg-black/45 sm:pt-24"
       onClick={props.onClose}
     >
       <div
@@ -272,10 +280,10 @@ export function CommandPaletteModal(props: {
               }
             }}
             placeholder={t(props.lang, 'commandPlaceholder')}
-            className="flex-1 bg-transparent text-[13.5px] outline-none"
+            className="flex-1 bg-transparent text-[13px] outline-none"
           />
           <kbd
-            className="rounded-md border px-1.5 py-0.5 font-mono-num text-[10px]"
+            className="rounded-md border px-1.5 py-0.5 font-mono-num text-[11px]"
             style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
           >
             ESC
@@ -301,7 +309,7 @@ export function CommandPaletteModal(props: {
                     it.run()
                     props.onClose()
                   }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] transition ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition ${
                     selected
                       ? 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
                       : 'hover:bg-indigo-500/8'
@@ -314,7 +322,7 @@ export function CommandPaletteModal(props: {
                   <span className="flex shrink-0 items-center gap-1.5">
                     {it.kbd && (
                       <kbd
-                        className="rounded-md border px-1.5 py-0.5 font-mono-num text-[10px]"
+                        className="rounded-md border px-1.5 py-0.5 font-mono-num text-[11px]"
                         style={{
                           borderColor: 'var(--border-subtle)',
                           backgroundColor: 'var(--bg-canvas)',
@@ -325,7 +333,7 @@ export function CommandPaletteModal(props: {
                       </kbd>
                     )}
                     <span
-                      className={`rounded-md px-1.5 py-0.5 font-mono-num text-[10px] ${
+                      className={`rounded-md px-1.5 py-0.5 font-mono-num text-[11px] ${
                         it.accent
                           ? 'bg-indigo-500/15 font-semibold text-indigo-600 dark:text-indigo-300'
                           : ''

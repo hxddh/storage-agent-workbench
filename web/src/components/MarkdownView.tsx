@@ -10,7 +10,7 @@ function CodeBlock(props: { lang: string; code: string; uiLang?: 'zh' | 'en' }) 
       style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
     >
       <div
-        className="flex items-center justify-between border-b px-3 py-1.5 font-mono-num text-[10.5px]"
+        className="flex items-center justify-between border-b px-3 py-1.5 font-mono-num text-[11px]"
         style={{
           borderColor: 'var(--border-subtle)',
           color: 'var(--text-muted)',
@@ -28,7 +28,7 @@ function CodeBlock(props: { lang: string; code: string; uiLang?: 'zh' | 'en' }) 
               }
             })
           }}
-          className="btn-ghost flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px]"
+          className="btn-ghost flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px]"
         >
           {copied ? (
             <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
@@ -97,7 +97,7 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
           <button
             type="button"
             onClick={() => onJumpUri(cleaned)}
-            className="break-all font-mono-num text-[11.5px] text-indigo-600 underline decoration-indigo-500/35 hover:decoration-indigo-500 dark:text-indigo-400"
+            className="break-all font-mono-num text-[12px] text-indigo-600 underline decoration-indigo-500/35 hover:decoration-indigo-500 dark:text-indigo-400"
           >
             {cleaned}
           </button>
@@ -229,7 +229,7 @@ export function MarkdownView(props: {
   }
 
   return (
-    <div className="space-y-2 break-words text-[12.5px] leading-relaxed">
+    <div className="space-y-2 break-words text-[13px] leading-relaxed">
       {blocks.map((b, idx) => {
         if (b.kind === 'code')
           return <CodeBlock key={idx} lang={b.lang} code={b.code} uiLang={props.uiLang} />
@@ -240,7 +240,7 @@ export function MarkdownView(props: {
               : b.level === 2
                 ? 'text-[13px] font-semibold tracking-tight pt-1'
                 : b.level === 3
-                  ? 'text-[12.5px] font-semibold'
+                  ? 'text-[13px] font-semibold'
                   : 'text-[12px] font-semibold opacity-90'
           return (
             <div key={idx} className={cls}>

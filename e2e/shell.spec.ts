@@ -76,7 +76,7 @@ for (const lang of ['zh', 'en'] as const) {
     await expect(page.locator('main').getByText(text.space, { exact: true })).toBeVisible()
     await nav(2).click()
     await expect(page.getByTestId('audit-count')).toContainText(text.audit)
-    await page.locator('main header').getByRole('button', { name: text.config }).click()
+    await page.locator('main header:visible').getByRole('button', { name: text.config }).click()
     await expect(page.getByLabel(text.policy)).toBeVisible()
     if (lang === 'en') expect(await page.locator('body').innerText()).not.toMatch(/[㐀-鿿]{2,}/)
     await page.getByTestId('open-changes').click()
@@ -261,7 +261,7 @@ test('removing the open connection goes back to the default one', async ({ page,
       json: { bucket: 'temp-bucket', prefix: '', folders: [], objects: [], truncated: false },
     }),
   )
-  const title = (name: string) => page.locator('main header').getByTitle(name)
+  const title = (name: string) => page.locator('main header:visible').getByTitle(name)
   await page.route('**/api/state', async (route) => {
     // Keep the demo as the default, so open() finds it.
     const response = await route.fetch()
@@ -292,7 +292,7 @@ test.describe('on a phone', () => {
       ['洞察', '精确全量'],
       ['首页', '所有桶'],
     ] as const) {
-      await page.locator('main header button').first().click()
+      await page.locator('main header:visible button').first().click()
       await page.locator('nav').getByRole('button', { name: tab }).click()
       await expect(page.locator('main').getByText(text).first()).toBeVisible()
       await expect(page.locator('nav')).toHaveCount(0)
@@ -309,7 +309,7 @@ test.describe('on a phone', () => {
     await page.getByRole('button', { name: '更多操作' }).click()
     await browse(page, 'reports')
     await row(page, 'storage-cost-summary.csv').getByRole('button', { name: '对象操作' }).click()
-    await expect(page.getByRole('menu').getByRole('button', { name: '下载' })).toBeInViewport()
+    await expect(page.getByRole('menu').getByRole('menuitem', { name: '下载' })).toBeInViewport()
   })
 })
 

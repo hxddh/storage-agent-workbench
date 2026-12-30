@@ -32,6 +32,7 @@ import {
 import { useChanges } from '../changes'
 import { guard, useDirty } from '../dirty'
 import { formatBytes, type Lang, t } from '../i18n'
+import { mod, uriSchemeOf } from '../platform'
 import type { ObjectPreviewResult, ObjectStat, ObjectVersion } from '../types'
 import { BrandMark } from './BrandMark'
 
@@ -137,7 +138,7 @@ function JsonSyntaxView(props: { text: string }) {
 
   return (
     <pre
-      className="max-h-[600px] overflow-auto rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed"
+      className="max-h-[600px] overflow-auto rounded-xl border p-4 font-mono-num text-[12px] leading-relaxed"
       style={{
         backgroundColor: 'var(--bg-canvas)',
         borderColor: 'var(--border-subtle)',
@@ -205,7 +206,7 @@ function PreviewNotes(props: { lang: Lang; preview: ObjectPreviewResult }) {
   return (
     <div
       data-testid="preview-notes"
-      className="mb-3 space-y-0.5 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300"
+      className="mb-3 space-y-0.5 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-300"
     >
       {notes.map((n) => (
         <div key={n} className="break-words">
@@ -291,7 +292,7 @@ export function ObjectInspector(props: {
   onNotifyRef.current = props.onNotify
 
   const zh = props.lang === 'zh'
-  const uriScheme = props.provider === 'oss' ? 'oss' : props.provider === 'cos' ? 'cos' : 's3'
+  const uriScheme = uriSchemeOf(props.provider)
   const fileName = props.objectKey.split('/').pop() || props.objectKey
   const copySafe = useCallback(
     async (text: string, okMsg?: string) => {
@@ -462,7 +463,6 @@ export function ObjectInspector(props: {
       setLoading(false)
       if (statRes.status === 'rejected') {
         setLoadError(messageOf(statRes.reason))
-        onNotifyRef.current(messageOf(statRes.reason), 'err')
         return
       }
       showStat(statRes.value)
@@ -753,7 +753,7 @@ export function ObjectInspector(props: {
                   : `Analyze object "${props.objectKey}" in bucket "${props.bucket}" (connection "${props.conn}") — inspect its schema, data anomalies, or storage efficiency.`,
               )
             }
-            className="flex items-center gap-1 rounded-xl bg-indigo-500/12 px-2 py-1.5 text-[11.5px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 sm:px-2.5 dark:text-indigo-300"
+            className="flex items-center gap-1 rounded-xl bg-indigo-500/12 px-2 py-1.5 text-[12px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 sm:px-2.5 dark:text-indigo-300"
           >
             <Sparkles className="h-3 w-3" />
             <span className="hidden sm:inline">{t(props.lang, 'askAi')}</span>
@@ -836,7 +836,7 @@ export function ObjectInspector(props: {
       {/* Presigned URL Share Strip (only visible on demand) */}
       {presignedUrl && (
         <div
-          className="mx-5 mb-2 flex items-center gap-2 rounded-xl border bg-emerald-500/8 px-3 py-1.5 text-[11.5px]"
+          className="mx-5 mb-2 flex items-center gap-2 rounded-xl border bg-emerald-500/8 px-3 py-1.5 text-[12px]"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <select
@@ -954,7 +954,7 @@ export function ObjectInspector(props: {
             <button
               type="button"
               onClick={() => void loadObject(props.objectKey, inspectorTab)}
-              className="btn-primary mt-3 inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-[11.5px] font-medium"
+              className="btn-primary mt-3 inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12px] font-medium"
             >
               <RotateCcw className="h-3 w-3" />
               {zh ? '重试加载' : 'Retry'}
@@ -1067,15 +1067,15 @@ export function ObjectInspector(props: {
                           : `${sqlResult.rows.length}/${sqlResult.totalMatched ?? '?'} rows · scanned ${sqlResult.scannedRows.toLocaleString()} · ${sqlResult.elapsedMs}ms`}
                       </span>
                       {sqlResult.truncatedSource && (
-                        <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                           {zh ? '只查询了文件的一部分' : 'Only part of the file was queried'}
                         </span>
                       )}
                     </>
                   ) : zh ? (
-                    '表名: data · ⌘↵ 执行'
+                    `表名: data · ${mod('↵')} 执行`
                   ) : (
-                    'Table: data · ⌘↵'
+                    `Table: data · ${mod('↵')}`
                   )}
                 </span>
                 <div className="flex items-center gap-1.5">
@@ -1139,7 +1139,7 @@ export function ObjectInspector(props: {
             )}
 
             {sqlResult && sqlResult.notes.length > 0 && (
-              <div className="space-y-0.5 text-[11.5px] text-amber-700 dark:text-amber-300">
+              <div className="space-y-0.5 text-[12px] text-amber-700 dark:text-amber-300">
                 {sqlResult.notes.map((n) => (
                   <div key={n}>{serverText(n)}</div>
                 ))}
@@ -1151,7 +1151,7 @@ export function ObjectInspector(props: {
                 className="max-h-[500px] overflow-auto rounded-xl border"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
-                <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
+                <table className="w-full border-collapse text-left font-mono-num text-[12px]">
                   <thead className="sticky top-0 z-10">
                     <tr style={{ backgroundColor: 'var(--bg-elevated)' }}>
                       {sqlResult.columns.map((c) => (
@@ -1284,7 +1284,7 @@ export function ObjectInspector(props: {
                     className="overflow-hidden rounded-xl border"
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
-                    <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
+                    <table className="w-full border-collapse text-left font-mono-num text-[12px]">
                       <thead>
                         <tr
                           style={{
@@ -1338,7 +1338,7 @@ export function ObjectInspector(props: {
                     className="max-h-[580px] overflow-auto rounded-xl border"
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
-                    <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
+                    <table className="w-full border-collapse text-left font-mono-num text-[12px]">
                       <thead className="sticky top-0 z-10">
                         <tr style={{ backgroundColor: 'var(--bg-elevated)' }}>
                           {preview.columns.map((c) => (
@@ -1421,7 +1421,7 @@ export function ObjectInspector(props: {
                   className="max-h-[580px] overflow-auto rounded-xl border"
                   style={{ borderColor: 'var(--border-subtle)' }}
                 >
-                  <table className="w-full border-collapse text-left font-mono-num text-[11.5px]">
+                  <table className="w-full border-collapse text-left font-mono-num text-[12px]">
                     <thead className="sticky top-0 z-10">
                       <tr style={{ backgroundColor: 'var(--bg-elevated)' }}>
                         {preview.columns.map((c) => (
@@ -1510,8 +1510,8 @@ export function ObjectInspector(props: {
                           {editSaving
                             ? t(props.lang, 'saving')
                             : zh
-                              ? '保存到云端 (⌘S)'
-                              : 'Save to Cloud (⌘S)'}
+                              ? `保存到云端 (${mod('S')})`
+                              : `Save to Cloud (${mod('S')})`}
                         </button>
                       </>
                     ) : (
@@ -1562,7 +1562,7 @@ export function ObjectInspector(props: {
                         stopEditing()
                       }
                     }}
-                    className="w-full rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                    className="w-full rounded-xl border p-4 font-mono-num text-[12px] leading-relaxed outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-strong)',
@@ -1572,7 +1572,7 @@ export function ObjectInspector(props: {
                   <JsonSyntaxView text={preview.pretty} />
                 ) : (
                   <pre
-                    className="max-h-[600px] overflow-auto rounded-xl border p-4 font-mono-num text-[11.5px] leading-relaxed"
+                    className="max-h-[600px] overflow-auto rounded-xl border p-4 font-mono-num text-[12px] leading-relaxed"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-subtle)',
@@ -1613,10 +1613,10 @@ export function ObjectInspector(props: {
                     backgroundColor: 'var(--bg-canvas)',
                   }}
                 >
-                  <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                     {k}
                   </div>
-                  <div className="mt-0.5 truncate font-mono-num text-[11.5px] font-medium">{v}</div>
+                  <div className="mt-0.5 truncate font-mono-num text-[12px] font-medium">{v}</div>
                 </div>
               ))}
             </div>
@@ -1700,12 +1700,12 @@ export function ObjectInspector(props: {
                     <div className="flex flex-wrap items-center gap-1.5 font-mono-num">
                       <span className="truncate font-semibold">{v.versionId}</span>
                       {v.isLatest && (
-                        <span className="rounded-md bg-indigo-500/12 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                        <span className="rounded-md bg-indigo-500/12 px-1.5 py-0.2 text-[11px] font-medium text-indigo-600 dark:text-indigo-300">
                           {zh ? '最新' : 'LATEST'}
                         </span>
                       )}
                       {v.isDeleteMarker && (
-                        <span className="rounded-md bg-rose-500/12 px-1.5 py-0.2 text-[10px] font-medium text-rose-600 dark:text-rose-300">
+                        <span className="rounded-md bg-rose-500/12 px-1.5 py-0.2 text-[11px] font-medium text-rose-600 dark:text-rose-300">
                           {zh ? '删除标记' : 'DELETE MARKER'}
                         </span>
                       )}

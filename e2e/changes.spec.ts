@@ -178,7 +178,7 @@ test('a share link is shown once and never stored in the list of changes', async
   expect(signature).not.toBe('')
   expect(JSON.stringify(changes)).not.toContain(signature)
   // The next object does not show the link of the last one.
-  await page.locator('main header').getByRole('button', { name: BUCKET }).click()
+  await page.locator('main header:visible').getByRole('button', { name: BUCKET }).click()
   await browse(page, 'events', 'dt=2026-12-25', 'part-00000.parquet')
   await expect(inspector(page)).toContainText('part-00000.parquet')
   await expect(link).toHaveCount(0)
@@ -221,5 +221,5 @@ test('a new bucket appears and opens', async ({ page, open }) => {
   await page.getByPlaceholder('输入新桶名称').fill('e2e-new-bucket')
   await page.getByPlaceholder('输入新桶名称').press('Enter')
   await expect(bucket(page, 'e2e-new-bucket')).toBeVisible()
-  await expect(page.locator('main header').getByTitle('e2e-new-bucket')).toBeVisible()
+  await expect(page.locator('main header:visible').getByTitle('e2e-new-bucket')).toBeVisible()
 })

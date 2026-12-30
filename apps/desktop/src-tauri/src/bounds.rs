@@ -65,9 +65,10 @@ pub fn save_state_atomic(path: &Path, state: &WindowState) -> std::io::Result<()
   Ok(())
 }
 
-pub fn update_persisted_theme(path: &Path, dark: bool) {
+/// `None` follows the system.
+pub fn update_persisted_theme(path: &Path, dark: Option<bool>) {
   let mut state = load_state(path).unwrap_or_default();
-  state.dark = Some(dark);
+  state.dark = dark;
   let _ = save_state_atomic(path, &state);
 }
 
@@ -221,7 +222,7 @@ mod tests {
       ..Default::default()
     };
     save_state_atomic(&path, &initial).unwrap();
-    update_persisted_theme(&path, false);
+    update_persisted_theme(&path, Some(false));
 
     let loaded = load_state(&path).unwrap();
     assert_eq!(loaded.dark, Some(false));

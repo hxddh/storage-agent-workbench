@@ -118,7 +118,7 @@ test('the result of other work does not answer or replace an open question', asy
     .setInputFiles({ name: 'slow.txt', mimeType: 'text/plain', buffer: Buffer.from('mine') })
   await uploading
   await row(page, 'storage-cost-summary.csv').click({ button: 'right' })
-  await page.getByRole('menu').getByRole('button', { name: '删除' }).click()
+  await page.getByRole('menu').getByRole('menuitem', { name: '删除' }).click()
   await expect(confirm(page)).toBeVisible()
   await api.put(BUCKET, 'reports/slow.txt', 'theirs')
   release()

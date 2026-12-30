@@ -1,5 +1,5 @@
 import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { apiJson, checkForUpdate, messageOf, qs, serverText, setServerTextLang } from './api'
 import {
   CHANGE_EVENT,
@@ -15,6 +15,7 @@ import { CopilotSidebar } from './components/CopilotSidebar'
 import { Dialog } from './components/Dialog'
 import { GovernanceOpsView } from './components/GovernanceOpsView'
 import { HomeView } from './components/HomeView'
+import { Kept } from './components/Kept'
 import {
   ConnectCloudModal,
   CopySyncModal,
@@ -26,6 +27,7 @@ import { Sidebar } from './components/Sidebar'
 import { SpaceAnalyticsView } from './components/SpaceAnalyticsView'
 import { guard, setDiscardPrompt } from './dirty'
 import { type Lang, t } from './i18n'
+import { IS_MAC, isTyping, mod, revealLabel } from './platform'
 import type {
   ActiveTab,
   BucketInfo,
@@ -44,8 +46,9 @@ function readPref(key: string, fallback: string): string {
   }
 }
 
-function writePref(key: string, value: string) {
+function writePref(key: string, value: string | null) {
   try {
+    if (value === null) return window.localStorage.removeItem(key)
     window.localStorage.setItem(key, value)
   } catch {
     // ignore
@@ -177,6 +180,21 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
   )
 }
 
+const DARK_QUERY = '(prefers-color-scheme: dark)'
+const useSystemDark = () =>
+  useSyncExternalStore(
+    (changed) => {
+      const query = window.matchMedia(DARK_QUERY)
+      query.addEventListener('change', changed)
+      return () => query.removeEventListener('change', changed)
+    },
+    () => window.matchMedia(DARK_QUERY).matches,
+  )
+
+const SIDEBAR = { min: 200, usual: 248, max: 480 }
+const clampSidebar = (width: number) =>
+  Math.round(Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, width)))
+
 const PLACE_KEY = 'sagent.place'
 interface Place {
   conn: string
@@ -184,6 +202,15 @@ interface Place {
   prefix: string
   tab: ActiveTab
 }
+/** What the browser's back key returns to. `step` counts up, so that a step can be taken back. */
+interface Step {
+  place: Place
+  step: number
+}
+const stepNow = () => window.history.state as Step | null
+const samePlace = (a: Place | undefined, b: Place) =>
+  a?.conn === b.conn && a.bucket === b.bucket && a.prefix === b.prefix && a.tab === b.tab
+
 /** In the order of the shortcuts. */
 const TABS: ActiveTab[] = ['home', 'objects', 'insights', 'governance']
 function lastPlace(): Place | null {
@@ -196,6 +223,40 @@ function lastPlace(): Place | null {
   }
 }
 
+/** Drag it, or use the arrow keys. A double click brings the usual width back. */
+function SidebarHandle(props: { lang: Lang; width: number; onWidth: (width: number) => void }) {
+  const set = (width: number) => props.onWidth(clampSidebar(width))
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: a separator that can be moved is not an <hr>.
+    <div
+      role="separator"
+      tabIndex={0}
+      aria-orientation="vertical"
+      aria-label={props.lang === 'zh' ? '侧边栏宽度' : 'Sidebar width'}
+      aria-valuemin={SIDEBAR.min}
+      aria-valuemax={SIDEBAR.max}
+      aria-valuenow={props.width}
+      onPointerDown={(e) => {
+        e.preventDefault()
+        e.currentTarget.setPointerCapture(e.pointerId)
+      }}
+      onPointerMove={(e) => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) set(e.clientX)
+      }}
+      onDoubleClick={() => set(SIDEBAR.usual)}
+      onKeyDown={(e) => {
+        const by = { ArrowLeft: -16, ArrowRight: 16 }[e.key]
+        if (!by) return
+        e.preventDefault()
+        set(props.width + by)
+      }}
+      className="group absolute inset-y-0 right-0 z-10 hidden w-1.5 cursor-col-resize outline-none md:block"
+    >
+      <div className="mx-auto h-full w-0.5 rounded-full transition-colors group-hover:bg-indigo-500/60 group-focus-visible:bg-indigo-500/60" />
+    </div>
+  )
+}
+
 export function App() {
   const [state, setState] = useState<WorkbenchState | null>(null)
   const [bootError, setBootError] = useState('')
@@ -203,7 +264,14 @@ export function App() {
     readPref('sagent.lang', 'zh') === 'en' ? 'en' : 'zh',
   )
   setServerTextLang(lang)
-  const [dark, setDark] = useState(() => readPref('sagent.dark', '1') !== '0')
+  /** What the person chose. Without a choice the system decides. */
+  const [theme, setTheme] = useState<'dark' | 'light' | null>(() => {
+    const own = readPref('sagent.theme', '')
+    return own === 'dark' || own === 'light' ? own : null
+  })
+  const systemDark = useSystemDark()
+  const dark = theme ? theme === 'dark' : systemDark
+  const toggleTheme = () => setTheme(dark ? 'light' : 'dark')
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(() => {
     if (typeof window !== 'undefined' && window.innerWidth < 768) return false
@@ -213,6 +281,11 @@ export function App() {
   const [activeConn, setActiveConn] = useState('sandbox')
   const [activeBucket, setActiveBucket] = useState('')
   const [prefix, setPrefix] = useState('')
+  /** Goes up when a name can now mean another account, so nothing a view keeps may stay. */
+  const [accountsNonce, setAccountsNonce] = useState(0)
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    clampSidebar(Number(readPref('sagent.sidebarWidth', '')) || SIDEBAR.usual),
+  )
   const [inspectedKey, setInspectedKey] = useState<string | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<string[]>([])
   const [checkupConn, setCheckupConn] = useState('')
@@ -254,9 +327,10 @@ export function App() {
     tab: 'new',
   })
   const [modelModalOpen, setModelModalOpen] = useState(false)
-  const [copyModal, setCopyModal] = useState<{ open: boolean; keys: string[] }>({
+  const [copyModal, setCopyModal] = useState<{ open: boolean; keys: string[]; prefix: string }>({
     open: false,
     keys: [],
+    prefix: '',
   })
   const [changesOpen, setChangesOpen] = useState(false)
   const [discard, setDiscard] = useState<((ok: boolean) => void) | null>(null)
@@ -328,11 +402,15 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
-    writePref('sagent.dark', dark ? '1' : '0')
+    writePref('sagent.theme', theme)
     if (IS_TAURI_RUNTIME) {
-      void invokeTauri('set_window_theme', { dark })
+      void invokeTauri('set_window_theme', { dark, follow: theme === null })
     }
-  }, [dark])
+  }, [dark, theme])
+
+  useEffect(() => {
+    writePref('sagent.sidebarWidth', String(sidebarWidth))
+  }, [sidebarWidth])
 
   useEffect(() => {
     writePref('sagent.lang', lang)
@@ -384,15 +462,6 @@ export function App() {
   }
 
   useEffect(() => {
-    const isTypingTarget = (target: HTMLElement | null) =>
-      Boolean(
-        target &&
-          (target.tagName === 'INPUT' ||
-            target.tagName === 'TEXTAREA' ||
-            target.tagName === 'SELECT' ||
-            target.isContentEditable),
-      )
-
     const isBlockingModalOpen = () => {
       const ov = overlayStateRef.current
       return (
@@ -456,10 +525,24 @@ export function App() {
           return
         }
         if (['1', '2', '3', '4'].includes(e.key)) {
-          if (!isBlockingModalOpen() && !isTypingTarget(e.target as HTMLElement | null)) {
+          if (!isBlockingModalOpen() && !isTyping(e.target)) {
             e.preventDefault()
-            guard(() => setActiveTab(TABS[Number(e.key) - 1]!))
+            setActiveTab(TABS[Number(e.key) - 1]!)
           }
+          return
+        }
+      }
+
+      // A browser has these keys itself. In the desktop app the page before the first one is the start
+      // screen, which nobody wants to go back to.
+      if (IS_TAURI_RUNTIME && !isTyping(e.target)) {
+        const back = IS_MAC ? plainMod && e.key === '[' : e.altKey && e.key === 'ArrowLeft'
+        const forward = IS_MAC ? plainMod && e.key === ']' : e.altKey && e.key === 'ArrowRight'
+        if (back || forward) {
+          e.preventDefault()
+          if (isBlockingModalOpen()) return
+          if (forward) window.history.forward()
+          else if ((stepNow()?.step ?? 0) > 0) window.history.back()
           return
         }
       }
@@ -476,7 +559,7 @@ export function App() {
           setTransfersOpen(false)
           return
         }
-        if (isTypingTarget(e.target as HTMLElement | null)) return
+        if (isTyping(e.target)) return
         if (ov.copilotOpen && window.innerWidth < 1280) {
           e.preventDefault()
           setCopilotOpen(false)
@@ -515,12 +598,9 @@ export function App() {
         action === 'tab:insights' ||
         action === 'tab:governance'
       ) {
-        if (
-          !isBlockingModalOpen() &&
-          !isTypingTarget(document.activeElement as HTMLElement | null)
-        ) {
+        if (!isBlockingModalOpen() && !isTyping(document.activeElement)) {
           const tab = action.slice(4) as ActiveTab
-          guard(() => setActiveTab(tab))
+          setActiveTab(tab)
         }
       }
     }
@@ -572,6 +652,65 @@ export function App() {
       // Without storage the page starts at the first bucket.
     }
   }, [activeConn, activeBucket, prefix, activeTab])
+
+  const placeRef = useRef<Place>({ conn: '', bucket: '', prefix: '', tab: 'home' })
+  const stepRef = useRef(stepNow()?.step ?? 0)
+  const booted = Boolean(state)
+  useEffect(() => {
+    if (!booted) return
+    const place: Place = { conn: activeConn, bucket: activeBucket, prefix, tab: activeTab }
+    const before = placeRef.current
+    placeRef.current = place
+    const now = stepNow()
+    if (samePlace(now?.place, place)) return
+    // The first bucket of a connection is chosen by the app. That is not a step of the person.
+    const chosen = before.bucket || !place.bucket || before.tab !== place.tab
+    stepRef.current = now?.place && chosen ? now.step + 1 : (now?.step ?? 0)
+    const next: Step = { place, step: stepRef.current }
+    if (now?.place && chosen) window.history.pushState(next, '')
+    else window.history.replaceState(next, '')
+  }, [booted, activeConn, activeBucket, prefix, activeTab])
+
+  const bucketsRef = useRef(bucketsByConn)
+  bucketsRef.current = bucketsByConn
+  const knownConnsRef = useRef(new Set<string>())
+  knownConnsRef.current = new Set(state?.connections.map((c) => c.id))
+  useEffect(() => {
+    let undoing = false
+    const onPop = (ev: PopStateEvent) => {
+      const target = ev.state as Step | null
+      if (undoing || !target?.place) {
+        undoing = false
+        return
+      }
+      const { place, step } = target
+      const from = placeRef.current
+      const stay = () => {
+        undoing = true
+        window.history.go(stepRef.current - step)
+      }
+      // The page must not change under a question that waits for an answer.
+      if (document.querySelector('[role="dialog"]')) return stay()
+      const go = (moved: boolean) => {
+        stepRef.current = step
+        if (moved && knownConnsRef.current.has(place.conn)) {
+          navigateLocation(place.conn, place.bucket, place.prefix)
+          setExpandedConns((m) => ({ ...m, [place.conn]: true }))
+          if (!bucketsRef.current[place.conn]) void loadBuckets(place.conn)
+        }
+        setActiveTab(place.tab)
+      }
+      if (
+        place.conn === from.conn &&
+        place.bucket === from.bucket &&
+        place.prefix === from.prefix
+      ) {
+        go(false)
+      } else guard(() => go(true), stay)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [navigateLocation, loadBuckets])
 
   const refreshState = useCallback(
     async (init = false): Promise<WorkbenchState | null> => {
@@ -665,6 +804,8 @@ export function App() {
       const { conn, bucket } = scopeRef.current
       const here = !places || places.some((p) => p.conn === conn && p.bucket === bucket)
       if (here && kind !== 'share') refreshSoon()
+      // The audit leaves out what a goal judges, whichever bucket the goal is about.
+      else if (kind === 'goal') setGovRefreshNonce((n) => n + 1)
     }
     window.addEventListener(CHANGE_EVENT, onChange)
     return () => {
@@ -685,7 +826,7 @@ export function App() {
           'ok',
           IS_TAURI_RUNTIME && detail.savedPath
             ? {
-                label: lang === 'zh' ? '在访达中显示' : 'Show in Finder',
+                label: revealLabel(lang),
                 onClick: () => {
                   void invokeTauri('reveal_in_finder', { path: detail.savedPath })
                 },
@@ -867,7 +1008,7 @@ export function App() {
     <button
       type="button"
       onClick={() => setSidebarOpen((v) => !v)}
-      title={`${t(lang, 'toggleSidebar')} (⌘B)`}
+      title={`${t(lang, 'toggleSidebar')} (${mod('B')})`}
       className={`btn-ghost mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-[margin] duration-150 ${
         sidebarOpen ? 'md:hidden' : ''
       } ${!sidebarOpen && IS_TAURI_MAC && !isFullscreen ? 'ml-[66px]' : ''}`}
@@ -882,7 +1023,7 @@ export function App() {
       <button
         type="button"
         onClick={() => setCopilotOpen((v) => !v)}
-        title="Agent (⌘L)"
+        title={`Agent (${mod('L')})`}
         className={`relative flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
           copilotOpen ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300' : 'btn-ghost'
         }`}
@@ -963,7 +1104,10 @@ export function App() {
 
         {/* Recessed macOS Left Rail (Overlay drawer on <768px so narrow screens never clip) */}
         {sidebarOpen && (
-          <div className="fixed inset-y-0 left-0 z-40 h-full bg-[var(--bg-sidebar)] shadow-2xl md:static md:z-auto md:bg-transparent md:shadow-none">
+          <div
+            className="fixed inset-y-0 left-0 z-40 h-full shrink-0 bg-[var(--bg-sidebar)] shadow-2xl md:relative md:inset-auto md:z-auto md:bg-transparent md:shadow-none"
+            style={{ width: sidebarWidth }}
+          >
             <Sidebar
               lang={lang}
               dark={dark}
@@ -985,7 +1129,7 @@ export function App() {
               version={state.version}
               availableUpdate={availableUpdate}
               onSelectTab={(tab) => {
-                guard(() => setActiveTab(tab))
+                setActiveTab(tab)
                 closeSidebarOnMobile()
               }}
               onCollapse={() => setSidebarOpen(false)}
@@ -994,7 +1138,7 @@ export function App() {
                 setPaletteOpen(true)
               }}
               onToggleLang={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
-              onToggleTheme={() => setDark((d) => !d)}
+              onToggleTheme={toggleTheme}
               onToggleTransfers={() => {
                 closeSidebarOnMobile()
                 setTransfersOpen((v) => !v)
@@ -1021,8 +1165,12 @@ export function App() {
                 guard(() => navigateLocation(connId, name, ''))
                 return true
               }}
-              onSelectBucket={(connId, bucket) => {
-                guard(() => navigateLocation(connId, bucket, ''))
+              onNotify={notify}
+              onSelectBucket={(connId, bucket, tab) => {
+                guard(() => {
+                  navigateLocation(connId, bucket, '')
+                  if (tab) setActiveTab(tab)
+                })
                 closeSidebarOnMobile()
               }}
               onDeleteConn={(connId) => {
@@ -1071,6 +1219,7 @@ export function App() {
                 setConnectModal({ open: true, tab })
               }}
             />
+            <SidebarHandle lang={lang} width={sidebarWidth} onWidth={setSidebarWidth} />
           </div>
         )}
 
@@ -1082,7 +1231,7 @@ export function App() {
           }`}
         >
           <main className="workspace-sheet flex min-w-0 flex-1 flex-col overflow-hidden">
-            {activeTab === 'home' ? (
+            <Kept active={activeTab === 'home'} className="h-full">
               <HomeView
                 lang={lang}
                 connections={state.connections}
@@ -1103,7 +1252,8 @@ export function App() {
                 onConnect={() => setConnectModal({ open: true, tab: 'new' })}
                 onNotify={notify}
               />
-            ) : !activeBucket ? (
+            </Kept>
+            {activeTab !== 'home' && !activeBucket && (
               <div className="flex h-full flex-col">
                 <div
                   data-tauri-drag-region="deep"
@@ -1134,83 +1284,99 @@ export function App() {
                   </button>
                 </div>
               </div>
-            ) : activeTab === 'objects' ? (
-              <ObjectExplorer
-                lang={lang}
-                conn={activeConn}
-                provider={activeConnInfo?.provider}
-                bucket={activeBucket}
-                prefix={prefix}
-                refreshNonce={viewRefreshNonce}
-                selectedKeys={selectedKeys}
-                modalOpen={anyModalOpen}
-                maxUploadBytes={
-                  activeConn === 'sandbox' ? state.sandboxMaxUploadBytes : state.maxUploadBytes
-                }
-                externalInspect={externalInspect}
-                onConsumeExternalInspect={() => setExternalInspect(null)}
-                headerLeading={headerLeading}
-                headerTrailing={copilotTrigger}
-                onPrefixChange={handlePrefixChange}
-                onSelectedKeysChange={setSelectedKeys}
-                onInspectedKeyChange={setInspectedKey}
-                onOpenLakehouse={() =>
-                  guard(() => {
-                    setActiveTab('insights')
-                    setInsightsMode({ mode: 'lakehouse', nonce: Date.now() })
-                  })
-                }
-                onOpenCopySync={(keys) => setCopyModal({ open: true, keys })}
-                onAskCopilot={(p) => {
-                  setCopilotOpen(true)
-                  setQueuedPrompt(p)
-                }}
-                onNotify={notify}
-              />
-            ) : activeTab === 'insights' ? (
-              <SpaceAnalyticsView
-                lang={lang}
-                conn={activeConn}
-                provider={activeConnInfo?.provider}
-                bucket={activeBucket}
-                prefix={prefix}
-                refreshNonce={viewRefreshNonce}
-                initialMode={insightsMode}
-                onConsumeInitialMode={() => setInsightsMode(null)}
-                initialInventory={insightsInventory}
-                onConsumeInitialInventory={() => setInsightsInventory(null)}
-                headerLeading={headerLeading}
-                headerTrailing={copilotTrigger}
-                onDrillPrefix={handlePrefixChange}
-                onJumpToObject={(key) => {
-                  const slash = key.lastIndexOf('/')
-                  handlePrefixChange(slash >= 0 ? key.slice(0, slash + 1) : '')
-                  setActiveTab('objects')
-                  setExternalInspect({ key, tab: 'preview', nonce: Date.now() })
-                }}
-                onAskCopilot={(p) => {
-                  setCopilotOpen(true)
-                  setQueuedPrompt(p)
-                }}
-                onNotify={notify}
-              />
-            ) : (
-              <GovernanceOpsView
-                lang={lang}
-                conn={activeConn}
-                bucket={activeBucket}
-                prefix={prefix}
-                refreshNonce={govRefreshNonce}
-                focusTool={govFocusTool}
-                onConsumeFocusTool={() => setGovFocusTool(null)}
-                headerLeading={headerLeading}
-                headerTrailing={copilotTrigger}
-                onAskCopilot={(p) => {
-                  setCopilotOpen(true)
-                  setQueuedPrompt(p)
-                }}
-                onNotify={notify}
-              />
+            )}
+            {activeBucket && (
+              <Fragment key={accountsNonce}>
+                <Kept active={activeTab === 'objects'} className="h-full">
+                  <ObjectExplorer
+                    lang={lang}
+                    conn={activeConn}
+                    provider={activeConnInfo?.provider}
+                    bucket={activeBucket}
+                    prefix={prefix}
+                    refreshNonce={viewRefreshNonce}
+                    selectedKeys={selectedKeys}
+                    modalOpen={anyModalOpen}
+                    maxUploadBytes={
+                      activeConn === 'sandbox' ? state.sandboxMaxUploadBytes : state.maxUploadBytes
+                    }
+                    externalInspect={externalInspect}
+                    onConsumeExternalInspect={() => setExternalInspect(null)}
+                    headerLeading={headerLeading}
+                    headerTrailing={copilotTrigger}
+                    onPrefixChange={handlePrefixChange}
+                    onSelectedKeysChange={setSelectedKeys}
+                    onInspectedKeyChange={setInspectedKey}
+                    onOpenLakehouse={() => {
+                      setActiveTab('insights')
+                      setInsightsMode({ mode: 'lakehouse', nonce: Date.now() })
+                    }}
+                    onOpenInsights={(at) =>
+                      guard(() => {
+                        handlePrefixChange(at)
+                        setActiveTab('insights')
+                        setInsightsMode({ mode: 'space', nonce: Date.now() })
+                      })
+                    }
+                    onOpenCopySync={(keys, from) =>
+                      setCopyModal({ open: true, keys, prefix: from ?? prefix })
+                    }
+                    onAskCopilot={(p) => {
+                      setCopilotOpen(true)
+                      setQueuedPrompt(p)
+                    }}
+                    onNotify={notify}
+                  />
+                </Kept>
+                <Kept active={activeTab === 'insights'} className="h-full">
+                  <SpaceAnalyticsView
+                    lang={lang}
+                    conn={activeConn}
+                    provider={activeConnInfo?.provider}
+                    bucket={activeBucket}
+                    prefix={prefix}
+                    refreshNonce={viewRefreshNonce}
+                    initialMode={insightsMode}
+                    onConsumeInitialMode={() => setInsightsMode(null)}
+                    initialInventory={insightsInventory}
+                    onConsumeInitialInventory={() => setInsightsInventory(null)}
+                    headerLeading={headerLeading}
+                    headerTrailing={copilotTrigger}
+                    onDrillPrefix={(p) => guard(() => handlePrefixChange(p))}
+                    onJumpToObject={(key) =>
+                      guard(() => {
+                        const slash = key.lastIndexOf('/')
+                        handlePrefixChange(slash >= 0 ? key.slice(0, slash + 1) : '')
+                        setActiveTab('objects')
+                        setExternalInspect({ key, tab: 'preview', nonce: Date.now() })
+                      })
+                    }
+                    onAskCopilot={(p) => {
+                      setCopilotOpen(true)
+                      setQueuedPrompt(p)
+                    }}
+                    onNotify={notify}
+                  />
+                </Kept>
+                <Kept active={activeTab === 'governance'} className="h-full">
+                  <GovernanceOpsView
+                    lang={lang}
+                    conn={activeConn}
+                    bucket={activeBucket}
+                    prefix={prefix}
+                    refreshNonce={govRefreshNonce}
+                    focusTool={govFocusTool}
+                    onConsumeFocusTool={() => setGovFocusTool(null)}
+                    headerLeading={headerLeading}
+                    headerTrailing={copilotTrigger}
+                    onAskCopilot={(p) => {
+                      setCopilotOpen(true)
+                      setQueuedPrompt(p)
+                    }}
+                    onNotify={notify}
+                  />
+                </Kept>
+              </Fragment>
             )}
           </main>
 
@@ -1250,6 +1416,7 @@ export function App() {
             if (replaced) {
               // The same name can now be another account, so nothing on screen may stay.
               navigateLocation(name, '', '')
+              setAccountsNonce((n) => n + 1)
               userNavigatedRef.current = false
             }
             void refreshState(false).then(() => loadBuckets(name, replaced))
@@ -1287,14 +1454,14 @@ export function App() {
           open={copyModal.open}
           sourceConn={activeConn}
           sourceBucket={activeBucket}
-          sourcePrefix={prefix}
+          sourcePrefix={copyModal.prefix}
           sourceKeys={copyModal.keys}
           connections={state.connections}
           bucketsByConn={bucketsByConn}
           onEnsureBuckets={(connId) => {
             if (!bucketsByConn[connId]) void loadBuckets(connId, false)
           }}
-          onClose={() => setCopyModal({ open: false, keys: [] })}
+          onClose={() => setCopyModal((m) => ({ ...m, open: false, keys: [] }))}
           onStarted={() => setTransfersOpen(true)}
           onNotify={notify}
         />
@@ -1306,19 +1473,15 @@ export function App() {
           bucketsByConn={bucketsByConn}
           onClose={() => setPaletteOpen(false)}
           onSelectBucket={(c, b) => guard(() => navigateLocation(c, b, ''))}
-          onSelectTab={(tab) => guard(() => setActiveTab(tab))}
-          onOpenInsightsMode={(mode) =>
-            guard(() => {
-              setActiveTab('insights')
-              setInsightsMode({ mode, nonce: Date.now() })
-            })
-          }
-          onOpenGovTool={(tool, xrayUrl) =>
-            guard(() => {
-              setActiveTab('governance')
-              setGovFocusTool({ tool, xrayUrl, nonce: Date.now() })
-            })
-          }
+          onSelectTab={setActiveTab}
+          onOpenInsightsMode={(mode) => {
+            setActiveTab('insights')
+            setInsightsMode({ mode, nonce: Date.now() })
+          }}
+          onOpenGovTool={(tool, xrayUrl) => {
+            setActiveTab('governance')
+            setGovFocusTool({ tool, xrayUrl, nonce: Date.now() })
+          }}
           onOpenChanges={() => setChangesOpen(true)}
           onJumpUri={(u) => void jumpToUri(u)}
           onAskCopilot={(prompt) => {
@@ -1327,7 +1490,8 @@ export function App() {
           }}
           onOpenConnect={() => setConnectModal({ open: true, tab: 'new' })}
           onOpenModel={() => setModelModalOpen(true)}
-          onToggleTheme={() => setDark((d) => !d)}
+          onToggleTheme={toggleTheme}
+          onFollowSystem={() => setTheme(null)}
           onToggleCopilot={() => setCopilotOpen((v) => !v)}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
         />

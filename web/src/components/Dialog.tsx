@@ -86,7 +86,7 @@ export function Dialog(props: {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 dark:bg-black/45"
       onClick={closable ? props.onClose : undefined}
     >
       <div
@@ -105,7 +105,7 @@ export function Dialog(props: {
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="min-w-0">
-            <div className="flex items-center gap-2 text-[14.5px] font-semibold tracking-tight">
+            <div className="flex items-center gap-2 text-[14px] font-semibold tracking-tight">
               {props.title}
             </div>
             {props.subtitle && (

@@ -65,7 +65,7 @@ export function TrendLine(props: { lang: Lang; points: Point[] }) {
         <span style={{ color: 'var(--text-secondary)' }}>{summary}</span>
       </div>
       <div className="flex gap-2">
-        <div className="relative w-16 shrink-0 text-right font-mono-num text-[10.5px]">
+        <div className="relative w-16 shrink-0 text-right font-mono-num text-[11px]">
           {ticks.map((v) => (
             <span
               key={v}
@@ -138,7 +138,7 @@ export function TrendLine(props: { lang: Lang; points: Point[] }) {
         </div>
       </div>
       <div
-        className="mt-1.5 flex justify-between pl-18 font-mono-num text-[10.5px]"
+        className="mt-1.5 flex justify-between pl-18 font-mono-num text-[11px]"
         style={{ color: 'var(--text-muted)' }}
       >
         <span>{points[0]!.date.slice(0, 10)}</span>

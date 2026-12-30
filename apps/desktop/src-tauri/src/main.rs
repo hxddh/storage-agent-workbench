@@ -63,18 +63,21 @@ fn is_window_fullscreen(app: tauri::AppHandle) -> bool {
     .unwrap_or(false)
 }
 
-fn apply_window_theme(win: &tauri::WebviewWindow, dark: bool) {
-  let _ = win.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
+/// Without a choice of the person the window follows the system.
+fn apply_window_theme(win: &tauri::WebviewWindow, chosen: Option<bool>) {
+  let _ = win.set_theme(chosen.map(|dark| if dark { Theme::Dark } else { Theme::Light }));
+  let dark = chosen.unwrap_or_else(|| matches!(win.theme(), Ok(Theme::Dark)));
   let _ = win.set_background_color(Some(if dark { DARK_BG } else { LIGHT_BG }));
 }
 
 #[tauri::command]
-fn set_window_theme(app: tauri::AppHandle, dark: bool) {
+fn set_window_theme(app: tauri::AppHandle, dark: bool, follow: bool) {
+  let chosen = (!follow).then_some(dark);
   if let Some(win) = app.get_webview_window("main") {
-    apply_window_theme(&win, dark);
+    apply_window_theme(&win, chosen);
   }
   if let Some(path) = window_state_path() {
-    update_persisted_theme(&path, dark);
+    update_persisted_theme(&path, chosen);
   }
 }
 
@@ -172,8 +175,7 @@ fn window_state_path() -> Option<PathBuf> {
 
 fn restore_window_bounds_and_theme(win: &tauri::WebviewWindow) {
   let state = window_state_path().and_then(|p| load_state(&p));
-  let dark = state.as_ref().and_then(|s| s.dark).unwrap_or(true);
-  apply_window_theme(win, dark);
+  apply_window_theme(win, state.as_ref().and_then(|s| s.dark));
 
   let Some(state) = state else {
     let _ = win.center();

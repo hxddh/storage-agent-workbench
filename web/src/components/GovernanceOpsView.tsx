@@ -16,7 +16,7 @@ import {
 import { Fragment, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, dismissSuggestion, messageOf, qs, serverText } from '../api'
 import { CHANGE_EVENT, type ChangeEventDetail, useChanges } from '../changes'
-import { guard, useDirty } from '../dirty'
+import { useDirty } from '../dirty'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
   AuditFinding,
@@ -169,7 +169,10 @@ function SectionActions(props: {
           type="button"
           disabled={props.busy || !props.writable || !props.dirty}
           onClick={props.onSave}
-          className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 font-medium disabled:cursor-not-allowed disabled:opacity-45"
+          className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 font-medium disabled:cursor-not-allowed disabled:opacity-45 ${
+            props.dirty ? 'btn-primary border-transparent' : 'btn-ghost'
+          }`}
+          style={props.dirty ? undefined : { borderColor: 'var(--border-subtle)' }}
         >
           <Save className="h-3.5 w-3.5" />
           {props.saving ? t(props.lang, 'saving') : props.label}
@@ -186,7 +189,7 @@ export function GovernanceOpsView(props: {
   prefix: string
   refreshNonce?: number
   focusTool?: { tool: 'undelete' | 'cors' | 'xray'; xrayUrl?: string; nonce: number } | null
-  /** The tool was opened. Coming back later starts at the audit again. */
+  /** The tool was opened, so it is not opened again. */
   onConsumeFocusTool?: () => void
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
@@ -292,6 +295,8 @@ export function GovernanceOpsView(props: {
   }, [props.conn, props.bucket])
 
   const delPrefix = delWhole ? '' : props.prefix
+  /** The read whose answer is shown. Coming back to the list does not read it again. */
+  const delReadRef = useRef<unknown>(null)
   const loadDeleted = useCallback(async () => {
     if (!props.bucket) return
     const seq = ++delSeqRef.current
@@ -302,6 +307,7 @@ export function GovernanceOpsView(props: {
         `/api/deleted${qs({ conn: props.conn, bucket: props.bucket, prefix: delPrefix })}`,
       )
       if (delSeqRef.current !== seq) return
+      delReadRef.current = loadDeletedRef.current
       setDeleted(res.deleted)
       setDelTruncated(res.truncated)
       setDelSelected(new Set())
@@ -313,6 +319,8 @@ export function GovernanceOpsView(props: {
       if (delSeqRef.current === seq) setDelLoading(false)
     }
   }, [props.conn, props.bucket, delPrefix])
+  const loadDeletedRef = useRef(loadDeleted)
+  loadDeletedRef.current = loadDeleted
 
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const subTabRef = useRef(subTab)
@@ -354,7 +362,8 @@ export function GovernanceOpsView(props: {
       lastRefreshNonceRef.current = nextNonce
       void runAudit()
       if (subTabRef.current === 'config') void loadGovernance()
-      else if (subTabRef.current === 'undelete') void loadDeleted()
+      if (subTabRef.current === 'undelete') void loadDeleted()
+      else delReadRef.current = null
     }
   }, [props.refreshNonce, runAudit, loadGovernance, loadDeleted])
 
@@ -376,7 +385,7 @@ export function GovernanceOpsView(props: {
   }, [subTab, loadGovernance])
 
   useEffect(() => {
-    if (subTab === 'undelete') void loadDeleted()
+    if (subTab === 'undelete' && delReadRef.current !== loadDeleted) void loadDeleted()
   }, [subTab, loadDeleted])
 
   useEffect(() => {
@@ -639,7 +648,7 @@ export function GovernanceOpsView(props: {
                   key={item.id}
                   type="button"
                   title={item.label}
-                  onClick={() => guard(() => setSubTab(item.id === 'tools' ? lastTool : item.id))}
+                  onClick={() => setSubTab(item.id === 'tools' ? lastTool : item.id)}
                   className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition-all sm:px-3 ${
                     active ? 'shadow-xs' : 'opacity-70 hover:opacity-100'
                   }`}
@@ -688,7 +697,8 @@ export function GovernanceOpsView(props: {
               type="button"
               onClick={() => void runAudit()}
               title={t(props.lang, 'rescan')}
-              className="btn-primary flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium sm:px-3.5"
+              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[12px] font-medium sm:px-3"
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
               <span className="hidden sm:inline">{t(props.lang, 'rescan')}</span>
@@ -752,7 +762,7 @@ export function GovernanceOpsView(props: {
         {subTab === 'audit' && !auditLoading && !audit && auditError && (
           <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
             <XCircle className="h-6 w-6 text-rose-500" />
-            <div className="text-[13.5px] font-semibold text-rose-700 dark:text-rose-300">
+            <div className="text-[13px] font-semibold text-rose-700 dark:text-rose-300">
               {props.lang === 'zh' ? '安全审计扫描失败' : 'Governance audit failed'}
             </div>
             <div className="max-w-md text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -774,14 +784,19 @@ export function GovernanceOpsView(props: {
             {/* How many suggestions, and all fixes at once */}
             <div className="surface-card flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5">
               <div>
-                <div
-                  data-testid="audit-count"
-                  className="text-[14.5px] font-semibold tracking-tight"
-                >
+                <div data-testid="audit-count" className="text-[14px] font-semibold tracking-tight">
                   {props.lang === 'zh'
                     ? `${suggestions.length} 条建议`
                     : `${suggestions.length} suggestion${suggestions.length === 1 ? '' : 's'}`}
                   {!audit.complete && (props.lang === 'zh' ? '（没有查全）' : ' (incomplete)')}
+                </div>
+                <div
+                  data-testid="audit-at"
+                  className="mt-0.5 text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {props.lang === 'zh' ? '检查于 ' : 'Checked '}
+                  {new Date(audit.generatedAt).toLocaleString()}
                 </div>
                 <div className="mt-1.5 flex flex-wrap items-center gap-3 font-mono-num text-[12px]">
                   <span className="font-medium text-rose-600 dark:text-rose-400">
@@ -809,7 +824,7 @@ export function GovernanceOpsView(props: {
                 </button>
               )}
               <div
-                className="inline-flex items-center gap-0.5 rounded-xl p-1 text-[11.5px]"
+                className="inline-flex items-center gap-0.5 rounded-xl p-1 text-[12px]"
                 style={{ backgroundColor: 'var(--bg-elevated)' }}
               >
                 {(['all', 'critical', 'high', 'medium'] as const).map((sev) => (
@@ -854,7 +869,7 @@ export function GovernanceOpsView(props: {
             {audit.bucketsSampled > 0 && (
               <div
                 data-testid="audit-sampled"
-                className="px-1 text-[11.5px]"
+                className="px-1 text-[12px]"
                 style={{ color: 'var(--text-muted)' }}
               >
                 {props.lang === 'zh'
@@ -868,7 +883,7 @@ export function GovernanceOpsView(props: {
               totalIssues === 0 && audit.complete ? (
                 <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl py-14 text-center">
                   <CheckCircle2 className="h-9 w-9 text-emerald-500" />
-                  <div className="text-[13.5px] font-semibold">
+                  <div className="text-[13px] font-semibold">
                     {t(props.lang, 'zeroIssues')} ({auditAll ? props.conn : props.bucket})
                   </div>
                   <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -878,7 +893,7 @@ export function GovernanceOpsView(props: {
               ) : totalIssues === 0 ? (
                 <div className="surface-card flex flex-col items-center justify-center gap-2 rounded-2xl border-amber-500/25 py-14 text-center">
                   <AlertTriangle className="h-8 w-8 text-amber-500" />
-                  <div className="text-[13.5px] font-semibold text-amber-700 dark:text-amber-300">
+                  <div className="text-[13px] font-semibold text-amber-700 dark:text-amber-300">
                     {props.lang === 'zh'
                       ? `审计覆盖不完整 (${props.bucket})`
                       : `Incomplete audit coverage (${props.bucket})`}
@@ -915,7 +930,7 @@ export function GovernanceOpsView(props: {
                   <Fragment key={bucket}>
                     {auditAll && (
                       <div className="flex items-center justify-between gap-2 pt-1.5">
-                        <span className="min-w-0 truncate font-mono-num text-[12.5px] font-semibold">
+                        <span className="min-w-0 truncate font-mono-num text-[13px] font-semibold">
                           {bucket}
                         </span>
                         {fixes(list) > 0 && (
@@ -946,7 +961,7 @@ export function GovernanceOpsView(props: {
                           <div className="min-w-0 flex-1 space-y-1.5">
                             <div className="flex flex-wrap items-center gap-2">
                               <span
-                                className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${
+                                className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[11px] font-semibold ${
                                   SEV_CLS[f.severity] || SEV_CLS.info
                                 }`}
                               >
@@ -963,12 +978,12 @@ export function GovernanceOpsView(props: {
                               </span>
                             </div>
                             <p
-                              className="text-[12.5px] leading-relaxed"
+                              className="text-[13px] leading-relaxed"
                               style={{ color: 'var(--text-secondary)' }}
                             >
                               {loc.detail}
                             </p>
-                            <div className="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
+                            <div className="text-[12px] font-medium text-emerald-700 dark:text-emerald-400">
                               → {loc.remediation}
                             </div>
                           </div>
@@ -995,7 +1010,8 @@ export function GovernanceOpsView(props: {
                               <button
                                 type="button"
                                 onClick={() => void fixIt(f.bucket, f.fix!)}
-                                className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
+                                className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
+                                style={{ borderColor: 'var(--border-strong)' }}
                               >
                                 <Wrench className="h-3.5 w-3.5" />
                                 {props.lang === 'zh'
@@ -1020,7 +1036,7 @@ export function GovernanceOpsView(props: {
               </div>
             )}
             {covered.length > 0 && (
-              <details data-testid="audit-covered" className="px-1 text-[12.5px]">
+              <details data-testid="audit-covered" className="px-1 text-[13px]">
                 <summary className="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
                   {props.lang === 'zh'
                     ? `另有 ${covered.length} 项由你的目标判断，在首页处理`
@@ -1038,7 +1054,7 @@ export function GovernanceOpsView(props: {
               </details>
             )}
             {dismissed.length > 0 && (
-              <details data-testid="audit-dismissed" className="px-1 text-[12.5px]">
+              <details data-testid="audit-dismissed" className="px-1 text-[13px]">
                 <summary className="cursor-pointer" style={{ color: 'var(--text-muted)' }}>
                   {props.lang === 'zh'
                     ? `${dismissed.length} 条建议不再提醒`
@@ -1230,7 +1246,7 @@ export function GovernanceOpsView(props: {
                                 type="button"
                                 disabled={restoring}
                                 onClick={() => void restore([d.key])}
-                                className="rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-400"
+                                className="rounded-lg bg-emerald-500/12 px-2.5 py-1 text-[12px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-400"
                               >
                                 {t(props.lang, 'restoreNow')}
                               </button>
@@ -1258,7 +1274,7 @@ export function GovernanceOpsView(props: {
                   value={corsOrigin}
                   onChange={(e) => setCorsOrigin(e.target.value)}
                   placeholder="https://your-frontend.com"
-                  className="sm:col-span-2 rounded-xl border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                  className="sm:col-span-2 rounded-xl border px-3 py-2 text-[13px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -1267,7 +1283,7 @@ export function GovernanceOpsView(props: {
                 <select
                   value={corsMethod}
                   onChange={(e) => setCorsMethod(e.target.value)}
-                  className="rounded-xl border px-3 py-2 text-[12.5px] outline-none focus:border-indigo-500"
+                  className="rounded-xl border px-3 py-2 text-[13px] outline-none focus:border-indigo-500"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -1288,7 +1304,7 @@ export function GovernanceOpsView(props: {
                     ? '可选：实际对象 URL（留空则直接校验当前存储桶 CORS 规则）'
                     : 'Optional live object URL (leave empty to evaluate bucket CORS rules directly)'
                 }
-                className="w-full rounded-xl border px-3 py-2 text-[12.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                className="w-full rounded-xl border px-3 py-2 text-[13px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                 style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
               />
               <button
@@ -1342,13 +1358,13 @@ export function GovernanceOpsView(props: {
                   )}
                 </div>
                 <div
-                  className="text-[12.5px] leading-relaxed"
+                  className="text-[13px] leading-relaxed"
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   {serverText(corsResult.diagnosis)}
                 </div>
                 {!corsResult.allowed && !corsHere && (
-                  <div className="text-[12.5px] text-amber-700 dark:text-amber-300">
+                  <div className="text-[13px] text-amber-700 dark:text-amber-300">
                     {props.lang === 'zh'
                       ? `这个地址不属于当前打开的桶 ${props.bucket}。要修复，请先打开它所在的桶。`
                       : `This address is not of the open bucket ${props.bucket}. Open its bucket to fix it.`}
@@ -1390,7 +1406,7 @@ export function GovernanceOpsView(props: {
             {xrayResult && (
               <div className="surface-card space-y-4 rounded-2xl p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-[13.5px] font-semibold">
+                  <div className="flex items-center gap-2 text-[13px] font-semibold">
                     {xrayResult.status === 'expired' || xrayResult.valid === false ? (
                       <XCircle className="h-4.5 w-4.5 text-rose-500" />
                     ) : xrayResult.status === 'not-yet-valid' ? (
@@ -1461,11 +1477,11 @@ export function GovernanceOpsView(props: {
                           backgroundColor: 'var(--bg-canvas)',
                         }}
                       >
-                        <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           {label}
                         </div>
                         <div
-                          className="mt-0.5 truncate font-mono-num text-[11.5px] font-medium"
+                          className="mt-0.5 truncate font-mono-num text-[12px] font-medium"
                           title={String(val)}
                         >
                           {String(val)}
@@ -1501,7 +1517,7 @@ export function GovernanceOpsView(props: {
                               {serverText(issue.message ?? '')}
                             </div>
                             {issue.fix && (
-                              <div className="text-[11.5px] opacity-90">
+                              <div className="text-[12px] opacity-90">
                                 {props.lang === 'zh' ? '修复建议：' : 'Fix: '}
                                 {serverText(issue.fix)}
                               </div>
@@ -1512,7 +1528,7 @@ export function GovernanceOpsView(props: {
                     )}
                   </div>
                 )}
-                <details className="text-[11.5px]">
+                <details className="text-[12px]">
                   <summary
                     className="cursor-pointer select-none font-medium"
                     style={{ color: 'var(--text-muted)' }}
@@ -1641,7 +1657,7 @@ export function GovernanceOpsView(props: {
 
                 <div className="surface-card space-y-3.5 rounded-2xl p-5">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-[13.5px] font-semibold tracking-tight">
+                    <h3 className="text-[13px] font-semibold tracking-tight">
                       {t(props.lang, 'blockPublicAccess')}
                     </h3>
                     <SectionActions
@@ -1712,7 +1728,7 @@ export function GovernanceOpsView(props: {
                           <div className="min-w-0">
                             <div className="font-medium">{props.lang === 'zh' ? zh : en}</div>
                             <div
-                              className="font-mono-num text-[10.5px]"
+                              className="font-mono-num text-[11px]"
                               style={{ color: 'var(--text-muted)' }}
                             >
                               {flag}
@@ -1726,7 +1742,7 @@ export function GovernanceOpsView(props: {
 
                 <div className="surface-card space-y-3 rounded-2xl p-5">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-[13.5px] font-semibold tracking-tight">
+                    <h3 className="text-[13px] font-semibold tracking-tight">
                       {t(props.lang, 'bucketPolicyJson')}
                     </h3>
                     <SectionActions
@@ -1764,7 +1780,7 @@ export function GovernanceOpsView(props: {
                             ? '（空 — 当前未附加存储桶策略）'
                             : '(Empty — no bucket policy attached)'
                       }
-                      className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                      className="w-full rounded-xl border p-3 font-mono-num text-[12px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         borderColor: 'var(--border-subtle)',
@@ -1775,7 +1791,7 @@ export function GovernanceOpsView(props: {
 
                 <div className="surface-card space-y-3 rounded-2xl p-5">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-[13.5px] font-semibold tracking-tight">
+                    <h3 className="text-[13px] font-semibold tracking-tight">
                       {t(props.lang, 'corsRulesJson')}
                     </h3>
                     <SectionActions
@@ -1806,7 +1822,7 @@ export function GovernanceOpsView(props: {
                           cors: { value, base: d.cors?.base ?? gov.versions.cors },
                         }))
                       }}
-                      className="w-full rounded-xl border p-3 font-mono-num text-[11.5px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                      className="w-full rounded-xl border p-3 font-mono-num text-[12px] outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         borderColor: 'var(--border-subtle)',

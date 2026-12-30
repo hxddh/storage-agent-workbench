@@ -864,6 +864,21 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['A connection named "{}" already exists.', '名为 "$1" 的连接已经存在。'],
   ['Connection "{}" not found.', '找不到连接 "$1"。'],
   ['No active turn to steer', '现在没有正在进行的回答'],
+  // What S3 servers answer most often, in their own words.
+  [
+    'The AWS Access Key Id you provided does not exist in our records.',
+    '服务商没有这个 Access Key ID，请检查是否填对。',
+  ],
+  [
+    'The request signature we calculated does not match the signature you provided. Check your key and signing method.',
+    '签名不对，请检查 Secret Access Key 是否填对。',
+  ],
+  ['The specified bucket does not exist', '这个桶不存在。'],
+  ['The specified bucket does not exist.', '这个桶不存在。'],
+  ['The specified key does not exist.', '这个对象不存在。'],
+  ['Access Denied', '没有权限。'],
+  ['Access Denied.', '没有权限。'],
+  ['Object not found: {}', '找不到这个对象：$1'],
   ['Session not found', '找不到这个会话'],
   [
     'Connect an AI model in Settings to write SQL from text.',

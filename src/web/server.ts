@@ -401,12 +401,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     key: string[],
     work: (signal: AbortSignal) => Promise<T>,
   ) => {
-    const { value, cached } = await scans.get(
+    const { value, readAt } = await scans.get(
       JSON.stringify(key),
       { force: c.query.get('force') === '1', res: c.res },
       work,
     )
-    return { ...value, cached }
+    return { ...value, readAt }
   }
 
   const apply = async (id: string, confirmed: boolean, drop?: number[]) =>
