@@ -64,6 +64,17 @@ export function listChanges(
     .map(read)
 }
 
+/** Changes that wrote after this time, or are writing now. */
+export function changesSince(time: string): Change[] {
+  return getDb()
+    .prepare(
+      `SELECT * FROM change WHERE status = 'applying'
+         OR (status IN ('applied', 'partial') AND json_extract(body, '$.updatedAt') > ?)`,
+    )
+    .all(time)
+    .map(read)
+}
+
 /** Atomically take a pending change. Only one caller, in any process, can win. */
 export function claimChange(id: string): Change {
   return transact((db) => {

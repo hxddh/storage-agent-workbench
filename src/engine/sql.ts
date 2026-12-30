@@ -539,7 +539,7 @@ export async function queryCloudObjectSql(
 ): Promise<SqlQueryResult> {
   const start = Date.now()
   const tokens = checkSelect(sql)
-  const maxScanRows = clampRows(opts.maxScanRows, 5000, 50_000)
+  const maxScanRows = clampRows(opts.maxScanRows, 50_000, 50_000)
   const maxResultRows = clampRows(opts.maxResultRows, 1000, 5000)
   const { signal } = opts
 

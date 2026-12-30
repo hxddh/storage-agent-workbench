@@ -175,7 +175,7 @@ test('the connection check lists each read and what was answered', async ({ page
   await page.route('**/api/connections/bos/checkup**', (route) =>
     route.fulfill({
       json: {
-        version: '63.0.0',
+        version: '64.0.0',
         checkedAt: '2026-01-01T00:00:00Z',
         provider: 'bos',
         region: 'bj',
@@ -232,4 +232,52 @@ test('one failed poll does not stop the page', async ({ page, open, expectFailur
   await open()
   await home(page)
   await expect(page.getByTestId('overview-progress')).toContainText('刚刚读取', { timeout: 15_000 })
+})
+
+test('data without a rule is found, gets a goal, and then a rule', async ({ page, open }) => {
+  await open()
+  await home(page)
+  const section = page.getByTestId('unmanaged')
+  const row = page.getByTestId('unmanaged-folder')
+  await expect(section).toContainText('没有生命周期规则的目录')
+  await page.getByTestId('unmanaged-find').click()
+  await expect(row).toHaveCount(1)
+  await expect(row).toContainText('logs/ 从 2023-12-27 积累')
+  await expect(row).toContainText('prod-datalake')
+  await expect(section).toContainText('名称里没有日期，看不出')
+
+  await row.getByRole('button', { name: '设定保留多久' }).click()
+  await expect(form(page).getByLabel('桶', { exact: true })).toHaveValue('prod-datalake')
+  await expect(form(page).getByLabel('目录', { exact: true })).toHaveValue('logs/')
+  await form(page).getByLabel('多少天后删除').fill('90')
+  await expect(page.getByTestId('goal-preview')).toContainText('涉及 1 个桶')
+  await page.getByTestId('goal-save').click()
+  await expect(form(page)).toHaveCount(0)
+  await expect(row).toHaveCount(0)
+
+  await page.getByTestId('goal-fix').click()
+  await expect(changeDialog(page)).toContainText('goal-delete-90d-logs')
+  await changeDialog(page).getByTestId('change-confirm').click()
+  await expect(goal(page).getByTestId('goal-met')).toBeVisible()
+  await expect(section).toContainText('没有找到按日期积累')
+})
+
+test('a goal for the size leads to data without a rule, which can be hidden', async ({
+  page,
+  open,
+}) => {
+  await open()
+  await home(page)
+  await addGoal(page, '容量上限', async () => {
+    await form(page).getByLabel('桶', { exact: true }).fill('prod-datalake')
+    await form(page).getByLabel('每个桶最多').fill('0.0000001')
+  })
+  await page.getByTestId('goal-unmanaged').click()
+  const row = page.getByTestId('unmanaged-folder')
+  await expect(row).toHaveCount(1)
+  await row.getByRole('button', { name: '不再提示' }).click()
+  await expect(row).toHaveCount(0)
+  await page.reload()
+  await home(page)
+  await expect(page.getByTestId('unmanaged')).toContainText('没有找到按日期积累')
 })

@@ -1,11 +1,38 @@
 /** Read-only access to local files for the agent. */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { resolve } from 'node:path'
-import { isProtectedCredentialPath, redactSecrets } from '../safety/redact.js'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { expandUserPath, isProtectedCredentialPath, redactSecrets } from '../safety/redact.js'
+import { getHomeDir } from '../state/db.js'
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024
 const MAX_ENTRIES = 500
+
+const real = (path: string) => {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+const inside = (path: string, folder: string) => {
+  const rel = relative(folder, path)
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+/**
+ * The folder a person has to allow first, or undefined when the file belongs to the project. Text in
+ * a bucket could ask for any file. A project that is the whole home directory is not a limit.
+ */
+export function folderToAllow(cwd: string, path: string): string | undefined {
+  const file = real(expandUserPath(path, cwd))
+  const project = real(cwd)
+  if (inside(file, project) && !inside(real(homedir()), project)) return undefined
+  const home = real(getHomeDir())
+  if (inside(file, join(home, 'skills')) || file === join(home, 'MEMORY.md')) return undefined
+  const isFolder = existsSync(file) && statSync(file).isDirectory()
+  return isFolder ? file : dirname(file)
+}
 
 export function readLocalFile(params: {
   cwd: string
@@ -17,7 +44,7 @@ export function readLocalFile(params: {
   if (isProtectedCredentialPath(path, cwd)) {
     throw new Error(`"${path}" holds credentials or private state and is not readable here.`)
   }
-  const abs = resolve(cwd, path.replace(/^~(?=$|[\\/])/, homedir()))
+  const abs = expandUserPath(path, cwd)
   if (!existsSync(abs)) throw new Error(`File not found: ${abs}`)
   const st = statSync(abs)
   if (st.isDirectory()) {

@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ChangeView } from '../change/kernel.js'
-import { getDriver } from '../drivers/registry.js'
+import { getDriver, listConnections } from '../drivers/registry.js'
+import { goalInput } from '../goals/input.js'
+import { getGoal } from '../goals/store.js'
 import { getHomeDir } from '../state/db.js'
 
 /** `plan`: the agent reads and prepares changes, but nothing is applied during the turn. */
@@ -86,12 +88,42 @@ function spellings(input: unknown): unknown[] {
   return [input, { ...real, ...rest }, { ...rest, ...real }]
 }
 
+/** A goal is also judged by the one it replaces, and by every connection it is about. */
+function goalSpellings(input: unknown): unknown[] {
+  if (!input || typeof input !== 'object') return [input ?? {}]
+  const { goalId, exceptions: _e, ...now } = input as Record<string, unknown>
+  const before = typeof goalId === 'string' ? getGoal(goalId.trim()) : null
+  const about = [now, ...(before ? [goalInput(before)] : [])] as Array<Record<string, unknown>>
+  return [
+    input,
+    ...about.flatMap((goal) => {
+      const named = Array.isArray(goal.connections) ? goal.connections : []
+      const all = listConnections()
+        .filter((c) => !c.builtIn)
+        .map((c) => c.id)
+      const connections = named.length > 0 ? named : all
+      const buckets = Array.isArray(goal.buckets) && goal.buckets.length > 0 ? goal.buckets : ['*']
+      return [
+        goal,
+        ...connections.flatMap((c) => {
+          const connection = all.find((id) => id.toLowerCase() === String(c).toLowerCase()) ?? c
+          return buckets.flatMap((bucket) => [
+            { ...goal, connection, bucket },
+            { connection, bucket, ...goal },
+          ])
+        }),
+      ]
+    }),
+  ]
+}
+
 export function assertAllowed(rules: RegExp[], tool: string, input: unknown): void {
   if (rules.length === 0) return
   // Each step of a plan is judged alone, as if it had been proposed alone. The goal is only prose.
   const steps = tool === 'propose_change' && (input as { steps?: unknown } | null)?.steps
   const parts = Array.isArray(steps) ? steps : [input]
-  const texts = parts.flatMap(spellings).map((x) => `${tool} ${JSON.stringify(x)}`)
+  const spelled = tool === 'propose_goal' ? goalSpellings : spellings
+  const texts = parts.flatMap(spelled).map((x) => `${tool} ${JSON.stringify(x)}`)
   const rule = rules.find((r) => texts.some((text) => r.test(text)))
   if (rule) throw new DeniedError(`Blocked by your deny rule ${rule} in policy.json.`)
 }
@@ -102,7 +134,7 @@ export class PermissionGate {
   constructor(
     readonly mode: SafetyMode,
     private readonly prompter?: ApprovalPrompter,
-    /** External tools the person allowed for this session. */
+    /** External tools and local folders the person allowed for this session. */
     private readonly granted = new Set<string>(),
   ) {}
 
@@ -132,6 +164,26 @@ export class PermissionGate {
   ): Promise<{ decision: ApprovalDecision; drop?: number[] }> {
     const answer = await this.prompter!(req)
     return typeof answer === 'string' ? { decision: answer } : answer
+  }
+
+  /** Ask before reading a local file outside the project. Allowed for a session: that folder. */
+  async askRead(folder: string, path: string): Promise<void> {
+    const key = `read_file ${folder}`
+    if (this.granted.has(key)) return
+    const reason = `Read a local file outside the project: ${path}`
+    if (!this.prompter) {
+      throw new DeniedError(`${reason}: this needs a person's approval, and nobody can be asked.`)
+    }
+    const { decision } = await this.ask({
+      id: `ap_${randomUUID()}`,
+      tool: 'read_file',
+      reason,
+      preview: `File: ${path}\nFolder: ${folder}\nIts text goes to the AI model. "For this session" allows this folder.`,
+      sessionGrant: true,
+    })
+    if (decision === 'deny') throw new DeniedError(`The user declined: ${reason}`)
+    if (decision === 'dismissed') throw new DeniedError(`Nobody answered: ${reason}`)
+    if (decision === 'allow-session') this.granted.add(key)
   }
 
   /** Ask before an external MCP tool that is not declared read-only. */

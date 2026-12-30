@@ -368,6 +368,15 @@ export class SandboxStorageDriver implements StorageDriver {
       tags: { retention: '90d' },
     })
 
+    // Nobody has decided how long these stay. The first page finds them.
+    for (const day of ['2023-12-27', '2024-06-30', '2025-03-31', '2025-12-31', '2026-06-30']) {
+      this.putSeed(lake, `logs/gateway-${day}.jsonl.gz`, gzipSync(Buffer.from(sampleJsonl)), {
+        contentType: 'application/gzip',
+        contentEncoding: 'gzip',
+        lastModified: `${day}T23:59:00.000Z`,
+      })
+    }
+
     const csvText = [
       'prefix,object_count,total_gb,avg_kb,monthly_cost_usd,recommendation',
       'warehouse/orders_delta/,14200,1840.5,135840,42.33,Healthy Parquet sizing',
@@ -1165,6 +1174,10 @@ export class SandboxStorageDriver implements StorageDriver {
     tags: Record<string, string>,
   ): Promise<void> {
     this.getCurrent(bucketName, key).tags = { ...tags }
+  }
+
+  async getVersioning(bucketName: string): Promise<BucketGovernance['versioning']> {
+    return this.getBucket(bucketName).governance.versioning
   }
 
   async getBucketGovernance(bucketName: string): Promise<BucketGovernance> {

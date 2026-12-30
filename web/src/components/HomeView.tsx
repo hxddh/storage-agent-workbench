@@ -7,12 +7,20 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Sparkles,
   Trash2,
   Wrench,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
-import { fetchOverview, messageOf, refreshOverview, serverText } from '../api'
+import {
+  dismissUnmanaged,
+  fetchOverview,
+  findUnmanaged,
+  messageOf,
+  refreshOverview,
+  serverText,
+} from '../api'
 import { CHANGE_EVENT, type ChangeEventDetail, MAX_FIX, useChanges } from '../changes'
 import { formatBytes, formatTimeAgo, type Lang } from '../i18n'
 import type {
@@ -25,6 +33,7 @@ import type {
   Overview,
 } from '../types'
 import { GoalDialog } from './GoalDialog'
+import { UnmanagedSection } from './UnmanagedSection'
 
 const POLL_MS = 1500
 const RETRY_MS = 4000
@@ -60,7 +69,8 @@ function useOverview(connections: string, onError: (msg: string) => void) {
       if (me.gone) return
       setData(next)
       setError('')
-      if (next.progress.running) me.timer = window.setTimeout(() => void load('watch'), POLL_MS)
+      if (next.progress.running || next.unmanaged.running)
+        me.timer = window.setTimeout(() => void load('watch'), POLL_MS)
       else if (me.again) {
         me.again = false
         me.timer = window.setTimeout(() => void load(), 0)
@@ -102,7 +112,21 @@ function useOverview(connections: string, onError: (msg: string) => void) {
     live.current.again = true
     if (!live.current.busy) void load()
   }, [connections, load])
-  return { data, error, load }
+  /** Something that answers with the new state, and may go on in the background. */
+  const act = useCallback(
+    async (work: () => Promise<Overview>) => {
+      try {
+        const next = await work()
+        if (live.current.gone) return
+        setData(next)
+        if (!live.current.busy) void load('watch')
+      } catch (err) {
+        live.current.onError(messageOf(err))
+      }
+    },
+    [load],
+  )
+  return { data, error, load, act }
 }
 
 function BucketLine(props: {
@@ -157,6 +181,7 @@ function GoalCard(props: {
   onOpenBucket: (conn: string, bucket: string) => void
   onEdit: () => void
   onExcept: (b: GoalBucket) => void
+  onFindUnmanaged: (buckets: GoalBucket[]) => void
   onAskCopilot: (prompt: string) => void
 }) {
   const { goal: g, lang } = props
@@ -254,29 +279,45 @@ function GoalCard(props: {
                     : `Fix ${unmet.length} bucket${unmet.length === 1 ? '' : 's'}`}
             </button>
           ) : (
-            props.canAsk && (
+            <>
               <button
                 type="button"
-                onClick={() =>
-                  props.onAskCopilot(
-                    zh
-                      ? `这些桶超过了目标“${sentence}”：${unmet
-                          .slice(0, 20)
-                          .map((b) => `${b.connection}/${b.bucket}`)
-                          .join('、')}。请找出容量主要在哪里，并给出处理方案。`
-                      : `These buckets exceed the goal "${g.text}": ${unmet
-                          .slice(0, 20)
-                          .map((b) => `${b.connection}/${b.bucket}`)
-                          .join(', ')}. Find out what takes the space and propose a plan.`,
-                  )
-                }
+                data-testid="goal-unmanaged"
+                onClick={() => props.onFindUnmanaged(unmet)}
                 className={ghost}
                 style={edge}
               >
-                <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
-                {zh ? '让 Agent 分析' : 'Ask the Agent'}
+                <Search className="h-3.5 w-3.5" />
+                {zh ? '找没有规则管的数据' : 'Find data without a rule'}
               </button>
-            )
+              {props.canAsk && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    props.onAskCopilot(
+                      zh
+                        ? `这些桶超过了目标“${sentence}”：${unmet
+                            .slice(0, 20)
+                            .map((b) => `${b.connection}/${b.bucket}`)
+                            .join(
+                              '、',
+                            )}。请先查没有规则管的目录，再说明容量主要在哪里，并给出处理方案。`
+                        : `These buckets exceed the goal "${g.text}": ${unmet
+                            .slice(0, 20)
+                            .map((b) => `${b.connection}/${b.bucket}`)
+                            .join(
+                              ', ',
+                            )}. Look for unmanaged folders first, then find out what takes the space and propose a plan.`,
+                    )
+                  }
+                  className={ghost}
+                  style={edge}
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+                  {zh ? '让 Agent 分析' : 'Ask the Agent'}
+                </button>
+              )}
+            </>
           ))}
         <div className="flex shrink-0 items-center">
           <button
@@ -569,9 +610,10 @@ export function HomeView(props: {
 }) {
   const { lang } = props
   const zh = lang === 'zh'
-  const { data, error, load } = useOverview(JSON.stringify(props.connections), (msg) =>
+  const { data, error, load, act } = useOverview(JSON.stringify(props.connections), (msg) =>
     props.onNotify(msg, 'err'),
   )
+  const unmanagedAt = useRef<HTMLDivElement>(null)
   const [wish, setWish] = useState('')
   const [form, setForm] = useState<{
     id?: string
@@ -747,11 +789,34 @@ export function HomeView(props: {
                 onOpenBucket={props.onOpenBucket}
                 onEdit={() => setForm({ id: g.id, goal: g.input })}
                 onExcept={(b) => setForm({ id: g.id, goal: g.input, except: b })}
+                onFindUnmanaged={(buckets) => {
+                  void act(() =>
+                    findUnmanaged(
+                      buckets.map(({ connection, bucket }) => ({ connection, bucket })),
+                    ),
+                  )
+                  unmanagedAt.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }}
                 onAskCopilot={props.onAskCopilot}
               />
             ))}
           </div>
         </section>
+
+        {data && (
+          <div ref={unmanagedAt}>
+            <UnmanagedSection
+              lang={lang}
+              data={data.unmanaged}
+              many={many}
+              canAsk={props.canAsk}
+              onFind={() => void act(() => findUnmanaged())}
+              onGoal={(goal) => setForm({ goal })}
+              onDismiss={(...what) => void act(() => dismissUnmanaged(...what))}
+              onAskCopilot={props.onAskCopilot}
+            />
+          </div>
+        )}
 
         <Buckets
           lang={lang}

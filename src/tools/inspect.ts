@@ -20,6 +20,7 @@ import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import { goalInput } from '../goals/input.js'
 import { overview, refreshOverview } from '../goals/overview.js'
+import { findUnmanaged, unmanaged } from '../goals/unmanaged.js'
 import { type StorageTier, simulateStorageTransition } from '../storage/cost.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
 import { MAX_CHARS } from './output.js'
@@ -31,6 +32,7 @@ export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes. Ope
 - bucket_config (bucket: policy, CORS, lifecycle, public access, encryption... and the "versions" needed to change a section)
 - audit (all buckets, or one bucket: security, protection and cost findings)
 - goals: every goal of the person, and which buckets meet it. Read this before you judge or change a bucket
+- unmanaged (connection, bucket: optional): folders with dates in their names, such as logs/2023-12-27/, that no lifecycle rule and no goal looks after, oldest first. Names only: no size, and a date in a name is a hint, because rules count from the time an object was written. Use it when storage grows, when a size goal is exceeded, or when the person asks what can be cleaned up
 - overview: every bucket of every connection with size, objects and growth, largest growth first
 - space (bucket): whole-bucket size, cost and trend from the provider's monitoring, at any size. With prefix, also exact numbers for that folder within a fixed number of requests
 - inventory_discover (bucket); inventory_analyze (bucket, manifestKey, inventoryBucket): numbers from the provider's inventory files
@@ -51,6 +53,7 @@ const OPERATIONS = [
   'audit',
   'goals',
   'overview',
+  'unmanaged',
   'space',
   'inventory_discover',
   'inventory_analyze',
@@ -237,6 +240,26 @@ export async function inspectStorage(
         // Those that meet it are only counted.
         ...cut(g.buckets.filter((b) => mine(b) && (input.bucket || b.status !== 'met'))),
       })),
+    }
+  }
+
+  if (input.operation === 'unmanaged') {
+    const connection = input.connection && getDriver(input.connection).id
+    const which = {
+      connection: connection || undefined,
+      ...(input.bucket ? { bucket: input.bucket } : {}),
+    }
+    const time = AbortSignal.timeout(FOLDER_TIME_LIMIT_MS)
+    await findUnmanaged({ ...which, signal: signal ? AbortSignal.any([signal, time]) : time })
+    signal?.throwIfAborted()
+    const { folders, running: _running, done: _done, total: _total, ...rest } = unmanaged(which)
+    const limit = input.limit ?? 100
+    return {
+      folders: folders.slice(0, limit),
+      ...(folders.length > limit ? { foldersNotShown: folders.length - limit } : {}),
+      ...rest,
+      meaning:
+        'undated: folders without a rule whose names carry no date, so nothing is known about them. partly: buckets of which only a part was looked at. never: buckets not looked at, because the time ran out; ask for them one by one.',
     }
   }
 

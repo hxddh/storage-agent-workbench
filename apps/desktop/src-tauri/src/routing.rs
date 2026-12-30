@@ -132,7 +132,16 @@ pub fn is_audit_report_url(url_str: &str, sidecar_port: u16) -> bool {
   let Some(parsed) = parse_http_url(url_str.trim()) else {
     return false;
   };
-  parsed.path == "/api/audit/report.html"
+  parsed
+    .path
+    .strip_prefix("/api/audit/")
+    .and_then(|rest| rest.strip_suffix("/report.html"))
+    .is_some_and(|id| {
+      !id.is_empty()
+        && id
+          .chars()
+          .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    })
 }
 
 fn query_contains_token_param(query: &str) -> bool {
@@ -237,15 +246,25 @@ mod tests {
 
     // Exact audit report path check
     assert!(is_audit_report_url(
-      "http://127.0.0.1:17420/api/audit/report.html?conn=sandbox&bucket=demo",
+      "http://127.0.0.1:17420/api/audit/0a1b2c3d4e5f6071/report.html",
+      17420
+    ));
+    assert!(is_audit_report_url(
+      "http://127.0.0.1:17420/api/audit/demo/report.html",
+      17420
+    ));
+    for path in ["report.html", "/report.html", "a/b/report.html", "../report.html", "a%2Fb/report.html"] {
+      assert!(!is_audit_report_url(
+        &format!("http://127.0.0.1:17420/api/audit/{path}"),
+        17420
+      ));
+    }
+    assert!(!is_audit_report_url(
+      "http://127.0.0.1:17420/api/audit/demo/report.html.evil",
       17420
     ));
     assert!(!is_audit_report_url(
-      "http://127.0.0.1:17420/api/audit/report.html.evil",
-      17420
-    ));
-    assert!(!is_audit_report_url(
-      "https://evil.example/api/audit/report.html",
+      "https://evil.example/api/audit/demo/report.html",
       17420
     ));
   }

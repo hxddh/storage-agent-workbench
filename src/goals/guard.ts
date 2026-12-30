@@ -4,12 +4,13 @@
  */
 import { ChangeError } from '../change/errors.js'
 import { eachLimit } from '../change/jobs.js'
-import type { ConfigSection, ConfigValues, PlanStep, SingleOp } from '../change/types.js'
+import { changesSince } from '../change/store.js'
+import type { Change, ConfigSection, ConfigValues, PlanStep, SingleOp } from '../change/types.js'
 import { getDriver, listConnections } from '../drivers/registry.js'
 import type { BucketGovernance, CloudProvider } from '../drivers/types.js'
 import { growthOf, judgeAccess, judgeLifecycle, perPrefix } from './evaluate.js'
 import { covers, exceptionsFor, goalText, reachesKey } from './scope.js'
-import { factsOf, historyOf, keyOf, listGoals, placeOf, storeOf } from './store.js'
+import { factsOf, historyOf, keyOf, listGoals, loadFacts, placeOf, storeOf } from './store.js'
 import type { Goal, GoalException, Problem } from './types.js'
 
 const DAY = 86_400_000
@@ -85,7 +86,8 @@ interface At {
 
 /**
  * The exceptions of a goal for this bucket, or undefined when the goal is not about it. The same
- * bucket can be reached through another connection than the one the goal names.
+ * bucket can be reached through another connection than the one the goal names. Only a connection
+ * whose buckets were listed, without this one, is known not to have it.
  */
 function exceptionsAt(goal: Goal, at: At): GoalException[] | undefined {
   const store = storeOf(at.connection)
@@ -99,7 +101,8 @@ function exceptionsAt(goal: Goal, at: At): GoalException[] | undefined {
       id === at.connection ||
       goal.scope.buckets.includes(at.bucket) ||
       keyOf(id) === keyOf(at.connection) ||
-      factsOf(keyOf(id), at.bucket),
+      factsOf(keyOf(id), at.bucket) ||
+      loadFacts(keyOf(id)).size === 0,
   )
   if (!names.some((id) => covers(goal, id, at.bucket))) return undefined
   const found = names.flatMap((id) => exceptionsFor(goal, id, at.bucket))
@@ -128,8 +131,9 @@ function breaks(
   exceptions: GoalException[],
   step: Step,
   gov: BucketGovernance | undefined,
-  /** What this and the earlier steps add to the bucket. */
-  added: number,
+  /** What this step adds to the bucket, and what it adds together with everything not measured yet. */
+  adds: number,
+  unmeasured: () => number,
 ): string | undefined {
   const { op } = step
   const { rule } = goal
@@ -178,9 +182,10 @@ function breaks(
       keep,
     )
   }
-  if (rule.kind === 'capacity' && added > 0) {
-    // A provider reports no size for an empty bucket.
+  if (rule.kind === 'capacity' && adds > 0) {
+    // A provider reports no size for an empty bucket. What was written here still counts.
     const history = historyOf(placeOf(at.connection), at.bucket)
+    const added = unmeasured()
     if (rule.maxBytes && (history.at(-1)?.bytes ?? 0) + added > rule.maxBytes) {
       return 'The bucket would become larger than that.'
     }
@@ -196,12 +201,53 @@ function addedBytes({ op, risks }: Step): number {
   const freed = (i: { destSize?: number }) =>
     risks.some((r) => r.code === 'overwrite') ? (i.destSize ?? 0) : 0
   if (op.kind === 'copy') return op.items.reduce((n, i) => n + i.size - freed(i), 0)
+  if (op.kind === 'delete') {
+    // A delete that keeps the old version frees nothing.
+    return -op.items.reduce((n, i) => n + (op.versioned && !i.versionId ? 0 : (i.size ?? 0)), 0)
+  }
   return op.kind === 'put' ? (op.size ?? 0) - freed(op) : 0
 }
 
-export async function assertGoalsKept(steps: Step[]): Promise<void> {
+/** What changes made here added since the provider last measured the bucket. */
+function addedSince(at: At): number {
+  const measured = factsOf(keyOf(at.connection), at.bucket)?.totals
+  const last = historyOf(placeOf(at.connection), at.bucket).at(-1)?.date
+  const since = measured && !('error' in measured) ? measured.asOf : last ? `${last}T24` : ''
+  const store = storeOf(at.connection)
+  const here = (s: Step) => {
+    const to = writtenPlace(s)
+    try {
+      return to.bucket === at.bucket && storeOf(to.connection) === store
+    } catch {
+      return false
+    }
+  }
+  const failed = (c: Pick<Change, 'receipt'>) => new Set(c.receipt?.problems.map((p) => p.key))
+  return changesSince(since)
+    .flatMap((c): Array<Step & Pick<Change, 'receipt'>> => {
+      if (c.op.kind === 'goal') return []
+      if (c.op.kind !== 'plan') return [{ ...c, op: c.op }]
+      return c.op.steps.filter((s) => ['applied', 'partial', 'applying'].includes(s.status ?? ''))
+    })
+    .filter(here)
+    .reduce((n, s) => {
+      const { op } = s
+      const not = failed(s)
+      const done =
+        op.kind === 'copy' || op.kind === 'delete'
+          ? ({
+              ...op,
+              items: (op.items as Array<{ key: string }>).filter((i) => !not.has(i.key)),
+            } as SingleOp)
+          : op
+      return n + addedBytes({ ...s, op: done })
+    }, 0)
+}
+
+/** Throws when a goal would be broken. Returns what could not be checked. */
+export async function assertGoalsKept(steps: Step[]): Promise<string[]> {
   const goals = listGoals()
-  if (goals.length === 0) return
+  if (goals.length === 0) return []
   // A bucket is the same one through every connection that reaches it.
   const asked = steps.flatMap((step) => {
     const at = writtenPlace(step)
@@ -223,11 +269,25 @@ export async function assertGoalsKept(steps: Step[]): Promise<void> {
     settings.set(id, await getDriver(at.connection).getBucketGovernance(at.bucket))
   })
   const added = new Map<string, number>()
-  for (const { step, id, about } of asked) {
-    added.set(id, (added.get(id) ?? 0) + addedBytes(step))
+  const written = new Map<string, number>()
+  const notes = new Set<string>()
+  for (const { step, at, id, about } of asked) {
+    const adds = addedBytes(step)
+    added.set(id, (added.get(id) ?? 0) + adds)
+    const unmeasured = () => {
+      if (!written.has(id)) written.set(id, addedSince(at))
+      return written.get(id)! + added.get(id)!
+    }
     const gov = settings.get(id)
     for (const { goal, exceptions } of about) {
-      const why = breaks(goal, exceptions, step, gov, added.get(id)!)
+      const why = breaks(goal, exceptions, step, gov, adds, unmeasured)
+      if (goal.rule.kind === 'capacity' && adds > 0) {
+        if (historyOf(placeOf(at.connection), at.bucket).length === 0) {
+          notes.add(
+            `The size of "${at.bucket}" is not known, so for the goal "${goalText(goal)}" only what was written here counts.`,
+          )
+        }
+      }
       if (!why) continue
       throw new ChangeError(
         'goal',
@@ -239,4 +299,5 @@ export async function assertGoalsKept(steps: Step[]): Promise<void> {
       settings.set(id, withSection(gov, step.op.section, step.op.after))
     }
   }
+  return [...notes]
 }

@@ -36,6 +36,7 @@ import { overview, refreshOverview } from './goals/overview.js'
 import { goalText } from './goals/scope.js'
 import { listGoals } from './goals/store.js'
 import type { Goal, GoalSpec } from './goals/types.js'
+import { findUnmanaged, unmanaged } from './goals/unmanaged.js'
 import { startMcpServer } from './mcp-server.js'
 import {
   type ApprovalDecision,
@@ -68,6 +69,7 @@ Goals (what must stay true about your buckets):
                                         List them, or move them as a JSON file
   sagent check [--goals file.json]      Read the buckets now. Exit 2 when a goal is not met, 3 when
                                         something could not be checked
+  sagent unmanaged [bucket]             Folders with dates in their names that no rule looks after
 
 Read:
   sagent s3 connections | test | ls [bucket[/prefix]] | stat <bucket/key> | head <bucket/key> | config <bucket>
@@ -131,6 +133,7 @@ const COMMANDS: Record<string, { flags: Flag[]; args: number }> = {
   audit: { flags: ['connection', 'demo', 'report', 'fail-on', 'json'], args: 1 },
   goals: { flags: ['json'], args: 2 },
   check: { flags: ['goals', 'connection', 'json'], args: 0 },
+  unmanaged: { flags: ['connection', 'json'], args: 1 },
   s3: { flags: ['connection', 'limit', 'json'], args: 2 },
   'explain-url': { flags: ['json'], args: 1 },
   cost: { flags: ['objects', 'avg-kb', 'from', 'to', 'days', 'json'], args: 0 },
@@ -679,6 +682,38 @@ async function runCheck(
   process.exitCode = result.goals.some((g) => g.counts.unmet > 0) ? 2 : unread ? 3 : 0
 }
 
+async function runUnmanaged(
+  bucket: string | undefined,
+  name: string | undefined,
+  json: boolean,
+): Promise<void> {
+  const which = { connection: name ? getDriver(name).id : undefined, bucket }
+  await findUnmanaged(which)
+  const { running: _running, done: _done, total: _total, ...found } = unmanaged(which)
+  if (bucket && !found.readAt && found.failures.length === 0) {
+    throw new UsageError(`No connection shows the bucket "${bucket}".`)
+  }
+  const unread = [
+    ...found.failures.map((f) => ({ at: f.connection, error: f.error })),
+    ...found.notRead.map((f) => ({ at: `${f.connection}/${f.bucket}`, error: f.error })),
+  ]
+  if (unread.length > 0) process.exitCode = 3
+  if (json) return print(found)
+  for (const f of found.folders) {
+    const until = f.until ? `to ${f.until}` : 'newest not seen'
+    const mixed = f.mixed ? yellow(' also holds names without a date') : ''
+    console.log(
+      `${plain(`${f.connection}/${f.bucket}/${f.prefix}`)}  ${dim(`from ${f.since} ${until}`)}${mixed}`,
+    )
+  }
+  if (found.folders.length === 0) console.log('No dated folder without a rule was found.')
+  if (found.undated > 0) {
+    console.log(dim(`${found.undated} more folders have no rule and no date in their names.`))
+  }
+  if (found.partly > 0) console.log(dim(`${found.partly} buckets were looked at only in part.`))
+  for (const u of unread) console.error(`${yellow('!')} ${plain(`${u.at}: ${u.error}`)}`)
+}
+
 async function main(): Promise<void> {
   const { command, args, values } = parseCommandLine(process.argv.slice(2))
   if (values.version) return console.log(`sagent ${APP_VERSION}`)
@@ -712,6 +747,8 @@ async function main(): Promise<void> {
       return runGoals(args, json)
     case 'check':
       return runCheck(values, json)
+    case 'unmanaged':
+      return runUnmanaged(args[0], values.connection, json)
     case 's3':
       return runS3(args, values)
     case 'explain-url': {

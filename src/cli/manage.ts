@@ -1,6 +1,7 @@
 /**
  * CLI setup and upkeep: `sagent setup`, `storage`, `doctor`, `mcp config`, `update`, `uninstall`.
  */
+
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -22,8 +23,10 @@ import {
   modelAccess,
   type ProviderName,
   parseModelSpec,
+  resolveLanguageModel,
   verifyModelConnection,
 } from '../agent/model.js'
+import { checkModel } from '../agent/model-check.js'
 import { createDriverFromProfile, listConnections, PROVIDER_CATALOG } from '../drivers/registry.js'
 import { checkConnection } from '../engine/checkup.js'
 import { APP_VERSION } from '../generated/assets.js'
@@ -359,6 +362,19 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
         ok(
           `${parsed.provider}/${parsed.modelId} reachable (${res.latencyMs}ms · ${res.models.length} models)`,
         )
+        console.log(c.dim('      Trying four small tasks on demo data…'))
+        const tasks = await checkModel(resolveLanguageModel(modelSpec))
+        for (const t of tasks) {
+          const mark = t.ok ? c.green('✓') : c.red('✗')
+          console.log(`      ${mark} ${t.what} ${c.dim(`(${t.seconds}s)`)}`)
+          if (t.detail) console.log(`        ${t.detail}`)
+        }
+        const passed = tasks.filter((t) => t.ok).length
+        if (passed < tasks.length) {
+          warn(
+            `This model passed ${passed} of ${tasks.length} tasks. Look closely at what it proposes, or choose another model.`,
+          )
+        }
       } else {
         failed(
           `${parsed.provider}/${parsed.modelId} check failed: ${res.error}${res.hint ? ` (${res.hint})` : ''}`,
@@ -411,7 +427,7 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
     console.log('')
     console.log(
       c.dim(
-        'Tip: run "sagent doctor --live" to try what each connection can read. The output has no keys and no bucket names.',
+        'Tip: run "sagent doctor --live" to try what each connection can read. The output has no keys, accounts, bucket or object names.',
       ),
     )
   }

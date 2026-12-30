@@ -49,12 +49,16 @@ export function createDriverFromProfile(profile: StorageProfile): StorageDriver 
   return new S3StorageDriver(asBosProfile(profile))
 }
 
+/** AWS runs separate clouds: a bucket name in one says nothing about the others. */
+const partitionOf = (region: string | undefined) =>
+  /^(cn|us-gov|us-iso[a-z]*|eu-isoe|eusc)-/.exec(region ?? '')?.[0].replace(/^(.*)-$/, '-$1') ?? ''
+
 /** Which provider, endpoint and account a connection name stands for right now. */
 export function connectionTarget(connectionId: string): { place: string; account: string } {
   if (connectionId === 'sandbox') return { place: 'sandbox', account: '' }
-  const { provider, endpoint, accessKeyId } = resolveStorageProfile(connectionId)
+  const { provider, endpoint, region, accessKeyId } = resolveStorageProfile(connectionId)
   return {
-    place: `${provider} ${endpoint?.trim() ?? ''}`,
+    place: `${provider}${provider === 'aws' ? partitionOf(region) : ''} ${endpoint?.trim() ?? ''}`,
     account: createHash('sha256').update(accessKeyId).digest('hex').slice(0, 16),
   }
 }

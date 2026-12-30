@@ -56,6 +56,41 @@ jobs:
           tar -czf release-artifacts/sagent-linux-x64.tar.gz -C dist-bin sagent
           node scripts/smoke-release.mjs release-artifacts/sagent-linux-x64.tar.gz
 
+  real-servers:
+    name: Real S3 servers (MinIO, Versity Gateway)
+    runs-on: ubuntu-latest
+    env:
+      # MinIO publishes no programs of its community edition any more, so both are built here.
+      MINIO: github.com/minio/minio@7aac2a2c5b7c
+      VERSITYGW: github.com/versity/versitygw/cmd/versitygw@v1.12.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/cache@v4
+        id: servers
+        with:
+          path: ~/s3-servers
+          key: s3-servers-${{ runner.os }}-${{ env.MINIO }}-${{ env.VERSITYGW }}
+      - uses: actions/setup-go@v5
+        if: steps.servers.outputs.cache-hit != 'true'
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Build the servers
+        if: steps.servers.outputs.cache-hit != 'true'
+        run: |
+          export GOBIN="$HOME/s3-servers"
+          go install "$MINIO"
+          go install "$VERSITYGW"
+      - run: pnpm install --frozen-lockfile
+      - run: S3_SERVERS="$HOME/s3-servers" pnpm test:servers
+
   desktop-check:
     name: Desktop Rust Check (macOS arm64)
     runs-on: macos-15

@@ -356,8 +356,10 @@ function lifecycleFindings(facts: BucketFacts, now: number): Draft[] {
     const coverage = lifecycleReadable
       ? ruleCoverage(rules, 'abortIncompleteMultipartDays')
       : undefined
+    // MinIO aborts them by a setting of the server and refuses a rule for it.
+    const serverAborts = driver.provider === 'minio'
     const fix: Pick<Draft, 'fix'> =
-      canFix && coverage !== 'all' ? { fix: 'add_abort_multipart_rule' } : {}
+      canFix && coverage !== 'all' && !serverAborts ? { fix: 'add_abort_multipart_rule' } : {}
     if (old.length > 0) {
       out.push({
         severity: 'high',
@@ -368,10 +370,12 @@ function lifecycleFindings(facts: BucketFacts, now: number): Draft[] {
         remediation:
           coverage === 'all'
             ? 'An abort rule exists. Abort what it does not reach yet.'
-            : 'Abort old uploads and add a lifecycle rule that aborts them after 7 days.',
+            : serverAborts
+              ? 'Abort old uploads. MinIO aborts them itself after the time in stale_uploads_expiry.'
+              : 'Abort old uploads and add a lifecycle rule that aborts them after 7 days.',
         ...fix,
       })
-    } else if (coverage === 'none' || coverage === 'some') {
+    } else if (!serverAborts && (coverage === 'none' || coverage === 'some')) {
       out.push({
         severity: coverage === 'none' ? 'medium' : 'info',
         category: 'cost',

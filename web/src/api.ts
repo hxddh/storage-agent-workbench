@@ -225,6 +225,10 @@ export const previewGoal = (goal: GoalInput, id: string | undefined, read: boole
 export const fetchOverview = () => apiJson<Overview>('/api/overview')
 
 /** Reads again what is old, or everything. Answers at once. */
+export const findUnmanaged = (buckets?: Array<{ connection: string; bucket: string }>) =>
+  post<Overview>('/api/unmanaged/find', { buckets })
+export const dismissUnmanaged = (conn: string, prefix: string, buckets: string[]) =>
+  post<Overview>('/api/unmanaged/dismiss', { conn, prefix, buckets })
 export const refreshOverview = (force = false) => post<Overview>('/api/overview/refresh', { force })
 
 export const dismissSuggestion = (conn: string, bucket: string, code: string, on: boolean) =>

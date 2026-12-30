@@ -71,6 +71,7 @@ export function bucketOf(
       return { stream: Readable.from([read(key)]), size: read(key).length }
     },
     listObjectVersions: async () => ({ versions: [], truncated: false }),
+    getVersioning: async () => 'Disabled',
     listMultipartUploads: async () => ({ uploads: [], truncated: false }),
     ...opts.over,
   } as unknown as StorageDriver

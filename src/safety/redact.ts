@@ -159,9 +159,16 @@ const PROTECTED_PATH_REGEXES: RegExp[] = [
   /(^|[\\/])\.mc[\\/]config\.json/i,
   /(^|[\\/])\.azure[\\/]/i,
   /(^|[\\/])gcloud[\\/](credentials|access_tokens|legacy_credentials|application_default_credentials)/i,
+  /(^|[\\/])\.(kube|docker|aliyun|tccli|gnupg|password-store|terraform\.d|huggingface)([\\/]|$)/i,
+  /(^|[\\/])\.config[\\/](gh|glab-cli|hub|doctl|op)([\\/]|$)/i,
+  /(^|[\\/])\.?(git-credentials|npmrc|yarnrc(\.yml)?|pypirc|pgpass|my\.cnf|s3cfg|boto|vault-token|terraformrc|passwd-s3fs|htpasswd)$/i,
+  /(^|[\\/])\.(cargo[\\/]credentials|claude[\\/]\.credentials|codex[\\/]auth\.json)/i,
+  /(^|[\\/])\.(m2[\\/]settings|gradle[\\/]gradle)[\w-]*\.(xml|properties)$/i,
+  /(^|[\\/])(id_(rsa|dsa|ecdsa|ed25519)[^\\/]*|[^\\/]+\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk))$/i,
+  /(^|[\\/])Library[\\/](Keychains|Cookies)([\\/]|$)/i,
 ]
 
-function expandUserPath(rawPath: string, cwd: string): string {
+export function expandUserPath(rawPath: string, cwd: string): string {
   if (rawPath === '~') return homedir()
   if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
     return resolve(homedir(), rawPath.slice(2))
@@ -178,9 +185,11 @@ function isProtectedNormalized(path: string): boolean {
     // The directory does not exist yet.
   }
   for (const raw of homes) {
-    const home = resolve(raw).replace(/\\/g, '/')
-    if (path === home || path.startsWith(`${home}/`)) {
-      return !path.startsWith(`${home}/skills/`) && path !== `${home}/MEMORY.md`
+    // macOS and Windows find a file under any spelling of its letters.
+    const home = resolve(raw).replace(/\\/g, '/').toLowerCase()
+    const at = path.toLowerCase()
+    if (at === home || at.startsWith(`${home}/`)) {
+      return !at.startsWith(`${home}/skills/`) && at !== `${home}/memory.md`
     }
   }
   return PROTECTED_PATH_REGEXES.some((re) => re.test(path))

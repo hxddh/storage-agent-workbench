@@ -1,12 +1,13 @@
 /**
  * Tries, one by one, what this app reads through a connection, and keeps what the provider answers.
- * Nothing is written. The result has no keys, and bucket and object names are replaced in it, so it
- * can be passed on.
+ * Nothing is written. Keys, names of buckets, objects, people and own hosts, and account numbers are
+ * replaced in the result, so it can be passed on.
  */
 import { isNotFound } from '../drivers/errors.js'
 import { providerWords } from '../drivers/shared.js'
 import type { GovernanceSection, StorageDriver } from '../drivers/types.js'
 import { APP_VERSION } from '../generated/assets.js'
+import { OWN_HOSTS } from '../goals/store.js'
 import { redactSecrets } from '../safety/redact.js'
 
 export interface CheckupItem {
@@ -53,12 +54,65 @@ async function within<T>(work: Promise<T>): Promise<T> {
   }
 }
 
+const escaped = (s: string) => s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')
+
+/** What providers and SDKs put into messages about who asked for what. */
+const PRIVATE: Array<[RegExp, string]> = [
+  [/\b(?:arn|acs|qcs):[\w-]*:(?:<[^<>]*>|[^\s"'<>,;])*/g, '<resource>'],
+  [/[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}/gi, '<email>'],
+  [/\b(?:AKIA|ASIA|AROA|AIDA|LTAI|AKID|ALTAK)[\w-]{8,}/g, '<key id>'],
+  // Account numbers have 10 to 20 digits, or are 32 or 64 hex digits.
+  [/(?<![\w.])\d{10,20}(?![\w.])/g, '<account>'],
+  [/(?<![0-9a-z])(?:[0-9a-f]{64}|[0-9a-f]{32})(?![0-9a-z])/gi, '<account>'],
+  [/(?<![\d.])(?!127\.)\d{1,3}(?:\.\d{1,3}){3}(?![\d.])/g, '<address>'],
+]
+
+/** Every way an object name appears in a URL or a message. */
+function spellingsOf(name: string): string[] {
+  const path = name.split('/').map(encodeURIComponent).join('/')
+  const strict = path.replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)
+  const all = [name, path, strict, strict.replaceAll('%20', '+'), encodeURIComponent(name)]
+  all.push(encodeURI(name), JSON.stringify(name).slice(1, -1))
+  return [...new Set(all)]
+}
+
+/** Replaces private names in text. A name inside a longer word is only a part of that word. */
+function hider() {
+  const names: Array<{ find: RegExp; name: string; label: string }> = []
+  return {
+    add(name: string | undefined, label: string) {
+      for (const text of name ? spellingsOf(name) : []) {
+        const find = new RegExp(`(?<![A-Za-z0-9])${escaped(text)}(?![A-Za-z0-9])`, 'gi')
+        names.push({ find, name: text, label })
+      }
+      names.sort((a, b) => b.name.length - a.name.length)
+    },
+    hide(text: string) {
+      let out = redactSecrets(text)
+      for (const { find, label } of names) out = out.replace(find, label)
+      for (const [find, label] of PRIVATE) out = out.replace(find, label)
+      return out
+    },
+  }
+}
+
+/** The address, when it is one of the cloud itself. Another host can be the name of a company. */
+function publicHost(driver: StorageDriver): { host: string; own: boolean } {
+  const host = (driver.endpoint ?? '')
+    .replace(/^(https?:\/\/)?([^@/]*@)?/i, '')
+    .split('/')[0]!
+    .toLowerCase()
+  const known =
+    driver.provider === 'r2' ? /\.r2\.cloudflarestorage\.com$/ : OWN_HOSTS[driver.provider]
+  return { host, own: !host || Boolean(known?.test(host.replace(/:\d+$/, ''))) }
+}
+
 export async function checkConnection(driver: StorageDriver, bucket?: string): Promise<Checkup> {
-  const names: Array<[string, string]> = []
-  const hide = (text: string) => {
-    let out = redactSecrets(text)
-    for (const [name, label] of names) if (name) out = out.split(name).join(label)
-    return out
+  const { add, hide } = hider()
+  const { host, own } = publicHost(driver)
+  if (!own) {
+    add(host, '<own host>')
+    add(host.replace(/:\d+$/, ''), '<own host>')
   }
   const items: CheckupItem[] = []
   const attempt = async (what: string, run: () => Promise<string>): Promise<void> => {
@@ -74,11 +128,12 @@ export async function checkConnection(driver: StorageDriver, bucket?: string): P
   await attempt('List buckets', async () => {
     const buckets = await driver.listBuckets()
     name ||= buckets[0]?.name
+    for (const b of buckets) if (b.name !== name) add(b.name, '<other bucket>')
     return `${buckets.length} found`
   })
   if (name) {
     const target = name
-    names.push([target, '<bucket>'])
+    add(target, '<bucket>')
     let key: string | undefined
     await attempt('List objects', async () => {
       const page = await driver.listObjects(target, { maxKeys: 20 })
@@ -87,7 +142,7 @@ export async function checkConnection(driver: StorageDriver, bucket?: string): P
     })
     if (key) {
       const object = key
-      names.unshift([object, '<object>'], [encodeURIComponent(object), '<object>'])
+      add(object, '<object>')
       await attempt('Read an object', async () => {
         const stat = await driver.statObject(target, object)
         if (stat.size > 0) await driver.getObjectRange(target, object, 0, 0)
@@ -141,7 +196,7 @@ export async function checkConnection(driver: StorageDriver, bucket?: string): P
     checkedAt: new Date().toISOString(),
     provider: driver.provider,
     region: driver.region,
-    endpoint: hide((driver.endpoint ?? '').replace(/^(https?:\/\/)?[^@/]*@/, '$1')),
+    endpoint: hide((driver.endpoint ?? '').replace(/^(https?:\/\/)?[^@/]*@/i, '$1')),
     items,
   }
 }
