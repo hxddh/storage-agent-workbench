@@ -1,9 +1,11 @@
 /** The workbench behaves like an app: views keep their state, and keys, menus and Back work. */
 import type { Page } from '@playwright/test'
+import { startS3Server } from '../test/helpers/s3-server.js'
 import {
   browse,
   bucket,
   changeDialog,
+  discardDialog,
   expect,
   inspector,
   openGovernance,
@@ -264,4 +266,127 @@ test('an object that is gone is said once, in the language of the app', async ({
   await row(page, 'gone.txt').click()
   await expect(page.getByText(`找不到这个对象：${BUCKET}/notes/gone.txt`)).toHaveCount(1)
   await expect(page.getByText(/Object not found/)).toHaveCount(0)
+})
+
+test('a kept view does not miss what was changed while another bucket was open', async ({
+  page,
+  open,
+  api,
+}) => {
+  await api.put(BUCKET, 'gone.txt', 'x')
+  await open()
+  await expect(row(page, 'gone.txt')).toBeVisible()
+  await nav(page, '洞察').click()
+  await bucket(page, 'media-cdn-assets').click()
+  const seen = page.waitForResponse('**/api/state')
+  await api.change(BUCKET, { type: 'delete', items: [{ key: 'gone.txt' }] })
+  await seen
+  await bucket(page, BUCKET).click()
+  await nav(page, '文件').click()
+  await expect(row(page, 'events')).toBeVisible()
+  await expect(row(page, 'gone.txt')).toHaveCount(0)
+})
+
+test('nothing of the old account stays when a connection is replaced', async ({
+  page,
+  open,
+  api,
+  expectFailure,
+}) => {
+  expectFailure(/.*/)
+  const servers = [await startS3Server(), await startS3Server()] as const
+  servers[0].buckets.set('data', new Map([['of-old.txt', Buffer.from('a')]]))
+  servers[1].buckets.set('data', new Map([['of-new.txt', Buffer.from('b')]]))
+  const connection = (i: 0 | 1) => ({
+    name: 'mine',
+    provider: 'minio',
+    region: 'us-east-1',
+    endpoint: servers[i].endpoint,
+    accessKeyId: 'AK',
+    secretAccessKey: 'SKSKSKSK',
+  })
+  await open()
+  await api.post('/api/connections', connection(0))
+  await page.reload()
+  await page.locator('aside').getByText('mine', { exact: true }).click()
+  await bucket(page, 'data').click()
+  await expect(row(page, 'of-old.txt')).toBeVisible()
+  await nav(page, '洞察').click()
+  await bucket(page, BUCKET).click()
+
+  await page.route('**/api/connections', (r) =>
+    r.request().method() === 'POST'
+      ? r.continue({ postData: JSON.stringify({ ...connection(1), replace: true }) })
+      : r.continue(),
+  )
+  await page.locator('aside').getByRole('button', { name: '连接云存储' }).last().click()
+  const dialog = page.getByRole('dialog')
+  for (const field of await dialog.locator('input:visible:not([type="checkbox"])').all()) {
+    await field.fill('mine')
+  }
+  await dialog.getByRole('button', { name: '保存连接' }).click()
+  await expect(dialog).toHaveCount(0)
+  await bucket(page, 'data').click()
+  await nav(page, '文件').click()
+  await expect(row(page, 'of-new.txt')).toBeVisible()
+  await expect(row(page, 'of-old.txt')).toHaveCount(0)
+  for (const s of servers) s.close()
+})
+
+test('checking all buckets keeps the settings that are being edited', async ({ page, open }) => {
+  await open()
+  await openGovernance(page, 'config')
+  const policy = page.getByLabel('存储桶策略 (Bucket Policy JSON)')
+  await policy.fill('{"my":"draft"}')
+  const tab = (name: string) =>
+    page.locator('main header:visible').getByRole('button', { name }).click()
+  await tab('安全与成本体检')
+  await page.getByRole('checkbox', { name: '所有桶' }).check()
+  await expect(page.getByTestId('audit-at')).toBeVisible()
+  await tab('桶配置')
+  await expect(policy).toHaveValue('{"my":"draft"}')
+})
+
+test('Delete is about the files only when the list has the keys', async ({ page, open, api }) => {
+  await api.put(BUCKET, 'z.txt', 'x')
+  await patchJson(page, '**/api/state', (b) => {
+    for (const c of b.connections) c.builtIn = false
+  })
+  await open()
+  await row(page, 'z.txt').getByRole('checkbox').check()
+  await nav(page, '文件').focus()
+  await page.keyboard.press('Delete')
+  await expect(changeDialog(page)).toHaveCount(0)
+  await page.locator('aside button[title="连接体检"]').first().dispatchEvent('click')
+  await expect(page.getByRole('dialog')).toHaveCount(1)
+  await page.keyboard.press('Delete')
+  await expect(changeDialog(page)).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  // Choosing everything gives the keys to the list.
+  await nav(page, '文件').focus()
+  await page.keyboard.press('ControlOrMeta+a')
+  await page.keyboard.press('Delete')
+  await expect(changeDialog(page)).toBeVisible()
+})
+
+test('Back pressed twice at an edit still works afterwards', async ({ page, open, api }) => {
+  await api.put(BUCKET, 'notes/a.json', '{"start":1}')
+  await open()
+  await browse(page, 'notes', 'a.json')
+  await inspector(page).getByRole('button', { name: '编辑' }).click()
+  await inspector(page).locator('textarea').fill('{"draft":1}')
+  const back = () => page.evaluate(() => history.back())
+  const step = () => page.evaluate(() => (history.state as { step: number }).step)
+  const start = await step()
+  await back()
+  await expect(discardDialog(page)).toBeVisible()
+  await back()
+  await expect.poll(step).toBe(start - 1)
+  await discardDialog(page).getByRole('button', { name: '继续编辑' }).click()
+  await expect.poll(step).toBe(start)
+  await back()
+  await expect(discardDialog(page)).toBeVisible()
+  await page.getByTestId('discard-confirm').click()
+  await expect(row(page, 'events')).toBeVisible()
 })

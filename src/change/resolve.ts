@@ -107,7 +107,8 @@ const SAME_PLACE =
 
 /**
  * Another connection can reach the same store, sometimes under a host name that does not show it.
- * No two objects share key, checksum and time of writing, so a pair that does is one object.
+ * There every key is found again with its checksum and time of writing. A replica keeps those too,
+ * but one that is complete needs no copy, and one that is not lacks a key.
  */
 function assertTwoPlaces(
   from: { driver: StorageDriver; bucket: string },
@@ -117,7 +118,9 @@ function assertTwoPlaces(
   if (from.driver.id === to.driver.id) return
   const keepsKeys = pairs.some(([a, b]) => b && a.key === b.key)
   const known = from.bucket === to.bucket && storeOf(from.driver.id) === storeOf(to.driver.id)
-  const oneObject = pairs.some(
+  const mayBeOne =
+    from.bucket === to.bucket || [from.bucket, to.bucket].some((b) => /^arn:|-s3alias$/.test(b))
+  const allThere = pairs.every(
     ([a, b]) =>
       b &&
       a.key === b.key &&
@@ -126,7 +129,7 @@ function assertTwoPlaces(
       a.lastModified &&
       Date.parse(a.lastModified) === Date.parse(b.lastModified ?? ''),
   )
-  if ((known && keepsKeys) || oneObject) throw new ChangeError('invalid', SAME_PLACE)
+  if ((known && keepsKeys) || (mayBeOne && allThere)) throw new ChangeError('invalid', SAME_PLACE)
 }
 type Same = { key: string; etag?: string; lastModified?: string }
 

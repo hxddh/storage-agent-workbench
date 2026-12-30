@@ -124,18 +124,18 @@ async function lookForNewBuckets(goals: Goal[], places: At[]): Promise<void> {
 
 /** The newest measurement of a bucket, through whichever connection it was made. */
 function measuredAt(at: At): { history: BucketTotals['trend']; since: string } {
-  const all = [at.connection, ...twinsOf(at.connection)]
-  const histories = all.map((id) => historyOf(placeOf(id), at.bucket))
-  const history = histories.reduce((a, b) =>
-    (b.at(-1)?.date ?? '') > (a.at(-1)?.date ?? '') ? b : a,
-  )
-  const times = all.flatMap((id) => {
+  // Size and time have to come from the same connection, or what lies between is not counted.
+  const measured = [at.connection, ...twinsOf(at.connection)].flatMap((id) => {
+    const history = historyOf(placeOf(id), at.bucket)
+    if (history.length === 0) return []
     const totals = factsOf(keyOf(id), at.bucket)?.totals
-    return totals && !('error' in totals) ? [totals.asOf] : []
+    // Of a day alone the hour is not known. Counting something twice is safer than leaving it out.
+    const day = `${history.at(-1)!.date}T00`
+    const asOf = totals && !('error' in totals) ? totals.asOf : ''
+    return [{ history, since: asOf > day ? asOf : day }]
   })
-  const last = history.at(-1)?.date
-  // Of a day alone the hour is not known. Counting something twice is safer than leaving it out.
-  return { history, since: times.sort().at(-1) ?? (last ? `${last}T00` : '') }
+  if (measured.length === 0) return { history: [], since: '' }
+  return measured.reduce((a, b) => (b.since > a.since ? b : a))
 }
 
 /**

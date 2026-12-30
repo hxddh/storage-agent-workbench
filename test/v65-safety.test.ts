@@ -7,12 +7,14 @@ import { join } from 'node:path'
 import type { ModelMessage } from 'ai'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { applyChange, proposeChange, proposeGoal, proposePlan } from '../src/change/kernel.js'
+import { resolveIntent } from '../src/change/resolve.js'
 import { parseBosAcl } from '../src/drivers/bos.js'
 import { proxyFetch } from '../src/drivers/proxy.js'
 import { getDriver } from '../src/drivers/registry.js'
 import { probeCors } from '../src/engine/cors.js'
 import { searchBucketObjects } from '../src/engine/search.js'
 import { queryCloudObjectSql } from '../src/engine/sql.js'
+import { assertGoalsKept } from '../src/goals/guard.js'
 import { parseGoal } from '../src/goals/input.js'
 import { keepFacts, keyOf, placeOf, recordTotals, saveFacts } from '../src/goals/store.js'
 import { PermissionGate } from '../src/safety/policy.js'
@@ -105,8 +107,8 @@ describe('through two connections', () => {
     expect(far.buckets.get('b')!.get('a.txt')?.toString()).toBe('only copy')
   })
 
-  const measure = (name: string, asOf: string) => {
-    const totals = { source: 't', asOf, totalBytes: 500, classes: [], trend: [], notes: [] }
+  const measure = (name: string, asOf: string, totalBytes = 500) => {
+    const totals = { source: 't', asOf, totalBytes, classes: [], trend: [], notes: [] }
     recordTotals(placeOf(name), 'b', totals)
     const provider = getDriver(name).provider
     saveFacts({ place: keyOf(name), connection: name, bucket: 'b', provider, totals })
@@ -124,6 +126,64 @@ describe('through two connections', () => {
     expect((await upload('two', 'x')).status).toBe('applied')
     await expect(upload('two', 'y')).rejects.toMatchObject({ code: 'goal' })
     await expect(upload('one', 'z')).rejects.toMatchObject({ code: 'goal' })
+  })
+
+  it('takes size and time from the same measurement', async () => {
+    await setGoal({ kind: 'capacity', maxBytes: 1000, connections: ['o1'] })
+    // Two addresses of one region: the same buckets, each with a history of its own.
+    for (const [name, host] of [
+      ['o1', 'oss-cn-hangzhou'],
+      ['o2', 'oss-cn-hangzhou-internal'],
+    ] as const) {
+      const endpoint = `https://${host}.aliyuncs.com`
+      connect(name, { provider: 'oss', region: 'oss-cn-hangzhou', endpoint })
+    }
+    const day = new Date().toISOString().slice(0, 10)
+    measure('o1', `${day}T00:10:00.000Z`, 100)
+    measure('o2', `${day}T00:40:00.000Z`, 950)
+    const step = (connectionId: string) => ({
+      connectionId,
+      bucket: 'b',
+      provider: 'oss' as const,
+      risks: [],
+      op: { kind: 'put', key: 'k', size: 200, destEtag: null },
+    })
+    for (const id of ['o1', 'o2']) {
+      await expect(assertGoalsKept([step(id)] as never)).rejects.toMatchObject({ code: 'goal' })
+    }
+  })
+
+  it('fills up a replica that holds some of the objects already', async () => {
+    const object = (key: string) => ({
+      key,
+      name: key,
+      size: 3,
+      etag: key,
+      lastModified: '2026-01-01T00:00:00.000Z',
+      isFolder: false,
+    })
+    const fake = (id: string, keys: string[]) =>
+      ({
+        id,
+        provider: 's3-compatible',
+        listObjects: async () => ({ folders: [], objects: keys.map(object), truncated: false }),
+        getVersioning: async () => 'Enabled',
+      }) as never
+    const sync = (destBucket: string, there: string[]) =>
+      resolveIntent(
+        { type: 'sync', prefix: '', destPrefix: '', destConnectionId: 'far', destBucket },
+        {
+          driver: fake('one', ['old', 'new']),
+          bucket: 'b',
+          connect: () => fake('far', there),
+        } as never,
+      )
+    for (const dest of ['b', 'replica']) {
+      const { op } = await sync(dest, ['new'])
+      expect(op).toMatchObject({ items: [{ key: 'old' }] })
+    }
+    await expect(sync('b', ['old', 'new'])).rejects.toThrow(/only copy/)
+    await expect(sync('b-abc-s3alias', ['old', 'new'])).rejects.toThrow(/only copy/)
   })
 
   it('finds a new bucket of another connection before a goal is judged', async () => {

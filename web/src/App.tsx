@@ -207,6 +207,7 @@ interface Step {
   place: Place
   step: number
 }
+const placeKey = (conn: string, bucket: string) => JSON.stringify([conn, bucket])
 const stepNow = () => window.history.state as Step | null
 const samePlace = (a: Place | undefined, b: Place) =>
   a?.conn === b.conn && a.bucket === b.bucket && a.prefix === b.prefix && a.tab === b.tab
@@ -282,7 +283,8 @@ export function App() {
   const [activeBucket, setActiveBucket] = useState('')
   const [prefix, setPrefix] = useState('')
   /** Goes up when a name can now mean another account, so nothing a view keeps may stay. */
-  const [accountsNonce, setAccountsNonce] = useState(0)
+  /** How often each connection was saved. The same name can be another account afterwards. */
+  const [savedTimes, setSavedTimes] = useState<Record<string, number>>({})
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     clampSidebar(Number(readPref('sagent.sidebarWidth', '')) || SIDEBAR.usual),
   )
@@ -381,8 +383,14 @@ export function App() {
     )
   }, [])
 
+  const changedPlacesRef = useRef(new Set<string>())
   const navigateLocation = useCallback((connId: string, bucketName: string, nextPrefix = '') => {
     userNavigatedRef.current = true
+    // A view that still shows this bucket from before has missed what was changed meanwhile.
+    if (changedPlacesRef.current.delete(placeKey(connId, bucketName))) {
+      setViewRefreshNonce((n) => n + 1)
+      setGovRefreshNonce((n) => n + 1)
+    }
     setActiveConn(connId)
     setActiveBucket(bucketName)
     // The other pages show the new bucket. The first page is about all of them.
@@ -677,6 +685,14 @@ export function App() {
   knownConnsRef.current = new Set(state?.connections.map((c) => c.id))
   useEffect(() => {
     let undoing = false
+    /** Where the question that is open now would lead. */
+    let asked: number | null = null
+    const returnTo = (step: number) => {
+      const by = step - (stepNow()?.step ?? step)
+      if (by === 0) return
+      undoing = true
+      window.history.go(by)
+    }
     const onPop = (ev: PopStateEvent) => {
       const target = ev.state as Step | null
       if (undoing || !target?.place) {
@@ -685,13 +701,10 @@ export function App() {
       }
       const { place, step } = target
       const from = placeRef.current
-      const stay = () => {
-        undoing = true
-        window.history.go(stepRef.current - step)
-      }
       // The page must not change under a question that waits for an answer.
-      if (document.querySelector('[role="dialog"]')) return stay()
+      if (document.querySelector('[role="dialog"]')) return returnTo(asked ?? stepRef.current)
       const go = (moved: boolean) => {
+        asked = null
         stepRef.current = step
         if (moved && knownConnsRef.current.has(place.conn)) {
           navigateLocation(place.conn, place.bucket, place.prefix)
@@ -706,7 +719,16 @@ export function App() {
         place.prefix === from.prefix
       ) {
         go(false)
-      } else guard(() => go(true), stay)
+      } else {
+        asked = step
+        guard(
+          () => go(true),
+          () => {
+            asked = null
+            returnTo(stepRef.current)
+          },
+        )
+      }
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
@@ -802,6 +824,10 @@ export function App() {
       void apiJson<WorkbenchState>('/api/state').then(setState, () => {})
       if (status === 'pending' || status === 'rejected' || status === 'applying') return
       const { conn, bucket } = scopeRef.current
+      if (kind !== 'share') {
+        for (const p of places ?? []) changedPlacesRef.current.add(placeKey(p.conn, p.bucket))
+        changedPlacesRef.current.delete(placeKey(conn, bucket))
+      }
       const here = !places || places.some((p) => p.conn === conn && p.bucket === bucket)
       if (here && kind !== 'share') refreshSoon()
       // The audit leaves out what a goal judges, whichever bucket the goal is about.
@@ -1002,6 +1028,7 @@ export function App() {
     changesOpen ||
     changes.dialogOpen ||
     Boolean(discard) ||
+    Boolean(checkupConn) ||
     paletteOpen
 
   const headerLeading = (
@@ -1286,7 +1313,7 @@ export function App() {
               </div>
             )}
             {activeBucket && (
-              <Fragment key={accountsNonce}>
+              <Fragment key={savedTimes[activeConn] ?? 0}>
                 <Kept active={activeTab === 'objects'} className="h-full">
                   <ObjectExplorer
                     lang={lang}
@@ -1412,11 +1439,11 @@ export function App() {
           onClose={() => setConnectModal((m) => ({ ...m, open: false }))}
           onSaved={(name) => {
             setExpandedConns((m) => ({ ...m, [name]: true }))
+            // Nothing of the old account may stay, also not in a view that is hidden now.
+            setSavedTimes((m) => ({ ...m, [name]: (m[name] ?? 0) + 1 }))
             const replaced = name === activeConn
             if (replaced) {
-              // The same name can now be another account, so nothing on screen may stay.
               navigateLocation(name, '', '')
-              setAccountsNonce((n) => n + 1)
               userNavigatedRef.current = false
             }
             void refreshState(false).then(() => loadBuckets(name, replaced))

@@ -327,18 +327,23 @@ export function GovernanceOpsView(props: {
   subTabRef.current = subTab
 
   // Clear stale cross-bucket governance & audit state immediately when conn/bucket changes
+  const place = `${props.conn}\0${props.bucket}`
   useEffect(() => {
-    auditSeqRef.current += 1
+    void place
     govSeqRef.current += 1
     corsSeqRef.current += 1
-    setAudit(null)
-    setAuditError('')
     setGov(null)
     setGovError('')
     setGovLoading(false)
     setDrafts({})
     setCorsResult(null)
     setCorsLoading(false)
+  }, [place])
+  // "All buckets" asks for another audit too, and must not touch the settings being edited.
+  useEffect(() => {
+    auditSeqRef.current += 1
+    setAudit(null)
+    setAuditError('')
     setSevFilter('all')
     void runAudit()
   }, [runAudit])

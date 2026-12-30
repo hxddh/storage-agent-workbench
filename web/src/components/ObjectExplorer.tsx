@@ -678,7 +678,7 @@ export function ObjectExplorer(props: {
         return
       }
 
-      if (insideSecondaryPanel) return
+      if (insideSecondaryPanel || target?.closest('[role="dialog"]')) return
 
       if (e.key === 'Escape' && props.selectedKeys.length > 0) {
         e.preventDefault()
@@ -692,9 +692,12 @@ export function ObjectExplorer(props: {
         const marked = window.getSelection()?.anchorNode?.parentElement
         if (marked?.closest('[data-inspector-panel="true"], [data-agent-panel="true"]')) return
         e.preventDefault()
+        // The list has the keys from here on, not the button that was pressed before.
+        target?.blur?.()
         props.onSelectedKeysChange(rows.filter((r) => !r.isFolder).map((r) => r.key))
         return
       }
+      if (target && target !== document.body && !target.closest('main')) return
       const focused = rows[focusedIndex]
       if (e.key === 'Delete' || (IS_MAC && plainMod && e.key === 'Backspace')) {
         const keys =

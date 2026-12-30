@@ -36,7 +36,7 @@ irm https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts
 sagent
 ```
 
-`sagent` opens the workbench in your browser, in 中文 or English. `⌘K` opens the command palette, `⌘B` hides the sidebar and `⌘L` opens the agent. `sagent --help` lists the commands.
+`sagent` opens the workbench in your browser, in 中文 or English. `⌘K` opens the command palette, `⌘B` hides the sidebar and `⌘L` opens the agent (`Ctrl` on Windows and Linux). In the file list, Shift and `⌘` click choose several files, and a right click shows what can be done. `sagent --help` lists the commands.
 
 <details>
 <summary>China / Proxy Mirror and Local Tauri Desktop Build</summary>
