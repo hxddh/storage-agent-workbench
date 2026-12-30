@@ -17,10 +17,11 @@ import {
   tencentBucketTotals,
 } from '../src/drivers/monitoring.js'
 import { OssStorageDriver } from '../src/drivers/oss.js'
-import { discoverAmbientConnections } from '../src/drivers/registry.js'
-import { S3StorageDriver } from '../src/drivers/s3.js'
+import { createDriverFromProfile, discoverAmbientConnections } from '../src/drivers/registry.js'
+import { asBosProfile, S3StorageDriver } from '../src/drivers/s3.js'
 import { SandboxStorageDriver } from '../src/drivers/sandbox.js'
 import type { StorageDriver } from '../src/drivers/types.js'
+import { readSpace } from '../src/engine/space.js'
 import { explainPresignedUrl } from '../src/storage/presigned.js'
 
 interface Req {
@@ -661,6 +662,96 @@ describe('bucket totals', () => {
     })
     expect(log[0]!.path).toMatch(/^\/json-api\/v1\/metricdata\/u1\/BCE_BOS\//)
     expect(log[0]!.query.get('dimensions')).toBe('BucketId:b')
+  })
+
+  const bosPoint = (average: number, timestamp = '2026-12-29T00:00:00Z') => ({ average, timestamp })
+
+  it('says why Baidu refused, not just that a permission is missing', async () => {
+    const ask = () => bosBucketTotals(keys, 'bj', 'u1', 'b', { baseUrl: endpoint, now })
+    // This is what the real service answers for a key it does not know.
+    handler = () =>
+      json({ code: 'IamSignatureInvalid', message: 'Could not find credential.' }, 403)
+    await expect(ask()).rejects.toThrow(/failed: IamSignatureInvalid: Could not find credential/)
+    handler = () => json({ code: 'AccessDenied', message: 'user u2 may not read u1' }, 403)
+    await expect(ask()).rejects.toThrow(/Allow reading Cloud Monitor.*user u2 may not read u1/)
+  })
+
+  it('keeps the classes Baidu answers for when it refuses one, and says so', async () => {
+    handler = (r) =>
+      r.path.includes('MAZ')
+        ? json({ code: 'INVALID_PARAMETER_VALUE', message: 'no such metric' })
+        : json({ code: 'OK', dataPoints: r.path.endsWith('UsedBytes') ? [bosPoint(5)] : [] })
+    const totals = await bosBucketTotals(keys, 'bj', 'u1', 'b', { baseUrl: endpoint, now })
+    expect(totals.totalBytes).toBe(15)
+    expect(totals.notes.join()).toMatch(/Not included: MAZ_STANDARD\. .*no such metric/)
+  })
+
+  it('asks Baidu for hourly values when it has no daily ones, and counts a day once', async () => {
+    handler = (r) =>
+      json({
+        code: 'OK',
+        dataPoints:
+          r.query.get('periodInSecond') === '3600' && r.path.endsWith('/BucketSpaceUsedBytes')
+            ? [bosPoint(7, '2026-12-29T01:00:00Z'), bosPoint(9, '2026-12-29T02:00:00Z')]
+            : [{ timestamp: '2026-12-29T00:00:00Z' }],
+      })
+    const totals = await bosBucketTotals(keys, 'bj', 'u1', 'b', { baseUrl: endpoint, now })
+    expect(totals).toMatchObject({ totalBytes: 9, trend: [{ bytes: 9 }] })
+  })
+
+  it.each([
+    ['s3-compatible', 'https://s3.bj.bcebos.com', 'https://s3.bj.bcebos.com', undefined],
+    ['s3-compatible', 's3.gz.bcebos.com', 'https://s3.gz.bcebos.com', undefined],
+    ['aws', 'https://s3.su.bcebos.com/', 'https://s3.su.bcebos.com', undefined],
+    ['bos', 'https://bj.bcebos.com', 'https://s3.bj.bcebos.com', undefined],
+    ['bos', 'https://logs.bj.bcebos.com', 'https://s3.bj.bcebos.com', 'logs'],
+    ['bos', 'https://logs.s3.bj.bcebos.com', 'https://s3.bj.bcebos.com', 'logs'],
+  ])('takes a %s connection to %s for BOS', (provider, address, expected, bucket) => {
+    const saved = profile(provider, { endpoint: address, region: 'us-east-1' })
+    const now = asBosProfile(saved)
+    const region = expected.split('.')[1]
+    expect(now).toMatchObject({ provider: 'bos', endpoint: expected, region })
+    expect(now.defaultBucket).toBe(bucket)
+    expect(createDriverFromProfile(saved).getBucketTotals).toBeDefined()
+  })
+
+  it('leaves other addresses alone', () => {
+    for (const address of ['https://s3.bj.bcebos.com.evil.example', 'https://minio.local', '']) {
+      const saved = profile('s3-compatible', { endpoint: address })
+      expect(asBosProfile(saved)).toBe(saved)
+    }
+  })
+
+  it('shows size and count of a BOS bucket through a connection saved before v62', async () => {
+    const driver = createDriverFromProfile(
+      profile('s3-compatible', { endpoint: 'https://s3.bj.bcebos.com', region: 'us-east-1' }),
+    )
+    // The key may list buckets, but not read the ACL.
+    vi.spyOn((driver as any).client, 'send').mockImplementation(async (cmd: any) => {
+      if (cmd.constructor.name === 'GetBucketAclCommand') throw new Error('AccessDenied')
+      return { Owner: { ID: 'acct1' }, Buckets: [{ Name: 'logs' }] }
+    })
+    const asked: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const { host, pathname } = new URL(String(url))
+      asked.push(host + pathname)
+      const value = pathname.endsWith('/BucketSpaceUsedBytes')
+        ? 1e15
+        : pathname.endsWith('/BucketObjectCount')
+          ? 1e10
+          : 0
+      return Response.json({ code: 'OK', dataPoints: [bosPoint(value, new Date().toISOString())] })
+    })
+    const report = await readSpace(driver, 'logs')
+    vi.restoreAllMocks()
+    expect(report).toMatchObject({
+      provider: 'bos',
+      totals: { state: 'known', totals: { totalBytes: 1e15, objectCount: 1e10 } },
+    })
+    expect(asked).toHaveLength(12)
+    expect(asked[0]).toBe(
+      'bcm.bj.baidubce.com/json-api/v1/metricdata/acct1/BCE_BOS/BucketSpaceUsedBytes',
+    )
   })
 
   it('is offered only where the provider has monitoring', async () => {

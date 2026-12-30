@@ -1,5 +1,15 @@
 # Changelog
 
+## 62.0.1
+
+Size and object count of Baidu BOS buckets.
+
+- **BOS connections saved before v62 had no bucket totals.** They were saved as "S3-compatible", and only the new "Baidu BOS" type asked Baidu Cloud Monitor. Every connection to a `bcebos.com` address now counts as BOS, without saving it again. `bj.bcebos.com` and `<bucket>.bj.bcebos.com` work too: they are changed to the address for the S3 protocol.
+- **The reason was wrong.** Whatever made Baidu refuse, the page said that a permission was missing. It now shows the answer of Baidu.
+- One storage class that Baidu refuses no longer hides the others. The page names what is not included.
+- A key that may list buckets but not read their ACL gets totals too. When there are no daily values, hourly ones are used.
+- Not yet tested with a real Baidu account. The addresses and the request format were checked against the real service without one.
+
 ## 62.0.0
 
 State a goal, look at one plan, approve once. The steps run in order, stop at the first failure, and the result is checked. This version also fixes the problems found in a full search of v61.

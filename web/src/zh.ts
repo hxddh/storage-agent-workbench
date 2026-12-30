@@ -1000,6 +1000,13 @@ const TEXT: Array<[en: string, zh: string]> = [
     '{} refused the request. Allow {} for this key to see bucket totals.',
     '$1 拒绝了请求。给这个密钥加上 $2 权限，就能看到桶的总量。',
   ],
+  ['reading Cloud Monitor (BCM)', '读取云监控（BCM）的'],
+  ['Baidu Cloud Monitor failed: {}', '百度云监控返回错误：$1'],
+  ['Not included: {}. {*}', '未计入：$1。$2'],
+  [
+    '{} refused the request. Allow {*} for this key to see bucket totals. ({})',
+    '$1 拒绝了请求。给这个密钥加上 $2 权限，就能看到桶的总量。（$3）',
+  ],
   [
     '{} has no storage numbers for this bucket. An empty bucket has none, and a new one gets them after a day or two.',
     '$1 没有这个桶的容量数据。空桶没有数据，新建的桶要过一两天才有。',

@@ -115,6 +115,28 @@ const UPLOAD_PART_BYTES = 8 * 1024 * 1024
 
 /** The regions BOS documents for its S3 API. https://cloud.baidu.com/doc/BOS/s/xjwvyq9l4 */
 const BOS_HTTP_ONLY = ['fwh', 'hkg']
+// https://cloud.baidu.com/doc/BOS/s/akrqd2wcx and https://cloud.baidu.com/doc/BCM/s/5jwvym49g
+const BOS_HOST =
+  /^(https?:\/\/)?(?:(.+?)\.)??(?:s3\.)?(bj|bd|gz|su|cd|yq|nj|sin|fwh|hkg|hb-fsg)\.bcebos\.com\/*$/i
+
+/**
+ * The profile as a BOS connection when its address is one of BOS, whatever type it was saved as:
+ * before v62 the only choice was "S3-compatible". The address becomes the one for the S3 protocol.
+ */
+export function asBosProfile(profile: StorageProfile): StorageProfile {
+  const match = BOS_HOST.exec(profile.endpoint?.trim() ?? '')
+  if (!match) return profile
+  const [, scheme, bucket] = match
+  const region = match[3]!.toLowerCase()
+  return {
+    ...profile,
+    provider: 'bos',
+    region,
+    endpoint: scheme ? `${scheme}s3.${region}.bcebos.com` : bosEndpoint(region),
+    defaultBucket: profile.defaultBucket || bucket,
+  }
+}
+
 export const bosEndpoint = (region: string): string =>
   `${BOS_HTTP_ONLY.includes(region) ? 'http' : 'https'}://s3.${region}.bcebos.com`
 
@@ -322,10 +344,19 @@ export class S3StorageDriver implements StorageDriver {
       Object.assign(this, BOS_UNSUPPORTED_WRITES)
       if (/\.bcebos\.com$/i.test(host)) {
         this.getBucketTotals = async (bucket, signal) => {
-          // Cloud Monitor wants the account id, which is what BOS gives as the owner.
-          const { Owner } = await this.client.send(new GetBucketAclCommand({ Bucket: bucket }), {
-            abortSignal: signal,
-          })
+          // Cloud Monitor wants the account id, which is what BOS gives as the owner. A key may be
+          // allowed to list buckets but not to read their ACL.
+          const send = { abortSignal: signal }
+          const { Owner } = await this.client
+            .send(new GetBucketAclCommand({ Bucket: bucket }), send)
+            .catch(async (err) => {
+              if (signal?.aborted) throw err
+              const list = await this.client
+                .send(new ListBucketsCommand({}), send)
+                .catch(() => null)
+              if (!list?.Buckets?.some((b) => b.Name === bucket)) throw err
+              return list
+            })
           if (!Owner?.ID) throw new Error('BOS did not say which account owns this bucket.')
           return bosBucketTotals(profile, this.region, Owner.ID, bucket, { signal })
         }

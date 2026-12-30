@@ -138,12 +138,15 @@ async function send(
 
 function refused(service: string, code: string, message: string, permission: string): Error {
   const denied =
-    /AccessDenied|Unauthori[sz]edOperation|NotAuthorized|OptInRequired/i.test(code) ||
-    /not authorized|access denied/i.test(message)
+    /AccessDenied|PermissionDenied|Unauthori[sz]edOperation|NotAuthorized|OptInRequired/i.test(
+      code,
+    ) || /not authorized|access denied/i.test(message)
+  // The service's own words always stay: the cause may be something else than a missing permission.
+  const said = [code, message].filter(Boolean).join(': ')
   return new Error(
     denied
-      ? `${service} refused the request. Allow ${permission} for this key to see bucket totals.`
-      : `${service} failed: ${[code, message].filter(Boolean).join(': ')}`,
+      ? `${service} refused the request. Allow ${permission} for this key to see bucket totals. (${said})`
+      : `${service} failed: ${said}`,
   )
 }
 
@@ -438,12 +441,12 @@ export async function bosBucketTotals(
     { storageClass, kind: 'bytes' as const, metric: bytes },
     { storageClass, kind: 'objects' as const, metric: objects },
   ])
-  const read = async (m: (typeof metrics)[number]): Promise<Point[]> => {
+  const read = async (m: (typeof metrics)[number], periodSeconds: number): Promise<Point[]> => {
     const url = new URL(`/json-api/v1/metricdata/${encode(accountId)}/BCE_BOS/${m.metric}`, base)
     url.search = new URLSearchParams({
       dimensions: `BucketId:${bucket}`,
       'statistics[]': 'average',
-      periodInSecond: '86400',
+      periodInSecond: String(periodSeconds),
       // Baidu keeps 40 days: https://cloud.baidu.com/doc/BOS/s/slkroxiw3
       startTime: time(now.getTime() - 40 * DAY),
       endTime: time(now.getTime()),
@@ -461,19 +464,38 @@ export async function bosBucketTotals(
     if (status !== 200 || !Array.isArray(json.dataPoints)) {
       throw refused(
         service,
-        status === 403 ? 'AccessDenied' : String(json.code ?? status),
+        String(json.code ?? status),
         json.message ?? '',
         'reading Cloud Monitor (BCM)',
       )
     }
-    return json.dataPoints
-      .filter((p: { average?: number }) => Number.isFinite(p.average))
-      .map((p: { average: number; timestamp: string }) => ({
-        ...m,
-        at: Date.parse(p.timestamp),
-        date: p.timestamp.slice(0, 10),
-        value: p.average,
-      }))
+    // One value for each day: the last one that was measured.
+    const days = new Map<string, Point>()
+    for (const p of json.dataPoints as Array<{ average?: number; timestamp: string }>) {
+      if (!Number.isFinite(p.average)) continue
+      const point = { ...m, at: Date.parse(p.timestamp), date: p.timestamp.slice(0, 10) }
+      const old = days.get(point.date)
+      if (!old || old.at <= point.at) days.set(point.date, { ...point, value: p.average! })
+    }
+    return [...days.values()]
   }
-  return combine(service, (await inTurn(metrics, read)).flat(), [])
+  const readAll = async (periodSeconds: number) => {
+    const notes: string[] = []
+    const points = await inTurn(metrics, async (m) => {
+      try {
+        return await read(m, periodSeconds)
+      } catch (err) {
+        // A class that this region does not have must not hide the others. The first one, which is
+        // asked alone, stands for the key and the account.
+        if (signal?.aborted || m === metrics[0]) throw err
+        notes.push(`Not included: ${m.storageClass}. ${(err as Error).message}`)
+        return []
+      }
+    })
+    return { points: points.flat(), notes: [...new Set(notes)] }
+  }
+  let found = await readAll(86_400)
+  // The documentation does not say for which periods BOS keeps values, and its example is shorter.
+  if (found.points.length === 0) found = await readAll(3600)
+  return combine(service, found.points, found.notes)
 }
