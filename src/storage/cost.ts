@@ -315,11 +315,17 @@ const GIB = 1024 ** 3
 const round2 = (n: number) => Math.round(n * 100) / 100
 
 /** Throws with the list of names, because people type these by hand. */
+/** Half a KiB must not read as one, or as none. */
+const kib = (bytes: number) => String(Number((bytes / KIB).toFixed(bytes < 10 * KIB ? 2 : 0)))
+
+/** A name of a class that has no price here. */
+export class UnknownTierError extends Error {}
+
 function parseTier(value: string): StorageTier {
   const name = value.trim().toUpperCase()
   const tier = name === 'GLACIER' ? 'GLACIER_FLEXIBLE' : name
   if (Object.hasOwn(TIER_PRICING, tier)) return tier as StorageTier
-  throw new Error(
+  throw new UnknownTierError(
     `Unknown storage tier "${value.slice(0, 40)}". Use one of: ${Object.keys(TIER_PRICING).join(', ')}.`,
   )
 }
@@ -358,13 +364,13 @@ export function simulateStorageTransition(
   if (toSpec.minBillableBytes > 0 && avgBytes < toSpec.minBillableBytes) {
     const ratio = toSpec.minBillableBytes / Math.max(avgBytes, 1)
     warnings.push(
-      `Minimum billable size trap: avg object (${Math.round(avgBytes / 1024)} KiB) < ${Math.round(toSpec.minBillableBytes / 1024)} KiB minimum on ${toTier} (${ratio.toFixed(1)}x storage billing amplification).`,
+      `Minimum billable size trap: avg object (${kib(avgBytes)} KiB) < ${Math.round(toSpec.minBillableBytes / 1024)} KiB minimum on ${toTier} (${ratio.toFixed(1)}x storage billing amplification).`,
     )
   }
   const overhead = toSpec.overheadBytes + toSpec.standardOverheadBytes
   if (overhead > avgBytes / 10) {
     warnings.push(
-      `${toTier} adds ${overhead / KIB} KiB of billed metadata to every object (average object: ${Math.round(avgBytes / KIB)} KiB).`,
+      `${toTier} adds ${overhead / KIB} KiB of billed metadata to every object (average object: ${kib(avgBytes)} KiB).`,
     )
   }
   if (toSpec.retrievalPerGbUsd) {

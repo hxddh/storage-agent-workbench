@@ -3,11 +3,12 @@
  * S3_SERVERS names the folder that holds the programs `minio` and `versitygw`.
  */
 
-import { type ChildProcess, spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { type ChildProcess, execFile, spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { PutBucketVersioningCommand, S3Client } from '@aws-sdk/client-s3'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { readBucket } from '../../src/change/config.js'
@@ -114,7 +115,7 @@ describe.each(['minio', 'versitygw'] as const)('%s', (name) => {
   it('never moves an object onto itself through a second connection', async () => {
     const profile = resolveStorageProfile(name)
     const endpoint = profile.endpoint!.replace('127.0.0.1', 'localhost')
-    upsertStorageProfile({ ...profile, name: `${name}-alias`, endpoint }, false)
+    upsertStorageProfile({ ...profile, name: `${name}-alias`, endpoint })
     const steps = [
       {
         type: 'copy',
@@ -237,6 +238,34 @@ describe.each(['minio', 'versitygw'] as const)('%s', (name) => {
       )
     },
   )
+
+  it('passes the check for real accounts, which leaves the bucket as it was', async () => {
+    const before = await readBucket(driver, bucket)
+    const objects = async () => (await driver.listObjectVersions(bucket)).versions.length
+    const count = await objects()
+    const out = join(dir, 'result.json')
+    const script = resolve(import.meta.dirname, '../../scripts/check-cloud.mjs')
+    const args = [script, '--connection', name, '--bucket', bucket, '--write', '--out', out]
+    const { stdout } = await promisify(execFile)(process.execPath, args, { cwd: dir }).catch(
+      (err) => {
+        throw new Error(err.stdout || err.message)
+      },
+    )
+    const result = readFileSync(out, 'utf8')
+    const of = (what: string) =>
+      JSON.parse(result).items.find((i: { what: string }) => i.what === what)?.result
+    expect(of('Upload')).toBe('ok')
+    expect(of('Copy')).toBe('ok')
+    expect(of('Nothing is left behind')).toBe('ok')
+    expect(of(minio ? 'Add and undo a lifecycle rule' : 'Add and undo a CORS rule')).toBe('ok')
+    for (const text of [stdout, result]) {
+      expect(text).not.toContain(bucket)
+      expect(text).not.toContain(USER)
+      expect(text).not.toContain(SECRET)
+    }
+    expect((await readBucket(driver, bucket)).versions).toEqual(before.versions)
+    expect(await objects()).toBe(count)
+  })
 
   it.runIf(!minio)('says that rules cannot be seen, not that there are none', async () => {
     await findUnmanaged({ connection: name })

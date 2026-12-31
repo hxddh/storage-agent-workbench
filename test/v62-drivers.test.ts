@@ -442,7 +442,10 @@ describe('imports', () => {
       '.ossutilconfig',
       '[Credentials]\nregion=cn-shanghai\naccessKeyID=AK\naccessKeySecret=SK\n',
     )
-    expect(found('ossutil')[0]).toMatchObject({ region: 'cn-shanghai', detail: '~/.ossutilconfig' })
+    expect(found('ossutil')[0]).toMatchObject({
+      region: 'oss-cn-shanghai',
+      detail: '~/.ossutilconfig',
+    })
     file(
       '.cos.yaml',
       'cos:\n  base:\n    # secretid: OLD\n    secretid: ID\n    secretkey: KEY\n    sessiontoken: TOKEN\n  buckets:\n  - name: b-1\n    endpoint: cos.ap-nanjing.myqcloud.com\n',

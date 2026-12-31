@@ -105,6 +105,11 @@ async function askMasked(promptText: string): Promise<string> {
 
 export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
   if (!process.stdin.isTTY) {
+    // Somebody who has a model only needs to know why nothing is asked here.
+    if (hasConfiguredModel()) {
+      console.error('Changing the AI model needs a terminal. One is already configured.')
+      return false
+    }
     console.error(
       'No AI model configured. Set ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY or run "sagent setup" in a terminal.',
     )
@@ -316,9 +321,12 @@ export async function runStorageSetupWizard(): Promise<boolean> {
     }
   }
 
-  upsertStorageProfile(profile, true)
+  upsertStorageProfile(profile)
   console.log(`${c.green('✓')} Saved storage profile ${c.bold(profile.name)} (${profile.provider})`)
   console.log(c.dim(`  Try: sagent s3 ls --connection ${JSON.stringify(profile.name)}`))
+  if (readUserConfig().defaultStorageProfile !== profile.name) {
+    console.log(c.dim(`  Make it the default: sagent s3 default ${JSON.stringify(profile.name)}`))
+  }
   console.log('')
   return true
 }

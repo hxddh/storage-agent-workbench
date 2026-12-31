@@ -104,10 +104,11 @@ One goal can need several steps, such as fixing every finding of a bucket. They 
 
 - **Files:** browse, search, upload folders, copy and sync within and across clouds, edit text in place, share links, tags, storage classes, restore deleted objects in versioned buckets.
 - **Look inside data:** Parquet, CSV, TSV and JSON Lines previews, and SQL (SQLite) on them without downloading the whole file.
+- **Connections:** the first one is the default until you choose another: right-click it in the sidebar, or `sagent s3 default <name>`. OSS, COS, BOS and R2 are recognised by their address, so one bucket is one bucket however you reach it.
 - **Connection check:** tries each read of a connection and shows what the provider answers, without keys or names, so you can send the result to someone.
 - **Insights:** size, cost and trend of a bucket from the provider's own monitoring (AWS, OSS, COS, BOS), whatever its size. For a folder you choose: what takes the space, object sizes, storage classes and the largest objects, read within a fixed number of requests. It also reads Delta Lake, Iceberg and Lance table metadata.
 - **Governance:** suggestions about access, encryption and lifecycle rules (each can be put away), an editor for bucket settings, Terraform for the result, a CORS check and an offline explanation of failing presigned URLs.
-- **Agent:** knows the bucket, folder and selection you are looking at. It reads freely and proposes changes. Works with Anthropic, OpenAI, Google Gemini, DeepSeek, Qwen, GLM, SiliconFlow, OpenRouter, local Ollama and OpenAI-compatible endpoints.
+- **Agent:** knows the connection, bucket, folder and selection you are looking at. In a terminal it uses your default connection, or the one you name with `--connection`. It reads freely and proposes changes. Works with Anthropic, OpenAI, Google Gemini, DeepSeek, Qwen, GLM, SiliconFlow, OpenRouter, local Ollama and OpenAI-compatible endpoints.
 - **MCP:** `sagent mcp config` prints the setup for Claude Code, Cursor or Codex. They get the same read tools and the same proposals. Only a person can apply one.
 - **Model check:** `sagent doctor --live` tries your AI model with four small tasks on demo data.
 - **CI:** `sagent audit <bucket> --fail-on high` exits 2 on findings and 3 when something could not be checked.
@@ -130,6 +131,9 @@ pnpm install
 pnpm lint && pnpm typecheck && pnpm test
 pnpm build          # the workbench (dist-web/) and the server (dist/)
 pnpm test:e2e       # browser tests against the build
-S3_SERVERS=~/go/bin pnpm test:servers   # against real minio and versitygw programs in that folder
+S3_SERVERS=~/go/bin pnpm test:servers   # against real minio and versitygw programs in that folder (after pnpm build)
+node scripts/check-cloud.mjs --connection <name> --bucket <test bucket> --write   # against a real cloud account
 pnpm build:binary   # one self-contained binary: dist-bin/sagent
 ```
+
+`check-cloud.mjs` uses a connection saved on your computer. It works in a new folder of its own, puts the bucket's rules back as they were, removes the folder, and writes a result without keys, accounts or names. Without `--write` it only reads. Use a bucket that is meant for tests.

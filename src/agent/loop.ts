@@ -1,6 +1,8 @@
 /** One agent turn: stream the model, run tools, keep the transcript true to what really happened. */
+
 import { type ModelMessage, stepCountIs, streamText, type ToolSet } from 'ai'
 import type { ChangeView } from '../change/kernel.js'
+import { listConnections } from '../drivers/registry.js'
 import { PermissionGate, type SafetyMode } from '../safety/policy.js'
 import { redactSecrets } from '../safety/redact.js'
 import {
@@ -45,6 +47,8 @@ export interface RunTurnOptions {
   signal?: AbortSignal
   extraTools?: ToolSet
   workbenchContext?: string
+  /** The connection that is meant when a tool call names none. */
+  connection?: string
   onEvent?: (event: AgentEvent) => void
   steerQueue?: string[]
   isSubagent?: boolean
@@ -135,11 +139,15 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
 
   const { globalMemory, projectContext } = loadMemory(cwd)
   const system = buildSystemPrompt({
-    env: probeEnvironment(cwd),
+    env: {
+      ...probeEnvironment(cwd),
+      connections: listConnections().filter((c) => !c.builtIn),
+    },
     skills: listSkillSummaries(cwd),
     globalMemory,
     projectContext,
     workbenchContext: opts.workbenchContext,
+    connection: opts.connection,
     mode,
     isSubagent,
   })
@@ -148,6 +156,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     cwd,
     gate,
     signal,
+    connection: opts.connection,
     extraTools: opts.extraTools,
     onChange: (change) => onEvent?.({ type: 'change', change }),
     onSpawnSubagent: isSubagent
@@ -168,6 +177,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
               model: resolved,
               signal,
               workbenchContext: opts.workbenchContext,
+              connection: opts.connection,
               isSubagent: true,
             })
             onEvent?.({ type: 'subagent_end', role, summary: res.answer.slice(0, 180) })

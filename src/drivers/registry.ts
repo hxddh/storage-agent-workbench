@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { awsOrCompatible } from '../state/ambient.js'
 import {
   NoConnectionError,
   readUserConfig,
@@ -17,9 +18,10 @@ import {
   type StorageProfile,
   upsertStorageProfile,
 } from '../state/files.js'
-import { CosStorageDriver, resolveCosEndpoint } from './cos.js'
-import { OssStorageDriver, ossRegionOfHost } from './oss.js'
-import { asBosProfile, S3StorageDriver } from './s3.js'
+import { CosStorageDriver } from './cos.js'
+import { asKnownCloud, placeOf, placeOfProfile, storeOfProfile } from './identify.js'
+import { OssStorageDriver } from './oss.js'
+import { S3StorageDriver } from './s3.js'
 import { SandboxStorageDriver } from './sandbox.js'
 import type { DiscoveredConnection, StorageDriver } from './types.js'
 
@@ -43,23 +45,31 @@ export function clearDriverCache(connectionId?: string): void {
   driverCache.clear()
 }
 
-export function createDriverFromProfile(profile: StorageProfile): StorageDriver {
+export function createDriverFromProfile(saved: StorageProfile): StorageDriver {
+  const profile = asKnownCloud(saved)
   if (profile.provider === 'oss') return new OssStorageDriver(profile)
   if (profile.provider === 'cos') return new CosStorageDriver(profile)
-  return new S3StorageDriver(asBosProfile(profile))
+  return new S3StorageDriver(profile)
 }
-
-/** AWS runs separate clouds: a bucket name in one says nothing about the others. */
-const partitionOf = (region: string | undefined) =>
-  /^(cn|us-gov|us-iso[a-z]*|eu-isoe|eusc)-/.exec(region ?? '')?.[0].replace(/^(.*)-$/, '-$1') ?? ''
 
 /** Which provider, endpoint and account a connection name stands for right now. */
 export function connectionTarget(connectionId: string): { place: string; account: string } {
   if (connectionId === 'sandbox') return { place: 'sandbox', account: '' }
-  const { provider, endpoint, region, accessKeyId } = resolveStorageProfile(connectionId)
+  const profile = resolveStorageProfile(connectionId)
   return {
-    place: `${provider}${provider === 'aws' ? partitionOf(region) : ''} ${endpoint?.trim() ?? ''}`,
-    account: createHash('sha256').update(accessKeyId).digest('hex').slice(0, 16),
+    place: placeOfProfile(profile),
+    account: createHash('sha256').update(profile.accessKeyId).digest('hex').slice(0, 16),
+  }
+}
+
+/** Equal for two connections when the same bucket name means the same bucket. */
+export function storeOf(connectionId: string): string {
+  if (connectionId === 'sandbox') return 'sandbox'
+  try {
+    return storeOfProfile(resolveStorageProfile(connectionId))
+  } catch {
+    // A driver made without a saved connection.
+    return connectionId
   }
 }
 
@@ -126,30 +136,6 @@ function parseIniSections(text: string): Record<string, Record<string, string>> 
 }
 
 /**
- * Where an imported OSS or COS connection points. The public endpoint of a region says no more than
- * the region, and without it buckets in every region work. Others, e.g. internal ones, are kept.
- */
-function placeOf(
-  provider: 'oss' | 'cos',
-  rawEndpoint: string | undefined,
-  configured: string | undefined,
-): { region: string; endpoint?: string; note: string } {
-  const endpoint = rawEndpoint?.trim()
-  const fromHost =
-    endpoint &&
-    (provider === 'oss' ? ossRegionOfHost(endpoint) : resolveCosEndpoint(endpoint).region)
-  const region = fromHost || configured || (provider === 'oss' ? 'oss-cn-hangzhou' : 'ap-guangzhou')
-  const url = endpoint && (endpoint.includes('://') ? endpoint : `https://${endpoint}`)
-  const plain =
-    provider === 'oss' ? `https://${region}.aliyuncs.com` : `https://cos.${region}.myqcloud.com`
-  return {
-    region,
-    endpoint: url && url.replace(/\/+$/, '').toLowerCase() !== plain ? url : undefined,
-    note: fromHost || configured ? '' : ` (names no region: ${region} is assumed)`,
-  }
-}
-
-/**
  * Discovers real cloud credentials already present on the user's machine so they can
  * import AWS / Aliyun OSS / Tencent COS / MinIO / R2 in 1 click without re-typing keys.
  */
@@ -206,18 +192,24 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
   if (existsSync(ossPath)) {
     try {
       const secs = parseIniSections(readFileSync(ossPath, 'utf8'))
-      const c = secs.Credentials || secs.default || Object.values(secs)[0]
-      if (c?.accessKeyID && c?.accessKeySecret) {
+      for (const [name, section] of Object.entries(secs)) {
+        // ossutil 2 reads the names in any case, and with "-" or "_" between the words.
+        const c = Object.fromEntries(
+          Object.entries(section).map(([k, v]) => [k.toLowerCase().replace(/[-_]/g, ''), v]),
+        )
+        if (!c.accesskeyid || !c.accesskeysecret) continue
         const { note, ...place } = placeOf('oss', c.endpoint, c.region)
+        const own = name.replace(/^profile\s+/i, '')
+        const main = /^(credentials|default)$/i.test(own)
         found.push({
           source: 'ossutil',
-          suggestedName: 'aliyun-oss',
+          suggestedName: main ? 'aliyun-oss' : `aliyun-oss-${own}`,
           provider: 'oss',
           ...place,
-          accessKeyId: c.accessKeyID,
-          secretAccessKey: c.accessKeySecret,
-          sessionToken: c.stsToken || undefined,
-          detail: `~/.ossutilconfig${note}`,
+          accessKeyId: c.accesskeyid,
+          secretAccessKey: c.accesskeysecret,
+          sessionToken: c.ststoken || undefined,
+          detail: `~/.ossutilconfig${main ? '' : ` [${own}]`}${note}`,
         })
       }
     } catch {
@@ -332,7 +324,22 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
     }
   }
 
-  return found
+  return found.map((c) => {
+    // What is saved is what the address says, so that the list shows the right cloud.
+    const { provider, region, endpoint, forcePathStyle, defaultBucket } = asKnownCloud({
+      ...c,
+      name: c.suggestedName,
+      ...(c.provider === 'aws' ? { provider: awsOrCompatible(c.endpoint) } : {}),
+    })
+    return {
+      ...c,
+      provider,
+      region,
+      endpoint,
+      forcePathStyle,
+      defaultBucket,
+    } as DiscoveredConnection
+  })
 }
 
 export function importDiscoveredConnection(conn: DiscoveredConnection): StorageProfile {
@@ -347,7 +354,7 @@ export function importDiscoveredConnection(conn: DiscoveredConnection): StorageP
     forcePathStyle: conn.forcePathStyle,
     defaultBucket: conn.defaultBucket,
   }
-  upsertStorageProfile(profile, true)
+  upsertStorageProfile(profile)
   clearDriverCache(profile.name)
   return profile
 }
@@ -369,7 +376,7 @@ export function listConnections(): ConnectionInfo[] {
   const saved = cfg.storageProfiles ?? []
   const fallback = cfg.defaultStorageProfile?.toLowerCase() ?? saved[0]?.name.toLowerCase()
   return [
-    ...saved.map(asBosProfile).map((p) => ({
+    ...saved.map(asKnownCloud).map((p) => ({
       id: p.name,
       name: p.name,
       provider: p.provider,

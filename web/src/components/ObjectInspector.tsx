@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ApiError,
   apiJson,
   assistObjectSql,
   copyToClipboard,
@@ -217,6 +218,11 @@ function PreviewNotes(props: { lang: Lang; preview: ObjectPreviewResult }) {
   )
 }
 
+/** What the server says about an object that has to be restored first. */
+const ARCHIVED =
+  'This object is archived, so its content cannot be read. Restore it in the console of your cloud first, which can take hours and cost money.'
+const isArchived = (err: unknown) => err instanceof ApiError && err.code === 'archived'
+
 export function ObjectInspector(props: {
   lang: Lang
   conn: string
@@ -249,6 +255,7 @@ export function ObjectInspector(props: {
   const [loadError, setLoadError] = useState('')
   /** Only the content failed, e.g. an archived object. The rest of the inspector still works. */
   const [previewError, setPreviewError] = useState('')
+  const [archived, setArchived] = useState(false)
 
   const [presignedUrl, setPresignedUrl] = useState<string | null>(null)
   const [presignTtl, setPresignTtl] = useState(3600)
@@ -438,6 +445,7 @@ export function ObjectInspector(props: {
       setVersionsNote('')
       setLoadError('')
       setPreviewError('')
+      setArchived(false)
       setEditing(false)
       setEditDraft('')
       setTagDraftKey('')
@@ -468,6 +476,7 @@ export function ObjectInspector(props: {
       showStat(statRes.value)
       if (prevRes.status === 'rejected') {
         setPreviewError(messageOf(prevRes.reason))
+        setArchived(isArchived(prevRes.reason))
         return
       }
       setPreview(prevRes.value)
@@ -577,11 +586,16 @@ export function ObjectInspector(props: {
       const changed = res.stat.etag !== stat?.etag
       showStat(res)
       setLoadError('')
-      if (!changed || editing) return
-      const next = await fetchPreview(key)
+      // Restoring an archived object does not change its content.
+      if ((!changed && !archived) || editing) return
+      const next = await fetchPreview(key).catch((err) => {
+        if (!isArchived(err)) throw err
+        return null
+      })
       if (seq !== loadSeqRef.current) return
+      setArchived(!next)
       setPreview(next)
-      setPreviewError('')
+      setPreviewError(next ? '' : serverText(ARCHIVED))
     } catch (err) {
       // An unsaved edit is worth more than this message; saving will report the problem.
       if (seq === loadSeqRef.current && !editing) setLoadError(messageOf(err))
@@ -940,25 +954,39 @@ export function ObjectInspector(props: {
           </div>
         ) : loadError ||
           (previewError && (inspectorTab === 'preview' || inspectorTab === 'sql')) ? (
-          <div className="rounded-xl border border-rose-500/25 bg-rose-500/8 p-4 text-xs text-rose-700 dark:text-rose-300">
+          <div
+            data-testid="inspector-error"
+            className={`rounded-xl border p-4 text-xs ${
+              archived && !loadError
+                ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                : 'border-rose-500/25 bg-rose-500/8 text-rose-700 dark:text-rose-300'
+            }`}
+          >
             <div className="font-semibold">
-              {loadError
+              {archived && !loadError
                 ? zh
-                  ? '对象加载失败'
-                  : 'Failed to load object'
-                : zh
-                  ? '内容无法预览'
-                  : 'The content cannot be shown'}
+                  ? '对象已归档'
+                  : 'Archived object'
+                : loadError
+                  ? zh
+                    ? '对象加载失败'
+                    : 'Failed to load object'
+                  : zh
+                    ? '内容无法预览'
+                    : 'The content cannot be shown'}
             </div>
             <div className="mt-1 break-words opacity-85">{loadError || previewError}</div>
-            <button
-              type="button"
-              onClick={() => void loadObject(props.objectKey, inspectorTab)}
-              className="btn-primary mt-3 inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12px] font-medium"
-            >
-              <RotateCcw className="h-3 w-3" />
-              {zh ? '重试加载' : 'Retry'}
-            </button>
+            {/* Trying again cannot help before it is restored. */}
+            {(!archived || loadError) && (
+              <button
+                type="button"
+                onClick={() => void loadObject(props.objectKey, inspectorTab)}
+                className="btn-primary mt-3 inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12px] font-medium"
+              >
+                <RotateCcw className="h-3 w-3" />
+                {zh ? '重试加载' : 'Retry'}
+              </button>
+            )}
           </div>
         ) : inspectorTab === 'sql' ? (
           <div className="space-y-3.5">

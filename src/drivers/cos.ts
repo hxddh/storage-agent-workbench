@@ -18,7 +18,7 @@ import {
   notAStore,
   requireEtag,
 } from './errors.js'
-import { tencentBucketTotals } from './monitoring.js'
+import { tencentBucketTotals, tencentTotals } from './monitoring.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
@@ -144,6 +144,7 @@ export class CosStorageDriver implements StorageDriver {
   readonly endpoint?: string
   readonly defaultBucket?: string
   readonly getBucketTotals?: StorageDriver['getBucketTotals']
+  readonly getManyTotals?: StorageDriver['getManyTotals']
   private readonly cos: any
   private readonly target: CosEndpoint
   private readonly regions = new Map<string, string>()
@@ -160,6 +161,7 @@ export class CosStorageDriver implements StorageDriver {
     }
     if (!this.endpoint || /\.(myqcloud\.com|tencentcos\.cn)(?:[:/]|$)/i.test(this.endpoint)) {
       this.getBucketTotals = (bucket, signal) => tencentBucketTotals(profile, bucket, { signal })
+      this.getManyTotals = (buckets, signal) => tencentTotals(profile, buckets, { signal })
     }
     const { Domain, Protocol } = this.target
     const cos = new COS({

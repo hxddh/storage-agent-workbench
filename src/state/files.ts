@@ -45,7 +45,13 @@ export interface SessionData {
 
 export interface AmbientEnv {
   cwd: string
-  connections: Array<{ name: string; provider: string; region: string; defaultBucket?: string }>
+  connections: Array<{
+    name: string
+    provider: string
+    region: string
+    defaultBucket?: string
+    isDefault?: boolean
+  }>
   awsProfiles: string[]
   awsEnvActive: boolean
   rcloneRemotes: string[]
@@ -365,18 +371,28 @@ export function updateUserConfig({
   })
 }
 
-export function upsertStorageProfile(profile: StorageProfile, makeDefault = true): UserConfig {
+/** The first connection becomes the default one. Later ones only when a person says so. */
+export function upsertStorageProfile(profile: StorageProfile): UserConfig {
   return transact((db) => {
     db.prepare(
       `INSERT INTO connection (name, position, profile)
        VALUES (?, (SELECT COALESCE(MAX(position), 0) + 1 FROM connection), ?)
        ON CONFLICT (name) DO UPDATE SET name = excluded.name, profile = excluded.profile`,
     ).run(profile.name, JSON.stringify(profile))
-    if (makeDefault || !readUserConfig().defaultStorageProfile) {
+    if (!readUserConfig().defaultStorageProfile) {
       writeSettings({ defaultStorageProfile: profile.name })
     }
     return readUserConfig()
   })
+}
+
+/** Returns the name as it was saved, or undefined when there is no such connection. */
+export function setDefaultStorageProfile(name: string): string | undefined {
+  const saved = readUserConfig().storageProfiles?.find(
+    (p) => p.name.toLowerCase() === name.trim().toLowerCase(),
+  )
+  if (saved) writeSettings({ defaultStorageProfile: saved.name })
+  return saved?.name
 }
 
 export function removeStorageProfile(name: string): boolean {
@@ -453,13 +469,15 @@ export function probeEnvironment(cwd: string): AmbientEnv {
     }
   }
 
+  const cfg = readUserConfig()
   return {
     cwd,
-    connections: (readUserConfig().storageProfiles || []).map((p) => ({
+    connections: (cfg.storageProfiles || []).map((p) => ({
       name: p.name,
       provider: p.provider,
       region: p.region,
       defaultBucket: p.defaultBucket,
+      isDefault: p.name === cfg.defaultStorageProfile,
     })),
     awsProfiles: [...awsProfiles],
     awsEnvActive,

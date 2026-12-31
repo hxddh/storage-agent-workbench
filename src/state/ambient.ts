@@ -59,7 +59,27 @@ function tryExportAwsCliCredentials(
   }
 }
 
+/** S3 itself. A server of your own at AWS also has a name there, e.g. of its machine or balancer. */
+export const AWS_HOST =
+  /(^|\.)s3(express)?(-[a-z0-9-]+)?(\.dualstack)?(\.[a-z0-9-]+)?(\.vpce)?\.(amazonaws\.com(\.cn)?|amazonaws\.eu|api\.aws)$/i
+
+/** `~/.aws` and the AWS_* variables are also how people reach other stores, by an endpoint. */
+export function awsOrCompatible(endpoint: string | undefined): 'aws' | 's3-compatible' {
+  if (!endpoint?.trim()) return 'aws'
+  try {
+    const { hostname } = new URL(endpoint.includes('://') ? endpoint : `https://${endpoint}`)
+    return AWS_HOST.test(hostname) ? 'aws' : 's3-compatible'
+  } catch {
+    return 'aws'
+  }
+}
+
 export function readAmbientAwsProfile(profileName?: string): StorageProfile | null {
+  const found = readAwsProfile(profileName)
+  return found && { ...found, provider: awsOrCompatible(found.endpoint) }
+}
+
+function readAwsProfile(profileName?: string): StorageProfile | null {
   if (
     (!profileName || profileName === 'aws-env') &&
     process.env.AWS_ACCESS_KEY_ID &&

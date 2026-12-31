@@ -583,7 +583,8 @@ async function auditBucket(
       code: 'AUDIT_COVERAGE_INCOMPLETE',
       title: `Not checked: ${[...unreadable].join(', ')}`,
       detail: 'These could not be read, so the checks that need them were skipped.',
-      remediation: 'Grant read access to these bucket settings and run the audit again.',
+      remediation:
+        'The settings of the bucket show why each one could not be read. If a permission is missing, grant it and run the audit again.',
     })
   }
 

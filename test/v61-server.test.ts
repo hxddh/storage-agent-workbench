@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getSandboxDriver } from '../src/drivers/registry.js'
+import { upsertStorageProfile } from '../src/state/files.js'
 import { startWebServer } from '../src/web/server.js'
 import { freshHome } from './helpers/home.js'
 import { scriptedModel } from './helpers/model.js'
@@ -456,7 +457,46 @@ describe('chat', () => {
       release()
     })
     expect(seen.at(-1)?.data.unconsumedSteers).toBe(0)
-    expect(JSON.stringify(mock.seen[1])).toMatch(/media-cdn-assets.*and this one/)
+    expect(JSON.stringify(mock.seen[1])).toMatch(
+      /The workbench now shows\]\\nconnection: \\"sandbox\\"\\nview: [^{}]*bucket: \\"media-cdn-assets\\"[^{}]*and this one/,
+    )
+  })
+
+  it('uses the connection that is chosen in the workbench, also with no bucket open', async () => {
+    upsertStorageProfile({
+      name: 'real',
+      provider: 's3-compatible',
+      region: 'us-east-1',
+      endpoint: 'http://127.0.0.1:9',
+      accessKeyId: 'a',
+      secretAccessKey: 'b',
+    })
+    const { call, mock } = await boot([
+      { calls: [{ tool: 'inspect_storage', input: { operation: 'list_buckets' } }] },
+      { text: 'ok' },
+    ])
+    const ask = { prompt: 'my buckets?', workbenchContext: { conn: 'sandbox', bucket: '' } }
+    await events(await call('POST', '/api/chat', ask))
+    expect(JSON.stringify(mock.seen[0])).toMatch(/current connection: \\"sandbox\\"/)
+    expect(JSON.stringify(mock.seen[1])).toMatch(/connectionId[^,]*sandbox/)
+  })
+
+  it('makes a connection the default one only when asked', async () => {
+    const { json } = await boot()
+    const add = (name: string) =>
+      json('POST', '/api/connections', {
+        name,
+        provider: 's3-compatible',
+        region: 'us-east-1',
+        endpoint: 'http://127.0.0.1:9',
+        accessKeyId: 'a',
+        secretAccessKey: 'b',
+      })
+    const main = (body: Json) => body.connections.find((c: Json) => c.isDefault).id
+    await add('one')
+    expect(main((await add('two')).body)).toBe('one')
+    expect(main((await json('POST', '/api/connections/two/default')).body)).toBe('two')
+    expect((await json('POST', '/api/connections/three/default')).status).toBe(404)
   })
 
   it('refuses to steer a turn that is over', async () => {

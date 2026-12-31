@@ -6,6 +6,7 @@ import { remedy } from '../goals/remedy.js'
 import { ruleText } from '../goals/scope.js'
 import { getGoal, storeOf } from '../goals/store.js'
 import { resolveStorageProfile } from '../state/files.js'
+import { needsRestore } from '../storage/cost.js'
 import { publicStatements } from '../storage/policy-eval.js'
 import {
   assertStandardAcl,
@@ -357,6 +358,17 @@ function classNote(from: StorageDriver, to: StorageDriver, storageClass?: string
   ]
 }
 
+/** The person may not know that such objects cannot simply be opened again. */
+function archiveRisk(to: StorageDriver, storageClass?: string): Risk[] {
+  if (!needsRestore(to.provider, storageClass)) return []
+  return [
+    {
+      code: 'cost',
+      message: `Objects in ${storageClass} cannot be read until they are restored, which can take hours and cost money.`,
+    },
+  ]
+}
+
 /** Exact versions that are really there. Deleting an unknown one would be reported as done. */
 async function existingVersions(
   driver: StorageDriver,
@@ -609,6 +621,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           skipped: 0,
         },
         notes: [...notes, ...classNote(driver, dest, intent.storageClass)],
+        risks: archiveRisk(dest, intent.storageClass),
         keepsVersions: await keepsVersions(dest, intent.destBucket),
       }
     }
@@ -700,6 +713,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           skipped,
         },
         notes: [...notes, ...classNote(driver, dest, intent.storageClass)],
+        risks: archiveRisk(dest, intent.storageClass),
         keepsVersions: await keepsVersions(dest, intent.destBucket),
       }
     }
@@ -720,6 +734,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         title: `Move ${plural(items.length, 'object')} to ${storageClass} ${where}`,
         op: { kind: 'storage_class', items, storageClass },
         notes,
+        risks: archiveRisk(driver, storageClass),
         keepsVersions: versioned,
       }
     }
@@ -856,6 +871,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           preserve: editing,
         },
         notes,
+        risks: archiveRisk(driver, intent.storageClass),
         keepsVersions: stat ? await keepsVersions(driver, bucket) : false,
       }
     }

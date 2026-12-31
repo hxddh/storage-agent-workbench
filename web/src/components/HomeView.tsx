@@ -471,6 +471,16 @@ function Buckets(props: {
       </button>
     </th>
   )
+  // One reason for many buckets of a connection is said once, above the table.
+  const reasons = new Map<string, { connection: string; error: string; n: number }>()
+  const reasonOf = (b: BucketRow) => `${b.connection}\0${b.sizeError}`
+  for (const b of rows) {
+    if (!b.sizeError) continue
+    const r = reasons.get(reasonOf(b)) ?? { connection: b.connection, error: b.sizeError, n: 0 }
+    reasons.set(reasonOf(b), { ...r, n: r.n + 1 })
+  }
+  const ownReason = (b: BucketRow) =>
+    b.sizeError && reasons.get(reasonOf(b))!.n === 1 ? serverText(b.sizeError) : ''
   const unknown = (b: BucketRow) =>
     b.sizeError ? (zh ? '未知' : 'unknown') : props.checking ? '…' : '—'
 
@@ -500,6 +510,21 @@ function Buckets(props: {
                 ? `（不含容量未知的 ${rows.length - known.length} 个）`
                 : ` (without ${rows.length - known.length} of unknown size)`)}
           </div>
+          {[...reasons].map(
+            ([id, { connection, error, n }]) =>
+              n > 1 && (
+                <div
+                  key={id}
+                  data-testid="size-reason"
+                  className="mt-0.5 break-words text-[12px]"
+                  style={muted}
+                >
+                  {zh
+                    ? `${connection}（${n} 个桶）：${serverText(error)}`
+                    : `${connection} (${n} buckets): ${serverText(error)}`}
+                </div>
+              ),
+          )}
         </div>
         {rows.length > 8 && (
           <input
@@ -545,11 +570,9 @@ function Buckets(props: {
                   >
                     {b.bucket}
                   </button>
-                  {(props.many || b.sizeError) && (
-                    <div className="truncate text-[11px]" style={muted} title={b.sizeError}>
-                      {[props.many && b.connection, b.sizeError && serverText(b.sizeError)]
-                        .filter(Boolean)
-                        .join(' · ')}
+                  {(props.many || ownReason(b)) && (
+                    <div className="truncate text-[11px]" style={muted} title={ownReason(b)}>
+                      {[props.many && b.connection, ownReason(b)].filter(Boolean).join(' · ')}
                     </div>
                   )}
                 </td>

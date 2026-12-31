@@ -82,6 +82,7 @@ import {
   removeStorageProfile,
   type SessionData,
   type StorageProfile,
+  setDefaultStorageProfile,
   updateUserConfig,
   upsertStorageProfile,
 } from '../state/files.js'
@@ -260,17 +261,21 @@ function profileFrom(body: Record<string, unknown>): StorageProfile {
 }
 
 /** The view the person has open, as plain lines for the system prompt. */
-function describeWorkbench(raw: unknown): string | undefined {
-  if (!raw || typeof raw !== 'object') return undefined
+function describeWorkbench(raw: unknown): { connection?: string; view?: string } {
+  if (!raw || typeof raw !== 'object') return {}
   const wb = raw as Record<string, unknown>
   const quoted = (v: unknown) => JSON.stringify(String(v).slice(0, 1024))
-  if (!text(wb.bucket)) return undefined
+  const named = text(wb.conn).toLowerCase()
+  // It may have been removed in another window.
+  const connection = listConnections().find((x) => x.id.toLowerCase() === named)?.id
+  if (!connection) return {}
   const selected = Array.isArray(wb.selectedKeys) ? wb.selectedKeys : []
-  return [
-    `connection: ${quoted(wb.conn || 'sandbox')}`,
-    `bucket: ${quoted(wb.bucket)}`,
-    `prefix: ${quoted(wb.prefix || '')}`,
+  const view = [
+    `connection: ${quoted(connection)}`,
     `view: ${quoted(wb.activeTab || 'home')}`,
+    ...(text(wb.bucket)
+      ? [`bucket: ${quoted(wb.bucket)}`, `prefix: ${quoted(wb.prefix || '')}`]
+      : ['bucket: none is open']),
     ...(text(wb.inspectedKey) ? [`open object: ${quoted(wb.inspectedKey)}`] : []),
     ...(selected.length > 0
       ? [
@@ -278,6 +283,7 @@ function describeWorkbench(raw: unknown): string | undefined {
         ]
       : []),
   ].join('\n')
+  return { connection, view }
 }
 
 /** Rebuilds the cards of past tool calls so a reopened session looks like it did live. */
@@ -352,7 +358,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const approvals = new Map<string, (answer: ApprovalAnswer) => void>()
   const turns = new Map<
     string,
-    { abort: AbortController; steerQueue: string[]; context?: string }
+    { abort: AbortController; steerQueue: string[]; context?: string; connection?: string }
   >()
   const grants = new Map<string, Set<string>>()
   const streams = new Set<() => void>()
@@ -420,10 +426,14 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     const running = turns.get(wantedId)
     if (running) {
       // The person may have moved to another bucket since the turn began.
-      const here = describeWorkbench(body.workbenchContext)
+      const { view, connection } = describeWorkbench(body.workbenchContext)
+      const moved =
+        connection === running.connection
+          ? ''
+          : `\nTools that name no connection still use ${JSON.stringify(running.connection ?? 'the default one')} until this answer is finished. Name the one you mean.`
       running.steerQueue.push(
-        here && here !== running.context
-          ? `[The workbench now shows]\n${here}\n\n${prompt}`
+        view && view !== running.context
+          ? `[The workbench now shows]\n${view}${moved}\n\n${prompt}`
           : prompt,
       )
       sendJson(c.res, 202, { steered: true, sessionId: wantedId })
@@ -439,8 +449,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
     const abort = new AbortController()
     const steerQueue: string[] = []
-    const context = describeWorkbench(body.workbenchContext)
-    turns.set(id, { abort, steerQueue, context })
+    const { connection, view: context } = describeWorkbench(body.workbenchContext)
+    turns.set(id, { abort, steerQueue, context, connection })
     const send = openEvents(c.res)
     send('session', { sessionId: id, title: session.meta.title })
     c.res.on('close', () => {
@@ -475,6 +485,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           session,
           prompt,
           workbenchContext: context,
+          connection,
           cwd: opts.cwd,
           mode,
           model: opts.testModel,
@@ -574,10 +585,20 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
             code: 'exists',
           })
         }
-        upsertStorageProfile(profile, true)
+        upsertStorageProfile(profile)
         clearDriverCache(profile.name)
         scans.clear()
         return { ok: true, id: profile.name, connections: listConnections() }
+      },
+    ],
+    [
+      'POST',
+      '/api/connections/:id/default',
+      ({ params: [id] }) => {
+        if (!setDefaultStorageProfile(id!)) {
+          throw new HttpError(404, `Connection "${id}" not found.`)
+        }
+        return { ok: true, connections: listConnections() }
       },
     ],
     [

@@ -595,8 +595,8 @@ const TEXT: Array<[en: string, zh: string]> = [
     '检查地域、地址和读取权限，然后重新体检。',
   ],
   [
-    'Grant read access to these bucket settings and run the audit again.',
-    '给当前凭证加上这些配置的读取权限，然后重新体检。',
+    'The settings of the bucket show why each one could not be read. If a permission is missing, grant it and run the audit again.',
+    '每一项读不到的原因可以在桶的设置里看到。如果是缺少权限，请加上权限后重新体检。',
   ],
 
   // CORS probe
@@ -625,6 +625,24 @@ const TEXT: Array<[en: string, zh: string]> = [
   ],
 
   // Presigned URLs
+  ['Signing timestamp is in the future ({*}).', '签名时间在未来（$1）。'],
+  [
+    'This URL never expires: whoever has it can use it until the access key is removed.',
+    '这个链接永不过期：拿到它的人可以一直使用，直到 access key 被删除。',
+  ],
+  ['Generate a URL with an expiry time.', '重新生成一个有过期时间的链接。'],
+  [
+    'Objects in {} cannot be read until they are restored, which can take hours and cost money.',
+    '转为 $1 后，对象要先恢复（取回）才能读取，可能要等几个小时，并产生费用。',
+  ],
+  [
+    'Sizes and counts are averages of the day, so they can differ from what is there now.',
+    '容量和对象数是当天的平均值，可能和现在的实际数不同。',
+  ],
+  [
+    'The bucket keeps no old versions, so there are none to list.',
+    '这个桶没有开启版本控制，所以没有旧版本可列。',
+  ],
   ['Credential query parameter is missing or malformed.', '缺少 Credential 参数，或格式不对。'],
   ['Generate the URL again with an official SDK.', '用官方 SDK 重新生成链接。'],
   [
@@ -1135,12 +1153,16 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['COS did not say whether the object has its own ACL.', 'COS 没有说明这个对象是否有自己的 ACL。'],
   ['Unreadable COS bucket policy.', '无法读取 COS 桶策略。'],
   [
+    'BOS showed these lifecycle rules only over S3, which can leave out parts of them, so they are not changed here. Allow this key to read lifecycle rules (GetBucketLifecycle), or change them in the BOS console.',
+    'BOS 只通过 S3 接口给出了这些生命周期规则，可能不完整，所以这里不做修改。请给这个密钥读取生命周期规则的权限（GetBucketLifecycle），或在百度云控制台修改。',
+  ],
+  [
     'The endpoint answered, but not as an object store. Check the endpoint address and port.',
     '这个地址有回应，但不是对象存储。请检查地址和端口。',
   ],
   [
-    'The object is archived. Restore it first, then read it again.',
-    '这个对象已归档。请先恢复，再读取。',
+    'This object is archived, so its content cannot be read. Restore it in the console of your cloud first, which can take hours and cost money.',
+    '这个对象已归档，读不到内容。请先在云厂商的控制台恢复（取回），可能要等几个小时，并产生费用。',
   ],
   ['Not found: this object or bucket does not exist.', '找不到：这个对象或桶不存在。'],
   [

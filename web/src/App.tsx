@@ -763,6 +763,7 @@ export function App() {
           }
           const def = s.connections.find((c) => c.isDefault) || s.connections[0]!
           setExpandedConns({ [def.id]: true })
+          setActiveConn(def.id)
           void loadBuckets(def.id, true)
         }
         return s
@@ -1178,6 +1179,11 @@ export function App() {
                 const nextOpen = !expandedConns[id]
                 setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
                 if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
+                // With no bucket open, the connection that was opened is the one the assistant is asked about.
+                if (nextOpen && !activeBucket) {
+                  userNavigatedRef.current = true
+                  setActiveConn(id)
+                }
               }}
               onRefreshConn={(id) => void loadBuckets(id)}
               onCheckConn={setCheckupConn}
@@ -1199,6 +1205,20 @@ export function App() {
                   if (tab) setActiveTab(tab)
                 })
                 closeSidebarOnMobile()
+              }}
+              onSetDefaultConn={(connId) => {
+                void apiJson(`/api/connections/${encodeURIComponent(connId)}/default`, {
+                  method: 'POST',
+                })
+                  .then(() => refreshState(false))
+                  .then(() =>
+                    notify(
+                      lang === 'zh'
+                        ? `${connId} 现在是默认连接`
+                        : `${connId} is the default connection now`,
+                    ),
+                  )
+                  .catch((err) => notify(messageOf(err), 'err'))
               }}
               onDeleteConn={(connId) => {
                 const remove = async () => {
@@ -1441,12 +1461,14 @@ export function App() {
             setExpandedConns((m) => ({ ...m, [name]: true }))
             // Nothing of the old account may stay, also not in a view that is hidden now.
             setSavedTimes((m) => ({ ...m, [name]: (m[name] ?? 0) + 1 }))
-            const replaced = name === activeConn
-            if (replaced) {
+            // Whoever adds the first storage of their own is done with the demo.
+            const first = activeConn === 'sandbox' && state.connections.every((c) => c.builtIn)
+            const show = name === activeConn || first
+            if (show) {
               navigateLocation(name, '', '')
               userNavigatedRef.current = false
             }
-            void refreshState(false).then(() => loadBuckets(name, replaced))
+            void refreshState(false).then(() => loadBuckets(name, show))
           }}
           onNotify={notify}
         />

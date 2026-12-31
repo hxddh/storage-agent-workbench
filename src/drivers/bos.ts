@@ -121,6 +121,11 @@ export function parseBosLifecycleRule(r: BosRule, bucket: string, idx = 0): Life
 export function serializeBosLifecycleRule(rule: LifecycleRuleView, bucket: string): BosRule {
   if (rule.raw && typeof rule.raw === 'object') {
     const raw = rule.raw as BosRule
+    if (!Array.isArray(raw.resource)) {
+      throw new Error(
+        'BOS showed these lifecycle rules only over S3, which can leave out parts of them, so they are not changed here. Allow this key to read lifecycle rules (GetBucketLifecycle), or change them in the BOS console.',
+      )
+    }
     assertRuleMatchesRaw(rule, parseBosLifecycleRule(raw, bucket), Boolean(raw.id))
     return structuredClone(raw)
   }

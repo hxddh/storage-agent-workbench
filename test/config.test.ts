@@ -137,7 +137,7 @@ describe('storage settings', () => {
     for (const name of ['prod', 'aws:prod']) {
       expect(readAmbientAwsProfile(name)).toMatchObject({
         name: 'aws:prod',
-        provider: 'aws',
+        provider: 's3-compatible',
         region: 'eu-west-1',
         endpoint: 'http://127.0.0.1:9000',
         accessKeyId: 'AK',

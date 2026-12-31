@@ -64,7 +64,10 @@ export const proposeShape = {
 const proposeSchema = z.object(proposeShape)
 export type ProposeInput = z.infer<typeof proposeSchema>
 
-function stepRequest(input: ProposeInput['steps'][number]): StepRequest {
+function stepRequest(
+  input: ProposeInput['steps'][number],
+  current: string | undefined,
+): StepRequest {
   const { connection, bucket, destConnection, solves, goalId, ...rest } = input
   const raw: Record<string, unknown> = { ...rest, goal: goalId }
   if (destConnection) raw.destConnectionId = destConnection
@@ -77,16 +80,18 @@ function stepRequest(input: ProposeInput['steps'][number]): StepRequest {
     if (raw[k] === undefined || (raw[k] === null && !(k === 'value' && input.type === 'config')))
       delete raw[k]
   }
-  return { connectionId: connection, bucket, intent: parseIntent(raw), solves }
+  return { connectionId: connection || current, bucket, intent: parseIntent(raw), solves }
 }
 
 export async function propose(
   input: ProposeInput,
   actor: Actor,
   signal?: AbortSignal,
+  /** The connection of steps that name none. */
+  current?: string,
 ): Promise<ChangeView> {
   const { goal, reason } = input
-  const steps = input.steps.map(stepRequest)
+  const steps = input.steps.map((s) => stepRequest(s, current))
   return changeView(await proposePlan({ goal, reason, steps, actor, signal }))
 }
 

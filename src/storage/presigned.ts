@@ -2,7 +2,7 @@
  * Deterministic Offline Presigned URL X-Ray (`sagent explain-url`).
  *
  * Zero network calls, instant (<5ms) diagnosis of AWS S3 SigV4/SigV2, Cloudflare R2,
- * Alibaba Cloud OSS, Tencent Cloud COS, and Google Cloud Storage V4 presigned URLs.
+ * Alibaba Cloud OSS, Tencent Cloud COS, Baidu BOS, and Google Cloud Storage V4 presigned URLs.
  */
 export interface PresignedIssue {
   severity: 'critical' | 'warning' | 'info'
@@ -13,7 +13,7 @@ export interface PresignedIssue {
 
 export interface PresignedDiagnosis {
   valid: boolean
-  scheme: 'aws-sigv4' | 'aws-sigv2' | 'gcs-v4' | 'oss-v4' | 'oss' | 'cos' | 'unknown'
+  scheme: 'aws-sigv4' | 'aws-sigv2' | 'gcs-v4' | 'oss-v4' | 'oss' | 'cos' | 'bos' | 'unknown'
   host: string
   bucket?: string
   key?: string
@@ -35,6 +35,7 @@ export interface PresignedDiagnosis {
 export function isLikelyPresignedUrl(text: string): boolean {
   const s = text.trim()
   if (!/^https?:\/\/\S+$/i.test(s) || /\s/.test(s)) return false
+  if (/[?&]authorization=bce-auth-v/i.test(s)) return true
   return /[?&](?:X-Amz-Signature|X-Amz-Algorithm|X-Goog-Signature|X-Goog-Algorithm|Signature|OSSAccessKeyId|x-oss-signature|q-signature)=/i.test(
     s,
   )
@@ -102,10 +103,11 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   let bucket: string | undefined
   let key: string | undefined
   const vhMatch =
-    /^(.+?)\.(?:s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?|oss-[a-z0-9-]+\.aliyuncs\.com|cos\.[a-z0-9-]+\.(?:myqcloud\.com|tencentcos\.cn)|storage\.googleapis\.com|[0-9a-f]{32}(?:\.[a-z]+)?\.r2\.cloudflarestorage\.com)$/i.exec(
+    /^(.+?)\.(?:s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?|oss-[a-z0-9-]+\.aliyuncs\.com|cos\.[a-z0-9-]+\.(?:myqcloud\.com|tencentcos\.cn)|storage\.googleapis\.com|[0-9a-f]{32}(?:\.[a-z]+)?\.r2\.cloudflarestorage\.com|(?:s3\.)?[a-z]{2,4}(?:-[a-z]+)?\.bcebos\.com)$/i.exec(
       u.hostname,
     )
-  if (vhMatch) {
+  // "s3.bj.bcebos.com" is the whole address of a region, not a bucket.
+  if (vhMatch && !/^s3$/i.test(vhMatch[1]!)) {
     bucket = vhMatch[1]
     key = decodePath(u.pathname.replace(/^\/+/, ''))
   } else {
@@ -115,7 +117,8 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   }
 
   let scheme: PresignedDiagnosis['scheme'] = 'unknown'
-  if (getCI('X-Amz-Algorithm')) scheme = 'aws-sigv4'
+  if (/^bce-auth-v/i.test(getCI('authorization') ?? '')) scheme = 'bos'
+  else if (getCI('X-Amz-Algorithm')) scheme = 'aws-sigv4'
   else if (getCI('X-Goog-Algorithm')) scheme = 'gcs-v4'
   else if (getCI('q-sign-algorithm')) scheme = 'cos'
   else if (getCI('x-oss-signature-version')) scheme = 'oss-v4'
@@ -131,12 +134,14 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
   let expiresInSeconds: number | undefined
   let status: PresignedDiagnosis['status'] = 'unknown'
   let humanTimeDelta: string | undefined
+  let endless = false
   let signedHeaders: string[] = []
   const hasSecurityToken = Boolean(
     getCI('X-Amz-Security-Token') ||
       getCI('x-oss-security-token') ||
       getCI('security-token') ||
-      getCI('x-cos-security-token'),
+      getCI('x-cos-security-token') ||
+      getCI('x-bce-security-token'),
   )
 
   if (scheme === 'aws-sigv4' || scheme === 'gcs-v4' || scheme === 'oss-v4') {
@@ -311,6 +316,60 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
     if (!getCI('q-signature')) {
       issues.push(MISSING_SIGNATURE)
     }
+  } else if (scheme === 'bos') {
+    // https://cloud.baidu.com/doc/Reference/s/njwvz1yfu
+    const [, ak = '', time = '', period = '', headers = '', signature = ''] =
+      getCI('authorization')!.split('/')
+    accessKeyPrefix = ak.length > 8 ? `${ak.slice(0, 4)}...${ak.slice(-4)}` : ak || undefined
+    isTemporaryStsKey = hasSecurityToken
+    region = /(?:^|\.)([a-z]{2,4}(?:-[a-z]+)?)\.bcebos\.com$/i.exec(u.hostname)?.[1]?.toLowerCase()
+    signedHeaders = headers
+      .split(';')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean)
+    const start = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(time) ? Date.parse(time) : Number.NaN
+    if (Number.isFinite(start) && /^(-1|\d{1,10})$/.test(period)) {
+      signedAt = toIso(start)
+      const age = (now.getTime() - start) / 1000
+      // Links made in the console of BOS can be valid for ever, which is written as -1.
+      endless = period === '-1'
+      expiresInSeconds = endless ? undefined : Number(period)
+      expiresAt = endless ? undefined : toIso(start + Number(period) * 1000)
+      if (!endless && age >= Number(period)) {
+        status = 'expired'
+        humanTimeDelta = `expired ${formatDuration(age - Number(period))} ago`
+        issues.push({
+          severity: 'critical',
+          code: 'URL_EXPIRED',
+          message: `Presigned URL ${humanTimeDelta} (expired at ${expiresAt}).`,
+          fix: 'Generate a fresh presigned URL.',
+        })
+      } else if (age < -300) {
+        status = 'not-yet-valid'
+        humanTimeDelta = `signed ${formatDuration(-age)} in the future`
+        issues.push({
+          severity: 'critical',
+          code: 'FUTURE_CLOCK_SKEW',
+          message: `Signing timestamp is in the future (${humanTimeDelta}).`,
+          fix: 'Sync system clock (NTP) on the signing host.',
+        })
+      } else {
+        status = 'active'
+        humanTimeDelta = endless
+          ? 'never expires'
+          : `valid for ${formatDuration(Number(period) - age)}`
+      }
+    }
+    if (endless) {
+      issues.push({
+        severity: 'warning',
+        code: 'NEVER_EXPIRES',
+        message:
+          'This URL never expires: whoever has it can use it until the access key is removed.',
+        fix: 'Generate a URL with an expiry time.',
+      })
+    }
+    if (!signature) issues.push(MISSING_SIGNATURE)
   } else if (scheme === 'unknown') {
     issues.push({
       severity: 'warning',
@@ -320,7 +379,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
     })
   }
 
-  if (scheme !== 'unknown' && !expiresAt) {
+  if (scheme !== 'unknown' && !expiresAt && !endless) {
     issues.push({
       severity: 'critical',
       code: 'MISSING_EXPIRY',

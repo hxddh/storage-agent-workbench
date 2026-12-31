@@ -5,6 +5,7 @@
  */
 
 import { createHash, createHmac } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { StorageProfile } from '../state/files.js'
 import { proxyFetch } from './proxy.js'
 import type { BucketTotals } from './types.js'
@@ -181,9 +182,10 @@ function combine(source: string, points: Point[], notes: string[]): BucketTotals
       `${source} has no storage numbers for this bucket. An empty bucket has none, and a new one gets them after a day or two.`,
     )
   }
+  // Averages and sizes in MB are not whole numbers, but bytes and objects are.
   const sum = (list: Point[], kind: Point['kind']) => {
     const matching = list.filter((p) => p.kind === kind)
-    return matching.length > 0 ? matching.reduce((n, p) => n + p.value, 0) : undefined
+    return matching.length > 0 ? Math.round(matching.reduce((n, p) => n + p.value, 0)) : undefined
   }
   const day = (date: string) => {
     const objectCount = sum(days.get(date)!, 'objects')
@@ -361,66 +363,144 @@ async function inTurn<T, R>(items: T[], run: (item: T) => Promise<R>): Promise<R
   return out
 }
 
-/** https://cloud.tencent.com/document/product/248/31014 */
-export async function tencentBucketTotals(
+/**
+ * Most buckets that one request may ask for. It may answer with 7,200 values, which is more than
+ * 90 days for each: https://cloud.tencent.com/document/api/248/31014
+ */
+const TENCENT_BATCH = 50
+const TENCENT = 'Tencent Cloud Monitor'
+/** It takes 50 requests a second from an account. */
+const TENCENT_RETRY_MS = [600, 1500, 3000]
+
+async function askTencent(
   keys: Keys,
-  bucket: string,
-  { signal, baseUrl, now = new Date() }: Options = {},
-): Promise<BucketTotals> {
-  const service = 'Tencent Cloud Monitor'
+  metric: string,
+  buckets: string[],
+  { signal, baseUrl, now = new Date() }: Options,
+): Promise<Array<{ bucket?: string; times: number[]; values: number[] }>> {
   const url = new URL(baseUrl ?? 'https://monitor.tencentcloudapi.com/')
   const time = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}+00:00`
+  const contentType = 'application/json; charset=utf-8'
+  const body = JSON.stringify({
+    Namespace: 'QCE/COS',
+    MetricName: metric,
+    Period: 86_400,
+    Instances: buckets.map((Value) => ({ Dimensions: [{ Name: 'bucket', Value }] })),
+    StartTime: time(now.getTime() - 90 * DAY),
+    EndTime: time(now.getTime()),
+  })
+  const headers = {
+    'content-type': contentType,
+    'x-tc-action': 'GetMonitorData',
+    'x-tc-version': '2018-07-24',
+    // The documentation asks for this one whatever region the bucket is in.
+    'x-tc-region': 'ap-guangzhou',
+    'x-tc-timestamp': String(Math.floor(now.getTime() / 1000)),
+    ...(keys.sessionToken ? { 'x-tc-token': keys.sessionToken } : {}),
+    authorization: signTencent(keys, 'monitor', { host: url.host, contentType, body }, now),
+  }
+  for (let attempt = 0; ; attempt++) {
+    const { json } = await send(TENCENT, url, { method: 'POST', body, headers }, signal)
+    const answer = json.Response
+    if (answer && !answer.Error) {
+      return (answer.DataPoints ?? []).map((d: Record<string, any>) => ({
+        bucket: d.Dimensions?.find?.((x: { Name: string }) => x.Name === 'bucket')?.Value,
+        times: d.Timestamps ?? [],
+        values: d.Values ?? [],
+      }))
+    }
+    const { Code = 'no response', Message = '' } = answer?.Error ?? {}
+    const wait = TENCENT_RETRY_MS[attempt]
+    if (!/^RequestLimitExceeded/.test(Code) || wait === undefined) {
+      throw refused(TENCENT, Code, Message, 'monitor:GetMonitorData')
+    }
+    await delay(wait, undefined, { signal })
+  }
+}
+
+/** Totals of up to 50 buckets: one request for each number, whatever the count of buckets. */
+async function tencentBatch(
+  keys: Keys,
+  buckets: string[],
+  opts: Options,
+): Promise<Map<string, BucketTotals | Error>> {
   const metrics = COS_METRICS.flatMap(([storageClass, bytes, objects]) => [
     { storageClass, kind: 'bytes' as const, metric: bytes },
     { storageClass, kind: 'objects' as const, metric: objects },
   ])
-  const read = async (m: (typeof metrics)[number]): Promise<Point[]> => {
-    const contentType = 'application/json; charset=utf-8'
-    const body = JSON.stringify({
-      Namespace: 'QCE/COS',
-      MetricName: m.metric,
-      Period: 86_400,
-      Instances: [{ Dimensions: [{ Name: 'bucket', Value: bucket }] }],
-      StartTime: time(now.getTime() - 90 * DAY),
-      EndTime: time(now.getTime()),
-    })
-    const { json } = await send(
-      service,
-      url,
-      {
-        method: 'POST',
-        body,
-        headers: {
-          'content-type': contentType,
-          'x-tc-action': 'GetMonitorData',
-          'x-tc-version': '2018-07-24',
-          // The documentation asks for this one whatever region the bucket is in.
-          'x-tc-region': 'ap-guangzhou',
-          'x-tc-timestamp': String(Math.floor(now.getTime() / 1000)),
-          ...(keys.sessionToken ? { 'x-tc-token': keys.sessionToken } : {}),
-          authorization: signTencent(keys, 'monitor', { host: url.host, contentType, body }, now),
-        },
-      },
-      signal,
-    )
-    const answer = json.Response
-    if (!answer || answer.Error) {
-      const { Code = 'no response', Message = '' } = answer?.Error ?? {}
-      throw refused(service, Code, Message, 'monitor:GetMonitorData')
+  const points = new Map<string, Point[]>(buckets.map((b) => [b, []]))
+  await inTurn(metrics, async (m) => {
+    for (const { bucket, times, values } of await askTencent(keys, m.metric, buckets, opts)) {
+      const list = points.get(bucket ?? (buckets.length === 1 ? buckets[0]! : ''))
+      times.forEach((seconds, i) => {
+        const value = Number(values[i] ?? Number.NaN)
+        if (!Number.isFinite(value)) return
+        list?.push({
+          ...m,
+          at: seconds * 1000,
+          // The days of this service are those of China (UTC+8).
+          date: new Date(seconds * 1000 + 8 * 3_600_000).toISOString().slice(0, 10),
+          value: m.kind === 'bytes' ? value * 1024 ** 2 : value,
+        })
+      })
     }
-    const { Timestamps = [], Values = [] } = answer.DataPoints?.[0] ?? {}
-    return Timestamps.map((seconds: number, i: number) => ({
-      ...m,
-      at: seconds * 1000,
-      // The days of this service are those of China (UTC+8).
-      date: new Date(seconds * 1000 + 8 * 3_600_000).toISOString().slice(0, 10),
-      value: m.kind === 'bytes' ? Values[i] * 1024 ** 2 : Values[i],
-    })).filter((p: Point) => Number.isFinite(p.value))
+  })
+  const out = new Map<string, BucketTotals | Error>()
+  for (const [bucket, list] of points) {
+    try {
+      out.set(
+        bucket,
+        combine(TENCENT, list, [
+          'Sizes come in whole or rounded MB. The parts of unfinished uploads are not included.',
+        ]),
+      )
+    } catch (err) {
+      out.set(bucket, err as Error)
+    }
   }
-  const points = (await inTurn(metrics, read)).flat()
-  return combine(service, points, [
-    'Sizes come in whole or rounded MB. The parts of unfinished uploads are not included.',
-  ])
+  return out
+}
+
+/**
+ * One bucket that the service does not accept must not hide the others, so they are asked alone then.
+ * Any other failure is about its own part. Without any answer, as with a refused key, it is thrown.
+ */
+export async function tencentTotals(
+  keys: Keys,
+  buckets: string[],
+  opts: Options = {},
+): Promise<Map<string, BucketTotals | Error>> {
+  const out = new Map<string, BucketTotals | Error>()
+  for (let i = 0; i < buckets.length; i += TENCENT_BATCH) {
+    const part = buckets.slice(i, i + TENCENT_BATCH)
+    let found: Map<string, BucketTotals | Error>
+    try {
+      found = await tencentBatch(keys, part, opts)
+    } catch (err) {
+      if (opts.signal?.aborted || (i === 0 && !/InvalidParameter/.test(String(err)))) throw err
+      const alone = part.length > 1 && /InvalidParameter/.test(String(err))
+      found = new Map(part.map((b) => [b, err as Error]))
+      for (const bucket of alone ? part : []) {
+        const own = await tencentBatch(keys, [bucket], opts).catch((e) => {
+          if (opts.signal?.aborted) throw e
+          return new Map([[bucket, e as Error]])
+        })
+        found.set(bucket, own.get(bucket)!)
+      }
+    }
+    for (const [bucket, totals] of found) out.set(bucket, totals)
+  }
+  return out
+}
+
+export async function tencentBucketTotals(
+  keys: Keys,
+  bucket: string,
+  opts: Options = {},
+): Promise<BucketTotals> {
+  const totals = (await tencentTotals(keys, [bucket], opts)).get(bucket)!
+  if (totals instanceof Error) throw totals
+  return totals
 }
 
 /** https://cloud.baidu.com/doc/BCM/s/Plutjdhx0 */
@@ -444,6 +524,8 @@ interface BosPoint {
 }
 
 const BCM = 'Baidu Cloud Monitor'
+const BOS_AVERAGE =
+  'Sizes and counts are averages of the day, so they can differ from what is there now.'
 /** Most buckets that one request may ask for: https://cloud.baidu.com/doc/BCM/s/qlu15rkn3 */
 const BCM_BATCH = 100
 
@@ -541,7 +623,7 @@ export async function bosBatch(
   }
   const out = new Map<string, BucketTotals>()
   for (const [bucket, list] of points) {
-    if (list.some((p) => p.kind === 'bytes')) out.set(bucket, combine(BCM, list, []))
+    if (list.some((p) => p.kind === 'bytes')) out.set(bucket, combine(BCM, list, [BOS_AVERAGE]))
   }
   return out
 }
@@ -592,7 +674,7 @@ export async function bosOneByOne(
   let found = await readAll(86_400)
   // The documentation does not say for which periods BOS keeps values, and its example is shorter.
   if (found.points.length === 0) found = await readAll(3600)
-  return combine(BCM, found.points, found.notes)
+  return combine(BCM, found.points, [BOS_AVERAGE, ...found.notes])
 }
 
 /** Totals of many buckets. What the shared request does not answer is asked for bucket by bucket. */

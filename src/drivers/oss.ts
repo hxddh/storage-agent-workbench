@@ -69,7 +69,7 @@ const MAX_COPY_BYTES = 1024 ** 3
 /** [connect, response]. The SDK counts the time spent sending the body as waiting for a response. */
 const TRANSFER_TIMEOUT = [60_000, 15 * 60_000]
 
-function normalizeOssRegion(region?: string): string {
+export function normalizeOssRegion(region?: string): string {
   const r = (region || 'oss-cn-hangzhou').trim()
   return r.startsWith('oss-') ? r : `oss-${r}`
 }

@@ -20,6 +20,7 @@ import {
   resolveStorageProfile,
   rewriteSession,
   type StorageProfile,
+  setDefaultStorageProfile,
   setSessionSummary,
   updateUserConfig,
   upsertStorageProfile,
@@ -104,9 +105,13 @@ describe('connections and settings', () => {
   it('matches names without case, replaces in place and keeps a valid default', () => {
     upsertStorageProfile(profile('Prod'))
     upsertStorageProfile(profile('dev'))
-    upsertStorageProfile(profile('prod', { region: 'eu-west-1' }), false)
+    upsertStorageProfile(profile('prod', { region: 'eu-west-1' }))
     expect(readUserConfig().storageProfiles?.map((p) => p.name)).toEqual(['prod', 'dev'])
     expect(resolveStorageProfile('PROD').region).toBe('eu-west-1')
+    // Adding a connection does not take the place of the default one. Only a person does that.
+    expect(resolveStorageProfile().name).toBe('prod')
+    expect(setDefaultStorageProfile('nope')).toBeUndefined()
+    expect(setDefaultStorageProfile('DEV')).toBe('dev')
     expect(resolveStorageProfile().name).toBe('dev')
     expect(removeStorageProfile('DEV')).toBe(true)
     expect(resolveStorageProfile().name).toBe('prod')

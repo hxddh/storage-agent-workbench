@@ -308,26 +308,49 @@ function assertObject(res: { ETag?: string; Body?: unknown }): void {
   requireEtag(res.ETag)
 }
 
+/** https://cloud.baidu.com/doc/BOS/s/ukc4f0uif */
+function bosLoggingAsXml(text: string): string {
+  if (!text.trim() || /^\s*<\?xml[^>]*\?>\s*$/.test(text)) return '<BucketLoggingStatus/>'
+  let told: { status?: unknown; targetBucket?: unknown }
+  try {
+    told = JSON.parse(text)
+  } catch {
+    throw notAStore()
+  }
+  if (told?.status === 'disabled') return '<BucketLoggingStatus/>'
+  if (told?.status !== 'enabled') throw notAStore()
+  const bucket = String(told.targetBucket ?? '').replace(/[^\w.-]/g, '') || 'unknown'
+  return `<BucketLoggingStatus><LoggingEnabled><TargetBucket>${bucket}</TargetBucket></LoggingEnabled></BucketLoggingStatus>`
+}
+
 /** Without this the SDK reads a web page or an empty body as a result with nothing in it. */
-const checkAnswer: Middleware = (next, context) => async (args) => {
-  const result = await next(args)
-  const command = context.commandName
-  const response = result.response as { statusCode: number; body?: unknown }
-  const { method } = args.request as { method: string }
-  if (command === 'GetObjectCommand' || method === 'HEAD' || response.statusCode >= 300) {
+const checkAnswer =
+  (bos: boolean): Middleware =>
+  (next, context) =>
+  async (args) => {
+    const result = await next(args)
+    const command = context.commandName
+    const response = result.response as { statusCode: number; body?: unknown }
+    const { method } = args.request as { method: string }
+    if (command === 'GetObjectCommand' || method === 'HEAD' || response.statusCode >= 300) {
+      return result
+    }
+    const body = Buffer.from(await bodyToUint8Array(response.body))
+    response.body = Readable.from([body])
+    const text = body.toString('utf8')
+    // BOS says "no access log" in ways that are not a document of S3: nothing at all, or its own JSON.
+    if (bos && command === 'GetBucketLoggingCommand' && !isWebPage(text) && !isStoreAnswer(text)) {
+      response.body = Readable.from([Buffer.from(bosLoggingAsXml(text))])
+      return result
+    }
+    const isWrite = method === 'PUT' || method === 'DELETE' || response.statusCode === 204
+    const ok =
+      isWrite && !command?.includes('Copy')
+        ? !isWebPage(text)
+        : isStoreAnswer(text) || (command === 'GetBucketPolicyCommand' && /^\s*\{/.test(text))
+    if (!ok) throw notAStore()
     return result
   }
-  const body = Buffer.from(await bodyToUint8Array(response.body))
-  response.body = Readable.from([body])
-  const text = body.toString('utf8')
-  const isWrite = method === 'PUT' || method === 'DELETE' || response.statusCode === 204
-  const ok =
-    isWrite && !command?.includes('Copy')
-      ? !isWebPage(text)
-      : isStoreAnswer(text) || (command === 'GetBucketPolicyCommand' && /^\s*\{/.test(text))
-  if (!ok) throw notAStore()
-  return result
-}
 
 export class S3StorageDriver implements StorageDriver {
   readonly id: string
@@ -467,7 +490,7 @@ export class S3StorageDriver implements StorageDriver {
     const httpsAgent = proxyAgent()
     if (httpsAgent) config.requestHandler = { httpsAgent }
     this.client = new S3Client(config)
-    this.client.middlewareStack.add(checkAnswer, {
+    this.client.middlewareStack.add(checkAnswer(profile.provider === 'bos'), {
       step: 'deserialize',
       name: 'checkAnswer',
       priority: 'low',
@@ -1063,8 +1086,22 @@ export class S3StorageDriver implements StorageDriver {
       read(
         'lifecycle',
         async () => {
-          if (this.bos) return { rules: await this.bos.getLifecycle(bucket), minSize: undefined }
-          const res = await this.client.send(new GetBucketLifecycleConfigurationCommand({ Bucket }))
+          let refused: unknown
+          if (this.bos) {
+            try {
+              return { rules: await this.bos.getLifecycle(bucket), minSize: undefined }
+            } catch (err) {
+              if (classifyStorageError(err) !== 'forbidden') throw err
+              // BOS has been seen to refuse this and still answer the same question over S3.
+              refused = err
+            }
+          }
+          const res = await this.client
+            .send(new GetBucketLifecycleConfigurationCommand({ Bucket }))
+            .catch((err) => {
+              const none = /^No(Such)?LifecycleConfiguration$/.test(storageErrorCode(err))
+              throw refused && !none ? refused : err
+            })
           return {
             rules: (res.Rules || []).map(parseS3LifecycleRule),
             minSize: res.TransitionDefaultMinimumObjectSize,
