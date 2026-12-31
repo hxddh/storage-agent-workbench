@@ -88,8 +88,43 @@ describe('command line', () => {
     ['an unknown flag', ['apply', 'chg_x', '--yes']],
     ['a bad port', ['--port', '8o80']],
     ['a limit that is no whole number', ['changes', '--limit', '1.5']],
+    ['an unknown storage class', ['cost', '--objects', '1', '--avg-kb', '1', '--to', 'COLDISH']],
+    ['an unknown default connection', ['s3', 'default', 'nope']],
   ])('refuses %s with exit code 64', async (_name, args) => {
     expect((await cli(...args)).code).toBe(64)
+  })
+
+  it('says in plain words what is wrong with a local input', async () => {
+    writeFileSync(join(home, 'bad.json'), '{')
+    writeFileSync(join(home, 'half.json'), '{"request":{}}')
+    for (const [args, said] of [
+      [['inspect-table', '--format', 'delta', '--dir', 'nope'], /There is no folder "nope"/],
+      [['eval-access'], /The input is empty/],
+      [['eval-access', '--input', 'nope.json'], /There is no file "nope.json"/],
+      [['eval-access', '--input', 'bad.json'], /bad.json is not JSON/],
+      [['eval-access', '--input', 'half.json'], /"request" or "state" is missing/],
+    ] as const) {
+      const res = await cli(...args)
+      expect(res.stderr).toMatch(said)
+      expect(res.stderr).not.toMatch(/ENOENT|scandir|Unexpected/)
+      expect(res.code).toBe(64)
+    }
+  })
+
+  it('takes a connection for a question, and a default one', async () => {
+    const unknown = await cli('--connection', 'nope', 'which buckets do I have?')
+    expect(unknown.stderr).toMatch(/connection "nope" not found/)
+    const known = await cli('which buckets do I have?', '--connection', 'sandbox')
+    expect(known.stderr).not.toMatch(/does not apply/)
+    await script(`
+      const { upsertStorageProfile, updateUserConfig } = await import('$B/state/files.js')
+      for (const name of ['one', 'two']) upsertStorageProfile({ name, provider: 'aws', region: 'us-east-1', accessKeyId: 'a', secretAccessKey: 'b' })
+      updateUserConfig({ provider: 'openai', apiKeys: { openai: 'k' }, model: 'gpt-4.1' })
+    `)
+    expect((await cli('s3', 'connections')).stdout).toMatch(/^\* one/m)
+    expect((await cli('s3', 'default', 'TWO')).code).toBe(0)
+    expect((await cli('s3', 'connections')).stdout).toMatch(/^\* two/m)
+    expect((await cli('setup')).stderr).toMatch(/One is already configured/)
   })
 
   it('accepts the command it prints to continue a session', async () => {

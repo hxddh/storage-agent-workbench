@@ -113,11 +113,17 @@ export function explainError(raw: unknown): unknown {
     : raw
   if (!(err instanceof Error)) return err
   if (storageErrorCode(err) === 'InvalidObjectState') {
-    err.message = 'The object is archived. Restore it first, then read it again.'
+    err.message =
+      'This object is archived, so its content cannot be read. Restore it in the console of your cloud first, which can take hours and cost money.'
     return err
   }
   // ali-oss appends the whole page it could not parse.
   err.message = err.message.split('\nraw xml:')[0]!
+  // With no answer at all, it appends the state of its sockets.
+  err.message = err.message.replace(
+    /, (?:GET|PUT|POST|HEAD|DELETE|OPTIONS) https?:\/\/\S+ -?\d+ \(connected: [\s\S]*$/,
+    '',
+  )
   const status = storageErrorStatus(err)
   const bare =
     /^(|UnknownError|Unknown|Unknow error, status: \d+|Object not exists|Not Found|Forbidden|Bad Request|Moved Permanently|Temporary Redirect)$/i

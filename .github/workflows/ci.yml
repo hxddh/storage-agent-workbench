@@ -89,6 +89,8 @@ jobs:
           go install "$MINIO"
           go install "$VERSITYGW"
       - run: pnpm install --frozen-lockfile
+      # One of the tests runs scripts/check-cloud.mjs, which works on the build.
+      - run: pnpm build
       - run: S3_SERVERS="$HOME/s3-servers" pnpm test:servers
 
   desktop-check:

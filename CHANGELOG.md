@@ -1,5 +1,45 @@
 # Changelog
 
+## 66.0.0
+
+Read real accounts right, and keep the goals on them. No new features to learn.
+
+### Before you upgrade
+
+- **Not tested by us with a real cloud account or a real AI model.** New: `scripts/check-cloud.mjs` tries a version on a test bucket of a real account and puts everything back. It is tested against real MinIO and Versity Gateway servers.
+- **A connection that you add or import no longer becomes the default one.** The first one stays the default until you choose another.
+- An AWS profile whose endpoint is not at AWS is treated as what it is: OSS, COS, BOS, R2 or an S3-compatible server. Such a bucket no longer gets advice that only makes sense at AWS.
+- Suggestions you had put away can come back once for buckets of BOS, MinIO and connections that were taken for AWS.
+
+### Goals hold
+
+- **A goal could be passed by through a second connection to the same bucket**, when one of the two was imported from `~/.aws` or added as S3-compatible. OSS, COS, BOS, R2 and MinIO are now recognised by their address, everywhere.
+- A server of your own on a machine or load balancer at AWS or Alibaba is not taken for the cloud's own storage.
+
+### Read right
+
+- **The first page failed for BOS and COS connections** when the provider gave a size that is not a whole number.
+- **COS: sizes of many buckets are read together.** 76 buckets take 56 requests instead of more than 2,000, and it waits when Tencent asks it to slow down.
+- BOS: sizes are averages of a day, and that is now said.
+- BOS: when its own API refuses to show lifecycle rules, they are asked for over S3. Access logging is read in every form BOS answers in.
+- BOS: temporary links are explained, also those that never expire.
+- The connection check no longer fails because a bucket keeps no old versions.
+- `~/.ossutilconfig` is read in every spelling ossutil allows, with all its profiles.
+
+### The right connection
+
+- The first storage you connect is opened at once, in place of the demo.
+- **The agent uses the connection you have open**, also when no bucket is open, and knows which one is the default.
+- `sagent --connection <name> "<question>"` works.
+- Choose the default connection with a right click in the sidebar or with `sagent s3 default <name>`.
+
+### Clearer
+
+- Moving, copying or uploading objects to an archive class warns that they cannot be read until they are restored. An archived object says where to restore it instead of offering to try again.
+- When many buckets have no size for the same reason, the first page says it once.
+- A proposal with wrong fields is told which fields that step needs.
+- `inspect-table`, `eval-access`, `cost` and `setup` say in plain words what is wrong, and wrong input always exits with 64.
+
 ## 65.0.0
 
 Make data safer, make numbers right, and make the workbench behave like an app instead of a web page. No new features to learn.

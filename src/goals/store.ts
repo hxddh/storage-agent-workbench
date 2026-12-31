@@ -1,7 +1,7 @@
 /** Goals, what was last read about each bucket, and one size per bucket and day. All in state.db. */
 import { sameJson } from '../change/config.js'
 import { ChangeError } from '../change/errors.js'
-import { connectionTarget } from '../drivers/registry.js'
+import { connectionTarget, storeOf } from '../drivers/registry.js'
 import type { BucketTotals } from '../drivers/types.js'
 import type { DatedReport } from '../engine/dated-folders.js'
 import { getDb, transact } from '../state/db.js'
@@ -24,23 +24,7 @@ export const keyOf = (connection: string): string => {
   return account ? `${place} ${account}` : place
 }
 
-/** Hosts of the clouds themselves. */
-export const OWN_HOSTS: Record<string, RegExp> = {
-  aws: /(^|\.)(amazonaws\.com(\.cn)?|amazonaws\.eu|api\.aws)$/i,
-  oss: /(^|\.)aliyuncs\.com$/i,
-  cos: /(^|\.)(myqcloud\.com|tencentcos\.(cn|com))$/i,
-  bos: /(^|\.)(bcebos\.com|baidubce\.com)$/i,
-}
-
-/** Equal for two connections when the same bucket name means the same bucket. */
-export function storeOf(connection: string): string {
-  const place = placeOf(connection)
-  const [cloud = '', endpoint = ''] = place.split(' ')
-  // These give each bucket name out once, whatever the region. Any other host is a store of its own.
-  const own = OWN_HOSTS[cloud.split('-')[0]!]
-  const host = endpoint.replace(/^https?:\/\//i, '').split(/[/:]/)[0]!
-  return own && (!host || own.test(host)) ? cloud : place
-}
+export { storeOf }
 
 const parse = (row: Record<string, unknown>) => JSON.parse(String(row.body))
 

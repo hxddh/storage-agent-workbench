@@ -6,7 +6,7 @@ import { extname, join, resolve, sep } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { ChangeError, type ChangeErrorCode } from '../change/errors.js'
-import { classifyStorageError, type StorageErrorKind } from '../drivers/errors.js'
+import { classifyStorageError, type StorageErrorKind, storageErrorCode } from '../drivers/errors.js'
 import { InventoryValidationError } from '../engine/inventory.js'
 import { EMBEDDED_WEB_ASSETS } from '../generated/assets.js'
 import { redactSecrets } from '../safety/redact.js'
@@ -54,6 +54,9 @@ export function errorResponse(err: unknown): { status: number; body: Record<stri
   if (err instanceof InvalidSessionError) return { status: 400, body: { error } }
   if (err instanceof InventoryValidationError) return { status: 400, body: { error } }
   if (err instanceof NoConnectionError) return { status: 404, body: { error, code: 'connection' } }
+  if (storageErrorCode(err) === 'InvalidObjectState') {
+    return { status: 409, body: { error, code: 'archived' } }
+  }
   const kind = classifyStorageError(err)
   return { status: STORAGE_STATUS[kind], body: { error, code: kind } }
 }

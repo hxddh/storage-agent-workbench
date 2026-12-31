@@ -4,11 +4,11 @@
  * replaced in the result, so it can be passed on.
  */
 
-import { isNotFound } from '../drivers/errors.js'
+import { isNotFound, storageErrorStatus } from '../drivers/errors.js'
+import { OWN_HOSTS } from '../drivers/identify.js'
 import { providerWords } from '../drivers/shared.js'
 import type { GovernanceSection, StorageDriver } from '../drivers/types.js'
 import { APP_VERSION } from '../generated/assets.js'
-import { OWN_HOSTS } from '../goals/store.js'
 import { redactSecrets } from '../safety/redact.js'
 import { resolveStorageProfile } from '../state/files.js'
 
@@ -89,7 +89,7 @@ function spellingsOf(name: string): string[] {
 }
 
 /** Replaces private names in text. A name inside a longer word is only a part of that word. */
-function hider() {
+export function hider() {
   const names: Array<{ find: RegExp; name: string; label: string }> = []
   return {
     add(name: string | undefined, label: string) {
@@ -117,37 +117,49 @@ function publicHost(driver: StorageDriver): { host: string; own: boolean } {
     .replace(/^(https?:\/\/)?([^@/]*@)?/i, '')
     .split('/')[0]!
     .toLowerCase()
-  const known =
-    driver.provider === 'r2' ? /\.r2\.cloudflarestorage\.com$/ : OWN_HOSTS[driver.provider]
+  const known = OWN_HOSTS[driver.provider as keyof typeof OWN_HOSTS]
   return { host, own: !host || Boolean(known?.test(host.replace(/:\d+$/, ''))) }
 }
 
-export async function checkConnection(driver: StorageDriver, bucket?: string): Promise<Checkup> {
-  const { add, hide } = hider()
+/** Hides where a server of your own is, and tells whether its region can be shown. */
+export function hideAddress(driver: StorageDriver, add: ReturnType<typeof hider>['add']): boolean {
   const { host, own } = publicHost(driver)
   const address = (driver.endpoint ?? '').replace(/^(https?:\/\/)?([^@/]*@)?/i, '')
   // Your own server can have a region with a name of yours.
   const publicRegion = own || /^(auto|default|local|[a-z]{2}(-[a-z]+)+-\d)?$/.test(driver.region)
-  try {
-    add(resolveStorageProfile(driver.id).accessKeyId, '<key id>')
-  } catch {
-    // Not saved, such as the demo.
-  }
   if (!own) {
     add(host, '<own host>')
     add(host.replace(/:\d+$/, ''), '<own host>')
     add(address.split('/').slice(1).join('/').replace(/\/+$/, ''), '<own path>')
     if (!publicRegion) add(driver.region, '<own region>')
   }
+  return publicRegion
+}
+
+export async function checkConnection(driver: StorageDriver, bucket?: string): Promise<Checkup> {
+  const { add, hide } = hider()
+  const publicRegion = hideAddress(driver, add)
+  try {
+    add(resolveStorageProfile(driver.id).accessKeyId, '<key id>')
+  } catch {
+    // Not saved, such as the demo.
+  }
   const items: CheckupItem[] = []
-  const attempt = async (what: string, run: () => Promise<string>): Promise<void> => {
+  const skip = (what: string, detail: string) =>
+    void items.push({ what, result: 'skipped', detail })
+  const attempt = async (
+    what: string,
+    run: () => Promise<string>,
+    harmless?: (err: unknown) => Promise<string | undefined>,
+  ): Promise<void> => {
     try {
       items.push({ what, result: 'ok', detail: hide(await within(run())) })
     } catch (err) {
+      const why = await harmless?.(err).catch(() => undefined)
+      if (why) return skip(what, why)
       items.push({ what, result: 'failed', detail: hide(providerWords(err)) })
     }
   }
-  const skip = (what: string, detail: string) => items.push({ what, result: 'skipped', detail })
 
   let name = bucket || driver.defaultBucket
   await attempt('List buckets', async () => {
@@ -174,10 +186,18 @@ export async function checkConnection(driver: StorageDriver, bucket?: string): P
         return 'Works'
       })
     } else skip('Read an object', 'No object to try it on.')
-    await attempt('List old versions', async () => {
-      await driver.listObjectVersions(target, { maxKeys: 1 })
-      return 'Works'
-    })
+    await attempt(
+      'List old versions',
+      async () => {
+        await driver.listObjectVersions(target, { maxKeys: 1 })
+        return 'Works'
+      },
+      // Some stores refuse this for a bucket that has never kept versions.
+      async (err) =>
+        storageErrorStatus(err) === 400 && (await driver.getVersioning(target)) === 'Disabled'
+          ? 'The bucket keeps no old versions, so there are none to list.'
+          : undefined,
+    )
     if (driver.getBucketTotals) {
       await attempt('Size and object count of the bucket', async () => {
         const t = await driver.getBucketTotals!(target)

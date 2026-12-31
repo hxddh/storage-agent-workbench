@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Star,
   Stethoscope,
   Sun,
   Trash2,
@@ -25,7 +26,7 @@ import { formatBytes, type Lang, t } from '../i18n'
 import { mod, uriSchemeOf } from '../platform'
 import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
 import { BrandMark } from './BrandMark'
-import { ContextMenu, menuPoint } from './ContextMenu'
+import { ContextMenu, type MenuItem, menuPoint } from './ContextMenu'
 
 const PROVIDER_BADGE: Record<string, { label: string; cls: string }> = {
   aws: {
@@ -99,20 +100,76 @@ export function Sidebar(props: {
   onSelectBucket: (connId: string, bucket: string, tab?: ActiveTab) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
   onDeleteConn: (connId: string) => void
+  onSetDefaultConn: (connId: string) => void
   onOpenConnect: (tab?: 'new' | 'discover') => void
 }) {
   const [creatingFor, setCreatingFor] = useState<string | null>(null)
   const [newBucketName, setNewBucketName] = useState('')
   const [creatingBusy, setCreatingBusy] = useState(false)
   const [confirmDeleteConnId, setConfirmDeleteConnId] = useState<string | null>(null)
+  /** Without a bucket it is the menu of the connection. */
   const [menu, setMenu] = useState<{
     x: number
     y: number
     conn: ConnectionSummary
-    bucket: string
+    bucket?: string
   } | null>(null)
   const zh = props.lang === 'zh'
+  const saved = props.connections.filter((c) => !c.builtIn)
   const onlySandbox = props.connections.length <= 1 && props.connections[0]?.builtIn
+
+  const setDefault = zh ? '设为默认连接' : 'Make this the default connection'
+
+  const connItems = (conn: ConnectionSummary): MenuItem[] => [
+    {
+      label: t(props.lang, 'newBucket'),
+      icon: Plus,
+      run: () => {
+        setCreatingFor(conn.id)
+        setNewBucketName('')
+      },
+    },
+    { label: t(props.lang, 'refresh'), icon: RefreshCw, run: () => props.onRefreshConn(conn.id) },
+    ...(conn.builtIn
+      ? []
+      : [
+          {
+            label: setDefault,
+            icon: Star,
+            disabled: conn.isDefault,
+            run: () => props.onSetDefaultConn(conn.id),
+          },
+          {
+            label: zh ? '连接体检' : 'Check this connection',
+            icon: Stethoscope,
+            run: () => props.onCheckConn(conn.id),
+          },
+          {
+            label: t(props.lang, 'removeConn'),
+            icon: Trash2,
+            danger: true,
+            run: () => setConfirmDeleteConnId(conn.id),
+          },
+        ]),
+  ]
+  const bucketItems = (conn: ConnectionSummary, bucket: string): MenuItem[] => [
+    ...(['objects', 'insights', 'governance'] as const).map((tab) => ({
+      label: `${zh ? '打开' : 'Open in '}${t(props.lang, tab)}`,
+      icon: navItems.find((n) => n.id === tab)!.icon,
+      run: () => props.onSelectBucket(conn.id, bucket, tab),
+    })),
+    {
+      label: t(props.lang, 'copyUri'),
+      icon: Copy,
+      run: () =>
+        void copyToClipboard(`${uriSchemeOf(conn.provider)}://${bucket}/`).then((ok) =>
+          props.onNotify(
+            ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
+            ok ? 'ok' : 'err',
+          ),
+        ),
+    },
+  ]
 
   const submitCreateBucket = async (connId: string) => {
     const trimmed = newBucketName.trim()
@@ -243,7 +300,13 @@ export function Sidebar(props: {
 
             return (
               <div key={conn.id}>
-                <div className="group flex items-center gap-1 rounded-xl px-2 py-1.5 text-[13px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]">
+                <div
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    setMenu({ ...menuPoint(e), conn })
+                  }}
+                  className="group flex items-center gap-1 rounded-xl px-2 py-1.5 text-[13px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]"
+                >
                   <button
                     type="button"
                     onClick={() => {
@@ -265,6 +328,11 @@ export function Sidebar(props: {
                     <span className="truncate font-medium" title={conn.name}>
                       {conn.name}
                     </span>
+                    {conn.isDefault && saved.length > 1 && (
+                      <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {zh ? '默认' : 'default'}
+                      </span>
+                    )}
                   </button>
 
                   <div
@@ -295,6 +363,16 @@ export function Sidebar(props: {
                         >
                           <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
                         </button>
+                        {!conn.builtIn && !conn.isDefault && (
+                          <button
+                            type="button"
+                            onClick={() => props.onSetDefaultConn(conn.id)}
+                            title={setDefault}
+                            className="btn-ghost rounded-md p-1"
+                          >
+                            <Star className="h-3 w-3" />
+                          </button>
+                        )}
                         {!conn.builtIn && (
                           <button
                             type="button"
@@ -548,27 +626,11 @@ export function Sidebar(props: {
         <ContextMenu
           x={menu.x}
           y={menu.y}
-          label={menu.bucket}
+          label={menu.bucket ?? menu.conn.name}
           onClose={() => setMenu(null)}
-          items={[
-            ...(['objects', 'insights', 'governance'] as const).map((tab) => ({
-              label: `${zh ? '打开' : 'Open in '}${t(props.lang, tab)}`,
-              icon: navItems.find((n) => n.id === tab)!.icon,
-              run: () => props.onSelectBucket(menu.conn.id, menu.bucket, tab),
-            })),
-            {
-              label: t(props.lang, 'copyUri'),
-              icon: Copy,
-              run: () =>
-                void copyToClipboard(`${uriSchemeOf(menu.conn.provider)}://${menu.bucket}/`).then(
-                  (ok) =>
-                    props.onNotify(
-                      ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
-                      ok ? 'ok' : 'err',
-                    ),
-                ),
-            },
-          ]}
+          items={
+            menu.bucket === undefined ? connItems(menu.conn) : bucketItems(menu.conn, menu.bucket)
+          }
         />
       )}
     </aside>

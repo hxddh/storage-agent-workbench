@@ -25,6 +25,8 @@ export interface ToolRuntimeContext {
   cwd: string
   gate: PermissionGate
   signal?: AbortSignal
+  /** The connection that is meant when a call names none. */
+  connection?: string
   /** The change as the person sees it, with a new share link if there is one. */
   onChange?: (change: ChangeView) => void
   /** Absent for subagents: they only read. */
@@ -53,6 +55,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         return toolText(
           await inspectStorage(input, {
             cwd: ctx.cwd,
+            connection: ctx.connection,
             signal: abortSignal ?? ctx.signal,
             askRead,
           }),
@@ -132,7 +135,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     inputSchema: z.object(proposeShape),
     execute: async (input, { abortSignal }) => {
       ctx.gate.assertAllowed('propose_change', input)
-      return decide(await propose(input, 'agent', abortSignal ?? ctx.signal))
+      return decide(await propose(input, 'agent', abortSignal ?? ctx.signal, ctx.connection))
     },
   })
   tools.propose_goal = tool({

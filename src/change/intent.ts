@@ -70,13 +70,28 @@ const intentSchema = z.discriminatedUnion('type', [
 
 export const INTENT_TYPES = intentSchema.options.map((o) => o.shape.type.value)
 
+/** Says what a step of this type takes, because "expected array" does not. */
+function fieldsOf(shape: Record<string, z.ZodType>): string {
+  const names = Object.keys(shape).filter((k) => k !== 'type')
+  const needed = names.filter((k) => !shape[k]!.isOptional())
+  const others = names.filter((k) => shape[k]!.isOptional())
+  const type = (shape.type as z.ZodLiteral<string>).value
+  return `A step of type "${type}" needs ${needed.join(', ') || 'no fields'}${
+    others.length > 0 ? ` and may have ${others.join(', ')}` : ''
+  }`
+}
+
 export function parseIntent(input: unknown): Intent {
   const parsed = intentSchema.safeParse(input)
   if (!parsed.success) {
     const issue = parsed.error.issues[0]
+    const type = (input as { type?: unknown } | null)?.type
+    const step = intentSchema.options.find((o) => o.shape.type.value === type)
     throw new ChangeError(
       'invalid',
-      `Invalid change: ${[...(issue?.path ?? [])].join('.') || 'request'}: ${issue?.message}`,
+      `Invalid change: ${[...(issue?.path ?? [])].join('.') || 'request'}: ${issue?.message}${
+        step ? `. ${fieldsOf(step.shape)}` : ''
+      }`,
     )
   }
   return parsed.data as Intent

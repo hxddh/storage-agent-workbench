@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** `sagent`: the command line. Run `sagent --help` for the commands. */
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { runAgentTurn } from './agent/loop.js'
@@ -46,9 +46,14 @@ import {
   type SafetyMode,
 } from './safety/policy.js'
 import { redactSecrets } from './safety/redact.js'
-import { createSession, loadSession } from './state/files.js'
+import { createSession, loadSession, setDefaultStorageProfile } from './state/files.js'
 import { listSkillSummaries } from './state/skills.js'
-import { formatCostTerminal, type StorageTier, simulateStorageTransition } from './storage/cost.js'
+import {
+  formatCostTerminal,
+  type StorageTier,
+  simulateStorageTransition,
+  UnknownTierError,
+} from './storage/cost.js'
 import {
   explainPresignedUrl,
   formatPresignedReport,
@@ -72,7 +77,9 @@ Goals (what must stay true about your buckets):
   sagent unmanaged [bucket]             Folders with dates in their names that no rule looks after
 
 Read:
-  sagent s3 connections | test | ls [bucket[/prefix]] | stat <bucket/key> | head <bucket/key> | config <bucket>
+  sagent s3 connections | default <connection>
+                                        List your connections, or choose the default one
+  sagent s3 test | ls [bucket[/prefix]] | stat <bucket/key> | head <bucket/key> | config <bucket>
   sagent explain-url "<presigned-url>"  Why a presigned URL fails (offline)
   sagent cost --objects N --avg-kb K --to STANDARD_IA [--from STANDARD] [--days 30]
   sagent eval-access [--input file]     Why AWS returns 403, from a JSON description
@@ -129,7 +136,7 @@ type Flag = keyof typeof OPTIONS
 /** Which options each command takes, and how many arguments. Anything else is an error, not ignored. */
 const COMMANDS: Record<string, { flags: Flag[]; args: number }> = {
   '': { flags: ['port', 'host', 'no-open', 'mode', 'model'], args: 0 },
-  ask: { flags: ['model', 'mode', 'resume', 'json'], args: 1 },
+  ask: { flags: ['model', 'mode', 'resume', 'connection', 'json'], args: 1 },
   audit: { flags: ['connection', 'demo', 'report', 'fail-on', 'json'], args: 1 },
   goals: { flags: ['json'], args: 2 },
   check: { flags: ['goals', 'connection', 'json'], args: 0 },
@@ -444,6 +451,14 @@ async function runS3(
     }
     return
   }
+  if (action === 'default') {
+    if (!target || values.connection) throw new UsageError('Usage: sagent s3 default <connection>')
+    const name = setDefaultStorageProfile(target)
+    if (!name) throw new UsageError(`No saved connection is called "${target}".`)
+    if (values.json) print({ default: name })
+    else console.log(`✓ ${plain(name)} is the default connection now.`)
+    return
+  }
   const driver = getDriver(values.connection)
   const { bucket, key } = splitTarget(target)
   const need = (value: string, what: string) => {
@@ -492,7 +507,7 @@ async function runS3(
     )
   }
   if (action === 'config') return print(await readBucket(driver, need(bucket, 'bucket')))
-  throw new UsageError('Usage: sagent s3 connections | test | ls | stat | head | config')
+  throw new UsageError('Usage: sagent s3 connections | default | test | ls | stat | head | config')
 }
 
 async function runWorkbench(
@@ -549,8 +564,10 @@ async function runQuestion(
   cwd: string,
   mode: SafetyMode,
   prompt: string,
-  values: { model?: string; resume?: string; json?: boolean },
+  values: { model?: string; resume?: string; json?: boolean; connection?: string },
 ): Promise<void> {
+  // A misspelled name is an error before a model is asked.
+  const connection = values.connection ? getDriver(values.connection).id : undefined
   const resumed = values.resume ? loadSession(values.resume) : null
   if (values.resume && !resumed) throw new UsageError(`Session "${values.resume}" not found.`)
   const session = resumed ?? createSession(cwd, prompt.slice(0, 60), values.model)
@@ -568,6 +585,7 @@ async function runQuestion(
       cwd,
       mode,
       modelSpec: values.model,
+      connection,
       gate,
       signal: abort.signal,
       extraTools: mcp.tools,
@@ -721,6 +739,34 @@ async function runUnmanaged(
   for (const u of unread) console.error(`${yellow('!')} ${plain(`${u.at}: ${u.error}`)}`)
 }
 
+/** What `eval-access` works on, from a file or from what is piped in. */
+function accessInput(file: string | undefined) {
+  const where = file ?? 'the input'
+  let raw = ''
+  try {
+    if (file || !process.stdin.isTTY) raw = readFileSync(file ?? 0, 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new UsageError(`There is no file "${file}".`)
+    }
+    // Reading from a closed or empty input fails in some shells.
+    if (file) throw err
+  }
+  const shape = 'It must be JSON with "request" and "state".'
+  if (!raw.trim()) throw new UsageError(`${file ? `${file} is` : 'The input is'} empty. ${shape}`)
+  let input: { request?: Record<string, unknown>; state?: Record<string, unknown> }
+  try {
+    input = JSON.parse(raw)
+  } catch {
+    throw new UsageError(`${where} is not JSON. ${shape}`.replace(/^the/, 'The'))
+  }
+  const object = (v: unknown) => typeof v === 'object' && v !== null && !Array.isArray(v)
+  if (!object(input) || !object(input.request) || !object(input.state)) {
+    throw new UsageError(`"request" or "state" is missing. ${shape}`)
+  }
+  return { request: input.request!, state: input.state! }
+}
+
 async function main(): Promise<void> {
   const { command, args, values } = parseCommandLine(process.argv.slice(2))
   if (values.version) return console.log(`sagent ${APP_VERSION}`)
@@ -786,10 +832,7 @@ async function main(): Promise<void> {
       return
     }
     case 'eval-access': {
-      const input = JSON.parse(readFileSync(values.input ?? 0, 'utf8')) as {
-        request: Record<string, unknown>
-        state: Record<string, unknown>
-      }
+      const input = accessInput(values.input)
       return print(evaluateAccess(input.request, input.state))
     }
     case 'inspect-table': {
@@ -799,6 +842,9 @@ async function main(): Promise<void> {
         )
       }
       const days = number(values['retention-days'], 'retention-days', 0) ?? 7
+      if (!statSync(values.dir, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new UsageError(`There is no folder "${values.dir}".`)
+      }
       return print(inspectLocalTable(values.format, values.dir, { retentionMs: days * 864e5 }))
     }
     case 'changes': {
@@ -871,6 +917,7 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   console.error(redactSecrets(err instanceof Error ? err.message : String(err)))
-  if (err instanceof UsageError) console.error('Run "sagent --help" for the commands.')
-  process.exitCode = err instanceof UsageError ? 64 : 1
+  const usage = err instanceof UsageError || err instanceof UnknownTierError
+  if (usage) console.error('Run "sagent --help" for the commands.')
+  process.exitCode = usage ? 64 : 1
 })

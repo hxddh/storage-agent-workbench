@@ -74,7 +74,9 @@ export const inspectShape = {
   connection: z
     .string()
     .optional()
-    .describe('Connection name. Defaults to the default connection. "sandbox" is demo data.'),
+    .describe(
+      'Connection name. Without it, the current connection is used. "sandbox" is demo data.',
+    ),
   bucket: z.string().optional(),
   prefix: z.string().optional(),
   key: z.string().optional(),
@@ -159,6 +161,8 @@ export async function inspectStorage(
   input: InspectInput,
   ctx: {
     cwd: string
+    /** The connection that is meant when the input names none. */
+    connection?: string
     signal?: AbortSignal
     /** Asks a person for a local folder. Without it, only the project can be read. */
     askRead?: (folder: string, path: string) => Promise<void>
@@ -273,7 +277,7 @@ export async function inspectStorage(
     }
   }
 
-  const driver = getDriver(input.connection)
+  const driver = getDriver(input.connection || ctx.connection)
   const prefix = input.prefix ?? ''
   const read = async (): Promise<object> => {
     if (input.operation === 'list_buckets') return { buckets: await driver.listBuckets() }
