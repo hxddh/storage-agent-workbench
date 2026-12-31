@@ -21,7 +21,7 @@ import { parseGoal } from '../../src/goals/input.js'
 import { overview, refreshOverview } from '../../src/goals/overview.js'
 import { listGoals } from '../../src/goals/store.js'
 import { findUnmanaged, unmanaged } from '../../src/goals/unmanaged.js'
-import { upsertStorageProfile } from '../../src/state/files.js'
+import { resolveStorageProfile, upsertStorageProfile } from '../../src/state/files.js'
 
 const programs = process.env.S3_SERVERS
 if (!programs) throw new Error('S3_SERVERS must name the folder with minio and versitygw.')
@@ -110,6 +110,27 @@ describe.each(['minio', 'versitygw'] as const)('%s', (name) => {
   }
   const text = async (key: string) =>
     Buffer.from(await driver.getObjectRange(bucket, key, 0, 99)).toString()
+
+  it('never moves an object onto itself through a second connection', async () => {
+    const profile = resolveStorageProfile(name)
+    const endpoint = profile.endpoint!.replace('127.0.0.1', 'localhost')
+    upsertStorageProfile({ ...profile, name: `${name}-alias`, endpoint }, false)
+    const steps = [
+      {
+        type: 'copy',
+        keys: ['notes/a b.txt'],
+        destConnectionId: `${name}-alias`,
+        destBucket: bucket,
+      },
+      { type: 'delete', items: [{ key: 'notes/a b.txt' }] },
+    ] as Intent[]
+    const plan = proposePlan({
+      goal: 'move',
+      steps: steps.map((intent) => ({ connectionId: name, bucket, intent })),
+      actor: 'human',
+    })
+    await expect(plan).rejects.toThrow(/only copy/)
+  })
 
   it('answers every read of the connection check', async () => {
     const { items } = await checkConnection(driver, bucket)

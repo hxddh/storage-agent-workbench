@@ -25,6 +25,7 @@ import type {
   ReadState,
   SpaceReport,
 } from '../types'
+import { Kept } from './Kept'
 import { LakehouseView } from './LakehouseView'
 import { TrendLine } from './TrendLine'
 
@@ -54,7 +55,7 @@ function Classes(props: { lang: Lang; state: ReadState; classes: ClassCost[] }) 
       {props.classes.map((c) => (
         <div
           key={c.storageClass}
-          className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-xl border px-3 py-2 font-mono-num text-[11.5px]"
+          className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-xl border px-3 py-2 font-mono-num text-[12px]"
           style={{ ...subtle, backgroundColor: 'var(--bg-canvas)' }}
         >
           <span className="font-semibold">{c.storageClass}</span>
@@ -83,7 +84,7 @@ function Tile(props: { label: string; value: string; note?: string; alert?: bool
         {props.label}
       </div>
       <div
-        className={`mt-1.5 break-words text-[19px] font-semibold tracking-tight ${
+        className={`mt-1.5 break-words text-[20px] font-semibold tracking-tight ${
           props.alert ? 'text-amber-600 dark:text-amber-400' : ''
         }`}
       >
@@ -130,7 +131,7 @@ function BucketCard(props: {
   return (
     <div data-testid="bucket-totals" className="surface-card overflow-hidden rounded-2xl">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 px-4 pt-3.5">
-        <h3 className="text-[13.5px] font-semibold tracking-tight">
+        <h3 className="text-[13px] font-semibold tracking-tight">
           {zh ? '整个桶' : 'Whole bucket'}
         </h3>
         <span className="text-[11px]" style={muted}>
@@ -222,7 +223,7 @@ function Folders(props: { lang: Lang; report: Numbers; onDrill: (prefix: string)
                 />
               )}
               <div className="flex w-full items-center justify-between gap-2">
-                <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-semibold">
+                <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold">
                   {f.isFolder && <Folder className="h-3.5 w-3.5 shrink-0 text-indigo-500/80" />}
                   <span className="truncate">
                     {f.name === '(other)'
@@ -235,10 +236,10 @@ function Folders(props: { lang: Lang; report: Numbers; onDrill: (prefix: string)
                   </span>
                 </span>
                 {exact ? (
-                  <span className="font-mono-num text-[11.5px] font-semibold">{pct}%</span>
+                  <span className="font-mono-num text-[12px] font-semibold">{pct}%</span>
                 ) : (
                   f.state !== 'complete' && (
-                    <span className="shrink-0 text-[10.5px] text-amber-700 dark:text-amber-300">
+                    <span className="shrink-0 text-[11px] text-amber-700 dark:text-amber-300">
                       {f.state === 'unreadable'
                         ? zh
                           ? '无法读取'
@@ -262,7 +263,7 @@ function Folders(props: { lang: Lang; report: Numbers; onDrill: (prefix: string)
                     : `${bound(lang, f.state, formatBytes(f.bytes))} · ${f.objectCount.toLocaleString()} ${t(lang, 'objectsCount')}`}
                 </span>
                 {small && (
-                  <span className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                  <span className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
                     {t(lang, 'smallFilesTag')}
                   </span>
                 )}
@@ -275,7 +276,7 @@ function Folders(props: { lang: Lang; report: Numbers; onDrill: (prefix: string)
         <button
           type="button"
           onClick={() => setAll(true)}
-          className="btn-ghost mt-3 rounded-lg border px-3 py-1 text-[11.5px] font-medium"
+          className="btn-ghost mt-3 rounded-lg border px-3 py-1 text-[12px] font-medium"
           style={subtle}
         >
           {zh ? `显示全部 ${report.folders.length} 项` : `Show all ${report.folders.length}`}
@@ -515,6 +516,7 @@ export function SpaceAnalyticsView(props: {
   const segments = props.prefix.split('/').slice(0, -1)
   const totals = effectiveInventory ? undefined : space?.totals
   const report: Numbers | undefined = effectiveInventory ? (inventory ?? undefined) : space?.folder
+  const readAt = (effectiveInventory ? inventory : space)?.readAt
   const exact = report?.state === 'complete'
   /** Too big for the first look: the person decides what to read. */
   const firstLookStopped = Boolean(report && !exact && !full && !effectiveInventory)
@@ -541,7 +543,7 @@ export function SpaceAnalyticsView(props: {
     <button
       type="button"
       onClick={() => setActiveInventory(null)}
-      className="btn-ghost rounded-xl border px-3 py-1 text-[11.5px] font-medium"
+      className="btn-ghost rounded-xl border px-3 py-1 text-[12px] font-medium"
       style={subtle}
     >
       {zh ? '返回实时读取' : 'Back to the live read'}
@@ -556,7 +558,7 @@ export function SpaceAnalyticsView(props: {
         className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b px-3 sm:gap-3 sm:px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex min-w-0 items-center gap-1.5 text-[13.5px] sm:gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 text-[13px] sm:gap-2">
           {props.headerLeading}
           <div
             className="inline-flex shrink-0 items-center gap-0.5 rounded-xl p-1"
@@ -594,7 +596,7 @@ export function SpaceAnalyticsView(props: {
               />
               {t(props.lang, 'lakehouse')}
               {lakehouseCount !== null && lakehouseCount > 0 && (
-                <span className="rounded-full bg-indigo-500/15 px-1.5 font-mono-num text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
+                <span className="rounded-full bg-indigo-500/15 px-1.5 font-mono-num text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
                   {lakehouseCount}
                 </span>
               )}
@@ -649,9 +651,7 @@ export function SpaceAnalyticsView(props: {
               className="btn-ghost flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[12px] font-medium sm:px-3"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${mode === 'space' && loading ? 'animate-spin' : ''}`}
-              />
+              <RefreshCw className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{t(props.lang, 'rescan')}</span>
             </button>
           )}
@@ -661,7 +661,7 @@ export function SpaceAnalyticsView(props: {
 
       {/* Body */}
       <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5">
-        {mode === 'lakehouse' ? (
+        <Kept active={mode === 'lakehouse'}>
           <LakehouseView
             embedded
             lang={props.lang}
@@ -675,7 +675,8 @@ export function SpaceAnalyticsView(props: {
             onAskCopilot={props.onAskCopilot}
             onNotify={props.onNotify}
           />
-        ) : (
+        </Kept>
+        {mode === 'space' && (
           <div className="space-y-4">
             {totals && (
               <BucketCard
@@ -687,10 +688,12 @@ export function SpaceAnalyticsView(props: {
             )}
 
             {/* Where the numbers below come from, and other ways to get them. */}
-            {!loading && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+            {(!loading || report) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="break-all font-mono-num font-semibold">{place}/</span>
+                  <span className="break-all font-mono-num font-semibold">
+                    {place.replace(/\/?$/, '/')}
+                  </span>
                   {effectiveInventory && inventory ? (
                     <>
                       <span className="inline-flex items-center gap-1 rounded-md bg-violet-500/14 px-2 py-0.5 font-semibold text-violet-700 dark:text-violet-300">
@@ -717,6 +720,12 @@ export function SpaceAnalyticsView(props: {
                       </span>
                     </>
                   ) : null}
+                  {readAt && (
+                    <span data-testid="read-at" style={muted}>
+                      {zh ? '读取于 ' : 'Read '}
+                      {new Date(readAt).toLocaleString()}
+                    </span>
+                  )}
                   {outdated && (
                     <span className="text-amber-700 dark:text-amber-300">
                       {zh ? '之后有过改动，可重新读取' : 'Something changed since. Read it again.'}
@@ -792,14 +801,14 @@ export function SpaceAnalyticsView(props: {
                       ? '输入 S3/OSS/COS 清单 manifest.json 或 .csv.gz / .parquet 路径...'
                       : 'Enter S3/OSS/COS Inventory manifest.json, .csv.gz, or .parquet key...'
                   }
-                  className="min-w-[220px] flex-1 bg-transparent font-mono-num text-[11.5px] outline-none"
+                  className="min-w-[220px] flex-1 bg-transparent font-mono-num text-[12px] outline-none"
                 />
-                <button type="submit" className="btn-primary rounded-lg px-3 py-1 text-[11.5px]">
+                <button type="submit" className="btn-primary rounded-lg px-3 py-1 text-[12px]">
                   {zh ? '零 LIST 分析' : 'Analyze (0 LIST)'}
                 </button>
               </form>
             )}
-            {loading ? (
+            {loading && !report ? (
               <div className="space-y-4" aria-busy="true">
                 {full && (
                   <div className="text-xs" style={secondary}>
@@ -814,7 +823,7 @@ export function SpaceAnalyticsView(props: {
             ) : error ? (
               <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
                 <AlertTriangle className="h-6 w-6 text-rose-500" />
-                <div className="text-[13.5px] font-semibold text-rose-700 dark:text-rose-300">
+                <div className="text-[13px] font-semibold text-rose-700 dark:text-rose-300">
                   {zh ? '空间分析失败' : 'Space analytics failed'}
                 </div>
                 <div className="max-w-md break-words text-xs" style={secondary}>
@@ -830,9 +839,9 @@ export function SpaceAnalyticsView(props: {
                   {zh ? '重试扫描' : 'Retry scan'}
                 </button>
               </div>
-            ) : stopped ? (
+            ) : stopped && !report ? (
               <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-14 text-center">
-                <div className="text-[13.5px] font-semibold">
+                <div className="text-[13px] font-semibold">
                   {zh ? '空间扫描已停止' : 'Space scan stopped'}
                 </div>
                 <button
@@ -971,14 +980,14 @@ export function SpaceAnalyticsView(props: {
                 <div className="surface-card rounded-2xl p-5">
                   <div className="mb-3.5 flex flex-wrap items-start justify-between gap-3">
                     <div>
-                      <h3 className="text-[13.5px] font-semibold tracking-tight">
+                      <h3 className="text-[13px] font-semibold tracking-tight">
                         {firstLookStopped
                           ? zh
                             ? '找到的目录'
                             : 'Folders found'
                           : t(props.lang, 'treemapTitle')}
                       </h3>
-                      <p className="mt-0.5 text-[11.5px]" style={muted}>
+                      <p className="mt-0.5 text-[12px]" style={muted}>
                         {exact
                           ? t(props.lang, 'treemapSubtitle')
                           : zh
@@ -1004,7 +1013,7 @@ export function SpaceAnalyticsView(props: {
                 {!firstLookStopped && (
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     <div className="surface-card rounded-2xl p-5">
-                      <h3 className="mb-3.5 text-[13.5px] font-semibold tracking-tight">
+                      <h3 className="mb-3.5 text-[13px] font-semibold tracking-tight">
                         {t(props.lang, 'sizeDistribution')}
                       </h3>
                       <div className="space-y-3">
@@ -1014,7 +1023,7 @@ export function SpaceAnalyticsView(props: {
                           const small = i < 2
                           return (
                             <div key={s.label} className="space-y-1.5">
-                              <div className="flex justify-between gap-2 font-mono-num text-[11.5px]">
+                              <div className="flex justify-between gap-2 font-mono-num text-[12px]">
                                 <span className="font-medium">{s.label}</span>
                                 <span style={secondary}>
                                   {bound(props.lang, report.state, s.count.toLocaleString())}{' '}
@@ -1039,7 +1048,7 @@ export function SpaceAnalyticsView(props: {
                     </div>
 
                     <div className="surface-card rounded-2xl p-5">
-                      <h3 className="text-[13.5px] font-semibold tracking-tight">
+                      <h3 className="text-[13px] font-semibold tracking-tight">
                         {t(props.lang, 'storageClassesAndLargest')}
                       </h3>
                       {/* The provider's numbers for the whole bucket are complete at any size. */}
@@ -1067,7 +1076,7 @@ export function SpaceAnalyticsView(props: {
                             key={obj.key}
                             type="button"
                             onClick={() => props.onJumpToObject(obj.key)}
-                            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-mono-num text-[11.5px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]"
+                            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-mono-num text-[12px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]"
                           >
                             <span className="truncate pr-3 text-indigo-600 dark:text-indigo-400">
                               {obj.key}

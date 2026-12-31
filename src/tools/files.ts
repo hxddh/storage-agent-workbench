@@ -1,22 +1,18 @@
 /** Read-only access to local files for the agent. */
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
-import { expandUserPath, isProtectedCredentialPath, redactSecrets } from '../safety/redact.js'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import {
+  expandUserPath,
+  isProtectedCredentialPath,
+  realPath,
+  redactSecrets,
+} from '../safety/redact.js'
 import { getHomeDir } from '../state/db.js'
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024
 const MAX_ENTRIES = 500
 
-const real = (path: string): string => {
-  try {
-    return realpathSync(path)
-  } catch {
-    // What does not exist is where its folder is.
-    const parent = dirname(path)
-    return parent === path ? path : join(real(parent), basename(path))
-  }
-}
 const inside = (path: string, folder: string) => {
   const rel = relative(folder, path)
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
@@ -27,10 +23,10 @@ const inside = (path: string, folder: string) => {
  * a bucket could ask for any file. A project that is the whole home directory is not a limit.
  */
 export function folderToAllow(cwd: string, path: string): string | undefined {
-  const file = real(expandUserPath(path, cwd))
-  const project = real(cwd)
-  if (inside(file, project) && !inside(real(homedir()), project)) return undefined
-  const home = real(getHomeDir())
+  const file = realPath(expandUserPath(path, cwd))
+  const project = realPath(cwd)
+  if (inside(file, project) && !inside(realPath(homedir()), project)) return undefined
+  const home = realPath(getHomeDir())
   if (inside(file, join(home, 'skills')) || file === join(home, 'MEMORY.md')) return undefined
   const isFolder = existsSync(file) && statSync(file).isDirectory()
   return isFolder ? file : dirname(file)
@@ -43,6 +39,23 @@ export function assertReadable(cwd: string, path: string): string {
   }
   const abs = expandUserPath(path, cwd)
   if (!existsSync(abs)) throw new Error(`File not found: ${abs}`)
+  return abs
+}
+
+/** What a call may read from this computer: never credentials, and other folders only when allowed. */
+export async function allowLocalPath(
+  cwd: string,
+  path: string,
+  ask?: (folder: string, path: string) => Promise<void>,
+): Promise<string> {
+  const abs = assertReadable(cwd, path)
+  const folder = folderToAllow(cwd, path)
+  if (folder && !ask) {
+    throw new Error(
+      `"${path}" is outside the folder "sagent mcp" was started in, so it is not readable here.`,
+    )
+  }
+  if (folder) await ask!(folder, path)
   return abs
 }
 

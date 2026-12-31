@@ -323,6 +323,19 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['is already being applied', '正在执行'],
   ['was interrupted; check the target, then propose it again', '中断了。请先检查目标，再重新提议'],
   ['is already {*}', '的状态已经是“$1”'],
+  [
+    'The bucket no longer keeps versions, so this delete could not be undone. Nothing was deleted. Propose it again.',
+    '这个桶已经不再保留旧版本，删除后无法撤销，所以没有删除任何东西。请重新提交。',
+  ],
+  [
+    'Source and destination are the same, reached through two connections. Nothing would be copied, and deleting the source afterwards would delete the only copy.',
+    '来源和目标是同一个地方，只是用了两个连接。这样复制不会多出一份，之后删除来源就会删掉唯一的一份。',
+  ],
+  [
+    'Column "{}" holds numbers, and {} times "{}" or the like. Those count as empty (NULL).',
+    '"$1" 列是数字，其中有 $2 处是 "$3" 这类写法，已按空值（NULL）处理。',
+  ],
+  ['The server answered with a redirect.', '服务器要求转到别的地址。'],
   ['It no longer exists.', '它已经不存在了。'],
   ['Upload ended early: {} of {} bytes arrived.', '上传提前结束：共 $2 字节，只收到 $1 字节。'],
   ['The upload was interrupted by the sender.', '上传被发送方中断了。'],
@@ -601,6 +614,8 @@ const TEXT: Array<[en: string, zh: string]> = [
     '实际发送的 OPTIONS 预检没有通过（HTTP $1）：$2。',
   ],
   ['request header(s) {} not allowed', '不允许请求头 $1'],
+  ['method {} is not allowed, only {}', '不允许 $1 方法，只允许 $2'],
+  ['the server did not accept the request', '服务器没有接受这个请求'],
   ['ACAO="{}" did not match "{}"', '返回的允许来源是 "$1"，和 "$2" 不匹配'],
   ['missing Access-Control-Allow-Origin header', '缺少 Access-Control-Allow-Origin 响应头'],
   ['OPTIONS probe error: {*}', 'OPTIONS 探测出错：$1'],
@@ -712,8 +727,8 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['{} row(s) do not have the same number of fields as the header.', '有 $1 行的列数和表头不同。'],
   ['{} line(s) are not JSON objects and were skipped.', '有 $1 行不是 JSON 对象，已跳过。'],
   [
-    'Column "{}" is text because it holds values such as "{}". CAST, SUM and AVG count such a value as 0 or by its first digits only. Exclude them with WHERE, or remove thousands separators with REPLACE(..., \',\', \'\'), before CAST(... AS REAL).',
-    '"$1" 列按文本处理，因为里面有 "$2" 这样的值。CAST、SUM、AVG 会把这种值算成 0，或只取开头的数字。请先用 WHERE 排除它们，或用 REPLACE(..., \',\', \'\') 去掉千分位，再 CAST(... AS REAL)。',
+    'Column "{}" is text because it holds values such as "{}". So comparisons, ORDER BY, MIN and MAX go by letters: "9" is more than "10". CAST, SUM and AVG count such a value as 0 or by its first digits only. Exclude them with WHERE, or remove thousands separators with REPLACE(..., \',\', \'\'), before CAST(... AS REAL).',
+    '"$1" 列按文本处理，因为里面有 "$2" 这样的值。所以比较、排序、MIN 和 MAX 都按字符算："9" 大于 "10"。CAST、SUM、AVG 会把这种值算成 0，或只取开头的数字。请先用 WHERE 排除它们，或用 REPLACE(..., \',\', \'\') 去掉千分位，再 CAST(... AS REAL)。',
   ],
   [
     'Column "{}" mixes numbers and text; they never compare as equal.',
@@ -849,6 +864,21 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['A connection named "{}" already exists.', '名为 "$1" 的连接已经存在。'],
   ['Connection "{}" not found.', '找不到连接 "$1"。'],
   ['No active turn to steer', '现在没有正在进行的回答'],
+  // What S3 servers answer most often, in their own words.
+  [
+    'The AWS Access Key Id you provided does not exist in our records.',
+    '服务商没有这个 Access Key ID，请检查是否填对。',
+  ],
+  [
+    'The request signature we calculated does not match the signature you provided. Check your key and signing method.',
+    '签名不对，请检查 Secret Access Key 是否填对。',
+  ],
+  ['The specified bucket does not exist', '这个桶不存在。'],
+  ['The specified bucket does not exist.', '这个桶不存在。'],
+  ['The specified key does not exist.', '这个对象不存在。'],
+  ['Access Denied', '没有权限。'],
+  ['Access Denied.', '没有权限。'],
+  ['Object not found: {}', '找不到这个对象：$1'],
   ['Session not found', '找不到这个会话'],
   [
     'Connect an AI model in Settings to write SQL from text.',

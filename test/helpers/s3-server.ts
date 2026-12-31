@@ -14,6 +14,7 @@ const NOT_SET: Record<string, string> = {
 }
 const LISTS = ['uploads', 'versions', 'versioning', 'logging', 'acl', 'tagging']
 
+const etagOf = (body: Buffer) => `"${createHash('md5').update(body).digest('hex')}"`
 const escapeXml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
@@ -65,6 +66,12 @@ export async function startS3Server(): Promise<S3Server> {
     }
     const objects = buckets.get(bucket)
     if (!objects) return fail('NoSuchBucket')
+    if (!key && req.method === 'POST' && url.searchParams.has('delete')) {
+      const keys = [...body.toString().matchAll(/<Key>(.*?)<\/Key>/gs)].map((m) => m[1]!)
+      for (const k of keys) objects.delete(k)
+      const gone = keys.map((k) => `<Deleted><Key>${k}</Key></Deleted>`).join('')
+      return send(200, `<DeleteResult>${gone}</DeleteResult>`)
+    }
     if (!key) {
       const q = url.searchParams
       const page = await bucketOf(objects).listObjects(bucket, {
@@ -75,7 +82,7 @@ export async function startS3Server(): Promise<S3Server> {
       })
       const contents = page.objects.map(
         (o) =>
-          `<Contents><Key>${escapeXml(o.key)}</Key><Size>${o.size}</Size><LastModified>${o.lastModified}</LastModified><StorageClass>STANDARD</StorageClass></Contents>`,
+          `<Contents><Key>${escapeXml(o.key)}</Key><Size>${o.size}</Size><LastModified>${o.lastModified}</LastModified><ETag>${etagOf(objects.get(o.key)!)}</ETag><StorageClass>STANDARD</StorageClass></Contents>`,
       )
       const prefixes = page.folders.map(
         (f) => `<CommonPrefixes><Prefix>${escapeXml(f.key)}</Prefix></CommonPrefixes>`,
@@ -90,13 +97,18 @@ export async function startS3Server(): Promise<S3Server> {
     }
     if (req.method === 'PUT') {
       objects.set(key, body)
-      return send(200, undefined, { etag: '"e"' })
+      return send(200, undefined, { etag: etagOf(body) })
     }
     const stored = objects.get(key)
     if (!stored) return fail('NoSuchKey')
-    const etag = `"${createHash('md5').update(stored).digest('hex')}"`
+    const etag = etagOf(stored)
     const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '')
-    if (!range) return send(200, stored, { etag, 'content-length': stored.length })
+    if (!range)
+      return send(200, stored, {
+        etag,
+        'content-length': stored.length,
+        'last-modified': 'Thu, 01 Jan 2026 00:00:00 GMT',
+      })
     ranges.push(req.headers.range!)
     const start = Number(range[1])
     const end = Math.min(stored.length - 1, range[2] ? Number(range[2]) : Number.POSITIVE_INFINITY)

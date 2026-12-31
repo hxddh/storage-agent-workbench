@@ -86,9 +86,45 @@ export async function connectMcpServers(
     try {
       if (!cfg.url && !cfg.command) throw new Error('needs "command" or "url"')
       client = await open(cfg, cwd)
-      const connected = client
-      const listed = await connected.listTools()
-      for (const t of listed.tools) {
+      let connected = client
+      let stopped = false
+      const watch = (c: Client) => {
+        c.onclose = () => {
+          if (c === connected) stopped = true
+        }
+      }
+      watch(connected)
+      let restarting: Promise<Client> | undefined
+      const restart = async () => {
+        const again = await open(cfg, cwd).catch((err) => {
+          throw new Error(`The MCP server "${serverName}" stopped and does not start: ${why(err)}`)
+        })
+        clients.splice(clients.indexOf(connected), 1, again)
+        connected = again
+        stopped = false
+        watch(again)
+        return again
+      }
+      /** Only before a call: one that was cut off may have done its work, so it is not repeated. */
+      const current = async () => {
+        if (!stopped) return connected
+        restarting ??= restart().finally(() => {
+          restarting = undefined
+        })
+        return restarting
+      }
+      const found: Awaited<ReturnType<Client['listTools']>>['tools'] = []
+      const cursors = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const page = await connected.listTools(cursor ? { cursor } : undefined)
+        found.push(...page.tools)
+        cursor = page.nextCursor
+        // A server that repeats itself would never end.
+        if (cursor && cursors.has(cursor)) break
+        if (cursor) cursors.add(cursor)
+      } while (cursor)
+      for (const t of found) {
         // Names lose other alphabets and get cut, so two tools can end up alike.
         const full = `mcp_${serverName}_${t.name}`.replace(/[^a-zA-Z0-9_-]/g, '_')
         let name = full.slice(0, 64)
@@ -111,9 +147,13 @@ export async function connectMcpServers(
                 destructive: t.annotations?.destructiveHint === true,
               })
             }
-            const res = await connected.callTool({ name: t.name, arguments: args }, undefined, {
-              signal: abortSignal,
-            })
+            const res = await (await current()).callTool(
+              { name: t.name, arguments: args },
+              undefined,
+              {
+                signal: abortSignal,
+              },
+            )
             const text = toolText(res.content ?? res)
             if (res.isError) throw new Error(text)
             return text

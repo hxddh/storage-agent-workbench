@@ -233,6 +233,15 @@ export interface EncryptionConfig {
   bucketKeyEnabled?: boolean
 }
 
+/** The content of an object as it is stored. */
+export interface ObjectBody {
+  stream: Readable
+  size: number
+  contentType?: string
+  contentEncoding?: string
+  etag?: string
+}
+
 export interface StorageDriver {
   readonly id: string
   readonly provider: CloudProvider
@@ -255,10 +264,7 @@ export interface StorageDriver {
     endInclusive: number,
   ): Promise<Uint8Array>
   /** `etag` is that of the content in the stream. */
-  getObjectStream(
-    bucket: string,
-    key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }>
+  getObjectStream(bucket: string, key: string): Promise<ObjectBody>
   putObject(
     bucket: string,
     key: string,

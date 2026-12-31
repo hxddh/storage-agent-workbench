@@ -178,11 +178,33 @@ function isCsvNumber(text: string): boolean {
   return REAL_RE.test(text) && Number.isFinite(Number(text)) && keepsDigits(text)
 }
 
+/** What programs write into a column of numbers when there is no value. */
+const NO_VALUE_RE = /^(?:null|n\/a|#n\/a|na|nan|none|nil|\\n|-)$/i
+
 /** Turns a text column into numbers when, and only when, no value loses anything by it. */
-function typeCsvColumn(name: string, cells: Cell[], notes: string[]): Cell[] {
-  const values = cells.filter((c): c is string => typeof c === 'string')
-  const odd = values.find((v) => !isCsvNumber(v))
+function typeCsvColumn(name: string, raw: Cell[], notes: string[]): Cell[] {
+  let cells = raw
+  let values = cells.filter((c): c is string => typeof c === 'string')
   if (values.length === 0) return cells
+  // "a, b": the space belongs to the separator, not to the values. Next to a number it means nothing.
+  if (values.every((v) => /^\s/.test(v)) || values.every((v) => isCsvNumber(v.trim()))) {
+    cells = cells.map((c) => (typeof c === 'string' ? c.trim() || null : c))
+    values = values.map((v) => v.trim()).filter(Boolean)
+  }
+  const missing = values.filter((v) => NO_VALUE_RE.test(v.trim()))
+  const present = values.filter((v) => !NO_VALUE_RE.test(v.trim()))
+  if (missing.length > 0 && present.length > 0 && present.every((v) => isCsvNumber(v.trim()))) {
+    notes.push(
+      `Column "${name}" holds numbers, and ${missing.length} times "${missing[0]!.trim()}" or the like. Those count as empty (NULL).`,
+    )
+    values = present.map((v) => v.trim())
+    cells = cells.map((c) => {
+      if (typeof c !== 'string') return c
+      const v = c.trim()
+      return NO_VALUE_RE.test(v) ? null : v
+    })
+  }
+  const odd = values.find((v) => !isCsvNumber(v))
   if (odd === undefined) {
     const allInts = values.every((v) => INT_RE.test(v))
     if (allInts) return cells.map((c) => (c === null ? null : BigInt(c as string)))
@@ -194,7 +216,7 @@ function typeCsvColumn(name: string, cells: Cell[], notes: string[]): Cell[] {
     values.length / 2
   ) {
     notes.push(
-      `Column "${name}" is text because it holds values such as "${odd.slice(0, 40)}". CAST, SUM and AVG count such a value as 0 or by its first digits only. Exclude them with WHERE, or remove thousands separators with REPLACE(..., ',', ''), before CAST(... AS REAL).`,
+      `Column "${name}" is text because it holds values such as "${odd.slice(0, 40)}". So comparisons, ORDER BY, MIN and MAX go by letters: "9" is more than "10". CAST, SUM and AVG count such a value as 0 or by its first digits only. Exclude them with WHERE, or remove thousands separators with REPLACE(..., ',', ''), before CAST(... AS REAL).`,
     )
   }
   return cells

@@ -4,6 +4,7 @@ import {
   ArrowRightLeft,
   ArrowUp,
   ArrowUpDown,
+  BarChart3,
   ChevronRight,
   Copy,
   Database,
@@ -15,6 +16,7 @@ import {
   FileSpreadsheet,
   FileText,
   Folder,
+  FolderOpen,
   FolderPlus,
   Globe,
   Layers,
@@ -27,7 +29,15 @@ import {
   Upload,
   X,
 } from 'lucide-react'
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   apiJson,
   copyToClipboard,
@@ -40,8 +50,11 @@ import {
 import { useChanges } from '../changes'
 import { guard } from '../dirty'
 import { formatBytes, formatTimeAgo, type Lang, t } from '../i18n'
+import { IS_MAC, isTyping, uriSchemeOf } from '../platform'
 import type { Intent, ListPage, ObjectEntry } from '../types'
 import { BrandMark } from './BrandMark'
+import { ContextMenu, type MenuItem, menuPoint } from './ContextMenu'
+import { useShown } from './Kept'
 import { isQueryableKey, ObjectInspector } from './ObjectInspector'
 
 type SortKey = 'name' | 'size' | 'class' | 'modified'
@@ -106,7 +119,7 @@ function classBadge(sc?: string) {
         : 'bg-slate-500/8 text-slate-600 dark:text-slate-400 border-slate-500/15'
   return (
     <span
-      className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[10px] font-medium ${cls}`}
+      className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[11px] font-medium ${cls}`}
     >
       {sc}
     </span>
@@ -211,7 +224,9 @@ export function ObjectExplorer(props: {
   onSelectedKeysChange: (keys: string[]) => void
   onInspectedKeyChange?: (key: string | null) => void
   onOpenLakehouse?: () => void
-  onOpenCopySync: (keys: string[]) => void
+  /** Without keys, everything under `prefix`. */
+  onOpenCopySync: (keys: string[], prefix?: string) => void
+  onOpenInsights: (prefix: string) => void
   onAskCopilot: (prompt: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
@@ -286,7 +301,11 @@ export function ObjectExplorer(props: {
   const activeScopeRef = useRef({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })
   activeScopeRef.current = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
 
-  const uriScheme = props.provider === 'oss' ? 'oss' : props.provider === 'cos' ? 'cos' : 's3'
+  const uriScheme = uriSchemeOf(props.provider)
+  const shown = useShown()
+  /** Where a range of Shift starts: the last row that was clicked or chosen. */
+  const anchorRef = useRef<string | null>(null)
+  const actionsRef = useRef({ remove: (_: string[]) => {}, extendTo: (_: number) => {} })
 
   useEffect(() => {
     setBatchClass((cur) =>
@@ -552,10 +571,7 @@ export function ObjectExplorer(props: {
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
   useEffect(() => {
-    const closeMenus = () => {
-      setCtxMenu(null)
-      setMobileActionsOpen(false)
-    }
+    const closeMenus = () => setMobileActionsOpen(false)
     window.addEventListener('click', closeMenus)
     return () => window.removeEventListener('click', closeMenus)
   }, [])
@@ -611,6 +627,11 @@ export function ObjectExplorer(props: {
     overscan: 16,
   })
 
+  // A list that was hidden while it scrolled was measured without a size. It has to look again.
+  useLayoutEffect(() => {
+    if (shown) scrollRef.current?.dispatchEvent(new Event('scroll'))
+  }, [shown])
+
   const onInspectedRef = useRef(props.onInspectedKeyChange)
   onInspectedRef.current = props.onInspectedKeyChange
   useEffect(() => {
@@ -620,7 +641,8 @@ export function ObjectExplorer(props: {
   // Native macOS Finder / TablePlus keyboard ergonomics (isolated from modals, inspector, copilot & inputs)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (props.modalOpen) return
+      // An open menu takes the keys itself.
+      if (props.modalOpen || !shown || ctxMenu) return
 
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault()
@@ -635,22 +657,15 @@ export function ObjectExplorer(props: {
       }
 
       if (e.key === 'Escape') {
-        if (ctxMenu || mobileActionsOpen) {
+        if (mobileActionsOpen) {
           e.preventDefault()
-          setCtxMenu(null)
           setMobileActionsOpen(false)
           return
         }
       }
 
       const target = e.target as HTMLElement | null
-      const typing =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      if (typing) return
+      if (isTyping(target)) return
 
       const insideSecondaryPanel = Boolean(
         target?.closest('[data-inspector-panel="true"], [data-agent-panel="true"]'),
@@ -663,11 +678,54 @@ export function ObjectExplorer(props: {
         return
       }
 
-      if (insideSecondaryPanel) return
+      if (insideSecondaryPanel || target?.closest('[role="dialog"]')) return
+
+      if (e.key === 'Escape' && props.selectedKeys.length > 0) {
+        e.preventDefault()
+        props.onSelectedKeysChange([])
+        return
+      }
+
+      const plainMod = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey
+      if (plainMod && e.key.toLowerCase() === 'a') {
+        // Text that is marked in a panel beside the list is what this key is about then.
+        const marked = window.getSelection()?.anchorNode?.parentElement
+        if (marked?.closest('[data-inspector-panel="true"], [data-agent-panel="true"]')) return
+        e.preventDefault()
+        // The list has the keys from here on, not the button that was pressed before.
+        target?.blur?.()
+        props.onSelectedKeysChange(rows.filter((r) => !r.isFolder).map((r) => r.key))
+        return
+      }
+      if (target && target !== document.body && !target.closest('main')) return
+      const focused = rows[focusedIndex]
+      if (e.key === 'Delete' || (IS_MAC && plainMod && e.key === 'Backspace')) {
+        const keys =
+          props.selectedKeys.length > 0
+            ? props.selectedKeys
+            : focused && !focused.isFolder
+              ? [focused.key]
+              : []
+        if (keys.length === 0 || e.repeat) return
+        e.preventDefault()
+        actionsRef.current.remove(keys)
+        return
+      }
+      if ((e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) && focused) {
+        const box = scrollRef.current
+          ?.querySelector(`[data-row="${focusedIndex}"]`)
+          ?.getBoundingClientRect()
+        if (!box) return
+        e.preventDefault()
+        setCtxMenu({ x: box.left + 40, y: box.bottom, entry: focused })
+        return
+      }
 
       const interactiveFocus =
         target &&
-        Boolean(target.closest('button, a, [role="button"], [role="menuitem"], [role="dialog"]'))
+        Boolean(
+          target.closest('button, a, input, [role="button"], [role="menuitem"], [role="dialog"]'),
+        )
 
       if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault()
@@ -706,6 +764,9 @@ export function ObjectExplorer(props: {
           rowVirtualizer.scrollToIndex(next, { align: 'auto' })
           return next
         })
+        if (e.shiftKey) {
+          actionsRef.current.extendTo(Math.min(rows.length - 1, focusedIndex + 1))
+        } else anchorRef.current = rows[Math.min(rows.length - 1, focusedIndex + 1)]!.key
       } else if (e.key === 'ArrowUp' && !e.metaKey && !e.ctrlKey && !e.altKey && rows.length > 0) {
         e.preventDefault()
         if (interactiveFocus && document.activeElement instanceof HTMLElement) {
@@ -716,6 +777,8 @@ export function ObjectExplorer(props: {
           rowVirtualizer.scrollToIndex(next, { align: 'auto' })
           return next
         })
+        if (e.shiftKey) actionsRef.current.extendTo(Math.max(0, focusedIndex - 1))
+        else anchorRef.current = rows[Math.max(0, focusedIndex - 1)]!.key
       } else if (
         e.key === 'Enter' &&
         !interactiveFocus &&
@@ -726,7 +789,13 @@ export function ObjectExplorer(props: {
         const entry = rows[focusedIndex]!
         if (entry.isFolder) guard(() => props.onPrefixChange(entry.key))
         else openInspector(entry.key)
-      } else if (e.key === 'Backspace' && !interactiveFocus && props.prefix) {
+      } else if (
+        e.key === 'Backspace' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !interactiveFocus &&
+        props.prefix
+      ) {
         e.preventDefault()
         const here = props.prefix.replace(/\/$/, '')
         guard(() => props.onPrefixChange(here.slice(0, here.lastIndexOf('/') + 1)))
@@ -736,6 +805,9 @@ export function ObjectExplorer(props: {
     return () => window.removeEventListener('keydown', onKey)
   }, [
     props.modalOpen,
+    shown,
+    props.selectedKeys,
+    props.onSelectedKeysChange,
     ctxMenu,
     mobileActionsOpen,
     rows,
@@ -855,7 +927,89 @@ export function ObjectExplorer(props: {
   const segments = props.prefix.split('/').slice(0, -1)
   const selectedSet = useMemo(() => new Set(props.selectedKeys), [props.selectedKeys])
 
+  /** Selects the files from the last chosen row to this one, as file managers do. */
+  const extendTo = (index: number) => {
+    const from = rows.findIndex((r) => r.key === anchorRef.current)
+    const start = from < 0 ? Math.max(0, focusedIndex) : from
+    const range = rows.slice(Math.min(start, index), Math.max(start, index) + 1)
+    if (from < 0) anchorRef.current = rows[start]?.key ?? null
+    props.onSelectedKeysChange(range.filter((r) => !r.isFolder).map((r) => r.key))
+  }
+  actionsRef.current = { remove: (keys) => void handleDeleteKeys(keys), extendTo }
+
+  const download = (entry: ObjectEntry) =>
+    void triggerSafeDownload(
+      `/api/objects/download${qs({ conn: props.conn, bucket: props.bucket, key: entry.key })}`,
+      { filename: entry.name, onError: (msg) => onNotifyRef.current(msg, 'err') },
+    )
+  const copyUri = (key: string) =>
+    void copyToClipboard(`${uriScheme}://${props.bucket}/${key}`).then((ok) =>
+      onNotifyRef.current(
+        ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
+        ok ? 'ok' : 'err',
+      ),
+    )
+
+  const menuItems = (entry: ObjectEntry): MenuItem[] => {
+    const copy = { label: t(props.lang, 'copyUri'), icon: Copy, run: () => copyUri(entry.key) }
+    if (entry.isFolder) {
+      return [
+        { label: zh ? '打开' : 'Open', icon: FolderOpen, run: () => goTo(entry.key) },
+        copy,
+        {
+          label: zh ? '看空间与成本' : 'Space and cost',
+          icon: BarChart3,
+          run: () => props.onOpenInsights(entry.key),
+        },
+        {
+          label: zh ? '同步到其他位置' : 'Sync to another place',
+          icon: ArrowRightLeft,
+          run: () => props.onOpenCopySync([], entry.key),
+        },
+      ]
+    }
+    // A right click on one of several selected files is about all of them.
+    const keys = selectedSet.has(entry.key) ? props.selectedKeys : [entry.key]
+    const n = keys.length
+    const all: MenuItem[] = [
+      {
+        label: n > 1 ? `${t(props.lang, 'copy')} (${n})` : t(props.lang, 'copySync'),
+        icon: ArrowRightLeft,
+        run: () => props.onOpenCopySync(keys),
+      },
+      {
+        label: n > 1 ? `${t(props.lang, 'delete')} (${n})` : t(props.lang, 'delete'),
+        icon: Trash2,
+        danger: true,
+        disabled: busy,
+        run: () => void handleDeleteKeys(keys),
+      },
+    ]
+    if (n > 1) return all
+    return [
+      { label: t(props.lang, 'preview'), icon: Eye, run: () => openInspector(entry.key) },
+      ...(isQueryableKey(entry.key)
+        ? [
+            {
+              label: t(props.lang, 'sqlQuery'),
+              icon: Database,
+              run: () => openInspector(entry.key, 'sql'),
+            },
+          ]
+        : []),
+      { label: t(props.lang, 'download'), icon: Download, run: () => download(entry) },
+      copy,
+      {
+        label: t(props.lang, 'presign'),
+        icon: Link2,
+        run: () => openInspector(entry.key, 'preview', true),
+      },
+      ...all,
+    ]
+  }
+
   const toggleSelect = (key: string) => {
+    anchorRef.current = key
     const next = new Set(props.selectedKeys)
     if (next.has(key)) next.delete(key)
     else next.add(key)
@@ -908,7 +1062,7 @@ export function ObjectExplorer(props: {
           <div className="text-sm font-medium">
             {t(props.lang, 'dropToUpload')} {props.bucket}/{props.prefix}
           </div>
-          <div className="mt-1 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+          <div className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
             {zh ? '支持单文件、多文件与整个文件夹直接拖入' : 'Supports files and entire folders'}
           </div>
         </div>
@@ -920,7 +1074,7 @@ export function ObjectExplorer(props: {
         className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b px-3 sm:gap-3 sm:px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="group flex min-w-0 flex-1 items-center gap-1 overflow-hidden whitespace-nowrap text-[13.5px]">
+        <div className="group flex min-w-0 flex-1 items-center gap-1 overflow-hidden whitespace-nowrap text-[13px]">
           {props.headerLeading}
           <button
             type="button"
@@ -972,7 +1126,7 @@ export function ObjectExplorer(props: {
                   : `${searchState.objects.length} found · ${searchState.scanned} scanned`}
               </span>
               {searchState.truncated && (
-                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[11px] font-medium text-amber-700 dark:text-amber-300">
                   {zh ? '未搜完' : 'Not all searched'}
                 </span>
               )}
@@ -990,7 +1144,7 @@ export function ObjectExplorer(props: {
                 type="button"
                 onClick={props.onOpenLakehouse}
                 title={t(props.lang, 'lakehouseTitle')}
-                className="ml-1 hidden shrink-0 items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[10.5px] font-medium text-violet-700 transition hover:bg-violet-500/18 dark:text-violet-300 md:inline-flex"
+                className="ml-1 hidden shrink-0 items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 transition hover:bg-violet-500/18 dark:text-violet-300 md:inline-flex"
               >
                 <Table2 className="h-3 w-3" />
                 {t(props.lang, 'lakehouse')}
@@ -1259,7 +1413,7 @@ export function ObjectExplorer(props: {
                   : `${searchState.objects.length} found · ${searchState.scanned} scanned`}
               </span>
               {searchState.truncated && (
-                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[11px] font-medium text-amber-700 dark:text-amber-300">
                   {zh ? '未搜完' : 'Not all searched'}
                 </span>
               )}
@@ -1271,7 +1425,7 @@ export function ObjectExplorer(props: {
       {searchState?.truncated && searchState.coverage && (
         <div
           data-testid="search-coverage"
-          className="break-words border-b px-4 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-300"
+          className="break-words border-b px-4 py-1.5 text-[12px] text-amber-800 dark:text-amber-300"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           {serverText(searchState.coverage)}
@@ -1427,6 +1581,7 @@ export function ObjectExplorer(props: {
                       return (
                         <div
                           key={entry.key}
+                          data-row={vRow.index}
                           style={{
                             position: 'absolute',
                             top: 0,
@@ -1434,11 +1589,12 @@ export function ObjectExplorer(props: {
                             width: '100%',
                             height: `${vRow.size - 2}px`,
                             transform: `translateY(${vRow.start}px)`,
-                            backgroundColor: isInspected
-                              ? 'var(--accent-soft)'
-                              : isSelected || isFocused
-                                ? 'var(--bg-hover)'
-                                : undefined,
+                            backgroundColor:
+                              isInspected || isSelected
+                                ? 'var(--accent-soft)'
+                                : isFocused
+                                  ? 'var(--bg-hover)'
+                                  : undefined,
                           }}
                           className={`group grid cursor-pointer items-center rounded-xl px-2 text-[13px] transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.045] sm:px-3 ${
                             isFocused ? 'ring-1 ring-inset ring-indigo-500/35' : ''
@@ -1447,15 +1603,25 @@ export function ObjectExplorer(props: {
                               ? 'grid-cols-[26px_minmax(0,1fr)_72px]'
                               : 'grid-cols-[26px_minmax(0,1fr)_68px_32px] sm:grid-cols-[26px_minmax(0,1fr)_82px_104px_32px] lg:grid-cols-[26px_minmax(0,1fr)_92px_120px_108px_88px]'
                           }`}
-                          onClick={() => {
+                          onMouseDown={(e) => {
+                            // Shift would mark the text between the two clicks.
+                            if (e.shiftKey) e.preventDefault()
+                          }}
+                          onClick={(e) => {
                             setFocusedIndex(vRow.index)
+                            if (e.shiftKey) return extendTo(vRow.index)
+                            if (e.metaKey || e.ctrlKey) {
+                              if (!entry.isFolder) toggleSelect(entry.key)
+                              return
+                            }
+                            anchorRef.current = entry.key
                             if (entry.isFolder) goTo(entry.key)
                             else openInspector(entry.key)
                           }}
                           onContextMenu={(e) => {
-                            if (entry.isFolder) return
                             e.preventDefault()
-                            setCtxMenu({ x: e.clientX, y: e.clientY, entry })
+                            setFocusedIndex(vRow.index)
+                            setCtxMenu({ ...menuPoint(e), entry })
                           }}
                         >
                           <div onClick={(e) => e.stopPropagation()}>
@@ -1464,7 +1630,10 @@ export function ObjectExplorer(props: {
                                 type="checkbox"
                                 checked={isSelected}
                                 aria-label={zh ? `选择 ${entry.name}` : `Select ${entry.name}`}
-                                onChange={() => toggleSelect(entry.key)}
+                                onChange={(e) => {
+                                  if ((e.nativeEvent as MouseEvent).shiftKey) extendTo(vRow.index)
+                                  else toggleSelect(entry.key)
+                                }}
                                 className={`h-3.5 w-3.5 cursor-pointer rounded accent-indigo-500 transition ${
                                   isSelected
                                     ? 'opacity-100'
@@ -1498,7 +1667,7 @@ export function ObjectExplorer(props: {
                           )}
                           {!inspectedKey && (
                             <div
-                              className="hidden font-mono-num text-right text-[11.5px] lg:block"
+                              className="hidden font-mono-num text-right text-[12px] lg:block"
                               style={{ color: 'var(--text-muted)' }}
                             >
                               {formatTimeAgo(entry.lastModified, props.lang)}
@@ -1512,13 +1681,7 @@ export function ObjectExplorer(props: {
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation()
-                                      void triggerSafeDownload(
-                                        `/api/objects/download${qs({ conn: props.conn, bucket: props.bucket, key: entry.key })}`,
-                                        {
-                                          filename: entry.name,
-                                          onError: (msg) => onNotifyRef.current(msg, 'err'),
-                                        },
-                                      )
+                                      download(entry)
                                     }}
                                     title={t(props.lang, 'download')}
                                     className="btn-ghost hidden rounded-lg p-1.5 lg:inline-flex"
@@ -1565,7 +1728,7 @@ export function ObjectExplorer(props: {
 
                 {page?.truncated && !searchState && filter.trim() && (
                   <div
-                    className="px-3 pt-3 text-center text-[11.5px]"
+                    className="px-3 pt-3 text-center text-[12px]"
                     style={{ color: 'var(--text-muted)' }}
                   >
                     {zh
@@ -1645,7 +1808,7 @@ export function ObjectExplorer(props: {
                   <select
                     value={batchClass}
                     onChange={(e) => setBatchClass(e.target.value)}
-                    className="rounded-lg border px-2 py-1 text-[11.5px] outline-none"
+                    className="rounded-lg border px-2 py-1 text-[12px] outline-none"
                     style={{
                       backgroundColor: 'var(--bg-panel)',
                       borderColor: 'var(--border-subtle)',
@@ -1667,7 +1830,7 @@ export function ObjectExplorer(props: {
                         storageClass: batchClass,
                       })
                     }
-                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium"
+                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium"
                   >
                     <Layers className="h-3.5 w-3.5" />
                     {t(props.lang, 'storageClass')}
@@ -1675,7 +1838,7 @@ export function ObjectExplorer(props: {
                   <button
                     type="button"
                     onClick={() => props.onOpenCopySync(props.selectedKeys)}
-                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium"
+                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium"
                   >
                     <ArrowRightLeft className="h-3.5 w-3.5" />
                     {t(props.lang, 'copy')}
@@ -1694,7 +1857,7 @@ export function ObjectExplorer(props: {
                           : `Analyze the ${props.selectedKeys.length} selected object(s) in ${uriScheme}://${props.bucket}/${props.prefix} (${sample}${extra}): suggest tiering, migration, or cleanup actions.`,
                       )
                     }}
-                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-indigo-600 dark:text-indigo-400"
+                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium text-indigo-600 dark:text-indigo-400"
                   >
                     <BrandMark className="h-3.5 w-3.5" />
                     {props.lang === 'zh' ? '交给 Agent' : 'Ask Agent'}
@@ -1703,7 +1866,7 @@ export function ObjectExplorer(props: {
                     type="button"
                     disabled={busy}
                     onClick={() => void handleDeleteKeys(props.selectedKeys)}
-                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-rose-600 transition hover:bg-rose-500/12 dark:text-rose-400"
+                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium text-rose-600 transition hover:bg-rose-500/12 dark:text-rose-400"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     {t(props.lang, 'delete')}
@@ -1759,90 +1922,14 @@ export function ObjectExplorer(props: {
         )}
       </div>
 
-      {/* Frosted Glass Native Right-Click Context Menu */}
       {ctxMenu && (
-        <div
-          role="menu"
-          style={{
-            top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 260)),
-            left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 204)),
-          }}
-          className="surface-glass animate-modal fixed z-50 w-48 overflow-hidden rounded-xl p-1 text-xs"
-        >
-          <button
-            type="button"
-            onClick={() => openInspector(ctxMenu.entry.key, 'preview')}
-            className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left"
-          >
-            <Eye className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />{' '}
-            {t(props.lang, 'preview')}
-          </button>
-          {isQueryableKey(ctxMenu.entry.key) && (
-            <button
-              type="button"
-              onClick={() => openInspector(ctxMenu.entry.key, 'sql')}
-              className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left"
-            >
-              <Database className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400" />{' '}
-              {t(props.lang, 'sqlQuery')}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              const target = ctxMenu.entry
-              setCtxMenu(null)
-              void triggerSafeDownload(
-                `/api/objects/download${qs({ conn: props.conn, bucket: props.bucket, key: target.key })}`,
-                {
-                  filename: target.name,
-                  onError: (msg) => onNotifyRef.current(msg, 'err'),
-                },
-              )
-            }}
-            className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left"
-          >
-            <Download className="h-3.5 w-3.5" /> {t(props.lang, 'download')}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void copyToClipboard(`${uriScheme}://${props.bucket}/${ctxMenu.entry.key}`).then(
-                (ok) =>
-                  onNotifyRef.current(
-                    ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
-                    ok ? 'ok' : 'err',
-                  ),
-              )
-            }}
-            className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left"
-          >
-            <Copy className="h-3.5 w-3.5" /> {t(props.lang, 'copyUri')}
-          </button>
-          <button
-            type="button"
-            onClick={() => openInspector(ctxMenu.entry.key, 'preview', true)}
-            className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left"
-          >
-            <Link2 className="h-3.5 w-3.5 text-emerald-500" /> {t(props.lang, 'presign')}
-          </button>
-          <button
-            type="button"
-            onClick={() => props.onOpenCopySync([ctxMenu.entry.key])}
-            className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left"
-          >
-            <ArrowRightLeft className="h-3.5 w-3.5" /> {t(props.lang, 'copySync')}
-          </button>
-          <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleDeleteKeys([ctxMenu.entry.key])}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400"
-          >
-            <Trash2 className="h-3.5 w-3.5" /> {t(props.lang, 'delete')}
-          </button>
-        </div>
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          label={ctxMenu.entry.name}
+          items={menuItems(ctxMenu.entry)}
+          onClose={() => setCtxMenu(null)}
+        />
       )}
     </div>
   )

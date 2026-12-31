@@ -142,7 +142,7 @@ function goalOf(d: Draft, was: GoalInput): GoalInput | null {
 
 const muted = { color: 'var(--text-muted)' }
 const edge = { borderColor: 'var(--border-subtle)' }
-const input = 'rounded-lg border bg-transparent px-2.5 py-1.5 text-[12.5px] outline-none'
+const input = 'rounded-lg border bg-transparent px-2.5 py-1.5 text-[13px] outline-none'
 
 export function GoalDialog(props: {
   lang: Lang
@@ -286,7 +286,7 @@ export function GoalDialog(props: {
         </>
       }
     >
-      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 text-[12.5px]">
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 text-[13px]">
         <fieldset aria-label={zh ? '要求' : 'What'} className="flex flex-wrap gap-1.5">
           {KINDS.map((k) => (
             <button
@@ -518,7 +518,7 @@ export function GoalDialog(props: {
                 </div>
               )}
               {count('unmet') > 0 && (
-                <div className="break-words font-mono-num text-[11.5px]" style={muted}>
+                <div className="break-words font-mono-num text-[12px]" style={muted}>
                   {zh ? '不符合：' : 'Not met: '}
                   {preview.buckets
                     .filter((b) => b.status === 'unmet')

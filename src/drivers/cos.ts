@@ -49,6 +49,7 @@ import type {
   LifecycleRuleView,
   ListPage,
   MultipartUploadPage,
+  ObjectBody,
   ObjectEntry,
   ObjectStat,
   ObjectVersion,
@@ -351,10 +352,7 @@ export class CosStorageDriver implements StorageDriver {
     return new Uint8Array(buf)
   }
 
-  async getObjectStream(
-    bucket: string,
-    key: string,
-  ): Promise<{ stream: Readable; size: number; contentType?: string; etag?: string }> {
+  async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {
     const object = { ...(await this.at(bucket)), Key: key }
     const { headers } = await this.cos.headObject(object)
     requireEtag(headers.etag)
@@ -369,6 +367,7 @@ export class CosStorageDriver implements StorageDriver {
       stream,
       size: Number(headers['content-length'] || 0),
       contentType: headers['content-type'],
+      contentEncoding: headers['content-encoding'],
       etag: cleanEtag(headers.etag),
     }
   }

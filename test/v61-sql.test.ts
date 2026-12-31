@@ -61,8 +61,10 @@ describe('SQL results', () => {
 
   it('divides decimals as decimals and says when a column is only mostly numeric', async () => {
     const res = await csv('p,q\n1.50,1\n2.00,2\n3.00,N/A\n', 'SELECT p / 2, q FROM data')
-    expect(res.rows[1]).toEqual({ 'p / 2': 1, q: '2' })
-    expect(res.notes.join()).toContain('"q" is text')
+    expect(res.rows[1]).toEqual({ 'p / 2': 1, q: 2 })
+    expect(res.notes.join()).toContain('count as empty')
+    const text = await csv('q\n1\n2\nabc\n', 'SELECT MAX(q) FROM data')
+    expect(text.notes.join()).toContain('"q" is text')
   })
 
   it('keeps 64-bit integers exact in JSONL, nested values included', async () => {

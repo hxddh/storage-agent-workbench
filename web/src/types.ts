@@ -204,6 +204,7 @@ export interface InventoryReport extends Omit<FolderReport, 'requestBudget'> {
     rowsProcessed: number
     skippedFiles: Array<{ key: string; reason: string }>
   }
+  readAt: string
 }
 
 export interface DiscoveredInventoryRef {
@@ -221,6 +222,8 @@ export interface SpaceReport {
     | { state: 'known'; totals: BucketTotals; classes: ClassCost[]; monthlyUsd?: number }
     | { state: 'unknown'; reason: string }
   folder?: FolderReport
+  /** When the storage was read. The server keeps an answer for two minutes. */
+  readAt: string
 }
 
 export interface LanceIndexSummary {

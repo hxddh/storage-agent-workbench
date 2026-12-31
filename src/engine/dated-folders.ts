@@ -24,7 +24,7 @@ export interface DatedFolder {
    * or not all names were seen. Empty: the bucket.
    */
   prefix: string
-  /** What all dated names in the folder start with. A rule for this covers them as well. */
+  /** What all dated names in the folder start with, up to the century. A rule for this covers them. */
   start?: string
   /** Oldest and newest date in the names that were seen: a day, a month or a year. */
   since: string
@@ -187,7 +187,7 @@ export async function findDatedFolders(
       !alone && names.some((n) => !dateIn(n.name) && `${folder}${n.name}`.startsWith(prefix))
     return {
       prefix,
-      ...(alone && start ? { start: `${folder}${start}` } : {}),
+      ...(alone ? { start: `${folder}${start}20` } : {}),
       since,
       ...(until ? { until } : {}),
       ...(mixed ? { mixed: true } : {}),

@@ -3,6 +3,7 @@ import {
   BarChart3,
   ChevronDown,
   ChevronRight,
+  Copy,
   Database,
   FolderOpen,
   History,
@@ -19,9 +20,12 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useState } from 'react'
+import { copyToClipboard } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
+import { mod, uriSchemeOf } from '../platform'
 import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
 import { BrandMark } from './BrandMark'
+import { ContextMenu, menuPoint } from './ContextMenu'
 
 const PROVIDER_BADGE: Record<string, { label: string; cls: string }> = {
   aws: {
@@ -91,7 +95,9 @@ export function Sidebar(props: {
   onRefreshConn: (connId: string) => void
   onCheckConn: (connId: string) => void
   onCreateBucket: (connId: string, name: string) => Promise<boolean>
-  onSelectBucket: (connId: string, bucket: string) => void
+  /** Without a view, the one that is open shows it. */
+  onSelectBucket: (connId: string, bucket: string, tab?: ActiveTab) => void
+  onNotify: (msg: string, tone?: 'ok' | 'err') => void
   onDeleteConn: (connId: string) => void
   onOpenConnect: (tab?: 'new' | 'discover') => void
 }) {
@@ -99,6 +105,13 @@ export function Sidebar(props: {
   const [newBucketName, setNewBucketName] = useState('')
   const [creatingBusy, setCreatingBusy] = useState(false)
   const [confirmDeleteConnId, setConfirmDeleteConnId] = useState<string | null>(null)
+  const [menu, setMenu] = useState<{
+    x: number
+    y: number
+    conn: ConnectionSummary
+    bucket: string
+  } | null>(null)
+  const zh = props.lang === 'zh'
   const onlySandbox = props.connections.length <= 1 && props.connections[0]?.builtIn
 
   const submitCreateBucket = async (connId: string) => {
@@ -117,14 +130,14 @@ export function Sidebar(props: {
   }
 
   const navItems: Array<{ id: ActiveTab; label: string; icon: typeof FolderOpen; kbd: string }> = [
-    { id: 'home', label: t(props.lang, 'home'), icon: House, kbd: '⌘1' },
-    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen, kbd: '⌘2' },
-    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3, kbd: '⌘3' },
-    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck, kbd: '⌘4' },
+    { id: 'home', label: t(props.lang, 'home'), icon: House, kbd: mod('1') },
+    { id: 'objects', label: t(props.lang, 'objects'), icon: FolderOpen, kbd: mod('2') },
+    { id: 'insights', label: t(props.lang, 'insights'), icon: BarChart3, kbd: mod('3') },
+    { id: 'governance', label: t(props.lang, 'governance'), icon: ShieldCheck, kbd: mod('4') },
   ]
 
   return (
-    <aside className="flex h-full w-[248px] shrink-0 flex-col px-2.5 py-2 select-none">
+    <aside className="flex h-full w-full shrink-0 flex-col px-2.5 py-2 select-none">
       {/* Brand Row (draggable macOS titlebar zone aligned to 52px sheet header) */}
       <div
         data-tauri-drag-region="deep"
@@ -141,7 +154,7 @@ export function Sidebar(props: {
         <button
           type="button"
           onClick={props.onCollapse}
-          title={`${t(props.lang, 'toggleSidebar')} (⌘B)`}
+          title={`${t(props.lang, 'toggleSidebar')} (${mod('B')})`}
           className="btn-ghost flex h-7 w-7 shrink-0 items-center justify-center rounded-lg opacity-65 hover:opacity-100"
         >
           <PanelLeftClose className="h-3.5 w-3.5" />
@@ -160,10 +173,10 @@ export function Sidebar(props: {
           <span className="truncate">{t(props.lang, 'commandHint')}...</span>
         </span>
         <kbd
-          className="shrink-0 rounded-md px-1.5 py-0.5 font-mono-num text-[10px]"
+          className="shrink-0 rounded-md px-1.5 py-0.5 font-mono-num text-[11px]"
           style={{ backgroundColor: 'var(--bg-panel)', boxShadow: 'var(--shadow-card)' }}
         >
-          ⌘K
+          {mod('K')}
         </kbd>
       </button>
 
@@ -177,7 +190,7 @@ export function Sidebar(props: {
               key={item.id}
               type="button"
               onClick={() => props.onSelectTab(item.id)}
-              className={`group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-[12.5px] transition-all ${
+              className={`group flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-[13px] transition-all ${
                 active ? 'font-medium' : 'btn-ghost'
               }`}
               style={{
@@ -193,7 +206,7 @@ export function Sidebar(props: {
               />
               <span className="truncate">{item.label}</span>
               <span
-                className="ml-auto font-mono-num text-[10px] opacity-0 transition-opacity group-hover:opacity-65 group-focus-visible:opacity-65"
+                className="ml-auto font-mono-num text-[11px] opacity-0 transition-opacity group-hover:opacity-65 group-focus-visible:opacity-65"
                 style={{ color: 'var(--text-muted)' }}
               >
                 {item.kbd}
@@ -206,7 +219,7 @@ export function Sidebar(props: {
       {/* Connections & Buckets Tree */}
       <div className="mt-5 flex-1 overflow-y-auto">
         <div
-          className="mb-1.5 flex items-center justify-between px-2 text-[10.5px] font-semibold uppercase tracking-[0.06em]"
+          className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-semibold uppercase tracking-[0.06em]"
           style={{ color: 'var(--text-muted)' }}
         >
           <span>{t(props.lang, 'connections')}</span>
@@ -230,7 +243,7 @@ export function Sidebar(props: {
 
             return (
               <div key={conn.id}>
-                <div className="group flex items-center gap-1 rounded-xl px-2 py-1.5 text-[12.5px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]">
+                <div className="group flex items-center gap-1 rounded-xl px-2 py-1.5 text-[13px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]">
                   <button
                     type="button"
                     onClick={() => {
@@ -245,11 +258,13 @@ export function Sidebar(props: {
                       <ChevronRight className="h-3 w-3 shrink-0 opacity-45" />
                     )}
                     <span
-                      className={`shrink-0 rounded-md border px-1.5 py-0.2 font-mono-num text-[9.5px] font-semibold ${badge.cls}`}
+                      className={`shrink-0 rounded-md border px-1.5 py-0.2 font-mono-num text-[11px] font-semibold ${badge.cls}`}
                     >
                       {badge.label}
                     </span>
-                    <span className="truncate font-medium">{conn.name}</span>
+                    <span className="truncate font-medium" title={conn.name}>
+                      {conn.name}
+                    </span>
                   </button>
 
                   <div
@@ -301,14 +316,14 @@ export function Sidebar(props: {
                               setConfirmDeleteConnId(null)
                               props.onDeleteConn(conn.id)
                             }}
-                            className="rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-500"
+                            className="rounded-md bg-rose-600 px-1.5 py-0.5 text-[11px] font-medium text-white hover:bg-rose-500"
                           >
                             {props.lang === 'zh' ? '移除' : 'Remove'}
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteConnId(null)}
-                            className="btn-ghost rounded-md px-1 py-0.5 text-[10px]"
+                            className="btn-ghost rounded-md px-1 py-0.5 text-[11px]"
                           >
                             {props.lang === 'zh' ? '取消' : 'Cancel'}
                           </button>
@@ -391,8 +406,13 @@ export function Sidebar(props: {
                           <button
                             key={b.name}
                             type="button"
+                            title={b.name}
                             onClick={() => props.onSelectBucket(conn.id, b.name)}
-                            className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition ${
+                            onContextMenu={(e) => {
+                              e.preventDefault()
+                              setMenu({ ...menuPoint(e), conn, bucket: b.name })
+                            }}
+                            className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition ${
                               active ? 'font-medium' : 'btn-ghost'
                             }`}
                             style={{
@@ -416,7 +436,7 @@ export function Sidebar(props: {
         {props.legacyHome && (
           <div
             data-testid="legacy-notice"
-            className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[11.5px] text-amber-800 dark:text-amber-300"
+            className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[12px] text-amber-800 dark:text-amber-300"
           >
             <div className="font-semibold">
               {props.lang === 'zh' ? '需要重新连接存储' : 'Connect your storage again'}
@@ -434,7 +454,7 @@ export function Sidebar(props: {
           <button
             type="button"
             onClick={() => props.onOpenConnect('new')}
-            className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed px-3 py-2 text-[11.5px] font-medium transition hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-400"
+            className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed px-3 py-2 text-[12px] font-medium transition hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-400"
             style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}
           >
             <Plus className="h-3.5 w-3.5" />
@@ -480,7 +500,7 @@ export function Sidebar(props: {
           >
             <History className="h-3.5 w-3.5" />
             {props.pendingChanges > 0 && (
-              <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-white">
+              <span className="rounded-full bg-amber-500 px-1.5 text-[11px] font-semibold text-white">
                 {props.pendingChanges}
               </span>
             )}
@@ -496,7 +516,7 @@ export function Sidebar(props: {
                   ? `发现新版本 v${props.availableUpdate.version}，点击前往下载`
                   : `New version v${props.availableUpdate.version} available`
               }
-              className="flex items-center gap-1 rounded-full bg-indigo-500/12 px-2 py-0.5 font-mono-num text-[10px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+              className="flex items-center gap-1 rounded-full bg-indigo-500/12 px-2 py-0.5 font-mono-num text-[11px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
             >
               <span className="h-1.5 w-1.5 rounded-full bg-indigo-500" />
               <span>v{props.availableUpdate.version}</span>
@@ -524,6 +544,33 @@ export function Sidebar(props: {
           </button>
         </div>
       </div>
+      {menu && (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          label={menu.bucket}
+          onClose={() => setMenu(null)}
+          items={[
+            ...(['objects', 'insights', 'governance'] as const).map((tab) => ({
+              label: `${zh ? '打开' : 'Open in '}${t(props.lang, tab)}`,
+              icon: navItems.find((n) => n.id === tab)!.icon,
+              run: () => props.onSelectBucket(menu.conn.id, menu.bucket, tab),
+            })),
+            {
+              label: t(props.lang, 'copyUri'),
+              icon: Copy,
+              run: () =>
+                void copyToClipboard(`${uriSchemeOf(menu.conn.provider)}://${menu.bucket}/`).then(
+                  (ok) =>
+                    props.onNotify(
+                      ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
+                      ok ? 'ok' : 'err',
+                    ),
+                ),
+            },
+          ]}
+        />
+      )}
     </aside>
   )
 }

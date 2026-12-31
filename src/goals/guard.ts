@@ -7,10 +7,20 @@ import { eachLimit } from '../change/jobs.js'
 import { changesSince } from '../change/store.js'
 import type { Change, ConfigSection, ConfigValues, PlanStep, SingleOp } from '../change/types.js'
 import { getDriver, listConnections } from '../drivers/registry.js'
-import type { BucketGovernance, CloudProvider } from '../drivers/types.js'
+import type { BucketGovernance, BucketTotals, CloudProvider } from '../drivers/types.js'
 import { growthOf, judgeAccess, judgeLifecycle, perPrefix } from './evaluate.js'
+import { listConnection } from './overview.js'
 import { covers, exceptionsFor, goalText, reachesKey } from './scope.js'
-import { factsOf, historyOf, keyOf, listGoals, placeOf, storeOf, wasListed } from './store.js'
+import {
+  factsOf,
+  historyOf,
+  keyOf,
+  listedAt,
+  listGoals,
+  placeOf,
+  storeOf,
+  wasListed,
+} from './store.js'
 import type { Goal, GoalException, GoalSpec, Problem } from './types.js'
 
 const DAY = 86_400_000
@@ -84,16 +94,57 @@ interface At {
   bucket: string
 }
 
+/** Other connections for which the same bucket name means the same bucket. */
+const twinsOf = (connection: string) => {
+  const store = storeOf(connection)
+  return listConnections()
+    .map((c) => c.id)
+    .filter((id) => id !== connection && storeOf(id) === store)
+}
+
+/** The listing of another connection can be older than the bucket, so it is read again. */
+const LISTING_FOR_MS = 60_000
+async function lookForNewBuckets(goals: Goal[], places: At[]): Promise<void> {
+  const stale = new Set(
+    places.flatMap((at) =>
+      twinsOf(at.connection).filter(
+        (id) =>
+          !factsOf(keyOf(id), at.bucket) &&
+          wasListed(keyOf(id)) &&
+          Date.now() - listedAt(keyOf(id)) > LISTING_FOR_MS &&
+          goals.some((g) => covers(g, id, at.bucket)),
+      ),
+    ),
+  )
+  // One that cannot be listed now stays as it was known.
+  await eachLimit([...stale], 4, async (id) => {
+    await listConnection(id).catch(() => undefined)
+  })
+}
+
+/** The newest measurement of a bucket, through whichever connection it was made. */
+function measuredAt(at: At): { history: BucketTotals['trend']; since: string } {
+  // Size and time have to come from the same connection, or what lies between is not counted.
+  const measured = [at.connection, ...twinsOf(at.connection)].flatMap((id) => {
+    const history = historyOf(placeOf(id), at.bucket)
+    if (history.length === 0) return []
+    const totals = factsOf(keyOf(id), at.bucket)?.totals
+    // Of a day alone the hour is not known. Counting something twice is safer than leaving it out.
+    const day = `${history.at(-1)!.date}T00`
+    const asOf = totals && !('error' in totals) ? totals.asOf : ''
+    return [{ history, since: asOf > day ? asOf : day }]
+  })
+  if (measured.length === 0) return { history: [], since: '' }
+  return measured.reduce((a, b) => (b.since > a.since ? b : a))
+}
+
 /**
  * The exceptions of a goal for this bucket, or undefined when the goal is not about it. The same
  * bucket can be reached through another connection than the one the goal names. Only a connection
  * whose buckets were listed, without this one, is known not to have it.
  */
 export function exceptionsAt(goal: GoalSpec, at: At): GoalException[] | undefined {
-  const store = storeOf(at.connection)
-  const others = listConnections()
-    .map((c) => c.id)
-    .filter((id) => id !== at.connection && storeOf(id) === store)
+  const others = twinsOf(at.connection)
   const has = (id: string) =>
     goal.scope.buckets.includes(at.bucket) ||
     keyOf(id) === keyOf(at.connection) ||
@@ -188,7 +239,7 @@ function breaks(
   }
   if (rule.kind === 'capacity' && adds > 0) {
     // A provider reports no size for an empty bucket. What was written here still counts.
-    const history = historyOf(placeOf(at.connection), at.bucket)
+    const { history } = measuredAt(at)
     const added = unmeasured()
     if (rule.maxBytes && (history.at(-1)?.bytes ?? 0) + added > rule.maxBytes) {
       return 'The bucket would become larger than that.'
@@ -214,9 +265,7 @@ function addedBytes({ op, risks }: Step): number {
 
 /** What changes made here added since the provider last measured the bucket. */
 function addedSince(at: At): number {
-  const measured = factsOf(keyOf(at.connection), at.bucket)?.totals
-  const last = historyOf(placeOf(at.connection), at.bucket).at(-1)?.date
-  const since = measured && !('error' in measured) ? measured.asOf : last ? `${last}T24` : ''
+  const { since } = measuredAt(at)
   const store = storeOf(at.connection)
   const here = (s: Step) => {
     const to = writtenPlace(s)
@@ -256,6 +305,7 @@ function addedSince(at: At): number {
 export async function assertGoalsKept(steps: Step[]): Promise<string[]> {
   const goals = listGoals()
   if (goals.length === 0) return []
+  await lookForNewBuckets(goals, steps.map(writtenPlace))
   // A bucket is the same one through every connection that reaches it.
   const asked = steps.flatMap((step) => {
     const at = writtenPlace(step)
@@ -290,7 +340,7 @@ export async function assertGoalsKept(steps: Step[]): Promise<string[]> {
     for (const { goal, exceptions } of about) {
       const why = breaks(goal, exceptions, step, gov, adds, unmeasured)
       if (goal.rule.kind === 'capacity' && adds > 0) {
-        if (historyOf(placeOf(at.connection), at.bucket).length === 0) {
+        if (measuredAt(at).history.length === 0) {
           notes.add(
             `The size of "${at.bucket}" is not known, so for the goal "${goalText(goal)}" only what was written here counts.`,
           )

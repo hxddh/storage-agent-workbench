@@ -1,4 +1,4 @@
-/** Unsaved drafts anywhere in the app. Leaving a view asks first while one of them is dirty. */
+/** Unsaved drafts anywhere in the app. Leaving their object or bucket asks first. Another view does not: they are kept. */
 import { useEffect, useRef } from 'react'
 
 /** Each dirty editor, with how to drop its edits. */
@@ -33,16 +33,14 @@ export function useDirty(id: string, isDirty: boolean, drop: () => void): void {
   }, [id, isDirty])
 }
 
-export const hasDrafts = () => dirty.size > 0
-
-/** Runs `go` now, or after the person agrees to drop their unsaved edits. */
-export function guard(go: () => void): void {
+/** Runs `go` now, or after the person agrees to drop their unsaved edits. Else `stay` runs. */
+export function guard(go: () => void, stay?: () => void): void {
   if (dirty.size === 0) {
     go()
     return
   }
   void ask().then((ok) => {
-    if (!ok) return
+    if (!ok) return stay?.()
     // The view may stay on screen, so the edits have to go too, not only the warning about them.
     for (const drop of dirty.values()) drop()
     dirty.clear()

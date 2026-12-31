@@ -20,6 +20,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, messageOf, serverText } from '../api'
 import { type Lang, t } from '../i18n'
+import { mod } from '../platform'
 import type {
   ActiveTab,
   AgentActionCard,
@@ -972,7 +973,7 @@ export function CopilotSidebar(props: {
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
           >
             <div
-              className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider"
+              className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider"
               style={{ color: 'var(--text-muted)' }}
             >
               {t(props.lang, 'recentSessions')} ({sessions.length})
@@ -997,7 +998,7 @@ export function CopilotSidebar(props: {
                   >
                     <span className="truncate">{s.title}</span>
                     <span
-                      className="shrink-0 font-mono-num text-[10px]"
+                      className="shrink-0 font-mono-num text-[11px]"
                       style={{ color: 'var(--text-muted)' }}
                     >
                       {s.updatedAt.slice(5, 16)}
@@ -1031,7 +1032,7 @@ export function CopilotSidebar(props: {
             )}
           </div>
           {tokenUsage && (
-            <span className="shrink-0 text-[10px] opacity-75">
+            <span className="shrink-0 text-[11px] opacity-75">
               {tokenUsage.inTok + tokenUsage.outTok} tok
             </span>
           )}
@@ -1063,7 +1064,7 @@ export function CopilotSidebar(props: {
                 {props.lang === 'zh' ? 'Storage Agent 智能体' : 'Storage Agent'}
               </div>
               <p
-                className="mt-1 max-w-[280px] text-[11.5px] leading-relaxed"
+                className="mt-1 max-w-[280px] text-[12px] leading-relaxed"
                 style={{ color: 'var(--text-muted)' }}
               >
                 {props.configured
@@ -1076,7 +1077,7 @@ export function CopilotSidebar(props: {
                 <button
                   type="button"
                   onClick={props.onOpenModelSetup}
-                  className="btn-primary mt-3 rounded-xl px-4 py-1.5 text-[11.5px] font-medium"
+                  className="btn-primary mt-3 rounded-xl px-4 py-1.5 text-[12px] font-medium"
                 >
                   DeepSeek / Qwen / Claude / Ollama →
                 </button>
@@ -1087,7 +1088,7 @@ export function CopilotSidebar(props: {
           {messages.length === 0 && (
             <div className="space-y-2 pt-2">
               <div
-                className="px-0.5 text-[10.5px] font-semibold uppercase tracking-wider"
+                className="px-0.5 text-[11px] font-semibold uppercase tracking-wider"
                 style={{ color: 'var(--text-muted)' }}
               >
                 {t(props.lang, 'quickActions')}
@@ -1111,16 +1112,16 @@ export function CopilotSidebar(props: {
             m.role === 'user' ? (
               <div
                 key={m.id}
-                className="ml-8 break-words rounded-2xl bg-indigo-500/10 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-slate-900 dark:text-slate-100"
+                className="ml-8 break-words rounded-2xl bg-indigo-500/10 px-3.5 py-2.5 text-[13px] leading-relaxed text-slate-900 dark:text-slate-100"
               >
                 {m.text}
               </div>
             ) : m.role === 'steer' ? (
               <div
                 key={m.id}
-                className="ml-8 flex items-start gap-1.5 break-words rounded-xl border border-indigo-500/25 bg-indigo-500/8 px-3 py-1.5 text-[11.5px] leading-relaxed text-indigo-800 dark:text-indigo-200"
+                className="ml-8 flex items-start gap-1.5 break-words rounded-xl border border-indigo-500/25 bg-indigo-500/8 px-3 py-1.5 text-[12px] leading-relaxed text-indigo-800 dark:text-indigo-200"
               >
-                <span className="shrink-0 font-mono-num text-[10px] font-semibold uppercase opacity-75">
+                <span className="shrink-0 font-mono-num text-[11px] font-semibold uppercase opacity-75">
                   ↪ {zh ? '纠偏' : 'Steer'}
                 </span>
                 <span>{m.text}</span>
@@ -1159,7 +1160,7 @@ export function CopilotSidebar(props: {
               <div
                 key={m.id}
                 data-testid="agent-notice"
-                className="break-words rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11.5px] text-amber-800 dark:text-amber-300"
+                className="break-words rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-[12px] text-amber-800 dark:text-amber-300"
               >
                 {m.text}
               </div>
@@ -1239,7 +1240,7 @@ export function CopilotSidebar(props: {
                   <ShieldAlert className="h-4 w-4 shrink-0" />
                   {t(props.lang, 'approvalRequired')}
                 </div>
-                <span className="font-mono-num text-[10px] opacity-65">⌘↵ / Esc</span>
+                <span className="font-mono-num text-[11px] opacity-65">{mod('↵')} / Esc</span>
               </div>
               {approval.change ? (
                 <>
@@ -1247,7 +1248,7 @@ export function CopilotSidebar(props: {
                     <div className="break-all font-semibold">
                       {changeTitle(props.lang, approval.change)}
                     </div>
-                    <div className="font-mono-num text-[10.5px] opacity-70">
+                    <div className="font-mono-num text-[11px] opacity-70">
                       {approval.change.connectionId} / {approval.change.bucket}
                     </div>
                   </div>
@@ -1260,9 +1261,9 @@ export function CopilotSidebar(props: {
                 </>
               ) : (
                 <>
-                  <div className="text-[11.5px] leading-relaxed">{approval.reason}</div>
+                  <div className="text-[12px] leading-relaxed">{approval.reason}</div>
                   <pre
-                    className="max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-xl border p-2.5 font-mono-num text-[10.5px]"
+                    className="max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-xl border p-2.5 font-mono-num text-[11px]"
                     style={{
                       borderColor: 'var(--border-subtle)',
                       backgroundColor: 'var(--bg-canvas)',
@@ -1307,7 +1308,7 @@ export function CopilotSidebar(props: {
         <div className="space-y-1.5 p-3">
           {props.selectedKeys.length > 0 && (
             <div
-              className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1 text-[10.5px]"
+              className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1 text-[11px]"
               style={{
                 borderColor: 'var(--border-subtle)',
                 backgroundColor: 'var(--bg-elevated)',
@@ -1322,7 +1323,7 @@ export function CopilotSidebar(props: {
                   ? `: ${props.selectedKeys[0]!.split('/').pop()}`
                   : ''}
               </span>
-              <span className="shrink-0 text-[10px] opacity-65">
+              <span className="shrink-0 text-[11px] opacity-65">
                 {zh ? '直接对话即可操作' : 'Ready'}
               </span>
             </div>
@@ -1347,7 +1348,7 @@ export function CopilotSidebar(props: {
                     : 'Steer mid-turn... press Enter to inject live'
                   : t(props.lang, 'askPlaceholder')
               }
-              className="flex-1 resize-none bg-transparent px-1 text-[12.5px] leading-relaxed outline-none disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex-1 resize-none bg-transparent px-1 text-[13px] leading-relaxed outline-none disabled:cursor-not-allowed disabled:opacity-50"
             />
             {streaming ? (
               <div className="flex shrink-0 items-center gap-1">

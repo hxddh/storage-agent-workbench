@@ -21,9 +21,11 @@ const answers = {
   initialize: (p) => ({
     protocolVersion: p.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' },
   }),
-  'tools/list': () => ({ tools: [
-    tool('read.env', { readOnlyHint: true }), tool('write'), tool('wipe', { destructiveHint: true }),
-  ] }),
+  'tools/list': (p) => p?.cursor
+    ? { tools: [tool('stop', { readOnlyHint: true })] }
+    : { nextCursor: '2', tools: [
+      tool('read.env', { readOnlyHint: true }), tool('write'), tool('wipe', { destructiveHint: true }),
+    ] },
   'tools/call': (p) => ({
     isError: p.arguments.fail === true,
     content: [{ type: 'text', text: JSON.stringify({ ran: p.name, key: process.env.OPENAI_API_KEY, own: process.env.OWN }) }],
@@ -33,6 +35,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line)
   if (id === undefined) continue
   console.log(JSON.stringify({ jsonrpc: '2.0', id, result: answers[method](params) }))
+  if (params?.name === 'stop') setTimeout(() => process.exit(0), 10)
 }
 `,
 )
@@ -85,7 +88,22 @@ describe('MCP servers in mcp.json', () => {
     expect(mcp.names).toEqual(['good'])
     expect(mcp.problems.join()).toContain('"empty" is not available')
     expect(mcp.problems.join()).toContain('"gone" is not available')
-    expect(Object.keys(mcp.tools)).toEqual(['mcp_good_read_env', 'mcp_good_write', 'mcp_good_wipe'])
+    expect(Object.keys(mcp.tools)).toEqual([
+      'mcp_good_read_env',
+      'mcp_good_write',
+      'mcp_good_wipe',
+      'mcp_good_stop',
+    ])
+  })
+
+  it('offers the tools of every page, and starts a stopped server again', async () => {
+    writeFileSync(config, JSON.stringify({ mcpServers: { s: server } }))
+    const mcp = await connect()
+    expect(Object.keys(mcp.tools)).toContain('mcp_s_stop')
+    await run(mcp, 'mcp_s_stop')
+    await new Promise((r) => setTimeout(r, 400))
+    const both = await Promise.all([run(mcp, 'mcp_s_read_env'), run(mcp, 'mcp_s_read_env')])
+    expect(both.join()).toContain('read.env')
   })
 
   it('run read-only tools at once, without the model keys', async () => {

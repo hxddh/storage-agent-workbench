@@ -109,13 +109,14 @@ export function loadFacts(place: string): Map<string, StoredFacts> {
   return new Map(rows.map((r) => [String(r.bucket), parse(r) as StoredFacts]))
 }
 
-/** Forgets the buckets that a complete listing no longer has. */
-/** Accounts whose buckets were listed by this program. One without a bucket leaves no record. */
-const listed = new Set<string>()
+/** When this program listed the buckets of an account. One without a bucket leaves no record. */
+const listed = new Map<string, number>()
 export const wasListed = (place: string) => listed.has(place) || loadFacts(place).size > 0
+export const listedAt = (place: string) => listed.get(place) ?? 0
 
+/** Forgets the buckets that a complete listing no longer has. */
 export function keepFacts(place: string, buckets: string[]): void {
-  listed.add(place)
+  listed.set(place, Date.now())
   const now = new Set(buckets)
   for (const b of demo.keys()) if (place === 'sandbox' && !now.has(b)) demo.delete(b)
   transact((db) => {

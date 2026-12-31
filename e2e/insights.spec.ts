@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test'
 import { browse, expect, fail, patchJson, test } from './fixtures'
 
 const view = (page: Page, name: '空间成本' | '数据湖') =>
-  page.locator('main header').getByRole('button', { name })
+  page.locator('main header:visible').getByRole('button', { name })
 const openInsights = (page: Page) =>
   page.locator('nav').getByRole('button', { name: '洞察' }).click()
 

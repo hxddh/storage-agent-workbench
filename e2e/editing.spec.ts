@@ -91,7 +91,6 @@ test.describe('leaving an unsaved edit', () => {
   const leave: Array<[how: string, go: (page: Page) => Promise<void>]> = [
     ['Esc', (page) => editor(page).press('Escape')],
     ['another row', (page) => row(page, 'b.json').click()],
-    ['another tab', (page) => page.locator('nav').getByRole('button', { name: '治理' }).click()],
     ['another bucket', (page) => bucket(page, 'media-cdn-assets').click()],
   ]
   for (const [how, go] of leave) {
@@ -116,14 +115,15 @@ test.describe('leaving an unsaved edit', () => {
     await expect(discardDialog(page)).toHaveCount(0)
   })
 
-  test('a palette command asks once and then goes all the way', async ({ page }) => {
+  test('another view keeps the edit, so nothing is asked', async ({ page }) => {
     await edit(page, '{"draft":1}')
     await page.keyboard.press('ControlOrMeta+k')
     await page.getByRole('dialog').getByRole('textbox').fill('数据湖')
     await page.keyboard.press('Enter')
-    await page.getByTestId('discard-confirm').click()
-    await expect(discardDialog(page)).toHaveCount(0)
     await expect(page.getByRole('button', { name: /扫描整个存储桶/ })).toBeVisible()
+    await expect(discardDialog(page)).toHaveCount(0)
+    await page.locator('nav').getByRole('button', { name: '文件' }).click()
+    await expect(editor(page)).toHaveValue('{"draft":1}')
   })
 })
 
@@ -136,10 +136,20 @@ test.describe('unsaved bucket settings', () => {
     await policy(page).fill(DRAFT)
   })
 
-  test('are really gone once discarded', async ({ page }) => {
-    await page.locator('main header').getByRole('button', { name: '安全与成本体检' }).click()
+  test('stay while other pages are looked at, and are gone once discarded', async ({ page }) => {
+    const config = page.locator('main header:visible').getByRole('button', { name: '桶配置' })
+    await page
+      .locator('main header:visible')
+      .getByRole('button', { name: '安全与成本体检' })
+      .click()
+    await page.locator('nav').getByRole('button', { name: '文件' }).click()
+    await page.locator('nav').getByRole('button', { name: '治理' }).click()
+    await config.click()
+    await expect(policy(page)).toHaveValue(DRAFT)
+    await bucket(page, 'media-cdn-assets').click()
     await page.getByTestId('discard-confirm').click()
-    await page.locator('main header').getByRole('button', { name: '桶配置' }).click()
+    await bucket(page, 'prod-datalake').click()
+    await config.click()
     await expect(policy(page)).toHaveValue(/LegacyPartnerRead/)
   })
 
@@ -151,13 +161,10 @@ test.describe('unsaved bucket settings', () => {
     await expect(policy(page)).toHaveValue(/LegacyPartnerRead/)
   })
 
-  test('are asked about once by a palette command for a tool in the same view', async ({
-    page,
-  }) => {
+  test('are kept by a palette command for a tool in the same view', async ({ page }) => {
     await page.keyboard.press('ControlOrMeta+k')
     await page.getByRole('dialog').getByRole('textbox').fill('CORS')
     await page.keyboard.press('Enter')
-    await page.getByTestId('discard-confirm').click()
     await expect(discardDialog(page)).toHaveCount(0)
     await expect(page.getByRole('button', { name: '执行跨域探测' })).toBeVisible()
   })

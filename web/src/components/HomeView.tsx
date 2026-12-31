@@ -33,6 +33,7 @@ import type {
   Overview,
 } from '../types'
 import { GoalDialog } from './GoalDialog'
+import { useShown } from './Kept'
 import { UnmanagedSection } from './UnmanagedSection'
 
 const POLL_MS = 1500
@@ -104,6 +105,14 @@ function useOverview(connections: string, onError: (msg: string) => void) {
     }
   }, [load])
 
+  // What is stored is on screen at once. Only buckets that were not read for a while are read again.
+  const shown = useShown()
+  const wasShown = useRef(shown)
+  useEffect(() => {
+    if (shown && !wasShown.current && !live.current.busy) void load()
+    wasShown.current = shown
+  }, [shown, load])
+
   // A run that has started does not know a connection that was added since.
   const before = useRef(connections)
   useEffect(() => {
@@ -146,7 +155,7 @@ function BucketLine(props: {
       style={edge}
     >
       <span
-        className={`mt-px shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${GOAL_STATUS[b.status].cls}`}
+        className={`mt-px shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${GOAL_STATUS[b.status].cls}`}
       >
         {GOAL_STATUS[b.status][lang]}
       </span>
@@ -173,6 +182,8 @@ function BucketLine(props: {
 function GoalCard(props: {
   lang: Lang
   goal: GoalReport
+  /** Its button is the main one of the page. */
+  main: boolean
   many: boolean
   checking: boolean
   /** Connections it is about whose buckets could not be listed. */
@@ -263,7 +274,10 @@ function GoalCard(props: {
               data-testid="goal-fix"
               disabled={busy}
               onClick={() => void fix(unmet)}
-              className="btn-primary flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12px] font-medium disabled:opacity-50"
+              className={`flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium disabled:opacity-50 ${
+                props.main ? 'btn-primary border-transparent' : 'btn-ghost'
+              }`}
+              style={props.main ? undefined : edge}
             >
               <Wrench className="h-3.5 w-3.5" />
               {busy
@@ -343,7 +357,7 @@ function GoalCard(props: {
       {open && (
         <div className="mt-2.5">
           {g.input.kind !== 'capacity' && g.input.kind !== 'private' && (
-            <div className="pb-2 text-[11.5px]" style={muted}>
+            <div className="pb-2 text-[12px]" style={muted}>
               {zh
                 ? '“符合”指设置正确。云厂商按自己的时间执行生命周期规则，已有的对象可能过几天才处理。'
                 : '"Met" is about the settings. The provider runs lifecycle rules on its own schedule, so old objects can stay for some days.'}
@@ -464,7 +478,7 @@ function Buckets(props: {
     <section>
       <div className="mb-2.5 flex flex-wrap items-end justify-between gap-2">
         <div>
-          <h2 className="text-[14.5px] font-semibold tracking-tight">
+          <h2 className="text-[14px] font-semibold tracking-tight">
             {zh ? '所有桶' : 'All buckets'}
           </h2>
           <div data-testid="buckets-total" className="mt-0.5 text-[12px]" style={muted}>
@@ -499,8 +513,8 @@ function Buckets(props: {
         )}
       </div>
       <div className="surface-card overflow-x-auto rounded-2xl">
-        <table data-testid="buckets" className="w-full text-[12.5px]">
-          <thead style={muted} className="text-[11.5px]">
+        <table data-testid="buckets" className="w-full text-[13px]">
+          <thead style={muted} className="text-[12px]">
             <tr>
               {head('bucket', zh ? '桶' : 'Bucket', 'text-left')}
               {head('bytes', zh ? '容量' : 'Size')}
@@ -554,7 +568,7 @@ function Buckets(props: {
                   )}
                 </td>
                 <td
-                  className={`whitespace-nowrap px-3 py-2 text-right font-mono-num text-[11.5px] ${wide}`}
+                  className={`whitespace-nowrap px-3 py-2 text-right font-mono-num text-[12px] ${wide}`}
                   style={muted}
                   title={b.source && serverText(b.source)}
                 >
@@ -565,7 +579,7 @@ function Buckets(props: {
           </tbody>
         </table>
         {rows.length === 0 && (
-          <div className="px-3 py-8 text-center text-[12.5px]" style={muted}>
+          <div className="px-3 py-8 text-center text-[13px]" style={muted}>
             {props.checking
               ? zh
                 ? '正在读取桶列表…'
@@ -586,7 +600,7 @@ function Buckets(props: {
         </button>
       )}
       {rows.some((b) => !b.growth && b.bytes !== undefined) && (
-        <div className="mt-2 text-[11.5px]" style={muted}>
+        <div className="mt-2 text-[12px]" style={muted}>
           {zh
             ? '没有增长数字的桶：云厂商不提供历史，本工具会从现在起每次打开时记录。'
             : 'No growth: the provider keeps no history. It is recorded here from now on, each time you open this page.'}
@@ -625,6 +639,10 @@ export function HomeView(props: {
   const checking = !error && (!data || Boolean(progress?.running))
   const many = new Set(data?.buckets.map((b) => b.connection)).size > 1
   const goals = data?.goals ?? []
+  /** One main button on the page: connecting, or the first goal that can be fixed. */
+  const mainGoal = data?.demo
+    ? undefined
+    : goals.find((g) => g.input.kind !== 'capacity' && g.counts.unmet > 0)?.id
 
   const ask = () => {
     const text = wish.trim()
@@ -646,10 +664,10 @@ export function HomeView(props: {
       >
         <div className="flex min-w-0 items-center gap-2">
           {props.headerLeading}
-          <h1 className="text-[13.5px] font-semibold tracking-tight">{zh ? '首页' : 'Home'}</h1>
+          <h1 className="text-[13px] font-semibold tracking-tight">{zh ? '首页' : 'Home'}</h1>
           <span
             data-testid="overview-progress"
-            className="truncate font-mono-num text-[11.5px]"
+            className="truncate font-mono-num text-[12px]"
             style={muted}
           >
             {progress?.running
@@ -683,12 +701,12 @@ export function HomeView(props: {
       </header>
       <div className="flex-1 space-y-7 overflow-y-auto p-4 sm:p-5">
         {error && (
-          <div className="rounded-2xl border border-rose-500/30 bg-rose-500/8 px-4 py-3 text-[12.5px] text-rose-700 dark:text-rose-300">
+          <div className="rounded-2xl border border-rose-500/30 bg-rose-500/8 px-4 py-3 text-[13px] text-rose-700 dark:text-rose-300">
             {error}
           </div>
         )}
         {data?.demo && (
-          <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-[12.5px]">
+          <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-[13px]">
             <span>
               {zh
                 ? '现在显示的是演示数据。连接云存储后，这里会列出你的所有桶。'
@@ -707,7 +725,7 @@ export function HomeView(props: {
           <div
             key={f.connection}
             data-testid="overview-failure"
-            className="rounded-2xl border border-amber-500/30 bg-amber-500/8 px-4 py-3 text-[12.5px] text-amber-800 dark:text-amber-300"
+            className="rounded-2xl border border-amber-500/30 bg-amber-500/8 px-4 py-3 text-[13px] text-amber-800 dark:text-amber-300"
           >
             <b>{zh ? `连接 ${f.connection} 的桶读不到：` : `The buckets of ${f.connection}: `}</b>
             {serverText(f.error)}
@@ -716,7 +734,7 @@ export function HomeView(props: {
 
         <section>
           <div className="mb-2.5 flex items-center justify-between gap-2">
-            <h2 className="text-[14.5px] font-semibold tracking-tight">{zh ? '目标' : 'Goals'}</h2>
+            <h2 className="text-[14px] font-semibold tracking-tight">{zh ? '目标' : 'Goals'}</h2>
             <button
               type="button"
               onClick={() =>
@@ -749,13 +767,14 @@ export function HomeView(props: {
                       : 'Say what you want, e.g. logs go after 30 days'
                   }
                   aria-label={zh ? '用一句话说要求' : 'Say what you want'}
-                  className="min-w-0 flex-1 rounded-xl border bg-transparent px-3 py-2 text-[12.5px] outline-none"
+                  className="min-w-0 flex-1 rounded-xl border bg-transparent px-3 py-2 text-[13px] outline-none"
                   style={edge}
                 />
                 <button
                   type="submit"
                   disabled={!wish.trim()}
-                  className="btn-primary flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-[12px] font-medium disabled:opacity-50"
+                  className="btn-ghost flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-[12px] font-medium disabled:opacity-50"
+                  style={edge}
                 >
                   <Sparkles className="h-3.5 w-3.5" />
                   {zh ? '变成目标' : 'Make it a goal'}
@@ -764,7 +783,7 @@ export function HomeView(props: {
             )}
             {data && goals.length === 0 && (
               <div
-                className="surface-card rounded-2xl px-4 py-4 text-[12.5px] leading-relaxed"
+                className="surface-card rounded-2xl px-4 py-4 text-[13px] leading-relaxed"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 {zh
@@ -777,6 +796,7 @@ export function HomeView(props: {
                 key={g.id}
                 lang={lang}
                 goal={g}
+                main={g.id === mainGoal}
                 many={many}
                 checking={checking}
                 unread={

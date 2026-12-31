@@ -236,7 +236,7 @@ export function ConnectCloudModal(props: {
                 }}
               >
                 <div className="min-w-0">
-                  <div className="truncate font-semibold text-[12.5px]">
+                  <div className="truncate font-semibold text-[13px]">
                     {d.suggestedName}{' '}
                     <span className="font-mono-num text-[11px] text-indigo-600 dark:text-indigo-400">
                       ({d.provider.toUpperCase()} · {d.region})
@@ -314,7 +314,7 @@ export function ConnectCloudModal(props: {
                   }}
                 >
                   <div
-                    className="font-mono-num text-[10px] font-semibold"
+                    className="font-mono-num text-[11px] font-semibold"
                     style={{ color: active ? undefined : 'var(--text-muted)' }}
                   >
                     {c.badge}
@@ -355,17 +355,14 @@ export function ConnectCloudModal(props: {
           </div>
 
           {provider === 'bos' && (
-            <div className="text-[11.5px] text-amber-700 dark:text-amber-300">
+            <div className="text-[12px] text-amber-700 dark:text-amber-300">
               {props.lang === 'zh'
                 ? '试验性支持：接口按官方文档实现，还没有在真实账号上充分验证。写入前请先用测试桶确认。'
                 : 'Experimental: built from the official documentation, not yet proven on a real account. Try a test bucket before you write.'}
             </div>
           )}
           {provider === 'bos' && BOS_HTTP_ONLY.includes(region.trim()) && (
-            <div
-              data-testid="http-only"
-              className="text-[11.5px] text-amber-700 dark:text-amber-300"
-            >
+            <div data-testid="http-only" className="text-[12px] text-amber-700 dark:text-amber-300">
               {props.lang === 'zh'
                 ? '这个地域只提供 HTTP：传输的内容不加密，网络上的其他人可能看到或改动。'
                 : 'This region only offers HTTP: transfers are not encrypted, so others on the network could read or change them.'}
@@ -412,7 +409,7 @@ export function ConnectCloudModal(props: {
             <button
               type="button"
               onClick={() => setAdvancedOpen((v) => !v)}
-              className="flex items-center gap-1 text-[11.5px] font-medium opacity-75 transition hover:opacity-100"
+              className="flex items-center gap-1 text-[12px] font-medium opacity-75 transition hover:opacity-100"
               style={{ color: 'var(--text-secondary)' }}
             >
               {advancedOpen ? (
@@ -799,7 +796,7 @@ export function ModelSetupModal(props: {
         {needsKey && (
           <div
             data-testid="model-needs-key"
-            className="text-[11.5px] text-amber-700 dark:text-amber-300"
+            className="text-[12px] text-amber-700 dark:text-amber-300"
           >
             {zh
               ? `还没有为 ${originOf(baseUrl) || preset?.label} 保存过密钥，请填写。其他地址的密钥不会发给它。`
@@ -844,7 +841,7 @@ export function ModelSetupModal(props: {
           <div className="space-y-3 border-t pt-4" style={{ borderColor: 'var(--border-subtle)' }}>
             <div className="flex items-start justify-between gap-4">
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                <div className="flex items-center gap-1.5 text-[13px] font-semibold">
                   <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                   <span>{zh ? '更新与隐私' : 'Updates & Privacy'}</span>
                 </div>
@@ -891,12 +888,12 @@ export function ModelSetupModal(props: {
             </div>
 
             {props.onManualUpdateCheck && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <button
                   type="button"
                   disabled={checkingUpdate}
                   onClick={() => void handleManualCheck()}
-                  className="btn-ghost inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium disabled:opacity-50"
+                  className="btn-ghost inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium disabled:opacity-50"
                   style={{ borderColor: 'var(--border-subtle)' }}
                 >
                   <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
@@ -1200,7 +1197,7 @@ export function TransfersDrawer(props: {
         className="flex items-center justify-between border-b px-4 py-3"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <span className="font-semibold text-[12.5px] tracking-tight">
+        <span className="font-semibold text-[13px] tracking-tight">
           {t(props.lang, 'transferQueueTitle')} ({props.jobs.length})
         </span>
         <div className="flex items-center gap-2">
@@ -1245,13 +1242,13 @@ export function TransfersDrawer(props: {
             return (
               <div
                 key={j.id}
-                className="rounded-xl border p-3 text-[11.5px]"
+                className="rounded-xl border p-3 text-[12px]"
                 style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-semibold">{serverText(j.title)}</span>
                   <span
-                    className={`shrink-0 font-mono-num text-[10.5px] font-semibold uppercase ${
+                    className={`shrink-0 font-mono-num text-[11px] font-semibold uppercase ${
                       j.status === 'completed'
                         ? 'text-emerald-600 dark:text-emerald-400'
                         : j.status === 'failed' || j.status === 'partial'
@@ -1278,7 +1275,7 @@ export function TransfersDrawer(props: {
                   />
                 </div>
                 <div
-                  className="mt-1.5 flex justify-between font-mono-num text-[10.5px]"
+                  className="mt-1.5 flex justify-between font-mono-num text-[11px]"
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <span>
@@ -1312,7 +1309,7 @@ export function TransfersDrawer(props: {
                   )}
                 </div>
                 {j.error && (
-                  <div className="mt-1 text-[10.5px] text-rose-600 dark:text-rose-400">
+                  <div className="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
                     {serverText(j.error)}
                   </div>
                 )}

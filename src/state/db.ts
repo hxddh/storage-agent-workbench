@@ -4,7 +4,7 @@
  *
  * A damaged file is an error, never an empty configuration: nothing here recreates or resets it.
  */
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -101,6 +101,16 @@ export function getDb(): DatabaseSync {
   if (open?.path === path && existsSync(path)) return open.db
   closeDb()
   mkdirSync(getHomeDir(), { recursive: true, mode: 0o700 })
+  // The desktop app can have made our own folder first. One that a person chose keeps its rights.
+  if (!process.env.SAGENT_HOME) {
+    for (const dir of [getHomeDir(), join(getHomeDir(), 'sessions')]) {
+      try {
+        chmodSync(dir, 0o700)
+      } catch {
+        // It is not there yet, or belongs to someone else.
+      }
+    }
+  }
   // Create it private first: SQLite gives the -wal and -shm files the same mode as the main file.
   closeSync(openSync(path, 'a', 0o600))
   const { DatabaseSync } = loadSqlite()

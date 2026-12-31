@@ -75,7 +75,7 @@ describe('dated folders', () => {
   it('split in years, months and days are followed to the oldest day', async () => {
     const keys = days('2024-11-20', '2026-12-29').map((d) => `logs/${d.replaceAll('-', '/')}/a`)
     expect((await look(keys)).folders).toEqual([
-      { prefix: 'logs/', since: '2024-11-20', until: '2026' },
+      { prefix: 'logs/', start: 'logs/20', since: '2024-11-20', until: '2026' },
     ])
     const hive = days('2026-02-03', '2026-12-29').map((d) => {
       const [y, m, x] = d.split('-')
@@ -151,7 +151,7 @@ describe('dated folders', () => {
     expect(deep).toMatchObject({ folders: [], undated: 0, notRead: 1 })
     expect(
       (await look([...dates, '2026-12-31', '2027-05-01'].map((d) => `l/${d}/x`))).folders,
-    ).toEqual([{ prefix: 'l/', since: '2024-01-01', until: '2026-12-31' }])
+    ).toEqual([{ prefix: 'l/', start: 'l/20', since: '2024-01-01', until: '2026-12-31' }])
     const own = dates.map((d) => `logs/dt=${d}/x`)
     expect((await look(own, ['logs/dt='])).folders).toEqual([])
     const each = ['a', 'b'].flatMap((n) => dates.map((d) => `logs/${n}/${d}/x`))
@@ -335,19 +335,17 @@ describe('data without a rule', () => {
 
   it('is shown where the goal makes an exception', async () => {
     await findUnmanaged({ buckets: [lake] })
-    const goal = { kind: 'retention', keepDays: 90 }
+    const goal = { kind: 'retention', deleteAfterDays: 90, keepDays: 30 }
     const shown = async (more: object) => {
       getDb().exec('DELETE FROM goal')
       await setGoal({ ...goal, connections: ['sandbox'], ...more })
       return unmanaged({ buckets: [lake] }).folders.length
     }
-    const except = (prefix?: string) => ({
-      exceptions: [{ bucket: lake.bucket, reason: 'r', ...(prefix ? { prefix } : {}) }],
-    })
+    const except = () => ({ exceptions: [{ bucket: lake.bucket, reason: 'r' }] })
     expect(await shown({})).toBe(0)
     expect(await shown(except())).toBe(1)
-    expect(await shown(except('logs/'))).toBe(1)
-    expect(await shown(except('other/'))).toBe(0)
+    // To keep something for at least some days does not decide when it goes.
+    expect(await shown({ deleteAfterDays: undefined })).toBe(1)
   })
 
   it('is not hidden by a rule for some files of the whole bucket', async () => {

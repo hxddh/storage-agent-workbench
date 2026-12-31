@@ -568,6 +568,8 @@ export async function analyzeBucketInventory(
       usage.addOldVersion(rec.size, rec.storageClass)
       return
     }
+    // An empty "folder/" is a marker. Reading the folder does not count it either.
+    if (rec.size === 0 && rec.key.endsWith('/')) return
     usage.addObject(rec.key, rec.size, rec.storageClass, rec.lastModified)
   }
 

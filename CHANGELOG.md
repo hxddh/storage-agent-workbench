@@ -1,5 +1,54 @@
 # Changelog
 
+## 65.0.0
+
+Make data safer, make numbers right, and make the workbench behave like an app instead of a web page. No new features to learn.
+
+### Before you upgrade
+
+- **Not tested with a real cloud account or a real AI model.** Tested against real MinIO and Versity Gateway servers. The keyboard, menus and look were tested in Chromium, the desktop app on macOS was not tried by hand.
+- **Your choice of dark or light is asked for again.** The look now follows the system until you choose. "Follow the System Appearance" in the command palette goes back to that.
+- **The MCP server no longer reads local tables outside the folder it was started in.** The agent asks first, as for files.
+- A retention goal that only says how long to keep something, and not when to delete it, no longer counts as looking after a folder. Such a folder is shown again under "Data without a rule".
+
+### Data safety
+
+- **A move could delete the only copy.** When source and destination were the same bucket through two connections, the copy did nothing and the delete that followed removed the object. Such a copy is now refused.
+- A move between two S3 services stopped half way, because of a warning about settings the object never had.
+- A delete that was confirmed as "can be undone" stops when the bucket no longer keeps versions by the time it runs.
+- A size goal could be passed by through a second connection to the same bucket, also when that bucket was newer than the last listing.
+- Deny rules in `policy.json` for a full path also apply when the path is written another way, such as `../secrets`.
+- The keys inside temporary links of OSS, COS and BOS, and keys in encoded form, are taken out of what is shown and stored.
+- The folder with sessions and state can only be opened by you.
+
+### Right numbers
+
+- SQL on CSV: a column with `N/A`, `NULL` or a space after the comma was compared as text, so `MAX` of 99 and 1000 was 99. It is a number now, and a note says how many values were counted as empty.
+- An inventory no longer counts folder markers as objects.
+
+### The workbench
+
+- **Pages stay as you left them:** scroll position, filter, page inside a page, results and unsaved edits. Insights and Governance show the last result with its time and read again when you ask, or after something was changed.
+- **The Back key of the browser** goes to the previous place instead of leaving the app.
+- **Files like in a file manager:** Shift and Cmd/Ctrl click to choose, Shift with the arrow keys, Cmd/Ctrl+A for all, Delete to delete. A delete is still confirmed.
+- Right click also works on folders, on several chosen files and on buckets in the sidebar. The arrow keys work in every one of these menus.
+- The look follows the system. Shortcuts are written for your system: `Ctrl` instead of `⌘` on Windows and Linux.
+- The sidebar can be made wider.
+- Five text sizes instead of twelve, one main button on a page, a lighter shade behind dialogs.
+- Errors are shown once, and more of them in Chinese.
+
+### Fixed
+
+- A conversation could not be continued after the program was stopped while a tool was running.
+- Search finds names with accents however they are stored.
+- Downloading a file stored with gzip encoding gave a file that could not be opened.
+- Tools of MCP servers that answer in several pages were missing, and a server that had stopped was not started again.
+- The CORS test named the origin as the reason when the method or a header was not allowed.
+- Monitoring numbers and BOS requests use `HTTPS_PROXY`, and addresses with IPv6 work through a proxy.
+- BOS: an access setting without a list of grants is read instead of being unknown.
+- `sagent doctor --live` failed a model for a goal that was right.
+- The npm package is smaller: the web files were in it twice.
+
 ## 64.0.0
 
 Find the data nobody looks after, say how long it may stay, and let a rule do the rest. This version also makes goals hold in cases where they could be passed by, and is the first one tested against S3 servers that are not simulated.

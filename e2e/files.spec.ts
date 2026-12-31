@@ -15,7 +15,7 @@ const file = (name: string, content: string) => ({
   mimeType: 'text/plain',
   buffer: Buffer.from(content),
 })
-const search = 'main header input[placeholder]'
+const search = 'main header:visible input[placeholder]'
 
 test.beforeEach(({ open }) => open())
 
@@ -24,7 +24,7 @@ test('searches the whole bucket and returns to the folder view', async ({ page }
   await page.getByRole('button', { name: '全桶' }).click()
   await page.locator(search).fill('.parquet')
   await page.locator(search).press('Enter')
-  await expect(page.locator('main header').getByText(/命中/)).toBeVisible()
+  await expect(page.locator('main header:visible').getByText(/命中/)).toBeVisible()
   await expect(page.getByText('events/dt=2026-12-25/part-00000.parquet').first()).toBeVisible()
   await page.locator(search).fill('')
   await page.getByRole('button', { name: '全桶' }).click()
@@ -49,8 +49,8 @@ test('a search is dropped when the text changes, and its late answer too', async
   release()
   await (await late).finished()
   await page.evaluate(() => new Promise(requestAnimationFrame))
-  await expect(page.locator('main header').getByText(/命中/)).toHaveCount(0)
-  await expect(page.locator('main header').getByText('按回车搜索')).toBeVisible()
+  await expect(page.locator('main header:visible').getByText(/命中/)).toHaveCount(0)
+  await expect(page.locator('main header:visible').getByText('按回车搜索')).toBeVisible()
 })
 
 test('a search that stopped says how far it got', async ({ page }) => {
@@ -93,7 +93,7 @@ test('delete asks first, and Cancel deletes nothing', async ({ page, api }) => {
 test('delete from the row menu asks too, and Apply deletes', async ({ page, api }) => {
   await browse(page, 'reports')
   await row(page, 'storage-cost-summary.csv').click({ button: 'right' })
-  await page.getByRole('menu').getByRole('button', { name: '删除' }).click()
+  await page.getByRole('menu').getByRole('menuitem', { name: '删除' }).click()
   await page.getByTestId('change-confirm').click()
   await expect(changeDialog(page)).toHaveCount(0)
   await expect(row(page, 'storage-cost-summary.csv')).toHaveCount(0)
@@ -159,7 +159,7 @@ test('dropped files upload even when the browser gives no file entries', async (
     dt.items.add(new File(['dropped'], 'dropped.txt', { type: 'text/plain' }))
     Object.defineProperty(dt.items[0], 'webkitGetAsEntry', { value: () => null })
     document
-      .querySelector('main > div')!
+      .querySelector('main > div:not([hidden]) > div')!
       .dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }))
   })
   await expect(page.getByText('已上传 dropped.txt')).toBeVisible()
@@ -178,7 +178,7 @@ test('says which dropped entries could not be read', async ({ page, api }) => {
     }
     Object.defineProperty(DataTransferItem.prototype, 'webkitGetAsEntry', { value: () => entry })
     document
-      .querySelector('main > div')!
+      .querySelector('main > div:not([hidden]) > div')!
       .dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }))
   })
   await expect(page.getByText('1 项无法读取，没有上传：locked.txt')).toBeVisible()

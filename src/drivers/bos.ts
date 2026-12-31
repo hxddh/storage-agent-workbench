@@ -2,8 +2,10 @@
  * What Baidu BOS does not offer through its S3 interface: CORS and lifecycle rules, which it wants
  * as JSON of its own, and totals from Baidu Cloud Monitor. These are plain signed requests.
  */
+
 import type { StorageProfile } from '../state/files.js'
 import { signBaidu } from './monitoring.js'
+import { proxyFetch } from './proxy.js'
 import { assertRuleMatchesRaw } from './shared.js'
 import type { CorsRule, LifecycleRuleView } from './types.js'
 
@@ -46,7 +48,7 @@ async function request(
     ...(profile.sessionToken ? { 'x-bce-security-token': profile.sessionToken } : {}),
   }
   const authorization = signBaidu(profile, { method, url, headers }, now)
-  const res = await fetch(url, {
+  const res = await proxyFetch(url, {
     method,
     headers: {
       ...headers,
@@ -187,7 +189,9 @@ function parseBosCorsRule(c: Record<string, any>): CorsRule {
  * the S3 interface does not show those.
  */
 export function parseBosAcl(json: Record<string, any>): { acl: string; hasMore: boolean } {
-  const list = json.accessControlList
+  // The name of the whole ACL comes in a header, so the list can be missing.
+  const named = /^(private|public-read|public-read-write)$/.test(json.canned ?? '')
+  const list = json.accessControlList ?? (named ? [] : undefined)
   if (!Array.isArray(list)) throw new Error('BOS gave an ACL in an unknown form.')
   let hasMore = false
   const open = new Set<string>()
