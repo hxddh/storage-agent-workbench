@@ -287,8 +287,12 @@ async function markersToRemove(
   if (!mine.some((v) => v.isLatest && v.isDeleteMarker)) return { reason: 'is not deleted' }
   const ownAt = mine.find((v) => v.versionId === own)?.lastModified
   // A delete whose answer was lost is sent again, and leaves a second marker right above its own.
+  // Times are whole seconds. Unless ours is the latest, what has the same time can be newer too.
+  const last = mine.some((v) => v.versionId === own && v.isLatest)
   const since = mine.filter(
-    (v) => v.versionId !== own && (v.isLatest || (ownAt && v.lastModified > ownAt)),
+    (v) =>
+      v.versionId !== own &&
+      (v.isLatest || (ownAt && (last ? v.lastModified > ownAt : v.lastModified >= ownAt))),
   )
   const again = (v: ObjectVersion) =>
     v.isDeleteMarker && ownAt && Date.parse(v.lastModified) - Date.parse(ownAt) < SENT_AGAIN_MS
