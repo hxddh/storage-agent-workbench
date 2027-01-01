@@ -43,7 +43,8 @@ Measured with 80 ms to the storage server:
 
 - **When a goal is loosened or removed, the rules it had written stayed and went on deleting.** They are listed, and can be taken away in one step.
 - Undo no longer gets stuck behind a goal or a later change.
-- Renaming or replacing a connection no longer switches off its goals and exceptions. They follow the bucket.
+- Renaming or replacing a connection no longer switches off its goals and exceptions. They follow the bucket, and never move to another account.
+- Two changes can no longer write the same object at the same time.
 - The audit counts public buckets as serious, and reads the setting of the whole AWS account.
 - AWS: a new bucket is created in the region of the connection, and typing the usual address no longer breaks other regions.
 - OSS: a custom domain works, which new accounts need. BOS: the bucket is part of the address.
@@ -61,7 +62,7 @@ Measured with 80 ms to the storage server:
 ### Mac app
 
 - A complete menu in your language, acting on what is chosen.
-- It asks before it quits while something runs, shows progress in the Dock, tells you when a long job is done, and opens where you left it.
+- It asks before it quits while something runs or an edit is not saved, shows progress in the Dock, tells you when a long job is done, and opens where you left it.
 - "Show in Finder" and following the system's dark mode were refused before. They work now.
 
 ## 67.0.0

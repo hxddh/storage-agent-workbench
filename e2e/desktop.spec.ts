@@ -1,6 +1,6 @@
 /** The page inside the desktop app. The shell is replaced by a record of what the page tells it. */
 import type { Page } from '@playwright/test'
-import { expect, row, search, test } from './fixtures.js'
+import { browse, expect, inspector, row, search, test } from './fixtures.js'
 
 const inShell = (page: Page) =>
   page.addInitScript(() => {
@@ -90,4 +90,26 @@ test('the menu of the app acts on what is chosen', async ({ page, open }) => {
   await expect(page.getByLabel('新目录名')).toBeFocused()
   // In a text field the same keys edit the text.
   await expect.poll(offered).not.toContain('delete')
+})
+
+test('quitting asks about edits that are not saved, and the menu works beside a text', async ({
+  page,
+  api,
+  open,
+}) => {
+  await api.put('prod-datalake', 'work/a.txt', 'aaa')
+  await inShell(page)
+  await open()
+  await browse(page, 'work', 'a.txt')
+  await inspector(page).getByRole('button', { name: '编辑' }).first().click()
+  await inspector(page).getByRole('textbox').first().fill('my draft')
+  await expect
+    .poll(async () => (await told(page, 'set_progress')).at(-1))
+    .toEqual({ fraction: null, held: true })
+  await fromShell(page, 'sagent:quit')
+  await expect(page.getByTestId('quit-dialog')).toContainText('没保存的编辑会丢失')
+  await page.keyboard.press('Escape')
+  await search(page).focus()
+  await fromShell(page, 'sagent:menu', 'tab:governance')
+  await expect(page.getByRole('tab', { name: '体检' })).toBeVisible()
 })

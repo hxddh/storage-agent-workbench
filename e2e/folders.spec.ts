@@ -191,3 +191,130 @@ test('Enter searches below the open folder', async ({ page }) => {
   await expect(page.getByTestId('list-count')).toContainText('找到 1 个')
   await expect(page.getByText('work/deep/c.txt').or(page.getByText('deep/c.txt'))).toBeVisible()
 })
+
+const discard = (page: Page) => page.getByRole('dialog').filter({ hasText: '继续编辑' })
+const startEdit = async (page: Page) => {
+  await browse(page, 'work', 'a.txt')
+  await expect(inspector(page)).toContainText('aaa')
+  await inspector(page).getByRole('button', { name: '编辑' }).first().click()
+  await inspector(page).getByRole('textbox').first().fill('my draft')
+}
+/** The list answers this much later from now on. */
+const slowLists = (page: Page, ms: number) =>
+  page.route(/\/api\/objects\?/, async (route) => {
+    await new Promise((done) => setTimeout(done, ms))
+    await route.continue()
+  })
+
+test('unsaved edits stay until the person lets them go', async ({ page }) => {
+  await startEdit(page)
+  const draft = inspector(page).getByRole('textbox').first()
+  await row(page, 'b.txt').click({ button: 'right' })
+  await expect(discard(page)).toBeVisible()
+  await expect(page.getByRole('menu')).toHaveCount(0)
+  await page.keyboard.press('Enter')
+  await expect(draft).toHaveValue('my draft')
+  // The second click of a double click does not answer the question of the first.
+  await row(page, 'b.txt').dblclick({ force: true })
+  await expect(discard(page)).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(draft).toHaveValue('my draft')
+  await expect(chosen(page)).toContainText('a.txt')
+})
+
+test('a choice of the person wins over what the page was about to choose', async ({ page }) => {
+  await browse(page, 'work', 'b.txt')
+  await slowLists(page, 700)
+  await page.keyboard.press('F2')
+  await page.keyboard.type('b2')
+  await page.keyboard.press('Enter')
+  await expect(page.getByLabel('新名称')).toHaveCount(0)
+  await row(page, 'a.txt').click()
+  await expect(row(page, 'b2.txt')).toBeVisible()
+  await expect(chosen(page)).toContainText('a.txt')
+  // Down and up again at once: the preview ends at the file that is chosen.
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowUp')
+  await page.waitForTimeout(400)
+  await expect(chosen(page)).toContainText('a.txt')
+  await expect(inspector(page)).toContainText('aaa')
+})
+
+test('a renamed file is shown, and the key for Undo never skips the last change', async ({
+  page,
+  api,
+}) => {
+  await browse(page, 'work', 'b.txt')
+  await page.keyboard.press('F2')
+  await page.keyboard.type('b2')
+  await page.keyboard.press('Enter')
+  await expect(chosen(page)).toContainText('b2.txt')
+  await expect(inspector(page)).toContainText('bb')
+  await page
+    .locator('input[type=file]:not([webkitdirectory])')
+    .first()
+    .setInputFiles([
+      { name: 'u1.txt', mimeType: 'text/plain', buffer: Buffer.from('1') },
+      { name: 'u2.txt', mimeType: 'text/plain', buffer: Buffer.from('2') },
+    ])
+  await expect(row(page, 'u2.txt')).toBeVisible()
+  await row(page, 'a.txt').click()
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(page.getByText('上一步修改不能用快捷键撤销')).toBeVisible()
+  expect(await api.read(BUCKET, 'work/b2.txt')).toBe('bb')
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(row(page, 'b.txt')).toBeVisible()
+})
+
+test('Enter for a Chinese word in the Mac app starts nothing', async ({ page, api }) => {
+  await browse(page, 'work', 'b.txt')
+  await page.keyboard.press('F2')
+  const name = page.getByLabel('新名称')
+  await name.fill('你hao')
+  await name.evaluate((el) =>
+    el.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true } as never),
+    ),
+  )
+  await page.waitForTimeout(300)
+  await expect(name).toHaveValue('你hao')
+  expect(await api.read(BUCKET, 'work/b.txt')).toBe('bb')
+})
+
+test('a folder list that breaks off asks again only when told to', async ({
+  page,
+  expectFailure,
+}) => {
+  expectFailure(/^500 GET .*cursor=x/)
+  let asked = 0
+  await page.route(/\/api\/objects\?/, async (route) => {
+    if (route.request().url().includes('cursor=')) {
+      asked += 1
+      return route.fulfill({ status: 500, json: { error: 'down' } })
+    }
+    const answer = await route.fetch()
+    await route.fulfill({
+      response: answer,
+      json: { ...(await answer.json()), truncated: true, nextCursor: 'x' },
+    })
+  })
+  await browse(page, 'work')
+  const retry = page.getByRole('button', { name: /没有载入完/ })
+  await expect(retry).toBeVisible()
+  await page.waitForTimeout(600)
+  const before = asked
+  expect(before).toBeLessThan(4)
+  await retry.click()
+  await expect.poll(() => asked).toBe(before + 1)
+})
+
+test('what a search hides is not acted on', async ({ page }) => {
+  await browse(page, 'work')
+  await row(page, 'deep').click()
+  await search(page).fill('a.t')
+  await expect(row(page, 'deep')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('F2')
+  await expect(page.getByLabel('新名称')).toHaveCount(0)
+})
