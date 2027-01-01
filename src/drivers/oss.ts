@@ -39,6 +39,7 @@ import {
   runMultipart,
   sectionReader,
   sortVersions,
+  startOf,
   toFiniteNumber,
 } from './shared.js'
 import type {
@@ -56,6 +57,7 @@ import type {
   MultipartUploadPage,
   ObjectBody,
   ObjectEntry,
+  ObjectStart,
   ObjectStat,
   ObjectVersion,
   ObjectVersionPage,
@@ -375,6 +377,17 @@ export class OssStorageDriver implements StorageDriver {
     requireEtag(res.res.headers.etag)
     const buf = Buffer.isBuffer(res.content) ? res.content : Buffer.from(res.content || [])
     return new Uint8Array(buf)
+  }
+
+  async getObjectStart(bucket: string, key: string, length: number): Promise<ObjectStart | null> {
+    const c = await this.clientFor(bucket)
+    const res = await c
+      .get(checkKey(key), { headers: { Range: `bytes=0-${length - 1}` } })
+      .catch((err: unknown) => {
+        if (storageErrorStatus(err) === 416) return null
+        throw err
+      })
+    return res && startOf(res.res.headers, res.content)
   }
 
   async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {

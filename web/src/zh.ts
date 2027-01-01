@@ -129,6 +129,11 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['{} per 1,000 objects, an unverified estimate', '每 1,000 个对象 $1（估算，未核实）'],
   ['{} per 1,000 objects', '每 1,000 个对象 $1'],
   ['the total is not known', '总费用未知'],
+  ['This download is no longer there. Start it again.', '这个下载已经失效，请重新开始。'],
+  [
+    'This server has no key service (KMS), so it cannot encrypt by default.',
+    '这台服务器没有密钥服务（KMS），不能默认加密。',
+  ],
   ['its request fee is not known here', '这里不知道它的请求费'],
   ['every object is billed for at least {} days', '每个对象至少按 $1 天计费'],
   ['objects under {} KiB are billed as that size', '不足 $1 KiB 的对象按这个大小计费'],

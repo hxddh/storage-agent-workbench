@@ -22,6 +22,7 @@ import {
 import { CHANGE_EVENT, type ChangeEventDetail, MAX_FIX, useChanges } from '../changes'
 import { formatBytes, formatCount, formatTimeAgo, type Lang } from '../i18n'
 import type {
+  AmbientConnection,
   BucketRow,
   ConnectionSummary,
   GoalBucket,
@@ -681,6 +682,9 @@ export function HomeView(props: {
   onOpenSize: (conn: string, bucket: string) => void
   onAskCopilot: (prompt: string) => void
   onConnect: () => void
+  /** Credentials on this computer that nothing uses yet. Using them is for the person to say. */
+  ambient?: AmbientConnection
+  onImport: (suggestedName: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const { lang } = props
@@ -754,6 +758,22 @@ export function HomeView(props: {
       </Toolbar>
       <div className="flex-1 space-y-6 overflow-y-auto px-4 py-5 sm:px-6">
         {error && <div className="text-rose-700 dark:text-rose-300">{error}</div>}
+        {data?.demo && props.ambient && (
+          <div data-testid="ambient" className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <span>
+              {zh
+                ? `在这台电脑上找到了 AWS 密钥（${props.ambient.profile ?? '环境变量'}）。要用它连接吗？`
+                : `There are AWS credentials on this computer (${props.ambient.profile ?? 'environment variables'}). Connect with them?`}
+            </span>
+            <button
+              type="button"
+              onClick={() => props.onImport(props.ambient!.suggestedName)}
+              className="btn"
+            >
+              {zh ? '连接' : 'Connect'}
+            </button>
+          </div>
+        )}
         {data?.failures.map((f) => (
           <div
             key={f.connection}

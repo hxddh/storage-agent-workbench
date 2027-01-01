@@ -96,6 +96,7 @@ import {
   providerWords,
   runMultipart,
   sectionReader,
+  sizeOfRange,
   sortVersions,
 } from './shared.js'
 import type {
@@ -116,6 +117,7 @@ import type {
   MultipartUploadPage,
   ObjectBody,
   ObjectEntry,
+  ObjectStart,
   ObjectStat,
   ObjectVersion,
   ObjectVersionPage,
@@ -865,6 +867,30 @@ export class S3StorageDriver implements StorageDriver {
     )
     assertObject(res)
     return bodyToUint8Array(res.Body)
+  }
+
+  async getObjectStart(bucket: string, key: string, length: number): Promise<ObjectStart | null> {
+    const res = await this.send(
+      new GetObjectCommand({ Bucket: bucket, Key: key, Range: `bytes=0-${length - 1}` }),
+    ).catch((err: unknown) => {
+      if (storageErrorStatus(err) === 416) return null
+      throw err
+    })
+    if (!res) return null
+    assertObject(res)
+    const size = sizeOfRange(res.ContentRange)
+    // A server that ignores Range sends everything. Nobody knows how much that is.
+    if (size === undefined || !res.ETag) {
+      ;(res.Body as { destroy?: () => void } | undefined)?.destroy?.()
+      return null
+    }
+    return {
+      bytes: await bodyToUint8Array(res.Body),
+      size,
+      etag: cleanEtag(res.ETag),
+      contentType: res.ContentType,
+      contentEncoding: res.ContentEncoding,
+    }
   }
 
   async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {

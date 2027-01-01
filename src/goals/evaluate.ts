@@ -144,7 +144,17 @@ export function judgeAccess(
     )
     return out
   }
-  const block = readable('publicAccessBlock') ? s.publicAccessBlock : undefined
+  const own = readable('publicAccessBlock') ? s.publicAccessBlock : undefined
+  // S3 applies what is on for the bucket or for its account.
+  const account = s.accountPublicAccessBlock
+  const block = account
+    ? {
+        blockPublicAcls: Boolean(own?.blockPublicAcls || account.blockPublicAcls),
+        ignorePublicAcls: Boolean(own?.ignorePublicAcls || account.ignorePublicAcls),
+        blockPublicPolicy: Boolean(own?.blockPublicPolicy || account.blockPublicPolicy),
+        restrictPublicBuckets: Boolean(own?.restrictPublicBuckets || account.restrictPublicBuckets),
+      }
+    : own
   if (isAws(f.provider) && allBlocked(block)) return out
   const seen: AccessSettings = {
     acl: readable('acl') ? s.acl : undefined,

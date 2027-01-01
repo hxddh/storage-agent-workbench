@@ -38,7 +38,11 @@ function ChangeCardView(props: { lang: Lang; changeId: string }) {
 
   const zh = props.lang === 'zh'
   return (
-    <div data-action-card="change" className="surface-card space-y-2 rounded-xl p-3 text-xs">
+    <div
+      data-action-card="change"
+      className="space-y-2 border-y py-3"
+      style={{ borderColor: 'var(--border-subtle)' }}
+    >
       {change ? (
         <>
           <div className="flex items-start justify-between gap-2">
@@ -59,8 +63,7 @@ function ChangeCardView(props: { lang: Lang; changeId: string }) {
           <button
             type="button"
             onClick={() => changes.open(change.id)}
-            className={`${change.status === 'pending' ? 'btn-primary' : 'btn-ghost border'} rounded-lg px-2.5 py-1 text-[11px] font-medium`}
-            style={{ borderColor: 'var(--border-subtle)' }}
+            className={`${change.status === 'pending' ? 'btn-primary' : 'btn'}`}
           >
             {change.status === 'pending'
               ? zh
@@ -115,7 +118,11 @@ export function AgentActionCardView(props: {
           ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
           : 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
     return (
-      <div data-action-card="fix" className="surface-card space-y-2 rounded-xl p-3 text-xs">
+      <div
+        data-action-card="fix"
+        className="space-y-2 border-y py-3"
+        style={{ borderColor: 'var(--border-subtle)' }}
+      >
         <div className="flex items-center gap-1.5">
           <span className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${sevCls}`}>
             {SEVERITY[card.severity]?.[props.lang] ?? card.severity}
@@ -139,7 +146,11 @@ export function AgentActionCardView(props: {
     const visibleCols = card.columns.slice(0, 5)
     const visibleRows = card.rows.slice(0, 4)
     return (
-      <div data-action-card="sql" className="surface-card space-y-2 rounded-xl p-3 text-xs">
+      <div
+        data-action-card="sql"
+        className="space-y-2 border-y py-3"
+        style={{ borderColor: 'var(--border-subtle)' }}
+      >
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5 font-medium">
             <Database className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
@@ -214,7 +225,7 @@ export function AgentActionCardView(props: {
   return (
     <div
       data-action-card="insight"
-      className="surface-card flex items-center justify-between gap-2 rounded-xl p-3 text-xs"
+      className="flex items-center justify-between gap-2 border-y py-3"
     >
       <div className="flex min-w-0 items-center gap-1.5 font-semibold">
         <BarChart3 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />

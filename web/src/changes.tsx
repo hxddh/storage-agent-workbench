@@ -2,7 +2,7 @@
  * The one path for every write from the UI: propose, let the person decide when it carries a risk,
  * apply, and show what really happened. Views call `useChanges()`; nothing else sends a write.
  */
-import { AlertTriangle, History, RefreshCw, RotateCcw } from 'lucide-react'
+import { AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react'
 import {
   createContext,
   type ReactNode,
@@ -912,12 +912,7 @@ export function ChangesModal(props: { lang: Lang; onClose: () => void; notify: N
     <Dialog
       testId="changes-modal"
       label={zh ? '变更记录' : 'Changes'}
-      title={
-        <>
-          <History className="h-4 w-4 text-[var(--accent-text)]" />
-          {zh ? '变更记录' : 'Changes'}
-        </>
-      }
+      title={zh ? '变更记录' : 'Changes'}
       subtitle={
         zh
           ? '你、Agent、MCP 和命令行做过或提议的所有修改'

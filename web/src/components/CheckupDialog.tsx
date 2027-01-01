@@ -1,4 +1,4 @@
-import { Check, Copy, Minus, X } from 'lucide-react'
+import { Check, Minus, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { apiJson, copyToClipboard, messageOf, serverText } from '../api'
 import type { Lang } from '../i18n'
@@ -81,7 +81,7 @@ export function CheckupDialog(props: {
                   ? `${failed} 项读不到`
                   : `${failed} could not be read`}
             </div>
-            <ul className="space-y-2" data-testid="checkup-items">
+            <ul className="space-y-1.5" data-testid="checkup-items">
               {report.items.map((i) => (
                 <li key={i.what} className="flex gap-2.5">
                   {i.result === 'ok' ? (
@@ -107,7 +107,7 @@ export function CheckupDialog(props: {
       </div>
       {report && (
         <div
-          className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3 text-xs"
+          className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3 text-[11px]"
           style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
         >
           <span>
@@ -117,10 +117,9 @@ export function CheckupDialog(props: {
           </span>
           <button
             type="button"
-            className="btn-primary flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 font-medium"
+            className="btn"
             onClick={() => void copyToClipboard(asText(report)).then(setCopied)}
           >
-            <Copy className="h-3.5 w-3.5" />
             {copied ? (zh ? '已复制' : 'Copied') : zh ? '复制结果' : 'Copy result'}
           </button>
         </div>

@@ -589,6 +589,12 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           value: { ...cur, rules },
         }
       }
+      if (intent.type === 'fix' && intent.fix === 'enable_encryption' && driver.lacksKms) {
+        throw new ChangeError(
+          'unsupported',
+          'This server has no key service (KMS), so it cannot encrypt by default.',
+        )
+      }
       const { title, value } =
         intent.type === 'goal_leftovers'
           ? tidy()

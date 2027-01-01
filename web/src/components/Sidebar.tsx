@@ -67,7 +67,7 @@ export function Sidebar(props: {
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
   onDeleteConn: (connId: string) => void
   onSetDefaultConn: (connId: string) => void
-  onOpenConnect: (tab?: 'new' | 'discover') => void
+  onOpenConnect: () => void
   onOpenSettings: () => void
 }) {
   /** The open bucket is in sight, also when it was opened somewhere else. */
@@ -395,7 +395,7 @@ export function Sidebar(props: {
               : `Version v${props.availableUpdate.version}`}
           </a>
         )}
-        <button type="button" onClick={() => props.onOpenConnect('new')} className={item(false)}>
+        <button type="button" onClick={props.onOpenConnect} className={item(false)}>
           <Plus className={icon(false)} />
           {t(props.lang, 'addConnection')}…
         </button>

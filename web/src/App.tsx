@@ -18,11 +18,20 @@ import { HomeView } from './components/HomeView'
 import { Kept } from './components/Kept'
 import { LinkCheckDialog } from './components/LinkCheckDialog'
 import { ConnectCloudModal, ModelSetupModal, TransfersDrawer } from './components/Modals'
-import { ObjectExplorer } from './components/ObjectExplorer'
+import { type FileCommands, ObjectExplorer } from './components/ObjectExplorer'
 import { ShellProvider, type ShellState, StatusBar, Toolbar } from './components/Shell'
 import { Sidebar } from './components/Sidebar'
 import { SpaceAnalyticsView } from './components/SpaceAnalyticsView'
 import { TransferDialog, type TransferRequest } from './components/TransferDialog'
+import {
+  type MenuAction,
+  onMenu,
+  progressOf,
+  setBadge,
+  setLanguage,
+  setMenuState,
+  setProgress,
+} from './desktop'
 import { guard, setDiscardPrompt } from './dirty'
 import { type Lang, t } from './i18n'
 import { forgetLists } from './lists'
@@ -318,10 +327,14 @@ export function App() {
     manifestKey: string | null
     nonce: number
   } | null>(null)
-  const [connectModal, setConnectModal] = useState<{ open: boolean; tab: 'new' | 'discover' }>({
-    open: false,
-    tab: 'new',
-  })
+  const [connectModal, setConnectModal] = useState(false)
+  const fileCommands = useRef<FileCommands>({})
+  const [fileMenu, setFileMenu] = useState({ can: '', inspector: false })
+  const onFileCommands = useCallback(
+    (can: string, inspector: boolean) => setFileMenu({ can, inspector }),
+    [],
+  )
+  const undoLast = useRef<() => boolean>(() => false)
   const [modelModalOpen, setModelModalOpen] = useState(false)
   const [linkCheck, setLinkCheck] = useState<{ url?: string } | null>(null)
   const [transfer, setTransfer] = useState<TransferRequest | null>(null)
@@ -361,6 +374,38 @@ export function App() {
   )
 
   const changes = useChangeFlow(lang, notify)
+  const stepRef = useRef(stepNow()?.step ?? 0)
+  /** How far the person can go back and forward. */
+  const [trail, setTrail] = useState({ step: stepRef.current, last: stepRef.current })
+  undoLast.current = changes.api.undoLast
+  useEffect(() => setLanguage(lang), [lang])
+  useEffect(() => setProgress(progressOf(transfers)), [transfers])
+  useEffect(() => setBadge(state?.pendingChanges ?? null), [state?.pendingChanges])
+  useEffect(() => {
+    if (!state) return
+    const enabled = [
+      'settings',
+      'check-updates',
+      'connect',
+      'sidebar',
+      'agent',
+      'refresh',
+      'palette',
+      'tab:home',
+    ] as MenuAction[]
+    if (activeBucket) enabled.push('tab:objects', 'tab:insights', 'tab:governance')
+    if (trail.step > 0) enabled.push('back')
+    if (trail.step < trail.last) enabled.push('forward')
+    enabled.push(...(fileMenu.can.split(',').filter(Boolean) as MenuAction[]))
+    setMenuState({
+      enabled,
+      open: [
+        ...(sidebarOpen ? (['sidebar'] as const) : []),
+        ...(copilotOpen ? (['agent'] as const) : []),
+        ...(fileMenu.inspector ? (['inspector'] as const) : []),
+      ],
+    })
+  }, [state, activeBucket, trail, fileMenu, sidebarOpen, copilotOpen])
 
   useEffect(() => {
     setDiscardPrompt(
@@ -452,7 +497,7 @@ export function App() {
   })
   overlayStateRef.current = {
     paletteOpen,
-    connectOpen: connectModal.open,
+    connectOpen: connectModal,
     modelOpen: modelModalOpen,
     copyOpen: Boolean(transfer),
     transfersOpen,
@@ -487,6 +532,11 @@ export function App() {
         return
       }
 
+      if (plainMod && keyLower === 'z' && !isTyping(e.target) && !isBlockingModalOpen()) {
+        if (undoLast.current()) e.preventDefault()
+        return
+      }
+
       // In desktop Tauri runtime, native NSMenu/Menu accelerators own these shortcuts via `sagent:menu`
       if (plainMod && !IS_TAURI_RUNTIME) {
         if (keyLower === 'k') {
@@ -514,7 +564,7 @@ export function App() {
         if (keyLower === 'n') {
           if (isBlockingModalOpen()) return
           e.preventDefault()
-          setConnectModal({ open: true, tab: 'new' })
+          setConnectModal(true)
           return
         }
         if (e.key === ',') {
@@ -570,16 +620,15 @@ export function App() {
       }
     }
 
-    const onMenu = (ev: Event) => {
+    const stopMenu = onMenu((action) => {
       if (!bootedRef.current) return
-      const action = (ev as CustomEvent<string>).detail
       const ov = overlayStateRef.current
       if (action === 'connect') {
-        if (!isBlockingModalOpen()) setConnectModal({ open: true, tab: 'new' })
+        if (!isBlockingModalOpen()) setConnectModal(true)
       } else if (action === 'palette') {
         if (ov.paletteOpen) setPaletteOpen(false)
         else if (!isBlockingModalOpen()) setPaletteOpen(true)
-      } else if (action === 'settings') {
+      } else if (action === 'settings' || action === 'check-updates') {
         if (!isBlockingModalOpen() || ov.modelOpen) setModelModalOpen(true)
       } else if (action === 'refresh') {
         guard(() => {
@@ -588,7 +637,7 @@ export function App() {
         })
       } else if (action === 'sidebar') {
         if (!isBlockingModalOpen()) setSidebarOpen((v) => !v)
-      } else if (action === 'agent' || action === 'copilot') {
+      } else if (action === 'agent') {
         if (!isBlockingModalOpen()) setCopilotOpen((v) => !v)
       } else if (
         action === 'tab:objects' ||
@@ -600,13 +649,18 @@ export function App() {
           const tab = action.slice(4) as ActiveTab
           setActiveTab(tab)
         }
+      } else if (isBlockingModalOpen()) {
+        return
+      } else if (action === 'back' || action === 'forward') {
+        go(action === 'back' ? -1 : 1)
+      } else {
+        fileCommands.current[action]?.()
       }
-    }
+    })
     window.addEventListener('keydown', onKey)
-    window.addEventListener('sagent:menu', onMenu)
     return () => {
       window.removeEventListener('keydown', onKey)
-      window.removeEventListener('sagent:menu', onMenu)
+      stopMenu()
     }
   }, [])
 
@@ -652,9 +706,6 @@ export function App() {
   }, [activeConn, activeBucket, prefix, activeTab])
 
   const placeRef = useRef<Place>({ conn: '', bucket: '', prefix: '', tab: 'home' })
-  const stepRef = useRef(stepNow()?.step ?? 0)
-  /** How far the person can go back and forward. */
-  const [trail, setTrail] = useState({ step: stepRef.current, last: stepRef.current })
   const booted = Boolean(state)
   useEffect(() => {
     if (!booted) return
@@ -1032,7 +1083,7 @@ export function App() {
   }
 
   const anyModalOpen =
-    connectModal.open ||
+    connectModal ||
     modelModalOpen ||
     transfer !== null ||
     linkCheck !== null ||
@@ -1061,6 +1112,21 @@ export function App() {
     onSidebar: () => setSidebarOpen((v) => !v),
     onAgent: () => setCopilotOpen((v) => !v),
     onTransfers: () => setTransfersOpen((v) => !v),
+  }
+
+  const connectionSaved = (name: string) => {
+    setExpandedConns((m) => ({ ...m, [name]: true }))
+    // Nothing of the old account may stay, also not in a view that is hidden now.
+    forgetLists()
+    setSavedTimes((m) => ({ ...m, [name]: (m[name] ?? 0) + 1 }))
+    // Whoever adds the first storage of their own is done with the demo.
+    const first = activeConn === 'sandbox' && state.connections.every((c) => c.builtIn)
+    const show = name === activeConn || first
+    if (show) {
+      navigateLocation(name, '', '')
+      userNavigatedRef.current = false
+    }
+    void refreshState(false).then(() => loadBuckets(name, show))
   }
 
   const activeConnInfo = state.connections.find((c) => c.id === activeConn)
@@ -1247,9 +1313,9 @@ export function App() {
                   if (connId === activeConn) guard(() => void remove())
                   else void remove()
                 }}
-                onOpenConnect={(tab = 'new') => {
+                onOpenConnect={() => {
                   closeSidebarOnMobile()
-                  setConnectModal({ open: true, tab })
+                  setConnectModal(true)
                 }}
                 onOpenSettings={() => {
                   closeSidebarOnMobile()
@@ -1275,7 +1341,17 @@ export function App() {
                     })
                   }
                   onAskCopilot={askAgent}
-                  onConnect={() => setConnectModal({ open: true, tab: 'new' })}
+                  onConnect={() => setConnectModal(true)}
+                  ambient={state.ambient}
+                  onImport={(suggestedName) =>
+                    void apiJson('/api/connections/import', {
+                      method: 'POST',
+                      body: JSON.stringify({ suggestedName }),
+                    }).then(
+                      () => connectionSaved(suggestedName),
+                      (err) => notify(messageOf(err), 'err'),
+                    )
+                  }
                   onNotify={notify}
                 />
               </Kept>
@@ -1284,11 +1360,7 @@ export function App() {
                   <Toolbar title={null} />
                   <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
                     {t(lang, 'selectBucketHint')}
-                    <button
-                      type="button"
-                      onClick={() => setConnectModal({ open: true, tab: 'new' })}
-                      className="btn"
-                    >
+                    <button type="button" onClick={() => setConnectModal(true)} className="btn">
                       {t(lang, 'addConnection')}…
                     </button>
                   </div>
@@ -1307,6 +1379,8 @@ export function App() {
                       refreshNonce={viewRefreshNonce}
                       selectedKeys={selectedKeys}
                       modalOpen={anyModalOpen}
+                      commands={fileCommands}
+                      onCommands={onFileCommands}
                       maxUploadBytes={
                         activeConn === 'sandbox'
                           ? state.sandboxMaxUploadBytes
@@ -1404,24 +1478,10 @@ export function App() {
 
           <ConnectCloudModal
             lang={lang}
-            open={connectModal.open}
-            initialTab={connectModal.tab}
+            open={connectModal}
             catalog={state.providerCatalog || []}
-            onClose={() => setConnectModal((m) => ({ ...m, open: false }))}
-            onSaved={(name) => {
-              setExpandedConns((m) => ({ ...m, [name]: true }))
-              // Nothing of the old account may stay, also not in a view that is hidden now.
-              forgetLists()
-              setSavedTimes((m) => ({ ...m, [name]: (m[name] ?? 0) + 1 }))
-              // Whoever adds the first storage of their own is done with the demo.
-              const first = activeConn === 'sandbox' && state.connections.every((c) => c.builtIn)
-              const show = name === activeConn || first
-              if (show) {
-                navigateLocation(name, '', '')
-                userNavigatedRef.current = false
-              }
-              void refreshState(false).then(() => loadBuckets(name, show))
-            }}
+            onClose={() => setConnectModal(false)}
+            onSaved={connectionSaved}
             onNotify={notify}
           />
 
@@ -1497,11 +1557,8 @@ export function App() {
             }}
             onOpenChanges={() => setChangesOpen(true)}
             onJumpUri={(u) => void jumpToUri(u)}
-            onAskCopilot={(prompt) => {
-              setCopilotOpen(true)
-              setQueuedPrompt(prompt)
-            }}
-            onOpenConnect={() => setConnectModal({ open: true, tab: 'new' })}
+            onAskCopilot={state.configured ? askAgent : undefined}
+            onOpenConnect={() => setConnectModal(true)}
             onOpenModel={() => setModelModalOpen(true)}
             onToggleTheme={toggleTheme}
             onFollowSystem={() => setTheme(null)}

@@ -39,6 +39,12 @@ export interface ListPage {
   truncated: boolean
 }
 
+/** What is needed to read the content. */
+export type ContentInfo = Pick<ObjectStat, 'size' | 'etag' | 'contentType' | 'contentEncoding'>
+export interface ObjectStart extends ContentInfo {
+  bytes: Uint8Array
+}
+
 export interface ObjectStat {
   key: string
   size: number
@@ -269,6 +275,11 @@ export interface StorageDriver {
     start: number,
     endInclusive: number,
   ): Promise<Uint8Array>
+  /**
+   * The first `length` bytes and what they belong to, in one request. Null when that cannot be told,
+   * as for an empty object, which has no first byte.
+   */
+  getObjectStart?(bucket: string, key: string, length: number): Promise<ObjectStart | null>
   /** `etag` is that of the content in the stream. */
   getObjectStream(bucket: string, key: string): Promise<ObjectBody>
   putObject(

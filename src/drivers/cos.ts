@@ -17,6 +17,7 @@ import {
   isWebPage,
   notAStore,
   requireEtag,
+  storageErrorStatus,
 } from './errors.js'
 import { limitedAgents } from './limits.js'
 import { tencentBucketTotals, tencentTotals } from './monitoring.js'
@@ -37,6 +38,7 @@ import {
   runMultipart,
   sectionReader,
   sortVersions,
+  startOf,
   toFiniteNumber,
 } from './shared.js'
 import type {
@@ -53,6 +55,7 @@ import type {
   MultipartUploadPage,
   ObjectBody,
   ObjectEntry,
+  ObjectStart,
   ObjectStat,
   ObjectVersion,
   ObjectVersionPage,
@@ -359,6 +362,16 @@ export class CosStorageDriver implements StorageDriver {
     requireEtag(res.headers?.etag)
     const buf = Buffer.isBuffer(res.Body) ? res.Body : Buffer.from(String(res.Body || ''))
     return new Uint8Array(buf)
+  }
+
+  async getObjectStart(bucket: string, key: string, length: number): Promise<ObjectStart | null> {
+    const res = await this.cos
+      .getObject({ ...(await this.at(bucket)), Key: key, Range: `bytes=0-${length - 1}` })
+      .catch((err: unknown) => {
+        if (storageErrorStatus(err) === 416) return null
+        throw err
+      })
+    return res && startOf(res.headers ?? {}, res.Body)
   }
 
   async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {

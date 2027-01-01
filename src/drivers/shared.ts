@@ -1,11 +1,17 @@
 /** Helpers the S3, OSS and COS drivers have in common. */
 import { addAbortSignal, Readable } from 'node:stream'
-import { classifyStorageError, storageErrorCode, storageErrorStatus } from './errors.js'
+import {
+  classifyStorageError,
+  requireEtag,
+  storageErrorCode,
+  storageErrorStatus,
+} from './errors.js'
 import type {
   DeleteObjectItem,
   DeleteObjectsResult,
   GovernanceSection,
   LifecycleRuleView,
+  ObjectStart,
   ObjectVersion,
   PutObjectOptions,
 } from './types.js'
@@ -113,6 +119,21 @@ export function parseObjectHeaders(prefix: string, h: Record<string, string | un
     metadata,
     native,
   }
+}
+
+/** The size of the whole object, from the answer to a Range request: "bytes 0-9/100". */
+export const sizeOfRange = (contentRange?: string): number | undefined => {
+  const size = /\/(\d+)$/.exec(contentRange ?? '')?.[1]
+  return size === undefined ? undefined : Number(size)
+}
+
+export function startOf(h: Record<string, string | undefined>, body: unknown): ObjectStart | null {
+  const size = sizeOfRange(h['content-range'])
+  requireEtag(h.etag)
+  if (size === undefined) return null
+  const bytes = Buffer.isBuffer(body) ? body : Buffer.from((body as string) || '')
+  const { etag, contentType, contentEncoding } = parseObjectHeaders('', h)
+  return { bytes: new Uint8Array(bytes), size, etag, contentType, contentEncoding }
 }
 
 /** Makes `signal` end reads from `body`, including a read that is stuck waiting for its source. */

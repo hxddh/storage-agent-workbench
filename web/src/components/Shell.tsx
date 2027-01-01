@@ -139,7 +139,7 @@ export function StatusBar(props: { children?: ReactNode }) {
               ]
                 .filter(Boolean)
                 .join(' · ')
-            : `${t(lang, 'transfers')} ${jobs.length}`}
+            : t(lang, 'transfers')}
         </button>
       )}
     </footer>

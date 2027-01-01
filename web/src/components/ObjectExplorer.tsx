@@ -21,6 +21,7 @@ import {
 import {
   type CSSProperties,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -39,6 +40,7 @@ import {
   triggerSafeDownload,
 } from '../api'
 import { type UploadProgress, useChanges } from '../changes'
+import type { MenuAction } from '../desktop'
 import { guard } from '../dirty'
 import { classLabel, formatBytes, formatCount, formatDateTime, type Lang, t } from '../i18n'
 import {
@@ -156,6 +158,8 @@ function FileIcon(props: { entry: ObjectEntry }) {
   return <Icon className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
 }
 
+export type FileCommands = Partial<Record<MenuAction, () => void>>
+
 export function ObjectExplorer(props: {
   lang: Lang
   conn: string
@@ -180,6 +184,9 @@ export function ObjectExplorer(props: {
   onOpenLakehouse: () => void
   onOpenTransfer: (what: { move: boolean; keys: string[]; prefixes: string[] }) => void
   onOpenInsights: (prefix: string) => void
+  /** What the menu of the desktop app can ask of this list now. */
+  commands: RefObject<FileCommands>
+  onCommands: (can: string, inspector: boolean) => void
   onOpenDeleted: () => void
   onAskCopilot: (prompt: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
@@ -946,6 +953,27 @@ export function ObjectExplorer(props: {
       if (i >= 0) stop(() => moveTo(i, false))
     }
   }
+  const commands: FileCommands = {
+    find: focusSearch,
+    inspector: () => setInspector(!inspectorOpen),
+    'select-all': () =>
+      choose(
+        rows.map((r) => r.key),
+        lead ?? rows[0]?.key ?? null,
+      ),
+    ...(!busy && { upload: () => filesRef.current?.click(), 'new-folder': () => setNewFolder('') }),
+    ...(chosen.length > 0 && { download: () => download(chosen) }),
+    ...(chosen.length > 0 && !busy && { delete: () => remove(chosen) }),
+    ...(prefix && { up: goUp }),
+  }
+  props.commands.current = shown ? commands : {}
+  // The menu of the desktop app shows what can be done now.
+  const can = shown ? Object.keys(commands).sort().join() : ''
+  const { onCommands } = props
+  useEffect(() => {
+    onCommands(can, inspectorOpen)
+    return () => onCommands('', false)
+  }, [can, inspectorOpen, onCommands])
   const keyRef = useRef(onKey)
   keyRef.current = onKey
   useEffect(() => {
@@ -1117,7 +1145,11 @@ export function ObjectExplorer(props: {
         title={
           <div className="flex min-w-0 items-center overflow-hidden whitespace-nowrap">
             {crumbs.map((c, i) => (
-              <span key={c.to} className="flex min-w-0 items-center">
+              <span
+                key={c.to}
+                // The folder that is open stays readable longest.
+                className={`flex min-w-0 items-center ${i === crumbs.length - 1 ? 'shrink' : 'shrink-[20]'}`}
+              >
                 {i > 0 && (
                   <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-60" />
                 )}
@@ -1193,7 +1225,7 @@ export function ObjectExplorer(props: {
         >
           <MoreHorizontal className="h-4 w-4" />
         </button>
-        {searchField('hidden w-40 @4xl/bar:flex')}
+        {searchField('hidden w-28 @4xl/bar:flex @5xl/bar:w-40')}
         <button
           type="button"
           onClick={() => (searchOpen ? setSearchOpen(false) : focusSearch())}
