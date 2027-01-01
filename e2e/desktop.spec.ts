@@ -1,0 +1,76 @@
+/** The page inside the desktop app. The shell is replaced by a record of what the page tells it. */
+import type { Page } from '@playwright/test'
+import { expect, row, test } from './fixtures.js'
+
+const inShell = (page: Page) =>
+  page.addInitScript(() => {
+    const told: Array<[string, unknown]> = []
+    Object.assign(window, {
+      told,
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args?: unknown) => {
+          told.push([cmd, args])
+          return cmd === 'zoom_page' ? 1.25 : null
+        },
+      },
+    })
+  })
+const told = (page: Page, cmd: string) =>
+  page.evaluate(
+    (name) =>
+      (window as unknown as { told: Array<[string, unknown]> }).told
+        .filter(([c]) => c === name)
+        .map(([, args]) => args),
+    cmd,
+  )
+const fromShell = (page: Page, name: string, detail: unknown = null) =>
+  page.evaluate(([n, d]) => window.dispatchEvent(new CustomEvent(n as string, { detail: d })), [
+    name,
+    detail,
+  ] as const)
+
+test('asks before quitting, and quits only when told to', async ({ page, open }) => {
+  await inShell(page)
+  await open()
+  const dialog = page.getByTestId('quit-dialog')
+  await fromShell(page, 'sagent:quit')
+  await expect(dialog).toBeVisible()
+  expect(await told(page, 'quit_asked')).toHaveLength(1)
+  // Enter takes the safe answer.
+  await page.keyboard.press('Enter')
+  await expect(dialog).toBeHidden()
+  expect(await told(page, 'quit_now')).toHaveLength(0)
+
+  await fromShell(page, 'sagent:quit')
+  await dialog.getByRole('button', { name: '仍然退出' }).click()
+  expect(await told(page, 'quit_now')).toHaveLength(1)
+})
+
+test('looks and answers like a window of the system', async ({ page, open }) => {
+  await inShell(page)
+  await open()
+  const html = page.locator('html')
+  expect((await told(page, 'set_language'))[0]).toEqual({ lang: 'zh' })
+  await expect(html).toHaveClass(/\bdesktop\b/)
+  await expect(html).toHaveAttribute('style', /--desktop-zoom: 1\.25/)
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+  await expect(html).toHaveClass(/window-inactive/)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(html).not.toHaveClass(/window-inactive/)
+
+  await expect(row(page, 'logs')).toBeVisible()
+  const filter = page.locator('main header:visible input[placeholder]').first()
+  /** Whether the menu of the browser would open. */
+  const opens = (selector: 'main' | 'input') =>
+    page.evaluate((s) => {
+      const at = document.querySelector(s === 'main' ? 'main' : 'main header input[placeholder]')!
+      return at.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+    }, selector)
+  expect(await opens('main')).toBe(false)
+  expect(await opens('input')).toBe(true)
+
+  await filter.fill('abc')
+  await fromShell(page, 'sagent:menu', 'select-all')
+  await page.keyboard.type('x')
+  await expect(filter).toHaveValue('x')
+})

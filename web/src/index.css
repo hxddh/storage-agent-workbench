@@ -257,6 +257,14 @@ nav,
 .row-selected * {
   color: #ffffff !important;
 }
+/* While another window is in front nothing here has the keys. */
+html.window-inactive .row-selected {
+  background-color: var(--bg-selected);
+  color: var(--text-primary);
+}
+html.window-inactive .row-selected * {
+  color: inherit !important;
+}
 .row-selected-away {
   background-color: var(--bg-selected);
 }

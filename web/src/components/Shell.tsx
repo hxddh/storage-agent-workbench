@@ -68,7 +68,7 @@ export function Toolbar(props: {
             type="button"
             onClick={s.onSidebar}
             title={`${t(s.lang, 'toggleSidebar')} (${mod('B')})`}
-            className={`icon-btn ${s.besideWindowButtons ? 'ml-[66px]' : ''}`}
+            className={`icon-btn ${s.besideWindowButtons ? 'ml-[calc(66px/var(--desktop-zoom,1))]' : ''}`}
           >
             <PanelLeft className="h-4 w-4" />
           </button>

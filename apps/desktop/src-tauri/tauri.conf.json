@@ -26,7 +26,8 @@
           "x": 16,
           "y": 24
         },
-        "acceptFirstMouse": true
+        "acceptFirstMouse": true,
+        "backgroundThrottling": "throttle"
       }
     ],
     "security": {

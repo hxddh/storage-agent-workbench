@@ -30,7 +30,7 @@ import {
   rejectChange,
 } from '../change/kernel.js'
 import { type Found, select } from '../change/select.js'
-import { externalWriteCounter, getChange, listChanges } from '../change/store.js'
+import { externalWriteCounter, getChange, listChanges, runningHere } from '../change/store.js'
 import type { Change, ChangeOp } from '../change/types.js'
 import {
   clearDriverCache,
@@ -1274,6 +1274,8 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         )
       },
     ],
+    // The desktop shell asks this before it quits. Every transfer belongs to a change.
+    ['GET', '/api/running', () => ({ changes: runningHere() })],
     ['GET', '/api/transfers', () => ({ jobs: jobs.list(50) })],
     [
       'POST',
@@ -1292,10 +1294,11 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         send('transfers', { jobs: jobs.list(50) })
         const onJob = (job: TransferJob) => send('transfer', job)
         const onCleared = () => send('transfers', { jobs: jobs.list(50) })
-        const onUpdate = ({ id, status, connectionId: conn, bucket, op }: Change) =>
+        const onUpdate = ({ id, status, title, connectionId: conn, bucket, op }: Change) =>
           send('change', {
             id,
             status,
+            title,
             kind: op.kind,
             places: placesOf(conn, bucket, op),
           })

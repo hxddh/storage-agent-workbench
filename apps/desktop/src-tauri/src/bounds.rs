@@ -21,6 +21,12 @@ pub struct WindowState {
   /// Persisted UI theme so native window background matches before first show
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub dark: Option<bool>,
+  /// Language of the menu before the page has loaded: "zh" or "en"
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub lang: Option<String>,
+  /// Zoom of the page, 1.0 when absent
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub zoom: Option<f64>,
   /// Legacy v58.2 physical fields kept read-compatible for smooth upgrades
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub width: Option<u32>,
@@ -65,10 +71,10 @@ pub fn save_state_atomic(path: &Path, state: &WindowState) -> std::io::Result<()
   Ok(())
 }
 
-/// `None` follows the system.
-pub fn update_persisted_theme(path: &Path, dark: Option<bool>) {
+/// Changes one thing and keeps the rest.
+pub fn update_state(path: &Path, change: impl FnOnce(&mut WindowState)) {
   let mut state = load_state(path).unwrap_or_default();
-  state.dark = dark;
+  change(&mut state);
   let _ = save_state_atomic(path, &state);
 }
 
@@ -204,7 +210,7 @@ mod tests {
   }
 
   #[test]
-  fn atomic_save_preserves_bounds_when_updating_theme() {
+  fn update_keeps_everything_else() {
     let nanos = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .map(|d| d.as_nanos())
@@ -222,10 +228,12 @@ mod tests {
       ..Default::default()
     };
     save_state_atomic(&path, &initial).unwrap();
-    update_persisted_theme(&path, Some(false));
+    update_state(&path, |s| s.dark = Some(false));
+    update_state(&path, |s| s.lang = Some("en".to_string()));
 
     let loaded = load_state(&path).unwrap();
     assert_eq!(loaded.dark, Some(false));
+    assert_eq!(loaded.lang.as_deref(), Some("en"));
     assert_eq!(loaded.logical_width, Some(1400.0));
     assert_eq!(loaded.logical_x, Some(80.0));
 

@@ -160,7 +160,7 @@ export function Sidebar(props: {
       <div
         data-tauri-drag-region="deep"
         className={`flex h-[52px] shrink-0 items-center gap-1 pr-2 ${
-          props.underWindowButtons ? 'pl-[76px]' : 'pl-4'
+          props.underWindowButtons ? 'pl-[calc(76px/var(--desktop-zoom,1))]' : 'pl-4'
         }`}
       >
         <span className="min-w-0 flex-1 truncate font-semibold">

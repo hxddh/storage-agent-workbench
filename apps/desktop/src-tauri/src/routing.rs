@@ -177,49 +177,48 @@ pub fn is_allowed_external_url(url_str: &str) -> bool {
   false
 }
 
-/// True only when the engine this shell started answers: `instance` is the SHA-256 of the nonce
-/// passed to that engine, so another process that took the port cannot produce it.
-pub fn probe_health(port: u16, instance: &str) -> bool {
+/// Reads JSON from the engine on this machine. `None` unless it answers 200 in time.
+fn get_json(port: u16, path: &str, token: &str, wait: Duration) -> Option<serde_json::Value> {
   let addr = SocketAddr::from(([127, 0, 0, 1], port));
-  let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
-    return false;
+  let mut stream = TcpStream::connect_timeout(&addr, wait).ok()?;
+  stream.set_read_timeout(Some(wait)).ok()?;
+  stream.set_write_timeout(Some(wait)).ok()?;
+  let auth = if token.is_empty() {
+    String::new()
+  } else {
+    format!("Authorization: Bearer {token}\r\n")
   };
-  let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-  let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-  if stream
-    .write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-    .is_err()
-  {
-    return false;
-  }
+  let request =
+    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n");
+  stream.write_all(request.as_bytes()).ok()?;
   let mut buf = Vec::with_capacity(512);
   let mut chunk = [0u8; 512];
   while buf.len() < 4096 {
     match stream.read(&mut chunk) {
-      Ok(0) => break,
+      Ok(0) | Err(_) => break,
       Ok(n) => buf.extend_from_slice(&chunk[..n]),
-      Err(_) => break,
     }
   }
   let resp = String::from_utf8_lossy(&buf);
-  let status_ok = resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200");
-  if !status_ok {
-    return false;
+  if !resp.starts_with("HTTP/1.1 200") && !resp.starts_with("HTTP/1.0 200") {
+    return None;
   }
-  let body = resp
-    .split_once("\r\n\r\n")
-    .map(|(_, b)| b)
-    .or_else(|| resp.split_once("\n\n").map(|(_, b)| b))
-    .unwrap_or("");
+  let (_, body) = resp.split_once("\r\n\r\n")?;
   // The body may be chunked, so parse from the first to the last brace.
-  let (Some(start), Some(end)) = (body.find('{'), body.rfind('}')) else {
-    return false;
-  };
-  if end < start {
-    return false;
-  }
-  serde_json::from_str::<serde_json::Value>(&body[start..=end])
-    .is_ok_and(|v| v["ok"] == true && v["instance"] == instance)
+  let (start, end) = (body.find('{')?, body.rfind('}')?);
+  serde_json::from_str(body.get(start..=end)?).ok()
+}
+
+/// True only when the engine this shell started answers: `instance` is the SHA-256 of the nonce
+/// passed to that engine, so another process that took the port cannot produce it.
+pub fn probe_health(port: u16, instance: &str) -> bool {
+  get_json(port, "/api/health", "", Duration::from_millis(250))
+    .is_some_and(|v| v["ok"] == true && v["instance"] == instance)
+}
+
+/// How many changes the engine is writing now. `None` when it does not say.
+pub fn running_changes(port: u16, token: &str) -> Option<u64> {
+  get_json(port, "/api/running", token, Duration::from_secs(2))?["changes"].as_u64()
 }
 
 #[cfg(test)]
@@ -321,6 +320,20 @@ mod tests {
     for (response, expected) in cases {
       let (port, handle) = serve_once(response);
       assert_eq!(probe_health(port, "abc"), expected, "{response}");
+      handle.join().unwrap();
+    }
+  }
+  #[test]
+  fn asks_the_engine_how_many_changes_run() {
+    let cases = [
+      ("HTTP/1.1 200 OK\r\n\r\n{\"changes\":2}", Some(2)),
+      ("HTTP/1.1 200 OK\r\n\r\n{\"changes\":0}", Some(0)),
+      ("HTTP/1.1 200 OK\r\n\r\n}{", None),
+      ("HTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":\"Unauthorized\"}", None),
+    ];
+    for (response, expected) in cases {
+      let (port, handle) = serve_once(response);
+      assert_eq!(running_changes(port, "sa_x"), expected, "{response}");
       handle.join().unwrap();
     }
   }
