@@ -786,6 +786,24 @@ describe('a proposal for what was found', () => {
     await expect(propose({ type: 'delete', found: 'found_0' })).rejects.toThrow(/no result/)
   })
 
+  it('takes whole folders, and holds what is in them against the deny rules', async () => {
+    for (const k of ['a', 'sub/b']) await put(`old name/${k}`)
+    const step = { type: 'move', ...at, prefixes: ['old name/'], base: 'old name/' }
+    const res = await propose({ ...step, destBucket: LAKE, destPrefix: 'new/' })
+    expect(res.status).toBe('pending')
+    expect(res.diff).toContain('new/sub/b')
+    expect(res.diff).not.toContain('new/old name')
+    writeFileSync(join(env.home, 'policy.json'), JSON.stringify({ deny: ['sub/b'] }))
+    for (const type of ['delete', 'move', 'copy']) {
+      const { base: _, ...rest } = step
+      const dest = type === 'delete' ? {} : { destBucket: LAKE, destPrefix: 'new/' }
+      await expect(
+        propose({ ...rest, type, ...dest }, new PermissionGate('default')),
+      ).rejects.toThrow(/Blocked by your deny rule/)
+    }
+    expect(listChanges()).toHaveLength(1)
+  })
+
   it('is held against the deny rules by its keys', async () => {
     await put('keep/a')
     const { found } = await find({ prefix: 'keep/' })

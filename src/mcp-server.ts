@@ -69,8 +69,8 @@ export function createMcpServer(cwd: string): McpServer {
     },
     (input, { signal }) =>
       reply(async () => {
-        const { input: exact, leftOut } = await withFoundKeys(input, signal)
-        assertAllowed(deny, 'propose_change', exact)
+        const { input: exact, judged, leftOut } = await withFoundKeys(input, signal)
+        assertAllowed(deny, 'propose_change', judged)
         const change = await propose(exact, 'mcp', signal)
         const demo = exact.steps.some((s) => getDriver(s.connection).id === 'sandbox')
         return toolText({

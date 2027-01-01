@@ -145,8 +145,8 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     inputSchema: proposeArgs,
     execute: async (input, { abortSignal }) => {
       const signal = abortSignal ?? ctx.signal
-      const { input: exact, leftOut } = await withFoundKeys(input, signal)
-      ctx.gate.assertAllowed('propose_change', exact)
+      const { input: exact, judged, leftOut } = await withFoundKeys(input, signal, ctx.connection)
+      ctx.gate.assertAllowed('propose_change', judged)
       return decide(await propose(exact, 'agent', signal, ctx.connection), leftOut)
     },
   })

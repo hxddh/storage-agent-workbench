@@ -4,6 +4,7 @@ import { ChangeError } from '../change/errors.js'
 import { INTENT_TYPES, parseIntent } from '../change/intent.js'
 import { type ChangeView, changeView, proposeGoal, proposePlan } from '../change/kernel.js'
 import type { StepRequest } from '../change/plan.js'
+import { select } from '../change/select.js'
 import { groupsOf, rangesText, removalText } from '../change/summary.js'
 import {
   type Actor,
@@ -24,14 +25,19 @@ Each step has a type:
 - fix (fix, optional days, corsRule): enable_bpa, remove_public_policy, enable_encryption, add_abort_multipart_rule, add_noncurrent_expiration_rule, add_cors_rule
 - config (section, value, baseVersion): replace one whole section. Read it first with bucket_config and pass versions[section] as baseVersion.
   policy: policy JSON or null | cors: rule[] | lifecycle: {rules:[{id,status,prefix,transitions,expirationDays,...}]}, always the complete list | publicAccessBlock: 4 booleans or null | encryption: {algorithm,kmsKeyId} or null | referer: {allowEmpty,referers} or null | acl: private, public-read, public-read-write or authenticated-read
-- delete (keys, or items with versionId); undelete (keys); abort_multiparts (olderThanHours)
-- copy (keys, destBucket, destPrefix, destConnection); sync (prefix, destBucket, destPrefix, destConnection): adds and updates, never deletes
+- delete (keys, or items with versionId, and/or prefixes); undelete (keys); abort_multiparts (olderThanHours)
+- copy and move (keys and/or prefixes, destBucket, destPrefix, destConnection). move checks each copy before it deletes the original and replaces nothing. base: start of the old keys that the new ones leave out. destKey instead of destPrefix: the new name of one object. To rename the folder a/old/: move, prefixes [a/old/], base a/old/, destPrefix a/new/
+- prefixes: whole folders, each ending in "/", at most 20,000 objects in one change. For more, propose a lifecycle rule
+- sync (prefix, destBucket, destPrefix, destConnection): adds and updates, never deletes
 - storage_class (keys, storageClass); tags (key, tags: the full new set); folder (prefix); create_bucket; share (key, expiresInSec, method): the link is shown to the person, not to you
-- delete, copy and storage_class also take found (the id from inspect_storage find) instead of keys: the exact objects are looked up, and those that changed since are left out and counted. Never write out keys that you can name this way
+- delete, copy, move and storage_class also take found (the id from inspect_storage find) instead of keys: the exact objects are looked up, and those that changed since are left out and counted. Never write out keys that you can name this way
 A change that would break a goal is refused, and the refusal names the goal. Tell the person. Never work around it, and propose to change a goal only when they ask for that.
 If the target changed since you read it you get a conflict: read again and propose again.`
 
-const TYPES = INTENT_TYPES.filter((t) => t !== 'put') as [string, ...string[]]
+const TYPES = INTENT_TYPES.filter((t) => t !== 'put' && t !== 'goal_leftovers') as [
+  string,
+  ...string[],
+]
 
 const stepShape = {
   type: z.enum(TYPES),
@@ -55,10 +61,13 @@ const stepShape = {
   items: z.array(toolArgs({ key: z.string(), versionId: z.string().optional() })).optional(),
   found: z.string().optional().describe('Id from inspect_storage find, instead of keys'),
   prefix: z.string().optional(),
+  prefixes: z.array(z.string()).optional().describe('Folders with everything in them'),
   olderThanHours: z.number().optional(),
   destConnection: z.string().optional(),
   destBucket: z.string().optional(),
   destPrefix: z.string().optional(),
+  destKey: z.string().optional(),
+  base: z.string().optional(),
   storageClass: z.string().optional(),
   tags: z.record(z.string(), z.string()).optional(),
   expiresInSec: z.number().int().optional(),
@@ -75,16 +84,18 @@ export const proposeShape = {
 export const proposeArgs = toolArgs(proposeShape)
 export type ProposeInput = z.infer<typeof proposeArgs>
 
-const TAKES_FOUND = ['delete', 'copy', 'storage_class']
+const TAKES_FOUND = ['delete', 'copy', 'move', 'storage_class']
 
 /**
  * Puts the exact keys in place of each `found` id. What changed since it was found is left out, and
- * `leftOut` says how much. Runs before the deny rules, so that they see the keys.
+ * `leftOut` says how much. `judged` is for the deny rules: it also names what is in whole folders.
  */
 export async function withFoundKeys(
   input: ProposeInput,
   signal?: AbortSignal,
-): Promise<{ input: ProposeInput; leftOut: object }> {
+  /** The connection of steps that name none. */
+  current?: string,
+): Promise<{ input: ProposeInput; judged: ProposeInput; leftOut: object }> {
   const notes: string[] = []
   const invalid = (why: string) => new ChangeError('invalid', why)
   const steps: ProposeInput['steps'] = []
@@ -125,7 +136,27 @@ export async function withFoundKeys(
     }
     steps.push({ ...rest, connection: found.connection, bucket: found.bucket, keys })
   }
-  return { input: { ...input, steps }, leftOut: notes.length > 0 ? { leftOut: notes } : {} }
+  const judged: ProposeInput['steps'] = []
+  for (const step of steps) {
+    const { prefixes, bucket } = step
+    if (!prefixes?.length || !bucket) {
+      judged.push(step)
+      continue
+    }
+    const inside = await select(
+      getDriver(step.connection || current),
+      bucket,
+      { prefixes },
+      [],
+      signal,
+    )
+    judged.push({ ...step, keys: [...(step.keys ?? []), ...inside.map((o) => o.key)] })
+  }
+  return {
+    input: { ...input, steps },
+    judged: { ...input, steps: judged },
+    leftOut: notes.length > 0 ? { leftOut: notes } : {},
+  }
 }
 
 function stepRequest(
