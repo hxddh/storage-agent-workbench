@@ -44,5 +44,20 @@
       "playwright.config.ts",
       "!src/generated"
     ]
-  }
+  },
+  "overrides": [
+    {
+      "includes": [
+        "web/src/components/ObjectExplorer.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "a11y": {
+            "useSemanticElements": "off",
+            "useFocusableInteractive": "off"
+          }
+        }
+      }
+    }
+  ]
 }

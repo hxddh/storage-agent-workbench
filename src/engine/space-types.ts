@@ -40,6 +40,8 @@ export interface FolderReport {
   folders: FolderUsage[]
   sizes: Array<{ label: string; count: number; bytes: number }>
   largest: Array<{ key: string; size: number; storageClass: string; lastModified?: string }>
+  /** Files of a Delta, Iceberg or Lance table were among the objects. */
+  tables?: boolean
   smallUnder128KiB: number
   /** Bytes billed only because small objects have a minimum size in their class. */
   minimumSizeExtraBytes: number

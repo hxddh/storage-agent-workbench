@@ -1,0 +1,236 @@
+/** Several objects as one .zip that is made while it is sent: nothing is stored on this computer. */
+import { once } from 'node:events'
+import { Readable, type Writable } from 'node:stream'
+import { constants, crc32, createDeflateRaw, createGunzip } from 'node:zlib'
+
+export interface ZipEntry {
+  /** Where it goes inside the archive. A name that ends in "/" is an empty folder. */
+  name: string
+  size: number
+  modified?: string
+  open: () => Promise<{ stream: Readable; contentEncoding?: string }>
+}
+
+/** Smaller objects are fetched ahead of their turn: one request after the other would take ages. */
+const SMALL = 1024 * 1024
+const AHEAD = 8
+const ZIP64_FROM = 0xffff_ffff
+/** An object whose exact size is only known at the end gets the long form well before it needs it. */
+const LONG_FROM = 0xf000_0000
+
+/** A name that stays inside the folder it is unpacked to, on every system. */
+export function zipName(key: string): string {
+  const folder = key.endsWith('/')
+  const parts = key
+    .split('/')
+    .filter(Boolean)
+    .map((p) =>
+      p === '.' || p === '..'
+        ? '_'
+        : // biome-ignore lint/suspicious/noControlCharactersInRegex: Windows refuses these.
+          p.replace(/[\u0000-\u001f<>:"\\|?*]/g, '_'),
+    )
+  return (parts.join('/') || '_') + (folder ? '/' : '')
+}
+
+function dosTime(iso?: string): { time: number; date: number } {
+  const d = new Date(iso ?? Date.now())
+  const at = Number.isFinite(d.getTime()) && d.getFullYear() >= 1980 ? d : new Date(1980, 0, 1)
+  return {
+    time: (at.getHours() << 11) | (at.getMinutes() << 5) | (at.getSeconds() >> 1),
+    date: ((at.getFullYear() - 1980) << 9) | ((at.getMonth() + 1) << 5) | at.getDate(),
+  }
+}
+
+const plain = (stream: Readable, name: string, encoding?: string): Readable => {
+  const packed = encoding?.trim().toLowerCase() === 'gzip' && !/\.(gz|gzip|tgz)$/i.test(name)
+  if (!packed) return stream
+  const out = createGunzip()
+  stream.on('error', (err) => out.destroy(err))
+  out.on('close', () => stream.destroy())
+  return stream.pipe(out)
+}
+
+async function readAll(stream: Readable): Promise<Buffer> {
+  const parts: Buffer[] = []
+  for await (const part of stream) parts.push(part as Buffer)
+  return Buffer.concat(parts)
+}
+
+/**
+ * Writes the archive to `out` and ends it. An object that cannot be opened is left out and named in
+ * a text file inside the archive. One that breaks off in the middle throws: the archive is not whole.
+ */
+export async function writeZip(
+  out: Writable,
+  entries: ZipEntry[],
+  skippedFile: { name: string; intro: string },
+  signal: AbortSignal,
+): Promise<{ skipped: string[] }> {
+  let at = 0
+  const write = async (data: Buffer) => {
+    signal.throwIfAborted()
+    at += data.length
+    if (!out.write(data)) await once(out, 'drain', { signal })
+  }
+  const central: Buffer[] = []
+  const skipped: string[] = []
+  const used = new Set<string>()
+  const unique = (name: string) => {
+    let next = name
+    for (let n = 2; used.has(next.toLowerCase()); n++) {
+      next = name.replace(/(\.[^./]*)?(\/?)$/, (_, ext = '', end = '') => ` (${n})${ext}${end}`)
+    }
+    used.add(next.toLowerCase())
+    return next
+  }
+
+  const add = async (entry: ZipEntry, source: Readable) => {
+    const name = Buffer.from(unique(zipName(entry.name)))
+    const { time, date } = dosTime(entry.modified)
+    const long = entry.size >= LONG_FROM
+    const offset = at
+    const head = Buffer.alloc(30)
+    head.writeUInt32LE(0x04034b50, 0)
+    head.writeUInt16LE(long ? 45 : 20, 4)
+    // The checksum and the sizes follow the data. Names are UTF-8.
+    head.writeUInt16LE(0x0808, 6)
+    head.writeUInt16LE(8, 8)
+    head.writeUInt16LE(time, 10)
+    head.writeUInt16LE(date, 12)
+    head.writeUInt16LE(name.length, 26)
+    const extra = Buffer.alloc(long ? 20 : 0)
+    if (long) {
+      head.writeUInt32LE(ZIP64_FROM, 18)
+      head.writeUInt32LE(ZIP64_FROM, 22)
+      head.writeUInt16LE(extra.length, 28)
+      extra.writeUInt16LE(1, 0)
+      extra.writeUInt16LE(16, 2)
+    }
+    await write(Buffer.concat([head, name, extra]))
+
+    let crc = 0
+    let size = 0
+    const start = at
+    const deflate = createDeflateRaw({ level: constants.Z_BEST_SPEED })
+    source.on('error', (err) => deflate.destroy(err))
+    source.on('data', (part: Buffer) => {
+      crc = crc32(part, crc)
+      size += part.length
+    })
+    source.pipe(deflate)
+    try {
+      for await (const part of deflate) await write(part as Buffer)
+    } finally {
+      source.destroy()
+    }
+    const packed = at - start
+    if (!long && Math.max(size, packed) >= ZIP64_FROM) {
+      throw new Error(`"${entry.name}" grew while it was downloaded.`)
+    }
+    const tail = Buffer.alloc(long ? 24 : 16)
+    tail.writeUInt32LE(0x08074b50, 0)
+    tail.writeUInt32LE(crc, 4)
+    if (long) {
+      tail.writeBigUInt64LE(BigInt(packed), 8)
+      tail.writeBigUInt64LE(BigInt(size), 16)
+    } else {
+      tail.writeUInt32LE(packed, 8)
+      tail.writeUInt32LE(size, 12)
+    }
+    await write(tail)
+
+    const big = long || offset >= ZIP64_FROM
+    const more = Buffer.alloc(big ? 28 : 0)
+    if (big) {
+      more.writeUInt16LE(1, 0)
+      more.writeUInt16LE(24, 2)
+      more.writeBigUInt64LE(BigInt(size), 4)
+      more.writeBigUInt64LE(BigInt(packed), 12)
+      more.writeBigUInt64LE(BigInt(offset), 20)
+    }
+    const record = Buffer.alloc(46)
+    record.writeUInt32LE(0x02014b50, 0)
+    record.writeUInt16LE(big ? 45 : 20, 4)
+    record.writeUInt16LE(big ? 45 : 20, 6)
+    record.writeUInt16LE(0x0808, 8)
+    record.writeUInt16LE(8, 10)
+    record.writeUInt16LE(time, 12)
+    record.writeUInt16LE(date, 14)
+    record.writeUInt32LE(crc, 16)
+    record.writeUInt32LE(big ? ZIP64_FROM : packed, 20)
+    record.writeUInt32LE(big ? ZIP64_FROM : size, 24)
+    record.writeUInt16LE(name.length, 28)
+    record.writeUInt16LE(more.length, 30)
+    record.writeUInt32LE(big ? ZIP64_FROM : offset, 42)
+    central.push(Buffer.concat([record, name, more]))
+  }
+
+  type Opened = { source?: Readable; error?: unknown }
+  const open = async (e: ZipEntry): Promise<Opened> => {
+    try {
+      if (e.name.endsWith('/')) return { source: Readable.from([]) }
+      const got = await e.open()
+      const stream = plain(got.stream, e.name, got.contentEncoding)
+      if (e.size > SMALL) return { source: stream }
+      const data = await readAll(stream)
+      return { source: Readable.from(data.length > 0 ? [data] : []) }
+    } catch (error) {
+      return { error }
+    }
+  }
+  const ahead: Array<Promise<Opened>> = []
+  let next = 0
+  for (const entry of entries) {
+    // A large one is opened only when it is its turn, or its connection would stand idle.
+    while (
+      next < entries.length &&
+      ahead.length < AHEAD &&
+      (ahead.length === 0 || entries[next]!.size <= SMALL)
+    ) {
+      ahead.push(open(entries[next++]!))
+    }
+    const { source, error } = await ahead.shift()!
+    signal.throwIfAborted()
+    if (source) await add(entry, source)
+    else {
+      skipped.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (skipped.length > 0) {
+    const text = Buffer.from([skippedFile.intro, '', ...skipped, ''].join('\r\n'))
+    await add(
+      { name: skippedFile.name, size: text.length, open: () => Promise.reject() },
+      Readable.from([text]),
+    )
+  }
+
+  const offset = at
+  for (const record of central) await write(record)
+  const size = at - offset
+  const count = central.length
+  if (count >= 0xffff || offset >= ZIP64_FROM || size >= ZIP64_FROM) {
+    const end64 = Buffer.alloc(56 + 20)
+    end64.writeUInt32LE(0x06064b50, 0)
+    end64.writeBigUInt64LE(44n, 4)
+    end64.writeUInt16LE(45, 12)
+    end64.writeUInt16LE(45, 14)
+    end64.writeBigUInt64LE(BigInt(count), 24)
+    end64.writeBigUInt64LE(BigInt(count), 32)
+    end64.writeBigUInt64LE(BigInt(size), 40)
+    end64.writeBigUInt64LE(BigInt(offset), 48)
+    end64.writeUInt32LE(0x07064b50, 56)
+    end64.writeBigUInt64LE(BigInt(offset + size), 64)
+    end64.writeUInt32LE(1, 72)
+    await write(end64)
+  }
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(Math.min(count, 0xffff), 8)
+  end.writeUInt16LE(Math.min(count, 0xffff), 10)
+  end.writeUInt32LE(Math.min(size, ZIP64_FROM), 12)
+  end.writeUInt32LE(Math.min(offset, ZIP64_FROM), 16)
+  await write(end)
+  out.end()
+  return { skipped }
+}

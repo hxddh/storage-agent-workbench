@@ -105,9 +105,7 @@ export function Dialog(props: {
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="min-w-0">
-            <div className="flex items-center gap-2 text-[14px] font-semibold tracking-tight">
-              {props.title}
-            </div>
+            <div className="flex items-center gap-2 text-base font-semibold ">{props.title}</div>
             {props.subtitle && (
               <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                 {props.subtitle}

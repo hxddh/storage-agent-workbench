@@ -107,7 +107,7 @@ export function CheckupDialog(props: {
       </div>
       {report && (
         <div
-          className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3 text-[12px]"
+          className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3 text-xs"
           style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
         >
           <span>

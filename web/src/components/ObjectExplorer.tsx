@@ -1,28 +1,17 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   ArrowDown,
-  ArrowRightLeft,
   ArrowUp,
-  ArrowUpDown,
-  BarChart3,
   ChevronRight,
-  Copy,
-  Database,
   Download,
-  Eye,
   FileArchive,
   FileCode2,
   FileImage,
-  FileSpreadsheet,
   FileText,
   Folder,
-  FolderOpen,
   FolderPlus,
-  Globe,
-  Layers,
-  Link2,
   MoreHorizontal,
-  RefreshCw,
+  PanelRight,
   Search,
   Table2,
   Trash2,
@@ -30,6 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  type CSSProperties,
   type ReactNode,
   useCallback,
   useEffect,
@@ -39,92 +29,34 @@ import {
   useState,
 } from 'react'
 import {
-  apiJson,
   copyToClipboard,
+  downloadZip,
   messageOf,
   qs,
   searchObjects,
   serverText,
   triggerSafeDownload,
 } from '../api'
-import { useChanges } from '../changes'
+import { type UploadProgress, useChanges } from '../changes'
 import { guard } from '../dirty'
-import { formatBytes, formatTimeAgo, type Lang, t } from '../i18n'
-import { IS_MAC, isTyping, uriSchemeOf } from '../platform'
+import { classLabel, formatBytes, formatCount, formatDateTime, type Lang, t } from '../i18n'
+import {
+  join,
+  type Place,
+  readAgain,
+  readEarly,
+  readPage,
+  recall,
+  remember,
+  rememberScroll,
+  size,
+} from '../lists'
+import { IS_MAC, isTyping, mod, uriSchemeOf } from '../platform'
 import type { Intent, ListPage, ObjectEntry } from '../types'
-import { BrandMark } from './BrandMark'
 import { ContextMenu, type MenuItem, menuPoint } from './ContextMenu'
 import { useShown } from './Kept'
 import { isQueryableKey, ObjectInspector } from './ObjectInspector'
-
-type SortKey = 'name' | 'size' | 'class' | 'modified'
-
-function fileIconTile(entry: ObjectEntry) {
-  if (entry.isFolder) {
-    return <Folder className="h-4 w-4 shrink-0 text-indigo-500 dark:text-indigo-400" />
-  }
-  const lower = entry.name.toLowerCase()
-  if (lower.endsWith('.parquet')) {
-    return (
-      <Table2 className="h-[15px] w-[15px] shrink-0 text-violet-500/85 dark:text-violet-400/90" />
-    )
-  }
-  if (lower.endsWith('.csv') || lower.endsWith('.tsv')) {
-    return (
-      <FileSpreadsheet className="h-[15px] w-[15px] shrink-0 text-emerald-600/80 dark:text-emerald-400/85" />
-    )
-  }
-  if (
-    lower.endsWith('.json') ||
-    lower.endsWith('.jsonl') ||
-    lower.endsWith('.yaml') ||
-    lower.endsWith('.sql')
-  ) {
-    return (
-      <FileCode2 className="h-[15px] w-[15px] shrink-0 text-amber-600/80 dark:text-amber-400/85" />
-    )
-  }
-  if (
-    lower.endsWith('.gz') ||
-    lower.endsWith('.zip') ||
-    lower.endsWith('.zst') ||
-    lower.endsWith('.tar')
-  ) {
-    return <FileArchive className="h-[15px] w-[15px] shrink-0 opacity-65" />
-  }
-  if (/\.(png|jpe?g|gif|webp|svg)$/.test(lower)) {
-    return <FileImage className="h-[15px] w-[15px] shrink-0 opacity-65" />
-  }
-  return <FileText className="h-[15px] w-[15px] shrink-0 opacity-50" />
-}
-
-function classBadge(sc?: string) {
-  if (!sc) return null
-  const upper = sc.toUpperCase()
-  if (upper === 'STANDARD') {
-    return (
-      <span
-        className="font-mono-num text-[11px]"
-        style={{ color: 'var(--text-muted)', opacity: 0.7 }}
-      >
-        Standard
-      </span>
-    )
-  }
-  const cls =
-    upper.includes('GLACIER') || upper.includes('ARCHIVE')
-      ? 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-500/20'
-      : upper.includes('IA') || upper.includes('INFREQUENT')
-        ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'
-        : 'bg-slate-500/8 text-slate-600 dark:text-slate-400 border-slate-500/15'
-  return (
-    <span
-      className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[11px] font-medium ${cls}`}
-    >
-      {sc}
-    </span>
-  )
-}
+import { StatusBar, Toolbar, useShell } from './Shell'
 
 export function getStorageClassOptions(provider?: string): string[] {
   if (provider === 'oss') return ['Standard', 'IA', 'Archive', 'ColdArchive']
@@ -201,6 +133,32 @@ export async function collectDroppedFiles(
   return { entries: out.length + unreadable.length > 0 ? out : fallbackFiles, unreadable }
 }
 
+type SortKey = 'name' | 'size' | 'class' | 'modified'
+type InspectorTab = 'preview' | 'sql' | 'meta' | 'versions'
+
+const ROW = 28
+const INSPECTOR = { min: 280, usual: 340 }
+const INSPECTOR_PREF = 'sagent.inspector'
+/** Holding an arrow key passes many files. Only the one where it stops is read. */
+const SETTLE_MS = 120
+
+function FileIcon(props: { entry: ObjectEntry }) {
+  if (props.entry.isFolder) {
+    return <Folder className="h-4 w-4 shrink-0 text-[var(--accent-text)]" />
+  }
+  const ext = /\.([a-z0-9]+)$/.exec(props.entry.name.toLowerCase())?.[1] ?? ''
+  const Icon = /^(parquet|csv|tsv|xlsx?)$/.test(ext)
+    ? Table2
+    : /^(jsonl?|ya?ml|sql|js|ts|py|xml|html?|css)$/.test(ext)
+      ? FileCode2
+      : /^(gz|tgz|zip|zst|tar|7z|rar|bz2)$/.test(ext)
+        ? FileArchive
+        : /^(png|jpe?g|gif|webp|svg|heic|avif)$/.test(ext)
+          ? FileImage
+          : FileText
+  return <Icon className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+}
+
 export function ObjectExplorer(props: {
   lang: Lang
   conn: string
@@ -208,652 +166,518 @@ export function ObjectExplorer(props: {
   bucket: string
   prefix: string
   refreshNonce?: number
+  /** What every action is about. A folder ends in "/". */
   selectedKeys: string[]
   modalOpen?: boolean
   maxUploadBytes?: number
   externalInspect?: {
     key: string
-    tab?: 'preview' | 'sql' | 'meta' | 'versions'
+    tab?: InspectorTab
     sql?: string
     nonce: number
   } | null
   onConsumeExternalInspect?: () => void
-  headerLeading?: ReactNode
-  headerTrailing?: ReactNode
   onPrefixChange: (prefix: string) => void
   onSelectedKeysChange: (keys: string[]) => void
   onInspectedKeyChange?: (key: string | null) => void
-  onOpenLakehouse?: () => void
-  /** Without keys, everything under `prefix`. */
-  onOpenCopySync: (keys: string[], prefix?: string) => void
+  onOpenLakehouse: () => void
+  onOpenTransfer: (what: { move: boolean; keys: string[]; prefixes: string[] }) => void
   onOpenInsights: (prefix: string) => void
+  onOpenDeleted: () => void
   onAskCopilot: (prompt: string) => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
-  const zh = props.lang === 'zh'
-  const [page, setPage] = useState<ListPage | null>(null)
-  const [loading, setLoading] = useState(false)
+  const { lang, conn, bucket, prefix, selectedKeys, onSelectedKeysChange } = props
+  const zh = lang === 'zh'
+  const shell = useShell()
+  const shown = useShown()
+  const changes = useChanges()
+  const place = useMemo<Place>(() => ({ conn, bucket, prefix }), [conn, bucket, prefix])
+  const placeRef = useRef(place)
+  placeRef.current = place
+
+  const [page, setPage] = useState<ListPage | null>(() => recall(place)?.page ?? null)
+  /** What is shown is from before, and is being read again. */
+  const [checking, setChecking] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState('')
   const [filter, setFilter] = useState('')
-  const [searchFocused, setSearchFocused] = useState(false)
-  const [recursiveMode, setRecursiveMode] = useState(false)
-  const [searchState, setSearchState] = useState<{
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [search, setSearch] = useState<{
     objects: ObjectEntry[]
     scanned: number
     truncated: boolean
     coverage: string
   } | null>(null)
   const [searching, setSearching] = useState(false)
-
   const [sortKey, setSortKey] = useState<SortKey>('name')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
-  const [focusedIndex, setFocusedIndex] = useState<number>(-1)
   const [dragOver, setDragOver] = useState(false)
-  const [uploadProgress, setUploadProgress] = useState<{
-    done: number
-    total: number
-    current: string
-    loadedBytes: number
-    totalBytes: number
-  } | null>(null)
-  const [newFolderOpen, setNewFolderOpen] = useState(false)
-  const [newFolderName, setNewFolderName] = useState('')
+  const [upload, setUpload] = useState<(UploadProgress & { speed: number }) | null>(null)
+  const [newFolder, setNewFolder] = useState<string | null>(null)
+  const [renaming, setRenaming] = useState<{ key: string; name: string } | null>(null)
   /** A change from this view is being decided or sent. */
   const [busy, setBusy] = useState(false)
-  const changes = useChanges()
-  const storageClassOptions = useMemo(
-    () => getStorageClassOptions(props.provider),
-    [props.provider],
-  )
-  const [batchClass, setBatchClass] = useState(
-    () => getStorageClassOptions(props.provider)[1] || 'STANDARD_IA',
-  )
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; entry: ObjectEntry } | null>(null)
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(false)
-  const [mobileActionsOpen, setMobileActionsOpen] = useState(false)
+  const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null)
+  /** The list has the keys, so its selection is in the accent colour. */
+  const [hasKeys, setHasKeys] = useState(true)
 
-  const [inspectedKey, setInspectedKey] = useState<string | null>(null)
-  const inspectedKeyRef = useRef(inspectedKey)
-  inspectedKeyRef.current = inspectedKey
-  const [inspectorInitTab, setInspectorInitTab] = useState<'preview' | 'sql' | 'meta' | 'versions'>(
-    'preview',
-  )
-  const [inspectorInitSql, setInspectorInitSql] = useState<{
+  /** The last row that was chosen: the preview shows it, and arrow keys start from it. */
+  const [lead, setLead] = useState<string | null>(null)
+  const [inspected, setInspected] = useState<string | null>(null)
+  const [inspectorOpen, setInspectorOpen] = useState(() => {
+    try {
+      const own = localStorage.getItem(INSPECTOR_PREF)
+      return own ? own === 'open' : window.innerWidth >= 1100
+    } catch {
+      return true
+    }
+  })
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('preview')
+  const [inspectorSql, setInspectorSql] = useState<{
     key: string
     sql: string
     nonce: number
   } | null>(null)
-  const [presignRequest, setPresignRequest] = useState<{ key: string; nonce: number } | null>(null)
-  const [inspectorExpanded, setInspectorExpanded] = useState(false)
-  const [inspectorWidth, setInspectorWidth] = useState(660)
+  const [presign, setPresign] = useState<{ key: string; nonce: number } | null>(null)
+  const [expanded, setExpanded] = useState(false)
+  const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR.usual)
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const searchInputRef = useRef<HTMLInputElement | null>(null)
-  const mobileSearchInputRef = useRef<HTMLInputElement | null>(null)
+  const filesRef = useRef<HTMLInputElement | null>(null)
+  const folderRef = useRef<HTMLInputElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const draggingRef = useRef(false)
-  const resizeCleanupRef = useRef<(() => void) | null>(null)
-  const listSeqRef = useRef(0)
-  const searchSeqRef = useRef(0)
-  const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
-  const handledExternalInspectNonceRef = useRef<number>(0)
-  const activeScopeRef = useRef({ conn: props.conn, bucket: props.bucket, prefix: props.prefix })
-  activeScopeRef.current = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
+  const inspectedRef = useRef(inspected)
+  inspectedRef.current = inspected
+  /** Where a range of Shift starts. */
+  const anchor = useRef<string | null>(null)
+  const settle = useRef(0)
+  const listSeq = useRef(0)
+  const searchAbort = useRef<AbortController | null>(null)
+  const typed = useRef({ text: '', at: 0 })
+  /** The folder that was left with "up": it is chosen when its parent is shown. */
+  const cameFrom = useRef<string | null>(null)
+  const notify = useRef(props.onNotify)
+  notify.current = props.onNotify
+  const fail = (msg: string) => notify.current(msg, 'err')
 
-  const uriScheme = uriSchemeOf(props.provider)
-  const shown = useShown()
-  /** Where a range of Shift starts: the last row that was clicked or chosen. */
-  const anchorRef = useRef<string | null>(null)
-  const actionsRef = useRef({ remove: (_: string[]) => {}, extendTo: (_: number) => {} })
-
-  useEffect(() => {
-    setBatchClass((cur) =>
-      storageClassOptions.includes(cur) ? cur : storageClassOptions[1] || storageClassOptions[0]!,
-    )
-  }, [storageClassOptions])
-
-  useEffect(() => {
-    return () => {
-      resizeCleanupRef.current?.()
-    }
-  }, [])
-
-  const startResize = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault()
-      resizeCleanupRef.current?.()
-      draggingRef.current = true
-      const startX = e.clientX
-      const startW = inspectorWidth
-      const onMove = (ev: MouseEvent) => {
-        if (!draggingRef.current) return
-        const delta = startX - ev.clientX
-        setInspectorWidth(Math.max(420, Math.min(window.innerWidth - 360, startW + delta)))
-      }
-      const cleanup = () => {
-        draggingRef.current = false
-        window.removeEventListener('mousemove', onMove)
-        window.removeEventListener('mouseup', cleanup)
-        resizeCleanupRef.current = null
-      }
-      resizeCleanupRef.current = cleanup
-      window.addEventListener('mousemove', onMove)
-      window.addEventListener('mouseup', cleanup)
-    },
-    [inspectorWidth],
-  )
-
-  const openInspector = useCallback(
-    (key: string, tab: 'preview' | 'sql' | 'meta' | 'versions' = 'preview', presign = false) => {
-      const go = () => {
-        setInspectorInitTab(tab)
-        setInspectedKey(key)
-        setPresignRequest(presign ? { key, nonce: Date.now() } : null)
-      }
-      if (key === inspectedKeyRef.current) go()
-      else guard(go)
-    },
-    [],
-  )
-
-  const closeInspector = useCallback(() => {
-    guard(() => {
-      setInspectorExpanded(false)
-      setInspectedKey(null)
-      setInspectorInitSql(null)
-      setPresignRequest(null)
-    })
-  }, [])
-
-  const goTo = (prefix: string) => guard(() => props.onPrefixChange(prefix))
-
-  const loadList = useCallback(async () => {
-    if (!props.bucket) return
-    const seq = ++listSeqRef.current
-    searchSeqRef.current += 1
-    setLoading(true)
-    setLoadingMore(false)
+  // ── Reading ──────────────────────────────────────────────────────────────────────────────
+  const stopSearch = useCallback(() => {
+    searchAbort.current?.abort()
+    searchAbort.current = null
     setSearching(false)
-    setError('')
-    setSearchState(null)
-    setFocusedIndex(-1)
-    try {
-      const res = await apiJson<ListPage>(
-        `/api/objects${qs({ conn: props.conn, bucket: props.bucket, prefix: props.prefix, maxKeys: 200 })}`,
-      )
-      if (listSeqRef.current !== seq) return
-      setPage(res)
-    } catch (err) {
-      if (listSeqRef.current !== seq) return
-      setError(messageOf(err))
-    } finally {
-      if (listSeqRef.current === seq) setLoading(false)
-    }
-  }, [props.conn, props.bucket, props.prefix])
+    setSearch(null)
+  }, [])
 
-  /** Reads the same view again: what was loaded and searched stays on screen. */
-  const reload = async () => {
-    if (searchState) return runRecursiveSearch(filter)
-    if (!page) return loadList()
-    const seq = ++listSeqRef.current
-    const loaded = page.folders.length + page.objects.length
+  const load = useCallback(async (at: Place, rows = 0) => {
+    const seq = ++listSeq.current
+    setChecking(true)
     setLoadingMore(false)
     try {
-      const res = await apiJson<ListPage>(
-        `/api/objects${qs({
-          conn: props.conn,
-          bucket: props.bucket,
-          prefix: props.prefix,
-          maxKeys: Math.min(1000, Math.max(200, loaded)),
-        })}`,
-      )
-      if (listSeqRef.current !== seq) return
-      setPage(res)
+      const next = await readAgain(at, rows)
+      if (seq !== listSeq.current) return
+      remember(at, next)
+      setPage(next)
       setError('')
     } catch (err) {
-      if (listSeqRef.current === seq) setError(messageOf(err))
+      if (seq !== listSeq.current) return
+      // An old list under a new error would look as if it were true.
+      setPage(null)
+      setError(messageOf(err))
     } finally {
-      if (listSeqRef.current === seq) setLoading(false)
+      if (seq === listSeq.current) setChecking(false)
     }
+  }, [])
+
+  const [shownPlace, setShownPlace] = useState(place)
+  if (shownPlace !== place) {
+    // While rendering, so that a row of one folder is never seen, or acted on, in another.
+    const otherBucket = shownPlace.conn !== conn || shownPlace.bucket !== bucket
+    setShownPlace(place)
+    setPage(recall(place)?.page ?? null)
+    setError('')
+    setLead(null)
+    setInspected(null)
+    setPresign(null)
+    setExpanded(false)
+    setRenaming(null)
+    setMenu(null)
+    setSearch(null)
+    setSearching(false)
+    setFilter('')
+    if (otherBucket) {
+      setNewFolder(null)
+      setSearchOpen(false)
+    }
+  }
+  useLayoutEffect(() => {
+    searchAbort.current?.abort()
+    anchor.current = null
+    const before = recall(place)
+    if (scrollRef.current) scrollRef.current.scrollTop = before?.scroll ?? 0
+    void load(place, before ? size(before.page) : 0)
+  }, [place, load])
+
+  /** Reads the same view again: what was loaded and searched stays on screen. */
+  const reload = () => {
+    if (search) void runSearch(filter, true)
+    void load(place, page ? size(page) : 0)
   }
   const reloadRef = useRef(reload)
   reloadRef.current = reload
+  const lastNonce = useRef(props.refreshNonce)
+  useEffect(() => {
+    if (lastNonce.current === props.refreshNonce) return
+    lastNonce.current = props.refreshNonce
+    reloadRef.current()
+  }, [props.refreshNonce])
 
   const loadMore = async () => {
-    if (!page?.nextCursor || loadingMore) return
-    const seq = listSeqRef.current
-    const scope = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
+    if (!page?.nextCursor || loadingMore || checking) return
+    const seq = listSeq.current
     setLoadingMore(true)
     try {
-      const res = await apiJson<ListPage>(
-        `/api/objects${qs({
-          conn: scope.conn,
-          bucket: scope.bucket,
-          prefix: scope.prefix,
-          maxKeys: 200,
-          cursor: page.nextCursor,
-        })}`,
-      )
-      if (
-        listSeqRef.current !== seq ||
-        activeScopeRef.current.conn !== scope.conn ||
-        activeScopeRef.current.bucket !== scope.bucket ||
-        activeScopeRef.current.prefix !== scope.prefix
-      ) {
-        return
-      }
-      setPage((prev) =>
-        prev
-          ? {
-              ...res,
-              folders: [...prev.folders, ...res.folders],
-              objects: [...prev.objects, ...res.objects],
-            }
-          : res,
-      )
+      const next = join(page, await readPage(place, page.nextCursor))
+      if (seq !== listSeq.current) return
+      remember(place, next)
+      setPage(next)
     } catch (err) {
-      if (listSeqRef.current === seq) {
-        props.onNotify(messageOf(err), 'err')
-      }
+      if (seq === listSeq.current) fail(messageOf(err))
     } finally {
-      if (listSeqRef.current === seq) setLoadingMore(false)
+      if (seq === listSeq.current) setLoadingMore(false)
     }
   }
 
-  /** Forgets the results, and an answer that is still on its way. */
-  const dropSearch = () => {
-    searchSeqRef.current += 1
-    setSearching(false)
-    setSearchState(null)
+  const runSearch = async (query: string, again = false) => {
+    const q = query.trim()
+    if (!q) return
+    searchAbort.current?.abort()
+    const abort = new AbortController()
+    searchAbort.current = abort
+    setSearching(true)
+    try {
+      const res = await searchObjects({ conn, bucket, prefix, q, maxScan: 20_000 }, abort.signal)
+      if (abort.signal.aborted) return
+      setSearch({
+        objects: res.objects,
+        scanned: res.scanned,
+        truncated: Boolean(res.truncated),
+        coverage: res.coverage ?? '',
+      })
+      if (!again && scrollRef.current) scrollRef.current.scrollTop = 0
+    } catch (err) {
+      if (!abort.signal.aborted) fail(messageOf(err))
+    } finally {
+      if (searchAbort.current === abort) setSearching(false)
+    }
   }
   /** Results belong to the text they were searched with. */
   const changeFilter = (text: string) => {
     setFilter(text)
-    if (searchState || searching) dropSearch()
-  }
-  const toggleRecursive = () => {
-    const next = !recursiveMode
-    setRecursiveMode(next)
-    if (next && filter.trim()) void runRecursiveSearch(filter)
-    else dropSearch()
+    if (search || searching) stopSearch()
   }
 
-  const runRecursiveSearch = async (query: string) => {
-    const clean = query.trim()
-    if (!clean || !props.bucket) return
-    const seq = ++searchSeqRef.current
-    const scope = { conn: props.conn, bucket: props.bucket, prefix: props.prefix }
-    setSearching(true)
-    try {
-      const res = await searchObjects({
-        conn: scope.conn,
-        bucket: scope.bucket,
-        prefix: scope.prefix,
-        q: clean,
-        maxScan: 20_000,
-      })
-      if (
-        searchSeqRef.current !== seq ||
-        activeScopeRef.current.conn !== scope.conn ||
-        activeScopeRef.current.bucket !== scope.bucket ||
-        activeScopeRef.current.prefix !== scope.prefix
-      ) {
-        return
-      }
-      setSearchState({
-        objects: res.objects || [],
-        scanned: res.scanned ?? 0,
-        truncated: Boolean(res.truncated),
-        coverage: res.coverage ?? '',
-      })
-    } catch (err) {
-      if (searchSeqRef.current === seq) {
-        props.onNotify(messageOf(err), 'err')
-      }
-    } finally {
-      if (searchSeqRef.current === seq) setSearching(false)
-    }
-  }
-
-  // Clear search/filter/popover state when switching connection or bucket
-  const bucketScopeKey = `${props.conn}\0${props.bucket}`
-  const lastBucketScopeRef = useRef(bucketScopeKey)
-  const [inspectedScope, setInspectedScope] = useState(bucketScopeKey)
-  if (inspectedScope !== bucketScopeKey) {
-    // During render, so the inspector never looks for the old key in the new bucket.
-    setInspectedScope(bucketScopeKey)
-    setInspectedKey(null)
-  }
-  useEffect(() => {
-    if (lastBucketScopeRef.current === bucketScopeKey) return
-    lastBucketScopeRef.current = bucketScopeKey
-    setFilter('')
-    setRecursiveMode(false)
-    setSearchState(null)
-    setNewFolderOpen(false)
-    setNewFolderName('')
-    setMobileSearchOpen(false)
-    setMobileActionsOpen(false)
-  }, [bucketScopeKey])
-
-  useEffect(() => {
-    setPage(null)
-    void loadList()
-    setInspectedKey(null)
-    setPresignRequest(null)
-    setInspectorExpanded(false)
-    setCtxMenu(null)
-  }, [loadList])
-
-  const onConsumeExternalInspectRef = useRef(props.onConsumeExternalInspect)
-  onConsumeExternalInspectRef.current = props.onConsumeExternalInspect
-
-  useEffect(() => {
-    const ext = props.externalInspect
-    if (!ext || ext.nonce === handledExternalInspectNonceRef.current) return
-    handledExternalInspectNonceRef.current = ext.nonce
-    setInspectorInitTab(ext.tab || 'preview')
-    setInspectorInitSql(ext.sql ? { key: ext.key, sql: ext.sql, nonce: ext.nonce } : null)
-    setPresignRequest(null)
-    setInspectedKey(ext.key)
-    onConsumeExternalInspectRef.current?.()
-  }, [props.externalInspect])
-
-  useEffect(() => {
-    const nextNonce = props.refreshNonce ?? 0
-    if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
-      lastRefreshNonceRef.current = nextNonce
-      void reloadRef.current()
-    }
-  }, [props.refreshNonce])
-
-  const onNotifyRef = useRef(props.onNotify)
-  onNotifyRef.current = props.onNotify
-  useEffect(() => {
-    const closeMenus = () => setMobileActionsOpen(false)
-    window.addEventListener('click', closeMenus)
-    return () => window.removeEventListener('click', closeMenus)
-  }, [])
-
-  const toggleSort = (key: SortKey) => {
-    if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
-    else {
-      setSortKey(key)
-      setSortDir(key === 'size' || key === 'modified' ? 'desc' : 'asc')
-    }
-  }
-
+  // ── Rows ─────────────────────────────────────────────────────────────────────────────────
   const rows = useMemo<ObjectEntry[]>(() => {
-    const baseFolders = searchState ? [] : page?.folders || []
-    const baseObjects = searchState ? searchState.objects : page?.objects || []
-    // Until Enter starts a search of the whole bucket, this filters what is loaded.
-    const q = searchState ? '' : filter.trim().toLowerCase()
+    // Until Enter searches everything below, this filters what is loaded.
+    const q = search ? '' : filter.trim().normalize('NFC').toLowerCase()
+    const fits = (e: ObjectEntry) => !q || e.name.normalize('NFC').toLowerCase().includes(q)
+    const up = sortDir === 'asc' ? 1 : -1
+    const byName = new Intl.Collator(undefined, { numeric: true }).compare
+    const folders = (search ? [] : (page?.folders ?? [])).filter(fits)
+    const objects = (search ? search.objects : (page?.objects ?? [])).filter(fits)
+    return [
+      ...folders.sort((a, b) => byName(a.name, b.name) * (sortKey === 'name' ? up : 1)),
+      ...objects.sort((a, b) => {
+        const order =
+          sortKey === 'size'
+            ? a.size - b.size
+            : sortKey === 'class'
+              ? (a.storageClass ?? '').localeCompare(b.storageClass ?? '')
+              : sortKey === 'modified'
+                ? (a.lastModified ?? '').localeCompare(b.lastModified ?? '')
+                : 0
+        return (order || byName(a.name, b.name)) * up
+      }),
+    ]
+  }, [page, filter, search, sortKey, sortDir])
+  const indexOf = useMemo(() => new Map(rows.map((r, i) => [r.key, i])), [rows])
+  const at = lead === null ? -1 : (indexOf.get(lead) ?? -1)
+  const selected = useMemo(() => new Set(selectedKeys), [selectedKeys])
+  const chosen = useMemo(
+    () => selectedKeys.flatMap((k) => rows[indexOf.get(k) ?? -1] ?? []),
+    [selectedKeys, rows, indexOf],
+  )
+  const chosenBytes = chosen.reduce((n, e) => n + e.size, 0)
 
-    const filtFolders = q
-      ? baseFolders.filter((it) => it.name.toLowerCase().includes(q))
-      : baseFolders
-    const filtObjects = q
-      ? baseObjects.filter((it) => it.name.toLowerCase().includes(q))
-      : baseObjects
-
-    const dirMul = sortDir === 'asc' ? 1 : -1
-    const sortedFolders = [...filtFolders].sort((a, b) => a.name.localeCompare(b.name) * dirMul)
-    const sortedObjects = [...filtObjects].sort((a, b) => {
-      if (sortKey === 'size') return (a.size - b.size) * dirMul
-      if (sortKey === 'class')
-        return (a.storageClass || '').localeCompare(b.storageClass || '') * dirMul
-      if (sortKey === 'modified')
-        return (a.lastModified || '').localeCompare(b.lastModified || '') * dirMul
-      return a.name.localeCompare(b.name) * dirMul
-    })
-
-    return [...sortedFolders, ...sortedObjects]
-  }, [page, filter, searchState, sortKey, sortDir])
-
-  // What cannot be seen is not selected, so no batch action can touch it.
-  const { selectedKeys, onSelectedKeysChange } = props
+  // What cannot be seen is not selected, so no action can touch it.
   useEffect(() => {
-    if (!page || selectedKeys.length === 0) return
-    const visible = new Set(rows.map((r) => r.key))
-    const kept = selectedKeys.filter((k) => visible.has(k))
-    if (kept.length < selectedKeys.length) onSelectedKeysChange(kept)
-  }, [page, rows, selectedKeys, onSelectedKeysChange])
+    if (!page || chosen.length === selectedKeys.length) return
+    onSelectedKeysChange(chosen.map((e) => e.key))
+  }, [page, chosen, selectedKeys, onSelectedKeysChange])
 
-  const rowVirtualizer = useVirtualizer({
+  const virtual = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 46,
-    overscan: 16,
+    estimateSize: () => ROW,
+    overscan: 20,
   })
-
   // A list that was hidden while it scrolled was measured without a size. It has to look again.
   useLayoutEffect(() => {
     if (shown) scrollRef.current?.dispatchEvent(new Event('scroll'))
   }, [shown])
 
-  const onInspectedRef = useRef(props.onInspectedKeyChange)
-  onInspectedRef.current = props.onInspectedKeyChange
+  // More is read before the end is reached. A filter would read everything to find nothing.
+  const lastSeen = virtual.getVirtualItems().at(-1)?.index ?? 0
+  const loadMoreRef = useRef(loadMore)
+  loadMoreRef.current = loadMore
+  const wantMore =
+    shown && Boolean(page?.nextCursor) && !search && !filter.trim() && lastSeen > rows.length - 200
   useEffect(() => {
-    onInspectedRef.current?.(inspectedKey)
-  }, [inspectedKey])
+    if (wantMore && !checking && !loadingMore) void loadMoreRef.current()
+  }, [wantMore, checking, loadingMore])
 
-  // Native macOS Finder / TablePlus keyboard ergonomics (isolated from modals, inspector, copilot & inputs)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // An open menu takes the keys itself.
-      if (props.modalOpen || !shown || ctxMenu) return
-
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-        e.preventDefault()
-        if (window.innerWidth < 1024) {
-          setMobileSearchOpen(true)
-          setTimeout(() => mobileSearchInputRef.current?.focus(), 20)
-        } else {
-          searchInputRef.current?.focus()
-          searchInputRef.current?.select()
-        }
-        return
-      }
-
-      if (e.key === 'Escape') {
-        if (mobileActionsOpen) {
-          e.preventDefault()
-          setMobileActionsOpen(false)
-          return
-        }
-      }
-
-      const target = e.target as HTMLElement | null
-      if (isTyping(target)) return
-
-      const insideSecondaryPanel = Boolean(
-        target?.closest('[data-inspector-panel="true"], [data-agent-panel="true"]'),
-      )
-
-      if (e.key === 'Escape' && inspectedKey) {
-        e.preventDefault()
-        if (inspectorExpanded) setInspectorExpanded(false)
-        else closeInspector()
-        return
-      }
-
-      if (insideSecondaryPanel || target?.closest('[role="dialog"]')) return
-
-      if (e.key === 'Escape' && props.selectedKeys.length > 0) {
-        e.preventDefault()
-        props.onSelectedKeysChange([])
-        return
-      }
-
-      const plainMod = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey
-      if (plainMod && e.key.toLowerCase() === 'a') {
-        // Text that is marked in a panel beside the list is what this key is about then.
-        const marked = window.getSelection()?.anchorNode?.parentElement
-        if (marked?.closest('[data-inspector-panel="true"], [data-agent-panel="true"]')) return
-        e.preventDefault()
-        // The list has the keys from here on, not the button that was pressed before.
-        target?.blur?.()
-        props.onSelectedKeysChange(rows.filter((r) => !r.isFolder).map((r) => r.key))
-        return
-      }
-      if (target && target !== document.body && !target.closest('main')) return
-      const focused = rows[focusedIndex]
-      if (e.key === 'Delete' || (IS_MAC && plainMod && e.key === 'Backspace')) {
-        const keys =
-          props.selectedKeys.length > 0
-            ? props.selectedKeys
-            : focused && !focused.isFolder
-              ? [focused.key]
-              : []
-        if (keys.length === 0 || e.repeat) return
-        e.preventDefault()
-        actionsRef.current.remove(keys)
-        return
-      }
-      if ((e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) && focused) {
-        const box = scrollRef.current
-          ?.querySelector(`[data-row="${focusedIndex}"]`)
-          ?.getBoundingClientRect()
-        if (!box) return
-        e.preventDefault()
-        setCtxMenu({ x: box.left + 40, y: box.bottom, entry: focused })
-        return
-      }
-
-      const interactiveFocus =
-        target &&
-        Boolean(
-          target.closest('button, a, input, [role="button"], [role="menuitem"], [role="dialog"]'),
-        )
-
-      if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        e.preventDefault()
-        if (window.innerWidth < 1024) {
-          setMobileSearchOpen(true)
-          setTimeout(() => mobileSearchInputRef.current?.focus(), 20)
-        } else {
-          searchInputRef.current?.focus()
-        }
-      } else if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !interactiveFocus) {
-        if (focusedIndex >= 0 && rows[focusedIndex] && !rows[focusedIndex]!.isFolder) {
-          e.preventDefault()
-          const targetKey = rows[focusedIndex]!.key
-          if (inspectedKey === targetKey) {
-            closeInspector()
-          } else {
-            openInspector(targetKey)
-          }
-        } else if (inspectedKey) {
-          e.preventDefault()
-          closeInspector()
-        }
-      } else if (
-        e.key === 'ArrowDown' &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        rows.length > 0
-      ) {
-        e.preventDefault()
-        if (interactiveFocus && document.activeElement instanceof HTMLElement) {
-          document.activeElement.blur()
-        }
-        setFocusedIndex((idx) => {
-          const next = Math.min(rows.length - 1, idx + 1)
-          rowVirtualizer.scrollToIndex(next, { align: 'auto' })
-          return next
-        })
-        if (e.shiftKey) {
-          actionsRef.current.extendTo(Math.min(rows.length - 1, focusedIndex + 1))
-        } else anchorRef.current = rows[Math.min(rows.length - 1, focusedIndex + 1)]!.key
-      } else if (e.key === 'ArrowUp' && !e.metaKey && !e.ctrlKey && !e.altKey && rows.length > 0) {
-        e.preventDefault()
-        if (interactiveFocus && document.activeElement instanceof HTMLElement) {
-          document.activeElement.blur()
-        }
-        setFocusedIndex((idx) => {
-          const next = Math.max(0, idx <= 0 ? 0 : idx - 1)
-          rowVirtualizer.scrollToIndex(next, { align: 'auto' })
-          return next
-        })
-        if (e.shiftKey) actionsRef.current.extendTo(Math.max(0, focusedIndex - 1))
-        else anchorRef.current = rows[Math.max(0, focusedIndex - 1)]!.key
-      } else if (
-        e.key === 'Enter' &&
-        !interactiveFocus &&
-        focusedIndex >= 0 &&
-        rows[focusedIndex]
-      ) {
-        e.preventDefault()
-        const entry = rows[focusedIndex]!
-        if (entry.isFolder) guard(() => props.onPrefixChange(entry.key))
-        else openInspector(entry.key)
-      } else if (
-        e.key === 'Backspace' &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !interactiveFocus &&
-        props.prefix
-      ) {
-        e.preventDefault()
-        const here = props.prefix.replace(/\/$/, '')
-        guard(() => props.onPrefixChange(here.slice(0, here.lastIndexOf('/') + 1)))
-      }
+  // ── Selection ────────────────────────────────────────────────────────────────────────────
+  const inspect = (key: string | null, wait = 0) => {
+    window.clearTimeout(settle.current)
+    const show = () => {
+      setInspectorTab('preview')
+      setPresign(null)
+      setInspected(key)
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [
-    props.modalOpen,
-    shown,
-    props.selectedKeys,
-    props.onSelectedKeysChange,
-    ctxMenu,
-    mobileActionsOpen,
-    rows,
-    focusedIndex,
-    inspectedKey,
-    inspectorExpanded,
-    props.prefix,
-    props.onPrefixChange,
-    openInspector,
-    closeInspector,
-    rowVirtualizer,
-  ])
+    if (wait > 0) settle.current = window.setTimeout(show, wait)
+    else show()
+  }
+  useEffect(() => () => window.clearTimeout(settle.current), [])
 
-  const uploadingRef = useRef(false)
-  const uploadEntries = async (entries: Array<{ file: File; relPath: string }>) => {
-    if (entries.length === 0 || !props.bucket) return
-    if (uploadingRef.current) {
-      props.onNotify(
-        zh ? '上一批还没有上传完，请稍后再试' : 'The last upload has not finished yet',
-        'err',
-      )
+  /** The one way to choose something. Unsaved edits of the file that is shown are asked about. */
+  const choose = (keys: string[], next: string | null, opts: { wait?: number } = {}) => {
+    const go = () => {
+      onSelectedKeysChange(keys)
+      setLead(next)
+      const file = next !== null && !rows[indexOf.get(next) ?? -1]?.isFolder ? next : null
+      if (file !== inspectedRef.current) inspect(file, opts.wait)
+    }
+    if (next === inspectedRef.current || inspectedRef.current === null) go()
+    else guard(go)
+  }
+  const only = (key: string, wait?: number) => {
+    anchor.current = key
+    choose([key], key, { wait })
+  }
+  const toggle = (key: string) => {
+    anchor.current = key
+    const keys = selected.has(key) ? selectedKeys.filter((k) => k !== key) : [...selectedKeys, key]
+    choose(keys, selected.has(key) ? (keys.at(-1) ?? null) : key)
+  }
+  /** From the last chosen row to this one, as file managers do. */
+  const extendTo = (index: number, wait?: number) => {
+    const from = indexOf.get(anchor.current ?? '') ?? Math.max(0, at)
+    anchor.current ??= rows[from]?.key ?? null
+    const range = rows.slice(Math.min(from, index), Math.max(from, index) + 1)
+    choose(
+      range.map((r) => r.key),
+      rows[index]?.key ?? null,
+      { wait },
+    )
+  }
+  const moveTo = (index: number, extend: boolean) => {
+    const i = Math.max(0, Math.min(rows.length - 1, index))
+    const row = rows[i]
+    if (!row) return
+    virtual.scrollToIndex(i, { align: 'auto' })
+    if (extend) extendTo(i, SETTLE_MS)
+    else only(row.key, SETTLE_MS)
+  }
+
+  // Back in the parent, the folder one comes from is the chosen one.
+  useEffect(() => {
+    const key = cameFrom.current
+    if (!key || !page || !indexOf.has(key)) return
+    cameFrom.current = null
+    anchor.current = key
+    setLead(key)
+    onSelectedKeysChange([key])
+    virtual.scrollToIndex(indexOf.get(key)!, { align: 'auto' })
+  }, [page, indexOf, onSelectedKeysChange, virtual])
+
+  const setInspector = (open: boolean) => {
+    const go = () => {
+      setInspectorOpen(open)
+      if (!open) setExpanded(false)
+      try {
+        localStorage.setItem(INSPECTOR_PREF, open ? 'open' : 'closed')
+      } catch {}
+    }
+    if (open) go()
+    else guard(go)
+  }
+  const goTo = (next: string) => guard(() => props.onPrefixChange(next))
+  const goUp = () => {
+    if (!prefix) return
+    const here = prefix.replace(/\/$/, '')
+    cameFrom.current = prefix
+    goTo(here.slice(0, here.lastIndexOf('/') + 1))
+  }
+  const open = (entry: ObjectEntry, tab: InspectorTab = 'preview') => {
+    if (entry.isFolder) return goTo(entry.key)
+    only(entry.key)
+    inspect(entry.key)
+    setInspectorTab(tab)
+    setInspector(true)
+    setExpanded(true)
+  }
+
+  const consume = useRef(props.onConsumeExternalInspect)
+  consume.current = props.onConsumeExternalInspect
+  const lastExternal = useRef(0)
+  useEffect(() => {
+    const ext = props.externalInspect
+    if (!ext || ext.nonce === lastExternal.current) return
+    lastExternal.current = ext.nonce
+    window.clearTimeout(settle.current)
+    setInspectorOpen(true)
+    setExpanded(Boolean(ext.sql))
+    setInspectorTab(ext.tab ?? 'preview')
+    setInspectorSql(ext.sql ? { key: ext.key, sql: ext.sql, nonce: ext.nonce } : null)
+    setPresign(null)
+    setInspected(ext.key)
+    setLead(ext.key)
+    consume.current?.()
+  }, [props.externalInspect])
+  // A file that was opened from elsewhere is chosen as soon as the list shows it.
+  useEffect(() => {
+    if (lead && lead === inspected && selectedKeys.length === 0 && indexOf.has(lead)) {
+      anchor.current = lead
+      onSelectedKeysChange([lead])
+      virtual.scrollToIndex(indexOf.get(lead)!, { align: 'auto' })
+    }
+    // Only when it arrives: afterwards the person may choose nothing.
+  }, [inspected, page])
+
+  const onInspected = useRef(props.onInspectedKeyChange)
+  onInspected.current = props.onInspectedKeyChange
+  const visible = inspectorOpen ? inspected : null
+  useEffect(() => onInspected.current?.(visible), [visible])
+
+  // ── Actions, always about the selection ──────────────────────────────────────────────────
+  const run = async (intent: Intent) => {
+    if (busy) return null
+    setBusy(true)
+    try {
+      return await changes.run({ conn, bucket, intent })
+    } finally {
+      setBusy(false)
+    }
+  }
+  const split = (entries: ObjectEntry[]) => ({
+    keys: entries.filter((e) => !e.isFolder).map((e) => e.key),
+    prefixes: entries.filter((e) => e.isFolder).map((e) => e.key),
+  })
+
+  const remove = (entries: ObjectEntry[]) => {
+    if (entries.length === 0) return
+    const { keys, prefixes } = split(entries)
+    guard(() => void run({ type: 'delete', items: keys.map((key) => ({ key })), prefixes }))
+  }
+  const createFolder = async () => {
+    const clean = (newFolder ?? '').trim().replace(/^\/+|\/+$/g, '')
+    if (!clean) return
+    const done = await run({ type: 'folder', prefix: `${prefix}${clean}/` })
+    if (done?.status !== 'applied') return
+    setNewFolder(null)
+    cameFrom.current = `${prefix}${clean.split('/')[0]}/`
+  }
+  const startRename = (entry: ObjectEntry) => {
+    const name = entry.key.replace(/\/$/, '').split('/').pop() ?? ''
+    setRenaming({ key: entry.key, name })
+  }
+  const rename = async () => {
+    if (!renaming || busy) return
+    const { key } = renaming
+    const name = renaming.name.trim()
+    const folder = key.endsWith('/')
+    const bare = key.replace(/\/$/, '')
+    const old = bare.slice(bare.lastIndexOf('/') + 1)
+    if (!name || name === old) return setRenaming(null)
+    if (name.includes('/')) {
+      return fail(zh ? '名称里不能有“/”。要换目录，请用“移动到…”。' : 'A name cannot contain "/".')
+    }
+    const next = `${bare.slice(0, bare.length - old.length)}${name}${folder ? '/' : ''}`
+    const to = { destConnectionId: conn, destBucket: bucket }
+    const done = await run(
+      folder
+        ? { type: 'move', prefixes: [key], base: key, destPrefix: next, ...to }
+        : { type: 'move', keys: [key], destKey: next, ...to },
+    )
+    if (done && done.status !== 'applied' && done.status !== 'applying') return
+    setRenaming(null)
+    if (done && placeRef.current === place) cameFrom.current = next
+  }
+  const download = (entries: ObjectEntry[]) => {
+    const [first] = entries
+    if (!first) return
+    if (entries.length === 1 && !first.isFolder) {
+      void triggerSafeDownload(`/api/objects/download${qs({ conn, bucket, key: first.key })}`, {
+        filename: first.name,
+        onError: fail,
+      })
       return
     }
-    const { conn, bucket, prefix } = props
-    const maxBytes = props.maxUploadBytes
+    const here = prefix.replace(/\/$/, '').split('/').pop() || bucket
+    const name = entries.length === 1 ? first.key.replace(/\/$/, '').split('/').pop()! : here
+    void downloadZip({ conn, bucket, ...split(entries), base: prefix, name, lang }, fail).then(
+      (made) => {
+        if (!made) return
+        const count = formatCount(made.objects)
+        const bytes = formatBytes(made.bytes)
+        notify.current(
+          zh ? `正在下载 ${count} 个对象（${bytes}）` : `Downloading ${count} objects (${bytes})`,
+        )
+      },
+    )
+  }
+  const scheme = uriSchemeOf(props.provider)
+  const copyUris = (keys: string[]) =>
+    void copyToClipboard(keys.map((k) => `${scheme}://${bucket}/${k}`).join('\n')).then((ok) =>
+      notify.current(
+        ok ? t(lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
+        ok ? 'ok' : 'err',
+      ),
+    )
+  const ask = (entries: ObjectEntry[]) => {
+    const names = entries
+      .slice(0, 8)
+      .map((e) => e.key)
+      .join(', ')
+    const where = `${scheme}://${bucket}/${prefix}`
+    props.onAskCopilot(
+      zh
+        ? `看看我在 ${where} 选中的 ${entries.length} 项（${names}${entries.length > 8 ? ' 等' : ''}）：内容是什么，有没有问题，可以怎么处理？`
+        : `Look at the ${entries.length} item(s) I selected in ${where} (${names}${entries.length > 8 ? ', …' : ''}): what are they, is anything wrong, and what could be done?`,
+    )
+  }
+
+  const uploading = useRef(false)
+  const uploadEntries = async (entries: Array<{ file: File; relPath: string }>) => {
+    if (entries.length === 0) return
+    if (uploading.current) {
+      fail(zh ? '上一批还没有上传完，请稍后再试' : 'The last upload has not finished yet')
+      return
+    }
+    const max = props.maxUploadBytes
     const fits = entries.filter(({ file, relPath }) => {
-      if (!maxBytes || file.size <= maxBytes) return true
-      const limit = formatBytes(maxBytes)
-      props.onNotify(
-        props.lang === 'zh'
+      if (!max || file.size <= max) return true
+      const limit = formatBytes(max)
+      fail(
+        zh
           ? `${relPath}: 超出单文件上传上限 (${limit})，可通过 SAGENT_MAX_UPLOAD_BYTES 调整`
           : `${relPath}: exceeds the upload limit (${limit}; change it with SAGENT_MAX_UPLOAD_BYTES)`,
-        'err',
       )
       return false
     })
     if (fits.length === 0) return
-    const progress = (i: number, loadedBytes: number, totalBytes: number) =>
-      setUploadProgress({
-        done: i,
-        total: fits.length,
-        current: fits[i]!.relPath,
-        loadedBytes,
-        totalBytes,
-      })
-    uploadingRef.current = true
+    uploading.current = true
+    let since = 0
     try {
       const results = await changes.upload(
         fits.map(({ file, relPath }) => ({
@@ -863,7 +687,11 @@ export function ObjectExplorer(props: {
           body: file,
           contentType: file.type,
         })),
-        progress,
+        (p) => {
+          if (!p.checking) since ||= Date.now()
+          const seconds = (Date.now() - since) / 1000
+          setUpload({ ...p, speed: seconds > 0.5 ? p.bytes / seconds : 0 })
+        },
       )
       const done = fits.filter((_, i) => results[i]?.status === 'applied')
       const failed = fits.filter((_, i) => results[i]?.status !== 'applied')
@@ -873,157 +701,386 @@ export function ObjectExplorer(props: {
           .slice(0, 3)
           .map((f) => f.relPath)
           .join(', ')
-        props.onNotify(
-          props.lang === 'zh'
+        fail(
+          zh
             ? `已上传 ${done.length} 个，${failed.length} 个没有上传：${names}${failed.length > 3 ? ' 等' : ''}`
             : `Uploaded ${done.length}, not uploaded ${failed.length}: ${names}${failed.length > 3 ? ', …' : ''}`,
-          'err',
         )
-        return
+      } else if (done.length > 0) {
+        const what = done.length === 1 ? done[0]!.relPath : formatCount(done.length)
+        props.onNotify(
+          zh
+            ? `已上传 ${what}${done.length > 1 ? ' 个对象' : ''}`
+            : `Uploaded ${what}${done.length > 1 ? ' objects' : ''}`,
+        )
       }
-      if (done.length === 0) return
-      const what = done.length === 1 ? done[0]!.relPath : `${done.length}`
-      props.onNotify(
-        props.lang === 'zh'
-          ? `已上传 ${what}${done.length > 1 ? ' 个对象' : ''}`
-          : `Uploaded ${what}${done.length > 1 ? ' objects' : ''}`,
-      )
     } finally {
-      uploadingRef.current = false
-      setUploadProgress(null)
+      uploading.current = false
+      setUpload(null)
     }
   }
-
-  const run = async (intent: Intent) => {
-    if (busy) return null
-    setBusy(true)
-    try {
-      return await changes.run({ conn: props.conn, bucket: props.bucket, intent })
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const handleCreateFolder = async () => {
-    const clean = newFolderName.trim().replace(/^\/+|\/+$/g, '')
-    if (!clean) return
-    const done = await run({ type: 'folder', prefix: `${props.prefix}${clean}/` })
-    if (done?.status !== 'applied') return
-    setNewFolderName('')
-    setNewFolderOpen(false)
-  }
-
-  const handleDeleteKeys = async (keys: string[]) => {
-    if (keys.length === 0) return
-    const { conn, bucket } = props
-    const done = await run({ type: 'delete', items: keys.map((key) => ({ key })) })
-    if (done?.status !== 'applied') return
-    if (activeScopeRef.current.conn !== conn || activeScopeRef.current.bucket !== bucket) return
-    props.onSelectedKeysChange([])
-    if (inspectedKeyRef.current && keys.includes(inspectedKeyRef.current)) closeInspector()
-  }
-
-  // Empty segments are real: "a//b/" is not "a/b/".
-  const segments = props.prefix.split('/').slice(0, -1)
-  const selectedSet = useMemo(() => new Set(props.selectedKeys), [props.selectedKeys])
-
-  /** Selects the files from the last chosen row to this one, as file managers do. */
-  const extendTo = (index: number) => {
-    const from = rows.findIndex((r) => r.key === anchorRef.current)
-    const start = from < 0 ? Math.max(0, focusedIndex) : from
-    const range = rows.slice(Math.min(start, index), Math.max(start, index) + 1)
-    if (from < 0) anchorRef.current = rows[start]?.key ?? null
-    props.onSelectedKeysChange(range.filter((r) => !r.isFolder).map((r) => r.key))
-  }
-  actionsRef.current = { remove: (keys) => void handleDeleteKeys(keys), extendTo }
-
-  const download = (entry: ObjectEntry) =>
-    void triggerSafeDownload(
-      `/api/objects/download${qs({ conn: props.conn, bucket: props.bucket, key: entry.key })}`,
-      { filename: entry.name, onError: (msg) => onNotifyRef.current(msg, 'err') },
-    )
-  const copyUri = (key: string) =>
-    void copyToClipboard(`${uriScheme}://${props.bucket}/${key}`).then((ok) =>
-      onNotifyRef.current(
-        ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
-        ok ? 'ok' : 'err',
-      ),
+  const picked = (list: FileList | null) =>
+    void uploadEntries(
+      Array.from(list ?? []).map((file) => ({
+        file,
+        relPath: file.webkitRelativePath || file.name,
+      })),
     )
 
-  const menuItems = (entry: ObjectEntry): MenuItem[] => {
-    const copy = { label: t(props.lang, 'copyUri'), icon: Copy, run: () => copyUri(entry.key) }
-    if (entry.isFolder) {
-      return [
-        { label: zh ? '打开' : 'Open', icon: FolderOpen, run: () => goTo(entry.key) },
-        copy,
-        {
-          label: zh ? '看空间与成本' : 'Space and cost',
-          icon: BarChart3,
-          run: () => props.onOpenInsights(entry.key),
-        },
-        {
-          label: zh ? '同步到其他位置' : 'Sync to another place',
-          icon: ArrowRightLeft,
-          run: () => props.onOpenCopySync([], entry.key),
-        },
-      ]
-    }
-    // A right click on one of several selected files is about all of them.
-    const keys = selectedSet.has(entry.key) ? props.selectedKeys : [entry.key]
-    const n = keys.length
-    const all: MenuItem[] = [
-      {
-        label: n > 1 ? `${t(props.lang, 'copy')} (${n})` : t(props.lang, 'copySync'),
-        icon: ArrowRightLeft,
-        run: () => props.onOpenCopySync(keys),
-      },
-      {
-        label: n > 1 ? `${t(props.lang, 'delete')} (${n})` : t(props.lang, 'delete'),
-        icon: Trash2,
-        danger: true,
-        disabled: busy,
-        run: () => void handleDeleteKeys(keys),
-      },
-    ]
-    if (n > 1) return all
+  // ── Menus ────────────────────────────────────────────────────────────────────────────────
+  const uploadItems: MenuItem[] = [
+    { label: zh ? '上传文件…' : 'Upload files…', run: () => filesRef.current?.click() },
+    { label: zh ? '上传目录…' : 'Upload a folder…', run: () => folderRef.current?.click() },
+  ]
+  const placeItems: MenuItem[] = [
+    ...uploadItems,
+    { label: zh ? '新建目录' : 'New folder', run: () => setNewFolder('') },
+    {
+      label: zh ? '刷新' : 'Refresh',
+      hint: mod('R'),
+      sep: true,
+      run: reload,
+    },
+    {
+      label: zh ? '把这里全部拷贝到…' : 'Copy everything here to…',
+      run: () => props.onOpenTransfer({ move: false, keys: [], prefixes: [prefix] }),
+    },
+    {
+      label: zh ? '拷贝此处的地址' : 'Copy the address of this place',
+      run: () => copyUris([prefix]),
+    },
+    {
+      label: zh ? '空间与成本' : 'Space and cost',
+      run: () => props.onOpenInsights(prefix),
+    },
+    {
+      label: zh ? '恢复已删除的文件…' : 'Restore deleted files…',
+      run: props.onOpenDeleted,
+    },
+  ]
+  const itemsFor = (entries: ObjectEntry[]): MenuItem[] => {
+    const [first] = entries
+    if (!first) return placeItems
+    const { keys, prefixes } = split(entries)
+    const n = entries.length
+    const one = n === 1 ? first : null
+    const file = one && !one.isFolder ? one : null
+    const count = zh ? `${n} 项` : `${n} items`
     return [
-      { label: t(props.lang, 'preview'), icon: Eye, run: () => openInspector(entry.key) },
-      ...(isQueryableKey(entry.key)
+      { label: zh ? '打开' : 'Open', hint: '↵', disabled: !one, run: () => open(first) },
+      ...(file && isQueryableKey(file.key)
+        ? [{ label: t(lang, 'sqlQuery'), run: () => open(file, 'sql') }]
+        : []),
+      { label: t(lang, 'download'), run: () => download(entries) },
+      {
+        label: zh ? '重命名' : 'Rename',
+        hint: 'F2',
+        sep: true,
+        disabled: !one || busy,
+        run: () => startRename(first),
+      },
+      {
+        label: zh ? '移动到…' : 'Move to…',
+        disabled: busy,
+        run: () => props.onOpenTransfer({ move: true, keys, prefixes }),
+      },
+      {
+        label: zh ? '拷贝到…' : 'Copy to…',
+        disabled: busy,
+        run: () => props.onOpenTransfer({ move: false, keys, prefixes }),
+      },
+      {
+        label: zh ? '更改存储类型' : 'Change storage class',
+        disabled: keys.length === 0 || prefixes.length > 0 || busy,
+        items: getStorageClassOptions(props.provider).map((sc) => ({
+          label: classLabel(sc, lang),
+          title: sc,
+          run: () => void run({ type: 'storage_class', keys, storageClass: sc }),
+        })),
+      },
+      {
+        label: t(lang, 'copyUri'),
+        hint: mod('C'),
+        sep: true,
+        run: () => copyUris(entries.map((e) => e.key)),
+      },
+      ...(file
         ? [
             {
-              label: t(props.lang, 'sqlQuery'),
-              icon: Database,
-              run: () => openInspector(entry.key, 'sql'),
+              label: t(lang, 'presign'),
+              run: () => {
+                only(file.key)
+                setInspector(true)
+                setPresign({ key: file.key, nonce: Date.now() })
+              },
             },
           ]
         : []),
-      { label: t(props.lang, 'download'), icon: Download, run: () => download(entry) },
-      copy,
+      ...(one?.isFolder
+        ? [
+            {
+              label: zh ? '空间与成本' : 'Space and cost',
+              run: () => props.onOpenInsights(one.key),
+            },
+          ]
+        : []),
+      ...(shell.canAsk ? [{ label: t(lang, 'askAi'), run: () => ask(entries) }] : []),
       {
-        label: t(props.lang, 'presign'),
-        icon: Link2,
-        run: () => openInspector(entry.key, 'preview', true),
+        label: `${t(lang, 'delete')}${n > 1 ? ` ${count}` : ''}…`,
+        hint: IS_MAC ? '⌘⌫' : 'Del',
+        sep: true,
+        disabled: busy,
+        run: () => remove(entries),
       },
-      ...all,
     ]
   }
-
-  const toggleSelect = (key: string) => {
-    anchorRef.current = key
-    const next = new Set(props.selectedKeys)
-    if (next.has(key)) next.delete(key)
-    else next.add(key)
-    props.onSelectedKeysChange([...next])
+  const below = (e: React.MouseEvent<HTMLElement>, items: MenuItem[]) => {
+    const box = e.currentTarget.getBoundingClientRect()
+    setMenu({ x: box.left, y: box.bottom + 4, items })
   }
 
-  const renderSortIcon = (k: SortKey) => {
-    if (sortKey !== k) return <ArrowUpDown className="h-3 w-3 opacity-30" />
-    return sortDir === 'asc' ? (
-      <ArrowUp className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
-    ) : (
-      <ArrowDown className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
-    )
+  // ── Keyboard ─────────────────────────────────────────────────────────────────────────────
+  const focusSearch = () => {
+    setSearchOpen(true)
+    setTimeout(() => {
+      const box = [...document.querySelectorAll<HTMLInputElement>('[data-file-search]')].find(
+        (el) => el.offsetParent !== null,
+      )
+      box?.focus()
+      box?.select()
+    })
   }
+  const onKey = (e: KeyboardEvent) => {
+    // An open menu takes the keys itself.
+    if (props.modalOpen || !shown || menu || e.isComposing) return
+    const cmd = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey
+    const bare = !e.metaKey && !e.ctrlKey && !e.altKey
+    const letter = e.key.toLowerCase()
+    if (cmd && letter === 'f') {
+      e.preventDefault()
+      return focusSearch()
+    }
+    const target = e.target as HTMLElement | null
+    if (isTyping(target) || target?.closest('[role="dialog"]')) return
+    const beside = target?.closest('[data-inspector-panel], [data-agent-panel], aside')
+    const stop = (act: () => void) => {
+      e.preventDefault()
+      act()
+    }
+    if (e.key === 'Escape') {
+      if (expanded) return stop(() => setExpanded(false))
+      if (beside) return stop(() => scrollRef.current?.focus())
+      if (search || searching || filter) return stop(() => changeFilter(''))
+      if (selectedKeys.length > 0) return stop(() => choose([], null))
+      return
+    }
+    if (beside) return
+    // Text that is marked in a panel beside the list is what these are about then.
+    const marked = window.getSelection()?.toString()
+    if (cmd && letter === 'a' && !marked) {
+      return stop(() => {
+        scrollRef.current?.focus()
+        choose(
+          rows.map((r) => r.key),
+          lead ?? rows[0]?.key ?? null,
+        )
+      })
+    }
+    if (cmd && letter === 'c' && !marked && chosen.length > 0) {
+      return stop(() => copyUris(chosen.map((c) => c.key)))
+    }
+    if (e.key === 'Delete' || (IS_MAC && cmd && e.key === 'Backspace')) {
+      if (chosen.length > 0 && !e.repeat) stop(() => remove(chosen))
+      return
+    }
+    const focused = rows[at]
+    if (e.key === 'F2' && focused) return stop(() => startRename(focused))
+    if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+      const row = scrollRef.current?.querySelector(`[data-row="${at}"]`)
+      const box = (row ?? scrollRef.current)?.getBoundingClientRect()
+      if (box) {
+        stop(() =>
+          setMenu({
+            x: box.left + 40,
+            y: row ? box.bottom : box.top + 40,
+            items: itemsFor(chosen),
+          }),
+        )
+      }
+      return
+    }
+    // ⌘↑ and ⌘↓ go out of and into a folder on a Mac.
+    if (IS_MAC && cmd && e.key === 'ArrowUp') return stop(goUp)
+    if (IS_MAC && cmd && e.key === 'ArrowDown' && focused) return stop(() => open(focused))
+    if (!bare) return
+    const button = target?.closest('button, a, input, [role="button"]')
+    const screen = Math.max(1, Math.floor((scrollRef.current?.clientHeight ?? 0) / ROW) - 1)
+    const to = {
+      ArrowDown: at + 1,
+      ArrowUp: at < 0 ? rows.length - 1 : at - 1,
+      PageDown: at + screen,
+      PageUp: at - screen,
+      Home: 0,
+      End: rows.length - 1,
+    }[e.key]
+    if (to !== undefined) {
+      return stop(() => {
+        if (button) scrollRef.current?.focus()
+        moveTo(to, e.shiftKey)
+      })
+    }
+    if (button) return
+    if (e.key === 'Enter' && focused) return stop(() => open(focused))
+    if (e.key === ' ' && Date.now() - typed.current.at > 800) {
+      return stop(() => setInspector(!inspectorOpen))
+    }
+    if (e.key === 'Backspace' && prefix) return stop(goUp)
+    if (e.key === '/') return stop(focusSearch)
+    if (e.key.length === 1) {
+      // Typing goes to the first name that starts like this.
+      const now = Date.now()
+      const text = (now - typed.current.at < 800 ? typed.current.text : '') + letter
+      typed.current = { text, at: now }
+      const i = rows.findIndex((r) => r.name.toLowerCase().startsWith(text))
+      if (i >= 0) stop(() => moveTo(i, false))
+    }
+  }
+  const keyRef = useRef(onKey)
+  keyRef.current = onKey
+  useEffect(() => {
+    const handle = (e: KeyboardEvent) => keyRef.current(e)
+    window.addEventListener('keydown', handle)
+    return () => window.removeEventListener('keydown', handle)
+  }, [])
+
+  const resize = (e: React.PointerEvent<HTMLDivElement>) => {
+    const from = e.clientX + inspectorWidth
+    const el = e.currentTarget
+    el.setPointerCapture(e.pointerId)
+    const most = (el.parentElement?.clientWidth ?? window.innerWidth) - 260
+    el.onpointermove = (ev) =>
+      setInspectorWidth(Math.max(INSPECTOR.min, Math.min(most, from - ev.clientX)))
+    el.onpointerup = () => {
+      el.onpointermove = null
+      el.onpointerup = null
+    }
+  }
+
+  // ── What it looks like ───────────────────────────────────────────────────────────────────
+  // Empty segments are real: "a//b/" is not "a/b/".
+  const segments = prefix.split('/').slice(0, -1)
+  const crumbs = [
+    { label: bucket, to: '' },
+    ...segments.map((seg, i) => ({
+      label: seg || (zh ? '(空)' : '(empty)'),
+      to: `${segments.slice(0, i + 1).join('/')}/`,
+    })),
+  ]
+  const isLake = page?.folders.some((f) => f.name === '_delta_log' || f.name === 'metadata')
+  const partial = Boolean(page?.truncated) && !search
+
+  const searchField = (className: string) => (
+    <div className={`field items-center gap-1.5 ${className}`}>
+      <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+      <input
+        data-file-search
+        value={filter}
+        onChange={(e) => changeFilter(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            void runSearch(filter)
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            if (filter) changeFilter('')
+            else {
+              setSearchOpen(false)
+              scrollRef.current?.focus()
+            }
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            scrollRef.current?.focus()
+            moveTo(0, false)
+          }
+        }}
+        placeholder={zh ? '搜索' : 'Search'}
+        aria-label={zh ? '搜索对象' : 'Search objects'}
+        title={
+          zh
+            ? '输入时筛选已载入的，按回车搜索这里和所有子目录'
+            : 'Filters what is loaded. Enter searches here and in all folders below.'
+        }
+        className="min-w-0 flex-1 bg-transparent outline-none"
+      />
+      {filter && (
+        <button
+          type="button"
+          onClick={() => changeFilter('')}
+          aria-label={zh ? '清除搜索' : 'Clear the search'}
+          className="shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  )
+
+  const grid =
+    'grid grid-cols-[minmax(0,1fr)_76px] items-center gap-x-4 @md:grid-cols-[minmax(0,1fr)_84px_104px] @xl:grid-cols-[minmax(0,1fr)_84px_96px_136px]'
+  const column = (key: SortKey, label: string, className = '') => (
+    <button
+      type="button"
+      role="columnheader"
+      aria-sort={sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+      onClick={() => {
+        if (sortKey === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+        else {
+          setSortKey(key)
+          setSortDir(key === 'size' || key === 'modified' ? 'desc' : 'asc')
+        }
+      }}
+      className={`flex h-7 items-center gap-1 hover:text-[var(--text-primary)] ${className}`}
+    >
+      {label}
+      {sortKey === key &&
+        (sortDir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
+    </button>
+  )
+  const empty = (text: string, action?: ReactNode) => (
+    <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-[var(--text-muted)]">
+      <div className="max-w-md break-words">{text}</div>
+      {action}
+    </div>
+  )
+
+  const count = search
+    ? zh
+      ? `找到 ${formatCount(search.objects.length)} 个，已搜索 ${formatCount(search.scanned)} 个对象${search.truncated ? '（没有搜完）' : ''}`
+      : `${formatCount(search.objects.length)} found in ${formatCount(search.scanned)} objects${search.truncated ? ' (not all)' : ''}`
+    : page
+      ? `${formatCount(rows.length)}${partial ? '+' : ''} ${zh ? '项' : 'items'}`
+      : ''
+  const picks = `${zh ? '已选' : 'Selected'} ${formatCount(chosen.length)}${
+    chosen.some((e) => !e.isFolder)
+      ? `${zh ? '，' : ', '}${formatBytes(chosenBytes)}${chosen.some((e) => e.isFolder) ? (zh ? '（不含目录）' : ' (without folders)') : ''}`
+      : ''
+  }`
+  const cut =
+    partial && (sortKey !== 'name' || sortDir === 'desc')
+      ? zh
+        ? '只排了已载入的部分，向下滚动会继续载入'
+        : 'Only what is loaded is sorted. Scroll down to load more.'
+      : partial && filter.trim()
+        ? zh
+          ? '只筛选了已载入的部分，按回车搜索全部'
+          : 'Only what is loaded is filtered. Press Enter to search everything.'
+        : partial && chosen.length > 1 && chosen.length === rows.length
+          ? zh
+            ? '只选了已载入的部分'
+            : 'Only what is loaded is selected'
+          : ''
 
   return (
     <div
@@ -1043,892 +1100,509 @@ export function ObjectExplorer(props: {
           .then(({ entries, unreadable }) => {
             if (unreadable.length > 0) {
               const names = unreadable.slice(0, 3).join(', ') + (unreadable.length > 3 ? ', …' : '')
-              props.onNotify(
+              fail(
                 zh
                   ? `${unreadable.length} 项无法读取，没有上传：${names}`
                   : `Could not read ${unreadable.length}, not uploaded: ${names}`,
-                'err',
               )
             }
-            if (entries.length > 0) void uploadEntries(entries)
+            void uploadEntries(entries)
           })
-          .catch((err) => props.onNotify(messageOf(err), 'err'))
+          .catch((err) => fail(messageOf(err)))
       }}
     >
-      {/* Frosted Drag Overlay */}
-      {dragOver && (
-        <div className="surface-glass pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-indigo-400/70">
-          <Upload className="mb-2 h-8 w-8 text-indigo-400" />
-          <div className="text-sm font-medium">
-            {t(props.lang, 'dropToUpload')} {props.bucket}/{props.prefix}
+      <Toolbar
+        tabs
+        title={
+          <div className="flex min-w-0 items-center overflow-hidden whitespace-nowrap">
+            {crumbs.map((c, i) => (
+              <span key={c.to} className="flex min-w-0 items-center">
+                {i > 0 && (
+                  <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-60" />
+                )}
+                <button
+                  type="button"
+                  title={c.label}
+                  aria-current={i === crumbs.length - 1 ? 'location' : undefined}
+                  onClick={() => goTo(c.to)}
+                  className={`min-w-0 truncate rounded px-1 py-0.5 hover:bg-[var(--bg-hover)] ${
+                    i === crumbs.length - 1 ? 'font-semibold' : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {c.label}
+                </button>
+              </span>
+            ))}
           </div>
-          <div className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-            {zh ? '支持单文件、多文件与整个文件夹直接拖入' : 'Supports files and entire folders'}
-          </div>
-        </div>
-      )}
-
-      {/* ONE Unified, Ultra-Clean 52px Workspace Header */}
-      <header
-        data-tauri-drag-region="deep"
-        className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b px-3 sm:gap-3 sm:px-5"
-        style={{ borderColor: 'var(--border-subtle)' }}
+        }
       >
-        <div className="group flex min-w-0 flex-1 items-center gap-1 overflow-hidden whitespace-nowrap text-[13px]">
-          {props.headerLeading}
-          <button
-            type="button"
-            onClick={() => goTo('')}
-            title={props.bucket}
-            className={`btn-ghost min-w-0 truncate rounded-lg px-1.5 py-1 font-semibold tracking-[-0.015em] sm:shrink-0 sm:px-2 ${
-              segments.length > 0 ? 'max-w-[116px] sm:max-w-none' : ''
-            }`}
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {props.bucket}
-          </button>
-          {segments.map((seg, i) => {
-            const target = `${segments.slice(0, i + 1).join('/')}/`
-            return (
-              <span key={target} className="flex min-w-0 items-center gap-0.5">
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-30" />
-                <button
-                  type="button"
-                  onClick={() => goTo(target)}
-                  className="btn-ghost truncate rounded-lg px-1.5 py-1 font-medium"
-                >
-                  {seg || (zh ? '(空)' : '(empty)')}
-                </button>
-              </span>
+        <button
+          type="button"
+          onClick={(e) => below(e, uploadItems)}
+          title={t(lang, 'upload')}
+          aria-label={t(lang, 'upload')}
+          aria-haspopup="menu"
+          className="icon-btn"
+        >
+          <Upload className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setNewFolder('')}
+          title={t(lang, 'newFolder')}
+          aria-label={t(lang, 'newFolder')}
+          className="icon-btn hidden @3xl/bar:inline-flex"
+        >
+          <FolderPlus className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          disabled={chosen.length === 0}
+          onClick={() => download(chosen)}
+          title={t(lang, 'download')}
+          aria-label={t(lang, 'download')}
+          className="icon-btn hidden @3xl/bar:inline-flex"
+        >
+          <Download className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          disabled={chosen.length === 0 || busy}
+          onClick={() => remove(chosen)}
+          title={t(lang, 'delete')}
+          aria-label={t(lang, 'delete')}
+          className="icon-btn hidden @3xl/bar:inline-flex"
+        >
+          <Trash2 className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={(e) =>
+            below(
+              e,
+              chosen.length > 0
+                ? [...itemsFor(chosen), ...placeItems.map((m, i) => ({ ...m, sep: i === 0 }))]
+                : placeItems,
             )
-          })}
-          {page && !searchState && (
-            <span
-              className="ml-1 hidden shrink-0 font-mono-num text-[11px] sm:inline"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              {page.folders.length + page.objects.length}
-            </span>
-          )}
-          {recursiveMode && !searchState && !searching && filter.trim() && (
-            <span className="ml-1.5 hidden shrink-0 text-[11px] text-indigo-600 sm:inline dark:text-indigo-300">
-              {zh ? '按回车搜索' : 'Press Enter to search'}
-            </span>
-          )}
-          {searchState && (
-            <span className="ml-1.5 hidden shrink-0 items-center gap-1.5 sm:inline-flex">
-              <span
-                className="font-mono-num text-[11px]"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                {zh
-                  ? `${searchState.objects.length} 命中 · 已扫 ${searchState.scanned}`
-                  : `${searchState.objects.length} found · ${searchState.scanned} scanned`}
-              </span>
-              {searchState.truncated && (
-                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                  {zh ? '未搜完' : 'Not all searched'}
-                </span>
-              )}
-            </span>
-          )}
-          {props.onOpenLakehouse &&
-            page?.folders.some(
-              (f) =>
-                f.name === '_delta_log' ||
-                f.name === 'metadata' ||
-                f.name === 'delta_orders' ||
-                f.name === 'iceberg_events',
-            ) && (
-              <button
-                type="button"
-                onClick={props.onOpenLakehouse}
-                title={t(props.lang, 'lakehouseTitle')}
-                className="ml-1 hidden shrink-0 items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 transition hover:bg-violet-500/18 dark:text-violet-300 md:inline-flex"
-              >
-                <Table2 className="h-3 w-3" />
-                {t(props.lang, 'lakehouse')}
-              </button>
-            )}
-          <button
-            type="button"
-            title={t(props.lang, 'copyUri')}
-            aria-label={t(props.lang, 'copyUri')}
-            onClick={() => {
-              void copyToClipboard(`${uriScheme}://${props.bucket}/${props.prefix}`).then((ok) =>
-                onNotifyRef.current(
-                  ok ? t(props.lang, 'copied') : zh ? '剪贴板写入失败' : 'Copy failed',
-                  ok ? 'ok' : 'err',
-                ),
-              )
-            }}
-            className="btn-ghost ml-0.5 hidden shrink-0 rounded-md p-1 opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 sm:inline-flex"
-          >
-            <Copy className="h-3 w-3" />
-          </button>
-        </div>
+          }
+          title={zh ? '更多操作' : 'More actions'}
+          aria-label={zh ? '更多操作' : 'More actions'}
+          aria-haspopup="menu"
+          className="icon-btn"
+        >
+          <MoreHorizontal className="h-4 w-4" />
+        </button>
+        {searchField('hidden w-40 @4xl/bar:flex')}
+        <button
+          type="button"
+          onClick={() => (searchOpen ? setSearchOpen(false) : focusSearch())}
+          aria-pressed={searchOpen}
+          title={zh ? '搜索' : 'Search'}
+          aria-label={zh ? '搜索' : 'Search'}
+          className="icon-btn @4xl/bar:hidden"
+        >
+          <Search className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setInspector(!inspectorOpen)}
+          aria-pressed={inspectorOpen}
+          title={zh ? '预览栏（空格）' : 'Preview panel (Space)'}
+          aria-label={zh ? '预览栏' : 'Preview panel'}
+          className="icon-btn max-sm:hidden"
+        >
+          <PanelRight className="h-4 w-4" />
+        </button>
+      </Toolbar>
+      <input
+        ref={filesRef}
+        data-testid="upload-files"
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          picked(e.target.files)
+          e.target.value = ''
+        }}
+      />
+      <input
+        ref={folderRef}
+        data-testid="upload-folder"
+        type="file"
+        multiple
+        className="hidden"
+        {...{ webkitdirectory: '' }}
+        onChange={(e) => {
+          picked(e.target.files)
+          e.target.value = ''
+        }}
+      />
 
-        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-          {/* Compact Search Toggle (<lg keeps 390px mobile & 768px tablet headers clean with zero bucket truncation) */}
-          <button
-            type="button"
-            onClick={() => {
-              const next = !mobileSearchOpen
-              setMobileSearchOpen(next)
-              if (next) setTimeout(() => mobileSearchInputRef.current?.focus(), 20)
-            }}
-            title={t(props.lang, 'searchPlaceholder')}
-            aria-label={zh ? '搜索对象' : 'Search objects'}
-            className={`flex h-8 w-8 items-center justify-center rounded-xl transition lg:hidden ${
-              mobileSearchOpen || filter || recursiveMode
-                ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                : 'btn-ghost'
-            }`}
-          >
-            <Search className="h-3.5 w-3.5" />
-          </button>
-
-          {/* Desktop Whisper-Quiet Search Capsule (reveals All-Bucket toggle on focus or active) */}
+      <div className="@container/main flex min-h-0 flex-1 flex-col">
+        {searchOpen && (
           <div
-            className="hidden items-center overflow-hidden rounded-xl border transition focus-within:border-indigo-500/60 lg:flex"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+            className="border-b px-3 py-2 @4xl/main:hidden"
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <Search
-              className="pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0"
-              style={{ color: 'var(--text-muted)' }}
-            />
-            <input
-              ref={searchInputRef}
-              value={filter}
-              onFocus={() => setSearchFocused(true)}
-              onBlur={() => setSearchFocused(false)}
-              onChange={(e) => changeFilter(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && recursiveMode && !e.nativeEvent.isComposing) {
-                  void runRecursiveSearch(filter)
-                } else if (e.key === 'Escape') {
-                  e.preventDefault()
-                  searchInputRef.current?.blur()
-                }
-              }}
-              placeholder={
-                recursiveMode
-                  ? t(props.lang, 'searchAllPlaceholder')
-                  : t(props.lang, 'searchPlaceholder')
-              }
-              className="w-36 bg-transparent px-2 py-1 text-[12px] outline-none transition-[width] focus:w-44"
-              style={{ color: 'var(--text-primary)' }}
-            />
-            {(searchFocused || recursiveMode || filter.length > 0) && (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                title={zh ? '切换全桶递归搜索' : 'Toggle recursive search'}
-                onClick={toggleRecursive}
-                className={`flex items-center gap-1 border-l px-2 py-1 text-[11px] font-medium transition ${
-                  recursiveMode
-                    ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                    : 'btn-ghost'
-                }`}
-                style={{ borderColor: 'var(--border-subtle)' }}
-              >
-                <Globe className={`h-3 w-3 ${searching ? 'animate-spin' : ''}`} />
-                {t(props.lang, 'allBucket')}
-              </button>
-            )}
+            {searchField('flex')}
           </div>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files) {
-                void uploadEntries(
-                  Array.from(e.target.files).map((file) => ({ file, relPath: file.name })),
-                )
-              }
-              e.target.value = ''
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            title={t(props.lang, 'upload')}
-            className="btn-primary flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium sm:px-3"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">{t(props.lang, 'upload')}</span>
-          </button>
-
-          {/* Mobile Secondary Actions Overflow Trigger (New Folder / Copy Sync / Refresh) */}
-          <div className="relative sm:hidden">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation()
-                setMobileActionsOpen((v) => !v)
-              }}
-              title={zh ? '更多操作' : 'More actions'}
-              aria-label={zh ? '更多操作' : 'More actions'}
-              className={`flex h-8 w-8 items-center justify-center rounded-xl transition ${
-                mobileActionsOpen
-                  ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                  : 'btn-ghost'
-              }`}
-            >
-              <MoreHorizontal className="h-4 w-4" />
-            </button>
-            {mobileActionsOpen && (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="surface-glass animate-modal absolute top-10 right-0 z-40 w-44 rounded-xl p-1 text-xs"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileActionsOpen(false)
-                    setNewFolderOpen((v) => !v)
-                  }}
-                  className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left"
-                >
-                  <FolderPlus className="h-3.5 w-3.5 text-indigo-500" />
-                  {t(props.lang, 'newFolder')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileActionsOpen(false)
-                    props.onOpenCopySync(props.selectedKeys)
-                  }}
-                  className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left"
-                >
-                  <ArrowRightLeft className="h-3.5 w-3.5" />
-                  {t(props.lang, 'copySync')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileActionsOpen(false)
-                    void reload()
-                  }}
-                  className="btn-ghost flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                  {t(props.lang, 'refresh')}
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Desktop Borderless Whisper-Quiet Action Icons */}
-          <div className="hidden items-center gap-0.5 sm:inline-flex">
-            <button
-              type="button"
-              onClick={() => setNewFolderOpen((v) => !v)}
-              title={t(props.lang, 'newFolder')}
-              className="btn-ghost rounded-lg p-1.5"
-            >
-              <FolderPlus className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => props.onOpenCopySync(props.selectedKeys)}
-              title={t(props.lang, 'copySync')}
-              className="btn-ghost rounded-lg p-1.5"
-            >
-              <ArrowRightLeft className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void reload()}
-              title={t(props.lang, 'refresh')}
-              className="btn-ghost rounded-lg p-1.5"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
-
-          {props.headerTrailing}
-        </div>
-      </header>
-
-      {/* Expandable Compact Search Bar (<lg) */}
-      {(mobileSearchOpen || searchState) && (
-        <div
-          className="flex flex-wrap items-center gap-2 border-b px-3 py-2 lg:hidden"
-          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
-        >
+        )}
+        {search?.truncated && search.coverage && (
           <div
-            className="flex min-w-0 flex-1 items-center overflow-hidden rounded-xl border transition focus-within:border-indigo-500/60"
-            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+            data-testid="search-coverage"
+            className="border-b px-4 py-1.5 text-[11px] break-words text-[var(--text-secondary)]"
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <Search
-              className="pointer-events-none ml-2.5 h-3.5 w-3.5 shrink-0"
-              style={{ color: 'var(--text-muted)' }}
-            />
-            <input
-              ref={mobileSearchInputRef}
-              value={filter}
-              onChange={(e) => changeFilter(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && recursiveMode && !e.nativeEvent.isComposing) {
-                  void runRecursiveSearch(filter)
-                } else if (e.key === 'Escape') {
-                  e.preventDefault()
-                  setMobileSearchOpen(false)
-                }
-              }}
-              placeholder={
-                recursiveMode
-                  ? t(props.lang, 'searchAllPlaceholder')
-                  : t(props.lang, 'searchPlaceholder')
-              }
-              className="min-w-0 flex-1 bg-transparent px-2 py-1.5 text-[12px] outline-none"
-              style={{ color: 'var(--text-primary)' }}
-            />
-            <button
-              type="button"
-              onClick={toggleRecursive}
-              className={`flex shrink-0 items-center gap-1 border-l px-2.5 py-1.5 text-[11px] font-medium transition ${
-                recursiveMode
-                  ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                  : 'btn-ghost'
-              }`}
-              style={{ borderColor: 'var(--border-subtle)' }}
-            >
-              <Globe className={`h-3 w-3 ${searching ? 'animate-spin' : ''}`} />
-              {t(props.lang, 'allBucket')}
-            </button>
+            {serverText(search.coverage)}
           </div>
-          {searchState && (
-            <div className="flex w-full items-center gap-1.5 text-[11px]">
-              <span
-                className="rounded-full px-2 py-0.5 font-mono-num"
-                style={{ backgroundColor: 'var(--bg-panel)', color: 'var(--text-secondary)' }}
-              >
-                {zh
-                  ? `${searchState.objects.length} 命中 · 已扫 ${searchState.scanned}`
-                  : `${searchState.objects.length} found · ${searchState.scanned} scanned`}
-              </span>
-              {searchState.truncated && (
-                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono-num text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                  {zh ? '未搜完' : 'Not all searched'}
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {searchState?.truncated && searchState.coverage && (
-        <div
-          data-testid="search-coverage"
-          className="break-words border-b px-4 py-1.5 text-[12px] text-amber-800 dark:text-amber-300"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
-          {serverText(searchState.coverage)}
-        </div>
-      )}
-
-      {/* Inline New Folder Bar */}
-      {newFolderOpen && (
-        <div
-          className="flex flex-wrap items-center gap-2 border-b px-3 py-2.5 sm:px-5"
-          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
-        >
-          <input
-            autoFocus
-            value={newFolderName}
-            onChange={(e) => setNewFolderName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleCreateFolder()
-              else if (e.key === 'Escape') {
-                e.preventDefault()
-                setNewFolderOpen(false)
-              }
-            }}
-            placeholder={zh ? '输入新目录名...' : 'folder-name'}
-            className="min-w-0 flex-1 rounded-xl border px-3 py-1.5 text-xs outline-none focus:border-indigo-500 sm:w-64 sm:flex-none"
-            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
-          />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleCreateFolder()}
-            className="btn-primary rounded-xl px-3.5 py-1.5 text-xs font-medium"
-          >
-            {busy ? t(props.lang, 'saving') : t(props.lang, 'create')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setNewFolderOpen(false)}
-            className="btn-ghost rounded-xl px-2.5 py-1.5 text-xs"
-          >
-            {t(props.lang, 'cancel')}
-          </button>
-        </div>
-      )}
-
-      {/* Main Split: Borderless Floating Pill File List + Modular ObjectInspector */}
-      <div className="relative flex flex-1 overflow-hidden">
-        {!inspectorExpanded && (
-          <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-            {/* Whisper-Quiet Responsive Column Headers */}
+        )}
+        <div className="relative flex min-h-0 flex-1">
+          <div className="@container flex min-w-0 flex-1 flex-col">
             <div
-              className={`grid items-center px-3 pt-3 pb-1.5 text-[11px] font-medium select-none sm:px-6 ${
-                inspectedKey
-                  ? 'grid-cols-[26px_minmax(0,1fr)_72px]'
-                  : 'grid-cols-[26px_minmax(0,1fr)_68px_32px] sm:grid-cols-[26px_minmax(0,1fr)_82px_104px_32px] lg:grid-cols-[26px_minmax(0,1fr)_92px_120px_108px_88px]'
-              }`}
-              style={{ color: 'var(--text-muted)' }}
+              role="row"
+              className={`chrome ${grid} shrink-0 border-b px-4 text-[11px]`}
+              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
             >
-              <div />
-              <button
-                type="button"
-                onClick={() => toggleSort('name')}
-                className="flex items-center gap-1 text-left transition hover:text-indigo-500 dark:hover:text-indigo-400"
-              >
-                {t(props.lang, 'colName')} {renderSortIcon('name')}
-              </button>
-              <button
-                type="button"
-                onClick={() => toggleSort('size')}
-                className="flex items-center justify-end gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400"
-              >
-                {t(props.lang, 'colSize')} {renderSortIcon('size')}
-              </button>
-              {!inspectedKey && (
-                <button
-                  type="button"
-                  onClick={() => toggleSort('class')}
-                  className="hidden items-center justify-center gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400 sm:flex"
-                >
-                  {t(props.lang, 'colClass')} {renderSortIcon('class')}
-                </button>
-              )}
-              {!inspectedKey && (
-                <button
-                  type="button"
-                  onClick={() => toggleSort('modified')}
-                  className="hidden items-center justify-end gap-1 transition hover:text-indigo-500 dark:hover:text-indigo-400 lg:flex"
-                >
-                  {t(props.lang, 'colModified')} {renderSortIcon('modified')}
-                </button>
-              )}
-              {!inspectedKey && <div />}
+              {column('name', t(lang, 'colName'))}
+              {column('size', t(lang, 'colSize'), 'justify-end')}
+              {column('class', t(lang, 'colClass'), 'hidden @md:flex')}
+              {column('modified', t(lang, 'colModified'), 'hidden @xl:flex')}
             </div>
-
-            {error ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-                <div className="max-w-md text-xs text-rose-600 dark:text-rose-400">{error}</div>
-                <button
-                  type="button"
-                  onClick={() => void loadList()}
-                  className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  {zh ? '重试加载' : 'Retry'}
-                </button>
-              </div>
-            ) : (
-              <div ref={scrollRef} className="flex-1 overflow-y-auto px-2 pb-16 sm:px-3">
-                {loading && rows.length === 0 ? (
-                  <div className="space-y-1.5 px-2 pt-1">
-                    {[0, 1, 2, 3, 4, 5].map((k) => (
+            <div
+              ref={scrollRef}
+              role="grid"
+              aria-multiselectable="true"
+              aria-label={zh ? '文件列表' : 'Files'}
+              tabIndex={-1}
+              data-autofocus-list
+              onFocus={() => setHasKeys(true)}
+              onBlur={(e) => setHasKeys(!e.relatedTarget)}
+              onScroll={(e) => {
+                if (shown && !search) rememberScroll(place, e.currentTarget.scrollTop)
+              }}
+              onMouseDown={(e) => {
+                if (e.button === 0 && !(e.target as HTMLElement).closest('[data-row]')) {
+                  setNewFolder(null)
+                  choose([], null)
+                }
+              }}
+              onContextMenu={(e) => {
+                if ((e.target as HTMLElement).closest('[data-row]')) return
+                e.preventDefault()
+                setMenu({ ...menuPoint(e), items: placeItems })
+              }}
+              className="min-h-0 flex-1 overflow-y-auto px-2 pb-7 outline-none select-none"
+            >
+              {newFolder !== null && (
+                <div className="flex h-7 items-center gap-2 px-2">
+                  <Folder className="h-4 w-4 shrink-0 text-[var(--accent-text)]" />
+                  <input
+                    autoFocus
+                    value={newFolder}
+                    disabled={busy}
+                    onChange={(e) => setNewFolder(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) return
+                      if (e.key === 'Enter') void createFolder()
+                      else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setNewFolder(null)
+                      }
+                    }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    placeholder={zh ? '目录名，回车创建' : 'Folder name, Enter creates it'}
+                    aria-label={zh ? '新目录名' : 'Name of the new folder'}
+                    className="field h-6 min-w-0 flex-1"
+                  />
+                </div>
+              )}
+              {error ? (
+                empty(
+                  error,
+                  <button type="button" onClick={() => void load(place)} className="btn">
+                    {zh ? '重试' : 'Retry'}
+                  </button>,
+                )
+              ) : !page ? (
+                <div className="animate-pulse" aria-hidden="true">
+                  {Array.from({ length: 12 }, (_, i) => (
+                    <div key={i} className="flex h-7 items-center gap-2 px-2">
+                      <div className="h-4 w-4 rounded bg-current opacity-5" />
                       <div
-                        key={k}
-                        className="flex h-[44px] items-center justify-between rounded-xl px-2.5"
+                        className="h-3 rounded bg-current opacity-5"
+                        style={{ width: 120 + ((i * 37) % 110) }}
+                      />
+                    </div>
+                  ))}
+                </div>
+              ) : rows.length === 0 ? (
+                search ? (
+                  empty(zh ? '没有找到' : 'Nothing found')
+                ) : filter.trim() ? (
+                  empty(
+                    zh ? '已载入的对象里没有匹配的。' : 'No match in what is loaded.',
+                    <button type="button" onClick={() => void runSearch(filter)} className="btn">
+                      {zh ? '搜索这里和所有子目录' : 'Search here and in all folders below'}
+                    </button>,
+                  )
+                ) : checking ? null : newFolder !== null ? null : (
+                  empty(
+                    prefix
+                      ? zh
+                        ? '这个目录是空的。把文件或目录拖进来就会上传。'
+                        : 'This folder is empty. Drop files or folders here to upload them.'
+                      : zh
+                        ? '这个桶是空的。把文件或目录拖进来就会上传。'
+                        : 'This bucket is empty. Drop files or folders here to upload them.',
+                    <button type="button" onClick={(e) => below(e, uploadItems)} className="btn">
+                      {t(lang, 'upload')}…
+                    </button>,
+                  )
+                )
+              ) : (
+                <div className="relative" style={{ height: virtual.getTotalSize() }}>
+                  {virtual.getVirtualItems().map((v) => {
+                    const entry = rows[v.index]!
+                    const on = selected.has(entry.key)
+                    const before = on && selected.has(rows[v.index - 1]?.key ?? '')
+                    const after = on && selected.has(rows[v.index + 1]?.key ?? '')
+                    const edit = renaming?.key === entry.key ? renaming : null
+                    return (
+                      <div
+                        key={entry.key}
+                        data-row={v.index}
+                        role="row"
+                        aria-selected={on}
+                        style={{ height: ROW, transform: `translateY(${v.start}px)` }}
+                        className={`absolute inset-x-0 top-0 px-2 ${grid} ${
+                          before ? '' : 'rounded-t-lg'
+                        } ${after ? '' : 'rounded-b-lg'} ${
+                          on
+                            ? hasKeys
+                              ? 'row-selected'
+                              : 'row-selected-away'
+                            : 'hover:bg-[var(--bg-hover)]'
+                        }`}
+                        onMouseDown={(e) => {
+                          if (e.button !== 0 || edit) return
+                          e.preventDefault()
+                          scrollRef.current?.focus({ preventScroll: true })
+                          if (renaming) setRenaming(null)
+                          if (e.shiftKey) return extendTo(v.index)
+                          if (e.metaKey || e.ctrlKey) return toggle(entry.key)
+                          if (entry.isFolder) readEarly({ conn, bucket, prefix: entry.key })
+                          only(entry.key)
+                        }}
+                        onClick={(e) => {
+                          // There is no double tap on a phone.
+                          if (edit || window.innerWidth >= 640) return
+                          if (!e.shiftKey && !e.metaKey && !e.ctrlKey) open(entry)
+                        }}
+                        onDoubleClick={() => {
+                          if (!edit) open(entry)
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          const about = on ? chosen : [entry]
+                          if (!on) only(entry.key)
+                          setMenu({ ...menuPoint(e), items: itemsFor(about) })
+                        }}
                       >
-                        <div className="flex items-center gap-3">
-                          <div className="h-4 w-4 animate-pulse rounded bg-current opacity-10" />
-                          <div
-                            className="h-3.5 animate-pulse rounded bg-current opacity-10"
-                            style={{ width: `${120 + ((k * 37) % 110)}px` }}
-                          />
+                        <div className="flex min-w-0 items-center gap-2">
+                          <FileIcon entry={entry} />
+                          {edit ? (
+                            <input
+                              autoFocus
+                              value={edit.name}
+                              disabled={busy}
+                              aria-label={zh ? '新名称' : 'New name'}
+                              onFocus={(e) => {
+                                const dot = entry.isFolder ? -1 : edit.name.lastIndexOf('.')
+                                e.target.setSelectionRange(0, dot > 0 ? dot : edit.name.length)
+                              }}
+                              onChange={(e) =>
+                                setRenaming({ key: entry.key, name: e.target.value })
+                              }
+                              onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing) return
+                                if (e.key === 'Enter') void rename()
+                                else if (e.key === 'Escape') {
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  setRenaming(null)
+                                }
+                              }}
+                              onBlur={() => {
+                                if (!busy) setRenaming(null)
+                              }}
+                              className="h-6 min-w-0 flex-1 rounded border border-[var(--accent)] bg-[var(--bg-panel)] px-1.5 !text-[var(--text-primary)] outline-none"
+                            />
+                          ) : (
+                            <span className="truncate" title={entry.name}>
+                              {entry.name || (zh ? '(空名称)' : '(empty name)')}
+                            </span>
+                          )}
                         </div>
-                        <div className="h-3 w-12 animate-pulse rounded bg-current opacity-8" />
+                        <span className="text-right text-[var(--text-secondary)]">
+                          {entry.isFolder ? '—' : formatBytes(entry.size)}
+                        </span>
+                        <span
+                          className="hidden truncate text-[var(--text-secondary)] @md:block"
+                          title={entry.storageClass}
+                        >
+                          {classLabel(entry.storageClass, lang)}
+                        </span>
+                        <span className="hidden truncate text-[var(--text-secondary)] @xl:block">
+                          {entry.isFolder ? '—' : formatDateTime(entry.lastModified)}
+                        </span>
                       </div>
-                    ))}
-                  </div>
-                ) : rows.length === 0 && !loading ? (
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {inspectorOpen && (
+            <>
+              <div
+                onPointerDown={resize}
+                title={zh ? '拖动调整宽度' : 'Drag to change the width'}
+                className="relative z-10 -mr-1 hidden w-1 shrink-0 cursor-col-resize sm:block"
+              />
+              <section
+                data-inspector-panel
+                aria-label={zh ? '预览' : 'Preview'}
+                style={
+                  {
+                    '--w': `min(${inspectorWidth}px, 60%)`,
+                    borderColor: 'var(--border-subtle)',
+                  } as CSSProperties
+                }
+                className={`flex min-w-0 shrink-0 flex-col overflow-hidden border-l bg-[var(--bg-canvas)] ${
+                  expanded ? 'absolute inset-0 z-20 border-l-0' : 'w-[var(--w)] max-sm:hidden'
+                }`}
+              >
+                {chosen.length > 1 && (
                   <div
-                    className="flex h-64 flex-col items-center justify-center gap-2.5 text-xs"
-                    style={{ color: 'var(--text-muted)' }}
+                    data-testid="selection-summary"
+                    className="shrink-0 border-b px-4 py-3"
+                    style={{ borderColor: 'var(--border-subtle)' }}
                   >
-                    <Folder className="h-9 w-9 opacity-25" />
-                    <div>
-                      {recursiveMode && !searchState && filter.trim()
-                        ? zh
-                          ? '已载入的对象里没有匹配，按回车搜索整个桶。'
-                          : 'No match in what is loaded. Press Enter to search the whole bucket.'
-                        : searchState || filter.trim()
-                          ? t(props.lang, 'noSearchMatch')
-                          : t(props.lang, 'emptyPrefix')}
+                    <div className="text-base font-semibold">
+                      {zh ? `已选 ${chosen.length} 项` : `${chosen.length} items selected`}
+                    </div>
+                    <div className="text-[var(--text-muted)]">
+                      {formatBytes(chosenBytes)}
+                      {chosen.some((e) => e.isFolder) &&
+                        (zh ? '，不含目录里的内容' : ', without what is in the folders')}
+                    </div>
+                  </div>
+                )}
+                {inspected ? (
+                  <ObjectInspector
+                    lang={lang}
+                    conn={conn}
+                    provider={props.provider}
+                    bucket={bucket}
+                    objectKey={inspected}
+                    initialTab={inspectorTab}
+                    initialSql={inspectorSql}
+                    presignRequest={presign}
+                    expanded={expanded}
+                    canAsk={shell.canAsk}
+                    onToggleExpanded={() => setExpanded((v) => !v)}
+                    onClose={() =>
+                      window.innerWidth < 640 ? setExpanded(false) : setInspector(false)
+                    }
+                    onDownload={() => download(chosen.length > 0 ? chosen : [])}
+                    onNotify={props.onNotify}
+                    refreshNonce={props.refreshNonce}
+                  />
+                ) : rows[at]?.isFolder ? (
+                  <div className="space-y-3 p-4">
+                    <div className="text-base font-semibold break-all">{rows[at]!.name}</div>
+                    <div className="flex flex-wrap gap-2">
+                      <button type="button" onClick={() => open(rows[at]!)} className="btn">
+                        {zh ? '打开' : 'Open'}
+                      </button>
+                      <button type="button" onClick={() => download(chosen)} className="btn">
+                        {t(lang, 'download')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => props.onOpenInsights(rows[at]!.key)}
+                        className="btn"
+                      >
+                        {zh ? '空间与成本' : 'Space and cost'}
+                      </button>
                     </div>
                   </div>
                 ) : (
-                  <div
-                    style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative' }}
-                  >
-                    {rowVirtualizer.getVirtualItems().map((vRow) => {
-                      const entry = rows[vRow.index]!
-                      const isSelected = selectedSet.has(entry.key)
-                      const isInspected = inspectedKey === entry.key
-                      const isFocused = focusedIndex === vRow.index
-                      return (
-                        <div
-                          key={entry.key}
-                          data-row={vRow.index}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: '100%',
-                            height: `${vRow.size - 2}px`,
-                            transform: `translateY(${vRow.start}px)`,
-                            backgroundColor:
-                              isInspected || isSelected
-                                ? 'var(--accent-soft)'
-                                : isFocused
-                                  ? 'var(--bg-hover)'
-                                  : undefined,
-                          }}
-                          className={`group grid cursor-pointer items-center rounded-xl px-2 text-[13px] transition-colors hover:bg-black/[0.035] dark:hover:bg-white/[0.045] sm:px-3 ${
-                            isFocused ? 'ring-1 ring-inset ring-indigo-500/35' : ''
-                          } ${
-                            inspectedKey
-                              ? 'grid-cols-[26px_minmax(0,1fr)_72px]'
-                              : 'grid-cols-[26px_minmax(0,1fr)_68px_32px] sm:grid-cols-[26px_minmax(0,1fr)_82px_104px_32px] lg:grid-cols-[26px_minmax(0,1fr)_92px_120px_108px_88px]'
-                          }`}
-                          onMouseDown={(e) => {
-                            // Shift would mark the text between the two clicks.
-                            if (e.shiftKey) e.preventDefault()
-                          }}
-                          onClick={(e) => {
-                            setFocusedIndex(vRow.index)
-                            if (e.shiftKey) return extendTo(vRow.index)
-                            if (e.metaKey || e.ctrlKey) {
-                              if (!entry.isFolder) toggleSelect(entry.key)
-                              return
-                            }
-                            anchorRef.current = entry.key
-                            if (entry.isFolder) goTo(entry.key)
-                            else openInspector(entry.key)
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault()
-                            setFocusedIndex(vRow.index)
-                            setCtxMenu({ ...menuPoint(e), entry })
-                          }}
-                        >
-                          <div onClick={(e) => e.stopPropagation()}>
-                            {!entry.isFolder && (
-                              <input
-                                type="checkbox"
-                                checked={isSelected}
-                                aria-label={zh ? `选择 ${entry.name}` : `Select ${entry.name}`}
-                                onChange={(e) => {
-                                  if ((e.nativeEvent as MouseEvent).shiftKey) extendTo(vRow.index)
-                                  else toggleSelect(entry.key)
-                                }}
-                                className={`h-3.5 w-3.5 cursor-pointer rounded accent-indigo-500 transition ${
-                                  isSelected
-                                    ? 'opacity-100'
-                                    : props.selectedKeys.length > 0
-                                      ? 'opacity-55 hover:opacity-100'
-                                      : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
-                                }`}
-                              />
-                            )}
-                          </div>
-                          <div className="flex min-w-0 items-center gap-2.5 pr-1.5 sm:pr-2">
-                            {fileIconTile(entry)}
-                            <span
-                              className={`truncate ${
-                                entry.isFolder ? 'font-medium' : 'font-normal'
-                              }`}
-                            >
-                              {entry.name || (zh ? '(空名称)' : '(empty name)')}
-                            </span>
-                          </div>
-                          <div
-                            className="font-mono-num text-right text-[12px]"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {entry.isFolder ? '—' : formatBytes(entry.size)}
-                          </div>
-                          {!inspectedKey && (
-                            <div className="hidden justify-center sm:flex">
-                              {entry.isFolder ? null : classBadge(entry.storageClass)}
-                            </div>
-                          )}
-                          {!inspectedKey && (
-                            <div
-                              className="hidden font-mono-num text-right text-[12px] lg:block"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
-                              {formatTimeAgo(entry.lastModified, props.lang)}
-                            </div>
-                          )}
-                          {!inspectedKey && (
-                            <div className="flex items-center justify-end gap-0.5 lg:opacity-0 lg:transition lg:group-hover:opacity-100 lg:group-focus-within:opacity-100">
-                              {!entry.isFolder && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      download(entry)
-                                    }}
-                                    title={t(props.lang, 'download')}
-                                    className="btn-ghost hidden rounded-lg p-1.5 lg:inline-flex"
-                                  >
-                                    <Download className="h-3.5 w-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      openInspector(entry.key, 'preview', true)
-                                    }}
-                                    title={t(props.lang, 'presign')}
-                                    className="btn-ghost hidden rounded-lg p-1.5 lg:inline-flex"
-                                  >
-                                    <Link2 className="h-3.5 w-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      const rect = e.currentTarget.getBoundingClientRect()
-                                      setCtxMenu({
-                                        x: rect.right - 192,
-                                        y: rect.bottom + 4,
-                                        entry,
-                                      })
-                                    }}
-                                    title={zh ? '对象操作' : 'Object actions'}
-                                    aria-label={zh ? '对象操作' : 'Object actions'}
-                                    className="btn-ghost rounded-lg p-1.5 opacity-70 hover:opacity-100 lg:opacity-100"
-                                  >
-                                    <MoreHorizontal className="h-3.5 w-3.5" />
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
+                  empty(zh ? '选中一个文件，在这里预览' : 'Select a file to preview it here')
                 )}
-
-                {page?.truncated && !searchState && filter.trim() && (
-                  <div
-                    className="px-3 pt-3 text-center text-[12px]"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    {zh
-                      ? '筛选只包含已载入的对象，后面还有未载入的内容。'
-                      : 'The filter only covers what is loaded. There is more.'}
-                  </div>
-                )}
-                {page?.truncated && page.nextCursor && !searchState && (
-                  <div className="flex justify-center p-4">
-                    <button
-                      type="button"
-                      disabled={loadingMore}
-                      onClick={() => void loadMore()}
-                      className="btn-ghost rounded-xl border px-4 py-1.5 text-xs font-medium"
-                      style={{ borderColor: 'var(--border-subtle)' }}
-                    >
-                      {loadingMore ? t(props.lang, 'loadingMore') : t(props.lang, 'loadMore')}
-                    </button>
-                  </div>
-                )}
+              </section>
+            </>
+          )}
+          {dragOver && (
+            <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center border-2 border-[var(--accent)] bg-[var(--accent-soft)]">
+              <div className="surface-float rounded-lg px-4 py-2">
+                {t(lang, 'dropToUpload')} {bucket}/{prefix}
               </div>
-            )}
-
-            {/* Floating Live Upload Progress Pill */}
-            {uploadProgress && (
-              <div className="pointer-events-none absolute right-0 bottom-5 left-0 z-30 flex justify-center px-4">
-                <div className="surface-glass animate-modal flex w-80 flex-col gap-1.5 rounded-2xl px-4 py-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate font-medium">
-                      {zh ? '正在上传' : 'Uploading'} {uploadProgress.current}
-                    </span>
-                    <span className="shrink-0 font-mono-num text-[11px] text-indigo-600 dark:text-indigo-400">
-                      {uploadProgress.totalBytes > 0
-                        ? `${formatBytes(uploadProgress.loadedBytes)} / ${formatBytes(uploadProgress.totalBytes)}`
-                        : `${uploadProgress.done + 1}/${uploadProgress.total}`}
-                    </span>
-                  </div>
-                  <div
-                    className="h-1.5 w-full overflow-hidden rounded-full"
-                    style={{ backgroundColor: 'var(--bg-elevated)' }}
-                  >
-                    <div
-                      className="h-full rounded-full bg-indigo-500 transition-all duration-150"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.max(
-                            4,
-                            Math.round(
-                              ((uploadProgress.done +
-                                (uploadProgress.totalBytes > 0
-                                  ? uploadProgress.loadedBytes / uploadProgress.totalBytes
-                                  : 0.5)) /
-                                uploadProgress.total) *
-                                100,
-                            ),
-                          ),
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Single-Line Linear-Style Floating Glass Multi-Select Dock */}
-            {props.selectedKeys.length > 0 && !uploadProgress && !error && (
-              <div className="pointer-events-none absolute right-0 bottom-5 left-0 z-20 flex justify-center px-4">
-                <div className="surface-glass animate-modal pointer-events-auto flex max-w-full items-center gap-2 overflow-x-auto rounded-2xl px-3.5 py-2 text-[12px] whitespace-nowrap">
-                  <span className="font-mono-num font-semibold text-indigo-600 dark:text-indigo-400">
-                    {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
-                  </span>
-                  <div
-                    className="h-4 w-px shrink-0"
-                    style={{ backgroundColor: 'var(--border-strong)' }}
-                  />
-                  <select
-                    value={batchClass}
-                    onChange={(e) => setBatchClass(e.target.value)}
-                    className="rounded-lg border px-2 py-1 text-[12px] outline-none"
-                    style={{
-                      backgroundColor: 'var(--bg-panel)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  >
-                    {storageClassOptions.map((sc) => (
-                      <option key={sc} value={sc}>
-                        {sc}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      void run({
-                        type: 'storage_class',
-                        keys: props.selectedKeys,
-                        storageClass: batchClass,
-                      })
-                    }
-                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium"
-                  >
-                    <Layers className="h-3.5 w-3.5" />
-                    {t(props.lang, 'storageClass')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => props.onOpenCopySync(props.selectedKeys)}
-                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium"
-                  >
-                    <ArrowRightLeft className="h-3.5 w-3.5" />
-                    {t(props.lang, 'copy')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const sample = props.selectedKeys.slice(0, 8).join(', ')
-                      const extra =
-                        props.selectedKeys.length > 8
-                          ? ` (+${props.selectedKeys.length - 8} more)`
-                          : ''
-                      props.onAskCopilot(
-                        props.lang === 'zh'
-                          ? `分析我在 ${uriScheme}://${props.bucket}/${props.prefix} 中选中的 ${props.selectedKeys.length} 个对象（${sample}${extra}）：给出存储类型降本、跨云同步或清理建议。`
-                          : `Analyze the ${props.selectedKeys.length} selected object(s) in ${uriScheme}://${props.bucket}/${props.prefix} (${sample}${extra}): suggest tiering, migration, or cleanup actions.`,
-                      )
-                    }}
-                    className="btn-ghost flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium text-indigo-600 dark:text-indigo-400"
-                  >
-                    <BrandMark className="h-3.5 w-3.5" />
-                    {props.lang === 'zh' ? '交给 Agent' : 'Ask Agent'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleDeleteKeys(props.selectedKeys)}
-                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium text-rose-600 transition hover:bg-rose-500/12 dark:text-rose-400"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    {t(props.lang, 'delete')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      props.onSelectedKeysChange([])
-                    }}
-                    className="btn-ghost rounded-md p-1"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Draggable Splitter Handle */}
-        {inspectedKey && !inspectorExpanded && (
-          <div
-            onMouseDown={startResize}
-            title={zh ? '拖拽调整预览宽度' : 'Drag to resize inspector'}
-            className="group relative z-10 hidden w-1.5 shrink-0 cursor-col-resize sm:block"
-          >
-            <div
-              className="mx-auto h-full w-px transition-colors group-hover:w-[2px] group-hover:bg-indigo-500/70"
-              style={{ backgroundColor: 'var(--border-subtle)' }}
-            />
-          </div>
-        )}
-
-        {/* Modular Elevated Inspector / Quick Look / SQL Studio */}
-        {inspectedKey && (
-          <ObjectInspector
-            lang={props.lang}
-            conn={props.conn}
-            provider={props.provider}
-            bucket={props.bucket}
-            objectKey={inspectedKey}
-            initialTab={inspectorInitTab}
-            initialSql={inspectorInitSql}
-            presignRequest={presignRequest}
-            width={inspectorWidth}
-            expanded={inspectorExpanded}
-            onToggleExpanded={() => setInspectorExpanded((v) => !v)}
-            onClose={closeInspector}
-            onAskCopilot={props.onAskCopilot}
-            onNotify={props.onNotify}
-            refreshNonce={props.refreshNonce}
-          />
-        )}
+            </div>
+          )}
+        </div>
       </div>
 
-      {ctxMenu && (
+      <StatusBar>
+        <span data-testid="list-count">{chosen.length > 0 ? `${picks} / ${count}` : count}</span>
+        {searching && (
+          <>
+            <span>{zh ? '正在搜索…' : 'Searching…'}</span>
+            <button type="button" onClick={stopSearch} className="link">
+              {t(lang, 'cancel')}
+            </button>
+          </>
+        )}
+        {cut && <span className="truncate">{cut}</span>}
+        {loadingMore && <span>{zh ? '正在载入更多…' : 'Loading more…'}</span>}
+        {checking && page && (
+          <span data-testid="list-checking">{zh ? '正在核对…' : 'Checking…'}</span>
+        )}
+        {isLake && !search && (
+          <button type="button" onClick={props.onOpenLakehouse} className="link">
+            {zh ? '这是一张数据湖表，查看结构' : 'This is a lakehouse table. Look at it.'}
+          </button>
+        )}
+        {upload && (
+          <span data-testid="upload-progress" className="ml-auto flex items-center gap-2">
+            <progress
+              max={Math.max(1, upload.totalBytes)}
+              value={upload.checking ? undefined : upload.bytes}
+              className="h-1 w-24 accent-[var(--accent)]"
+            />
+            {upload.checking
+              ? zh
+                ? `正在核对 ${upload.done} / ${upload.total}`
+                : `Checking ${upload.done} / ${upload.total}`
+              : [
+                  `${zh ? '上传' : 'Uploading'} ${upload.done} / ${upload.total}`,
+                  upload.speed > 0 && `${formatBytes(upload.speed)}/s`,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+          </span>
+        )}
+      </StatusBar>
+
+      {menu && (
         <ContextMenu
-          x={ctxMenu.x}
-          y={ctxMenu.y}
-          label={ctxMenu.entry.name}
-          items={menuItems(ctxMenu.entry)}
-          onClose={() => setCtxMenu(null)}
+          x={menu.x}
+          y={menu.y}
+          label={zh ? '对象操作' : 'Object actions'}
+          items={menu.items}
+          onClose={() => setMenu(null)}
         />
       )}
     </div>

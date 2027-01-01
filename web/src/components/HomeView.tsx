@@ -4,13 +4,11 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
+  Database,
   Pencil,
   Plus,
   RefreshCw,
-  Search,
-  Sparkles,
   Trash2,
-  Wrench,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import {
@@ -22,7 +20,7 @@ import {
   serverText,
 } from '../api'
 import { CHANGE_EVENT, type ChangeEventDetail, MAX_FIX, useChanges } from '../changes'
-import { formatBytes, formatTimeAgo, type Lang } from '../i18n'
+import { formatBytes, formatCount, formatTimeAgo, type Lang } from '../i18n'
 import type {
   BucketRow,
   ConnectionSummary,
@@ -34,9 +32,11 @@ import type {
 } from '../types'
 import { GoalDialog } from './GoalDialog'
 import { useShown } from './Kept'
+import { StatusBar, Toolbar, useShell } from './Shell'
 import { UnmanagedSection } from './UnmanagedSection'
 
-const POLL_MS = 1500
+/** A short read is over before the first look. A long one is not asked about all the time. */
+const POLL_MS = [150, 300, 600, 1000, 1500]
 const RETRY_MS = 4000
 const ROWS = 100
 
@@ -51,27 +51,40 @@ const keyOf = (b: { connection: string; bucket: string }) => `${b.connection}\0$
 
 const muted = { color: 'var(--text-muted)' }
 const edge = { borderColor: 'var(--border-subtle)' }
-const ghost =
-  'btn-ghost flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium'
+const ghost = 'btn'
 
 /** The stored state at once, then every bucket as it is read. */
 function useOverview(connections: string, onError: (msg: string) => void) {
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState('')
-  const live = useRef({ gone: false, timer: 0, again: false, busy: false, onError })
+  const live = useRef({
+    gone: false,
+    timer: 0,
+    again: false,
+    busy: false,
+    looks: 0,
+    hidden: false,
+    soon: 0,
+    last: 0,
+    onError,
+  })
   live.current.onError = onError
 
   const load = useCallback(async (how: 'old' | 'all' | 'watch' = 'old') => {
     const me = live.current
     window.clearTimeout(me.timer)
     me.busy = true
+    if (how !== 'watch') me.looks = 0
     try {
       const next = await (how === 'watch' ? fetchOverview() : refreshOverview(how === 'all'))
       if (me.gone) return
       setData(next)
       setError('')
       if (next.progress.running || next.unmanaged.running)
-        me.timer = window.setTimeout(() => void load('watch'), POLL_MS)
+        me.timer = window.setTimeout(
+          () => void load('watch'),
+          POLL_MS[Math.min(me.looks++, POLL_MS.length - 1)],
+        )
       else if (me.again) {
         me.again = false
         me.timer = window.setTimeout(() => void load(), 0)
@@ -95,12 +108,21 @@ function useOverview(connections: string, onError: (msg: string) => void) {
       if (status === 'pending' || status === 'rejected' || status === 'applying') return
       // A run that has started may have read the bucket before this change.
       me.again = true
-      if (!me.busy) void load()
+      if (me.busy || me.hidden || me.soon) return
+      me.soon = window.setTimeout(
+        () => {
+          me.soon = 0
+          me.last = Date.now()
+          if (!me.busy) void load()
+        },
+        Math.max(0, me.last + 1000 - Date.now()),
+      )
     }
     window.addEventListener(CHANGE_EVENT, onChange)
     return () => {
       me.gone = true
       window.clearTimeout(me.timer)
+      window.clearTimeout(me.soon)
       window.removeEventListener(CHANGE_EVENT, onChange)
     }
   }, [load])
@@ -108,6 +130,7 @@ function useOverview(connections: string, onError: (msg: string) => void) {
   // What is stored is on screen at once. Only buckets that were not read for a while are read again.
   const shown = useShown()
   const wasShown = useRef(shown)
+  live.current.hidden = !shown
   useEffect(() => {
     if (shown && !wasShown.current && !live.current.busy) void load()
     wasShown.current = shown
@@ -151,7 +174,7 @@ function BucketLine(props: {
   return (
     <li
       data-testid="goal-bucket"
-      className="flex flex-wrap items-start gap-x-3 gap-y-1.5 border-t py-2 text-[12px] sm:flex-nowrap"
+      className="flex flex-wrap items-start gap-x-3 gap-y-1.5 border-t py-2 text-xs sm:flex-nowrap"
       style={edge}
     >
       <span
@@ -227,7 +250,7 @@ function GoalCard(props: {
   }
 
   return (
-    <div data-testid="goal" className="surface-card rounded-2xl px-4 py-3">
+    <div data-testid="goal" className="surface-card py-1.5">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <button
           type="button"
@@ -240,9 +263,7 @@ function GoalCard(props: {
           ) : (
             <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-60" />
           )}
-          <span className="min-w-0 break-words text-[13px] font-semibold tracking-tight">
-            {sentence}
-          </span>
+          <span className="min-w-0 break-words">{sentence}</span>
         </button>
         <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-[11px]">
           {publicNow > 0 && (
@@ -288,12 +309,8 @@ function GoalCard(props: {
               data-testid="goal-fix"
               disabled={busy}
               onClick={() => void fix(unmet)}
-              className={`flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium disabled:opacity-50 ${
-                props.main ? 'btn-primary border-transparent' : 'btn-ghost'
-              }`}
-              style={props.main ? undefined : edge}
+              className={props.main ? 'btn-primary' : 'btn'}
             >
-              <Wrench className="h-3.5 w-3.5" />
               {busy
                 ? zh
                   ? '正在准备…'
@@ -313,9 +330,7 @@ function GoalCard(props: {
                 data-testid="goal-unmanaged"
                 onClick={() => props.onFindUnmanaged(unmet)}
                 className={ghost}
-                style={edge}
               >
-                <Search className="h-3.5 w-3.5" />
                 {zh ? '找没有规则管的数据' : 'Find data without a rule'}
               </button>
               {props.canAsk && (
@@ -341,7 +356,6 @@ function GoalCard(props: {
                   className={ghost}
                   style={edge}
                 >
-                  <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
                   {zh ? '让 Agent 分析' : 'Ask the Agent'}
                 </button>
               )}
@@ -351,7 +365,7 @@ function GoalCard(props: {
           <button
             type="button"
             onClick={props.onEdit}
-            className="btn-ghost rounded-lg p-1.5"
+            className="icon-btn"
             aria-label={zh ? '修改目标' : 'Change goal'}
             title={zh ? '修改目标' : 'Change goal'}
           >
@@ -360,7 +374,7 @@ function GoalCard(props: {
           <button
             type="button"
             onClick={() => void changes.goal(null, g.id, g.input)}
-            className="btn-ghost rounded-lg p-1.5"
+            className="icon-btn"
             aria-label={zh ? '移除目标' : 'Remove goal'}
             title={zh ? '移除目标' : 'Remove goal'}
           >
@@ -369,9 +383,9 @@ function GoalCard(props: {
         </div>
       </div>
       {open && (
-        <div className="mt-2.5">
+        <div className="mt-1 pl-5">
           {g.input.kind !== 'capacity' && g.input.kind !== 'private' && (
-            <div className="pb-2 text-[12px]" style={muted}>
+            <div className="pb-2 text-xs" style={muted}>
               {zh
                 ? '“符合”指设置正确。云厂商按自己的时间执行生命周期规则，已有的对象可能过几天才处理。'
                 : '"Met" is about the settings. The provider runs lifecycle rules on its own schedule, so old objects can stay for some days.'}
@@ -416,7 +430,7 @@ function GoalCard(props: {
             <button
               type="button"
               onClick={() => setAll(true)}
-              className="mt-1 text-[12px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+              className="mt-1 text-xs font-medium text-[var(--accent-text)] hover:underline"
             >
               {zh ? `显示全部 ${g.buckets.length} 个桶` : `Show all ${g.buckets.length} buckets`}
             </button>
@@ -472,7 +486,7 @@ function Buckets(props: {
     <th
       scope="col"
       aria-sort={sort.by === by ? (sort.up ? 'ascending' : 'descending') : 'none'}
-      className={`whitespace-nowrap px-3 py-2 font-medium ${cls}`}
+      className={`whitespace-nowrap h-7 px-3 font-normal first:pl-1 last:pr-1 ${cls}`}
     >
       <button
         type="button"
@@ -516,11 +530,9 @@ function Buckets(props: {
   return (
     <section>
       <div className="mb-2.5 flex flex-wrap items-end justify-between gap-2">
-        <div>
-          <h2 className="text-[14px] font-semibold tracking-tight">
-            {zh ? '所有桶' : 'All buckets'}
-          </h2>
-          <div data-testid="buckets-total" className="mt-0.5 text-[12px]" style={muted}>
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <h2 className="text-base font-semibold">{zh ? '桶' : 'Buckets'}</h2>
+          <div data-testid="buckets-total" style={muted}>
             {rows.length > 0 &&
               (zh ? `${rows.length} 个桶` : `${rows.length} bucket${rows.length === 1 ? '' : 's'}`)}
             {rows.length > 0 &&
@@ -545,7 +557,7 @@ function Buckets(props: {
                 <div
                   key={id}
                   data-testid="size-reason"
-                  className="mt-0.5 break-words text-[12px]"
+                  className="w-full break-words"
                   style={muted}
                 >
                   {zh
@@ -561,14 +573,13 @@ function Buckets(props: {
             onChange={(e) => setQuery(e.target.value)}
             placeholder={zh ? '按名称查找' : 'Find by name'}
             aria-label={zh ? '查找桶' : 'Find a bucket'}
-            className="w-44 rounded-xl border bg-transparent px-3 py-1.5 text-[12px] outline-none"
-            style={edge}
+            className="field w-44"
           />
         )}
       </div>
-      <div className="surface-card overflow-x-auto rounded-2xl">
-        <table data-testid="buckets" className="w-full text-[13px]">
-          <thead style={muted} className="text-[12px]">
+      <div className="overflow-x-auto">
+        <table data-testid="buckets" className="w-full">
+          <thead style={muted} className="text-[11px]">
             <tr>
               {head('bucket', zh ? '桶' : 'Bucket', 'text-left')}
               {head('bytes', zh ? '容量' : 'Size')}
@@ -576,7 +587,7 @@ function Buckets(props: {
               {head('growth', zh ? '近 30 天增长' : 'Growth, 30 days')}
               <th
                 scope="col"
-                className={`whitespace-nowrap px-3 py-2 text-right font-medium ${wide}`}
+                className={`h-7 whitespace-nowrap px-3 pr-1 text-right font-normal ${wide}`}
               >
                 {zh ? '统计时间' : 'Measured'}
               </th>
@@ -591,27 +602,28 @@ function Buckets(props: {
                 className="cursor-pointer border-t hover:bg-[var(--bg-hover)]"
                 style={edge}
               >
-                <td className="w-[45%] min-w-40 max-w-0 px-3 py-2">
+                <td className="h-7 w-[45%] min-w-40 max-w-0 py-1 pr-3 pl-1">
                   <button
                     type="button"
-                    className="block max-w-full truncate text-left font-mono-num font-medium"
+                    className="flex max-w-full items-center gap-2 text-left"
                     title={b.bucket}
                   >
-                    {b.bucket}
+                    <Database className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                    <span className="truncate">{b.bucket}</span>
                   </button>
                   {(props.many || ownReason(b)) && (
-                    <div className="truncate text-[11px]" style={muted} title={ownReason(b)}>
+                    <div className="truncate pl-6 text-[11px]" style={muted} title={ownReason(b)}>
                       {[props.many && b.connection, ownReason(b)].filter(Boolean).join(' · ')}
                     </div>
                   )}
                 </td>
-                <td className="whitespace-nowrap px-3 py-2 text-right font-mono-num">
+                <td className="whitespace-nowrap px-3 text-right font-mono-num">
                   {b.bytes === undefined ? unknown(b) : why(b, formatBytes(b.bytes))}
                 </td>
-                <td className={`whitespace-nowrap px-3 py-2 text-right font-mono-num ${wide}`}>
-                  {b.objects === undefined ? unknown(b) : b.objects.toLocaleString()}
+                <td className={`whitespace-nowrap px-3 text-right font-mono-num ${wide}`}>
+                  {b.objects === undefined ? unknown(b) : formatCount(b.objects)}
                 </td>
-                <td className="whitespace-nowrap px-3 py-2 text-right font-mono-num">
+                <td className="whitespace-nowrap px-3 text-right font-mono-num">
                   {b.growth ? why(b, signed(b.growth.bytes)) : '—'}
                   {b.growth && b.growth.days < 25 && (
                     <span style={muted}>
@@ -620,7 +632,7 @@ function Buckets(props: {
                   )}
                 </td>
                 <td
-                  className={`whitespace-nowrap px-3 py-2 text-right font-mono-num text-[12px] ${wide}`}
+                  className={`whitespace-nowrap px-3 text-right pr-1 ${wide}`}
                   style={muted}
                   title={b.source && serverText(b.source)}
                 >
@@ -646,13 +658,13 @@ function Buckets(props: {
         <button
           type="button"
           onClick={() => setAll(true)}
-          className="mt-2 text-[12px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+          className="mt-2 text-xs font-medium text-[var(--accent-text)] hover:underline"
         >
           {zh ? `显示全部 ${sorted.length} 个桶` : `Show all ${sorted.length} buckets`}
         </button>
       )}
       {rows.some((b) => !b.growth && b.bytes !== undefined) && (
-        <div className="mt-2 text-[12px]" style={muted}>
+        <div className="mt-2 text-xs" style={muted}>
           {zh
             ? '没有增长数字的桶：云厂商不提供历史，本工具会从现在起每次打开时记录。'
             : 'No growth: the provider keeps no history. It is recorded here from now on, each time you open this page.'}
@@ -665,10 +677,6 @@ function Buckets(props: {
 export function HomeView(props: {
   lang: Lang
   connections: ConnectionSummary[]
-  /** A model is set up. */
-  canAsk: boolean
-  headerLeading?: ReactNode
-  headerTrailing?: ReactNode
   onOpenBucket: (conn: string, bucket: string) => void
   onOpenSize: (conn: string, bucket: string) => void
   onAskCopilot: (prompt: string) => void
@@ -676,6 +684,7 @@ export function HomeView(props: {
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const { lang } = props
+  const { canAsk } = useShell()
   const zh = lang === 'zh'
   const { data, error, load, act } = useOverview(JSON.stringify(props.connections), (msg) =>
     props.onNotify(msg, 'err'),
@@ -710,75 +719,46 @@ export function HomeView(props: {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      <header
-        data-tauri-drag-region="deep"
-        className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:px-5"
-        style={edge}
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          {props.headerLeading}
-          <h1 className="text-[13px] font-semibold tracking-tight">{zh ? '首页' : 'Home'}</h1>
-          <span
-            data-testid="overview-progress"
-            className="truncate font-mono-num text-[12px]"
-            style={muted}
-          >
-            {progress?.running
-              ? progress.total > 0
-                ? zh
-                  ? `已检查 ${progress.done}/${progress.total} 个桶`
-                  : `${progress.done} of ${progress.total} buckets checked`
-                : zh
-                  ? '正在读取…'
-                  : 'Reading…'
-              : data?.readAt
-                ? zh
-                  ? `${formatTimeAgo(data.readAt, lang)}读取`
-                  : `Read ${formatTimeAgo(data.readAt, lang)}`
-                : ''}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center">
-          <button
-            type="button"
-            disabled={checking}
-            onClick={() => void load('all')}
-            className="btn-ghost rounded-lg p-1.5 disabled:opacity-50"
-            aria-label={zh ? '重新检查所有桶' : 'Check all buckets again'}
-            title={zh ? '重新检查所有桶' : 'Check all buckets again'}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${checking ? 'animate-spin' : ''}`} />
-          </button>
-          {props.headerTrailing}
-        </div>
-      </header>
-      <div className="flex-1 space-y-7 overflow-y-auto p-4 sm:p-5">
-        {error && (
-          <div className="rounded-2xl border border-rose-500/30 bg-rose-500/8 px-4 py-3 text-[13px] text-rose-700 dark:text-rose-300">
-            {error}
-          </div>
-        )}
-        {data?.demo && (
-          <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-[13px]">
-            <span>
-              {zh
-                ? '现在显示的是演示数据。连接云存储后，这里会列出你的所有桶。'
-                : 'This is demo data. Connect your storage and all your buckets are listed here.'}
+      <Toolbar
+        title={
+          <>
+            <h1 className="px-1 font-semibold">{zh ? '首页' : 'Home'}</h1>
+            <span data-testid="overview-progress" className="truncate px-1" style={muted}>
+              {progress?.running
+                ? progress.total > 0
+                  ? zh
+                    ? `已检查 ${progress.done}/${progress.total} 个桶`
+                    : `${progress.done} of ${progress.total} buckets checked`
+                  : zh
+                    ? '正在读取…'
+                    : 'Reading…'
+                : data?.readAt
+                  ? zh
+                    ? `${formatTimeAgo(data.readAt, lang)}读取`
+                    : `Read ${formatTimeAgo(data.readAt, lang)}`
+                  : ''}
             </span>
-            <button
-              type="button"
-              onClick={props.onConnect}
-              className="btn-primary shrink-0 rounded-xl px-3 py-1.5 text-[12px] font-medium"
-            >
-              {zh ? '连接云存储' : 'Connect storage'}
-            </button>
-          </div>
-        )}
+          </>
+        }
+      >
+        <button
+          type="button"
+          disabled={checking}
+          onClick={() => void load('all')}
+          className="icon-btn"
+          aria-label={zh ? '重新检查所有桶' : 'Check all buckets again'}
+          title={zh ? '重新检查所有桶' : 'Check all buckets again'}
+        >
+          <RefreshCw className={`h-4 w-4 ${checking ? 'animate-spin' : ''}`} />
+        </button>
+      </Toolbar>
+      <div className="flex-1 space-y-6 overflow-y-auto px-4 py-5 sm:px-6">
+        {error && <div className="text-rose-700 dark:text-rose-300">{error}</div>}
         {data?.failures.map((f) => (
           <div
             key={f.connection}
             data-testid="overview-failure"
-            className="rounded-2xl border border-amber-500/30 bg-amber-500/8 px-4 py-3 text-[13px] text-amber-800 dark:text-amber-300"
+            className="break-words text-amber-800 dark:text-amber-300"
           >
             <b>{zh ? `连接 ${f.connection} 的桶读不到：` : `The buckets of ${f.connection}: `}</b>
             {serverText(f.error)}
@@ -786,8 +766,8 @@ export function HomeView(props: {
         ))}
 
         <section>
-          <div className="mb-2.5 flex items-center justify-between gap-2">
-            <h2 className="text-[14px] font-semibold tracking-tight">{zh ? '目标' : 'Goals'}</h2>
+          <div className="mb-1 flex min-h-7 items-center justify-between gap-2">
+            <h2 className="text-base font-semibold">{zh ? '目标' : 'Goals'}</h2>
             <button
               type="button"
               onClick={() =>
@@ -802,10 +782,10 @@ export function HomeView(props: {
               {zh ? '添加目标' : 'Add a goal'}
             </button>
           </div>
-          <div className="space-y-2.5">
-            {props.canAsk && (
+          <div>
+            {canAsk && (
               <form
-                className="flex gap-2"
+                className="flex gap-2 pb-2"
                 onSubmit={(e) => {
                   e.preventDefault()
                   ask()
@@ -820,28 +800,18 @@ export function HomeView(props: {
                       : 'Say what you want, e.g. logs go after 30 days'
                   }
                   aria-label={zh ? '用一句话说要求' : 'Say what you want'}
-                  className="min-w-0 flex-1 rounded-xl border bg-transparent px-3 py-2 text-[13px] outline-none"
-                  style={edge}
+                  className="field min-w-0 flex-1"
                 />
-                <button
-                  type="submit"
-                  disabled={!wish.trim()}
-                  className="btn-ghost flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 text-[12px] font-medium disabled:opacity-50"
-                  style={edge}
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
+                <button type="submit" disabled={!wish.trim()} className="btn">
                   {zh ? '变成目标' : 'Make it a goal'}
                 </button>
               </form>
             )}
             {data && goals.length === 0 && (
-              <div
-                className="surface-card rounded-2xl px-4 py-4 text-[13px] leading-relaxed"
-                style={{ color: 'var(--text-secondary)' }}
-              >
+              <div className="surface-card py-3" style={{ color: 'var(--text-secondary)' }}>
                 {zh
-                  ? '目标是你对桶的长期要求，例如“所有桶都不公开”“日志 30 天后删除”。定下后，这里会一直显示哪些桶不符合，可以一次处理完；违反目标的操作会被拦下。'
-                  : 'A goal is what must stay true, such as "no bucket is public" or "logs go after 30 days". This page then shows which buckets do not meet it, fixes them in one go, and stops changes that would break it.'}
+                  ? '目标是你对桶的长期要求，例如“所有桶都不公开”“日志 30 天后删除”。定下后，这里会一直显示哪些桶不符合，可以一次处理完；违反目标的操作会被拦下（容量只提醒）。'
+                  : 'A goal is what must stay true, such as "no bucket is public" or "logs go after 30 days". This page then shows which buckets do not meet it, fixes them in one go, and stops changes that would break it (a size goal only warns).'}
               </div>
             )}
             {goals.map((g) => (
@@ -858,7 +828,7 @@ export function HomeView(props: {
                       !g.input.connections?.length || g.input.connections.includes(connection),
                   ).length
                 }
-                canAsk={props.canAsk}
+                canAsk={canAsk}
                 onOpenBucket={props.onOpenBucket}
                 onEdit={() => setForm({ id: g.id, goal: g.input })}
                 onExcept={(b) => setForm({ id: g.id, goal: g.input, except: b })}
@@ -882,7 +852,7 @@ export function HomeView(props: {
               lang={lang}
               data={data.unmanaged}
               many={many}
-              canAsk={props.canAsk}
+              canAsk={canAsk}
               onFind={() => void act(() => findUnmanaged())}
               onGoal={(goal) => setForm({ goal })}
               onDismiss={(...what) => void act(() => dismissUnmanaged(...what))}
@@ -900,6 +870,16 @@ export function HomeView(props: {
           onOpenSize={props.onOpenSize}
         />
       </div>
+      <StatusBar>
+        {data?.demo && (
+          <>
+            <span>{zh ? '现在是演示数据，可以随便试。' : 'This is demo data. Try anything.'}</span>
+            <button type="button" onClick={props.onConnect} className="link">
+              {zh ? '连接云存储…' : 'Connect storage…'}
+            </button>
+          </>
+        )}
+      </StatusBar>
       {form && (
         <GoalDialog
           lang={lang}

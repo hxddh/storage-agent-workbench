@@ -89,6 +89,9 @@ function mergeEntry(into: FolderEntry, from: FolderEntry) {
   if (from.state && from.state !== 'complete') into.state = 'stopped'
 }
 
+const TABLE_FILE =
+  /(^|\/)_delta_log\/|\/metadata\/[^/]+\.metadata\.json$|\.lance\/_(versions|latest)/
+
 /** Adds up objects one by one without keeping them. Used for listings and for inventories. */
 export class UsageTotals {
   objectCount = 0
@@ -103,6 +106,8 @@ export class UsageTotals {
   private readonly sizes = SIZE_RANGES.map(([label]) => ({ label, count: 0, bytes: 0 }))
   private readonly classes = new Map<string, { count: number; bytes: number; cost: Money }>()
   private largest: FolderReport['largest'] = []
+  /** A file that only a lakehouse table has. */
+  private tables = false
 
   constructor(
     private readonly prefix: string,
@@ -139,6 +144,7 @@ export class UsageTotals {
     const size = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0
     const sc = storageClass || 'STANDARD'
     const usd = monthlyUsd(this.provider, sc, size)
+    this.tables ||= TABLE_FILE.test(key)
     this.objectCount++
     this.bytes += size
     this.cost.add(usd)
@@ -220,6 +226,7 @@ export class UsageTotals {
       folders,
       sizes: this.sizes,
       largest: this.largest,
+      ...(this.tables ? { tables: true } : {}),
       smallUnder128KiB: this.small,
       minimumSizeExtraBytes: this.minimumSizeExtraBytes,
       oldVersions:

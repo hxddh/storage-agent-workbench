@@ -1,9 +1,7 @@
 import {
-  ArrowRightLeft,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Cpu,
   DownloadCloud,
   ExternalLink,
   Plus,
@@ -17,19 +15,11 @@ import { useEffect, useRef, useState } from 'react'
 import { ApiError, apiJson, messageOf, serverText, type UpdateCheckResponse } from '../api'
 import { useChanges } from '../changes'
 import { formatBytes, type Lang, t } from '../i18n'
-import type {
-  BucketInfo,
-  ConnectionSummary,
-  ModelPreset,
-  ProviderCatalogItem,
-  TransferJob,
-  WorkbenchState,
-} from '../types'
+import type { ModelPreset, ProviderCatalogItem, TransferJob, WorkbenchState } from '../types'
 import { Dialog } from './Dialog'
-import { getStorageClassOptions } from './ObjectExplorer'
 
 const INPUT_CLS =
-  'rounded-lg border px-3 py-2 text-xs outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15'
+  'rounded-lg border px-3 py-2 text-xs outline-none transition focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)]'
 
 // ── 1. Connect Cloud Storage + Auto-Import Modal ─────────────────────────────────────────────
 /** Regions of Baidu BOS that have no HTTPS: https://cloud.baidu.com/doc/BOS/s/xjwvyq9l4 */
@@ -238,7 +228,7 @@ export function ConnectCloudModal(props: {
                 <div className="min-w-0">
                   <div className="truncate font-semibold text-[13px]">
                     {d.suggestedName}{' '}
-                    <span className="font-mono-num text-[11px] text-indigo-600 dark:text-indigo-400">
+                    <span className="font-mono-num text-[11px] text-[var(--accent-text)]">
                       ({d.provider.toUpperCase()} · {d.region})
                     </span>
                   </div>
@@ -283,7 +273,7 @@ export function ConnectCloudModal(props: {
             <button
               type="button"
               onClick={() => setTab('discover')}
-              className="flex w-full items-center justify-between rounded-xl border border-indigo-500/25 bg-indigo-500/[0.07] px-3.5 py-2.5 text-left text-[12px] font-medium text-indigo-700 transition hover:border-indigo-500/45 hover:bg-indigo-500/[0.11] dark:text-indigo-300"
+              className="flex w-full items-center justify-between rounded-xl border border-[var(--accent)] bg-[var(--accent)]/[0.07] px-3.5 py-2.5 text-left text-xs font-medium text-[var(--accent-text)] transition hover:border-[var(--accent)] hover:bg-[var(--accent)]/[0.11]"
             >
               <span className="flex items-center gap-2">
                 <DownloadCloud className="h-3.5 w-3.5 shrink-0" />
@@ -303,9 +293,9 @@ export function ConnectCloudModal(props: {
                   key={c.id}
                   type="button"
                   onClick={() => selectProvider(c.id)}
-                  className={`rounded-xl border px-3 py-2 text-left text-[12px] font-medium transition-all ${
+                  className={`rounded-xl border px-3 py-2 text-left text-xs font-medium transition-all ${
                     active
-                      ? 'border-indigo-500/60 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
                       : 'opacity-80 hover:opacity-100'
                   }`}
                   style={{
@@ -355,14 +345,14 @@ export function ConnectCloudModal(props: {
           </div>
 
           {provider === 'bos' && (
-            <div className="text-[12px] text-amber-700 dark:text-amber-300">
+            <div className="text-xs text-amber-700 dark:text-amber-300">
               {props.lang === 'zh'
                 ? '试验性支持：接口按官方文档实现，还没有在真实账号上充分验证。写入前请先用测试桶确认。'
                 : 'Experimental: built from the official documentation, not yet proven on a real account. Try a test bucket before you write.'}
             </div>
           )}
           {provider === 'bos' && BOS_HTTP_ONLY.includes(region.trim()) && (
-            <div data-testid="http-only" className="text-[12px] text-amber-700 dark:text-amber-300">
+            <div data-testid="http-only" className="text-xs text-amber-700 dark:text-amber-300">
               {props.lang === 'zh'
                 ? '这个地域只提供 HTTP：传输的内容不加密，网络上的其他人可能看到或改动。'
                 : 'This region only offers HTTP: transfers are not encrypted, so others on the network could read or change them.'}
@@ -409,7 +399,7 @@ export function ConnectCloudModal(props: {
             <button
               type="button"
               onClick={() => setAdvancedOpen((v) => !v)}
-              className="flex items-center gap-1 text-[12px] font-medium opacity-75 transition hover:opacity-100"
+              className="flex items-center gap-1 text-xs font-medium opacity-75 transition hover:opacity-100"
               style={{ color: 'var(--text-secondary)' }}
             >
               {advancedOpen ? (
@@ -541,6 +531,10 @@ export function ModelSetupModal(props: {
   autoUpdateCheck?: boolean
   updateCheckDisabledByEnv?: boolean
   availableUpdate?: { version: string; url: string } | null
+  version: string
+  theme: 'dark' | 'light' | null
+  onLang: (lang: Lang) => void
+  onTheme: (theme: 'dark' | 'light' | null) => void
   onToggleAutoUpdate?: (enabled: boolean) => Promise<void> | void
   onManualUpdateCheck?: () => Promise<UpdateCheckResponse>
   onClose: () => void
@@ -706,17 +700,55 @@ export function ModelSetupModal(props: {
 
   return (
     <Dialog
-      label={t(props.lang, 'modelModalTitle')}
-      title={
-        <>
-          <Cpu className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-          {t(props.lang, 'modelModalTitle')}
-        </>
-      }
+      label={zh ? '设置' : 'Settings'}
+      title={zh ? '设置' : 'Settings'}
+      subtitle={`Storage Agent ${props.version}`}
       width="max-w-2xl"
       onClose={props.onClose}
     >
       <div className="flex-1 space-y-4 overflow-y-auto p-5">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+          <div className="flex items-center gap-2">
+            {zh ? '语言' : 'Language'}
+            <div className="segmented">
+              {(['zh', 'en'] as const).map((l) => (
+                <button
+                  key={l}
+                  type="button"
+                  aria-pressed={props.lang === l}
+                  onClick={() => props.onLang(l)}
+                >
+                  {l === 'zh' ? '中文' : 'English'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {zh ? '外观' : 'Appearance'}
+            <div className="segmented">
+              {(
+                [
+                  [null, '跟随系统', 'System'],
+                  ['light', '浅色', 'Light'],
+                  ['dark', '深色', 'Dark'],
+                ] as const
+              ).map(([value, zhText, enText]) => (
+                <button
+                  key={enText}
+                  type="button"
+                  aria-pressed={props.theme === value}
+                  onClick={() => props.onTheme(value)}
+                >
+                  {zh ? zhText : enText}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <h3 className="border-t pt-4 font-semibold" style={{ borderColor: 'var(--border-subtle)' }}>
+          {t(props.lang, 'modelModalTitle')}
+        </h3>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
           {props.presets.map((p) => {
             const active = selectedId === p.id
@@ -725,9 +757,9 @@ export function ModelSetupModal(props: {
                 key={p.id}
                 type="button"
                 onClick={() => pickPreset(p)}
-                className={`rounded-xl border px-3 py-2 text-left text-[12px] font-medium transition-all ${
+                className={`rounded-xl border px-3 py-2 text-left text-xs font-medium transition-all ${
                   active
-                    ? 'border-indigo-500/60 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
                     : 'opacity-80 hover:opacity-100'
                 }`}
                 style={{
@@ -794,10 +826,7 @@ export function ModelSetupModal(props: {
         )}
 
         {needsKey && (
-          <div
-            data-testid="model-needs-key"
-            className="text-[12px] text-amber-700 dark:text-amber-300"
-          >
+          <div data-testid="model-needs-key" className="text-xs text-amber-700 dark:text-amber-300">
             {zh
               ? `还没有为 ${originOf(baseUrl) || preset?.label} 保存过密钥，请填写。其他地址的密钥不会发给它。`
               : `No key is saved for ${originOf(baseUrl) || preset?.label}. Enter one: keys of other addresses are never sent to it.`}
@@ -842,7 +871,7 @@ export function ModelSetupModal(props: {
             <div className="flex items-start justify-between gap-4">
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 text-[13px] font-semibold">
-                  <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   <span>{zh ? '更新与隐私' : 'Updates & Privacy'}</span>
                 </div>
                 <p
@@ -875,7 +904,7 @@ export function ModelSetupModal(props: {
                     }
                   }}
                   className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                    autoUpdateChecked ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
+                    autoUpdateChecked ? 'bg-[var(--accent)]' : 'bg-slate-300 dark:bg-slate-700'
                   }`}
                 >
                   <span
@@ -888,12 +917,12 @@ export function ModelSetupModal(props: {
             </div>
 
             {props.onManualUpdateCheck && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <button
                   type="button"
                   disabled={checkingUpdate}
                   onClick={() => void handleManualCheck()}
-                  className="btn-ghost inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium disabled:opacity-50"
+                  className="btn-ghost inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium disabled:opacity-50"
                   style={{ borderColor: 'var(--border-subtle)' }}
                 >
                   <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
@@ -912,7 +941,7 @@ export function ModelSetupModal(props: {
                         href={updateCheckRes.releaseUrl}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                        className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline"
                       >
                         {zh
                           ? `发现新版本 v${updateCheckRes.latestVersion}`
@@ -937,7 +966,7 @@ export function ModelSetupModal(props: {
                       href={props.availableUpdate.url}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline"
                     >
                       {zh
                         ? `发现新版本 v${props.availableUpdate.version}`
@@ -950,216 +979,6 @@ export function ModelSetupModal(props: {
             )}
           </div>
         )}
-      </div>
-    </Dialog>
-  )
-}
-
-// ── 3. Cross-Cloud Copy / Prefix Sync Modal ──────────────────────────────────────────────────
-export function CopySyncModal(props: {
-  lang: Lang
-  open: boolean
-  sourceConn: string
-  sourceBucket: string
-  sourcePrefix: string
-  sourceKeys: string[]
-  connections: ConnectionSummary[]
-  bucketsByConn: Record<string, BucketInfo[]>
-  onEnsureBuckets?: (connId: string) => void
-  onClose: () => void
-  onStarted: () => void
-  onNotify: (msg: string, tone?: 'ok' | 'err') => void
-}) {
-  const [destConn, setDestConn] = useState(props.sourceConn)
-  const [destBucket, setDestBucket] = useState(props.sourceBucket)
-  const [destPrefix, setDestPrefix] = useState('backups/')
-  const [storageClass, setStorageClass] = useState('')
-  const [starting, setStarting] = useState(false)
-  const changes = useChanges()
-  const wasOpenRef = useRef(false)
-  const destBucketEditedRef = useRef(false)
-
-  useEffect(() => {
-    const opening = props.open && !wasOpenRef.current
-    wasOpenRef.current = props.open
-    if (opening) {
-      destBucketEditedRef.current = false
-      setDestConn(props.sourceConn)
-      const list = props.bucketsByConn[props.sourceConn] || []
-      const alt = list.find((b) => b.name !== props.sourceBucket)?.name || props.sourceBucket
-      setDestBucket(alt)
-      setDestPrefix('backups/')
-      setStorageClass('')
-      setStarting(false)
-    }
-  }, [props.open, props.sourceConn, props.sourceBucket, props.bucketsByConn])
-
-  useEffect(() => {
-    if (!props.open || !destConn || destBucketEditedRef.current) return
-    const list = props.bucketsByConn[destConn]
-    if (list && list.length > 0) {
-      const alt =
-        destConn === props.sourceConn
-          ? list.find((b) => b.name !== props.sourceBucket)?.name || list[0]!.name
-          : list[0]!.name
-      setDestBucket((prev) => (prev.trim() ? prev : alt))
-    }
-  }, [props.open, destConn, props.bucketsByConn, props.sourceConn, props.sourceBucket])
-
-  if (!props.open) return null
-  const isCopy = props.sourceKeys.length > 0
-
-  const handleStart = async () => {
-    if (starting) return
-    const targetBucket = destBucket.trim()
-    if (!targetBucket) {
-      props.onNotify(
-        props.lang === 'zh' ? '请填写目标存储桶名称' : 'Destination bucket is required',
-        'err',
-      )
-      return
-    }
-    setStarting(true)
-    try {
-      const dest = {
-        destConnectionId: destConn,
-        destBucket: targetBucket,
-        destPrefix,
-        storageClass: storageClass || undefined,
-      }
-      const change = await changes.run({
-        conn: props.sourceConn,
-        bucket: props.sourceBucket,
-        intent: isCopy
-          ? { type: 'copy', keys: props.sourceKeys, ...dest }
-          : { type: 'sync', prefix: props.sourcePrefix, ...dest },
-      })
-      if (!change) return
-      props.onClose()
-      if (change.status === 'applying') props.onStarted()
-    } finally {
-      setStarting(false)
-    }
-  }
-
-  return (
-    <Dialog
-      label={isCopy ? t(props.lang, 'copySelectedTitle') : t(props.lang, 'copySyncTitle')}
-      title={
-        <>
-          <ArrowRightLeft className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-          {isCopy
-            ? `${t(props.lang, 'copySelectedTitle')} (${props.sourceKeys.length})`
-            : t(props.lang, 'copySyncTitle')}
-        </>
-      }
-      width="max-w-lg"
-      onClose={props.onClose}
-    >
-      <div className="flex-1 space-y-3.5 overflow-y-auto p-5 text-xs">
-        <div
-          className="break-all rounded-xl border p-3 font-mono-num"
-          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-        >
-          {props.lang === 'zh' ? '源路径' : 'Source'}: {props.sourceConn}/{props.sourceBucket}/
-          {isCopy ? `(${props.sourceKeys.length})` : props.sourcePrefix || '*'}
-        </div>
-
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          <select
-            value={destConn}
-            onChange={(e) => {
-              const nextConn = e.target.value
-              destBucketEditedRef.current = false
-              setDestConn(nextConn)
-              // Every provider names its classes differently.
-              setStorageClass('')
-              props.onEnsureBuckets?.(nextConn)
-              const list = props.bucketsByConn[nextConn] || []
-              const nextBucket =
-                nextConn === props.sourceConn
-                  ? list.find((b) => b.name !== props.sourceBucket)?.name || props.sourceBucket
-                  : list[0]?.name || ''
-              setDestBucket(nextBucket)
-            }}
-            className={INPUT_CLS}
-            style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
-          >
-            {props.connections.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({c.provider})
-              </option>
-            ))}
-          </select>
-          <input
-            value={destBucket}
-            onChange={(e) => {
-              destBucketEditedRef.current = true
-              setDestBucket(e.target.value)
-            }}
-            list="dest-buckets"
-            placeholder={props.lang === 'zh' ? '目标存储桶' : 'Destination Bucket'}
-            className={INPUT_CLS}
-            style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
-          />
-          <datalist id="dest-buckets">
-            {(props.bucketsByConn[destConn] || []).map((b) => (
-              <option key={b.name} value={b.name} />
-            ))}
-          </datalist>
-        </div>
-
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          <input
-            value={destPrefix}
-            onChange={(e) => setDestPrefix(e.target.value)}
-            placeholder={props.lang === 'zh' ? '目标前缀 (如 archive/)' : 'Destination prefix'}
-            className={`font-mono-num ${INPUT_CLS}`}
-            style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
-          />
-          <select
-            value={storageClass}
-            onChange={(e) => setStorageClass(e.target.value)}
-            className={INPUT_CLS}
-            style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
-          >
-            <option value="">
-              {destConn === props.sourceConn
-                ? props.lang === 'zh'
-                  ? '保留原存储类型'
-                  : 'Keep the storage class'
-                : props.lang === 'zh'
-                  ? '目标的默认存储类型'
-                  : 'Default storage class there'}
-            </option>
-            {getStorageClassOptions(props.connections.find((c) => c.id === destConn)?.provider).map(
-              (c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ),
-            )}
-          </select>
-        </div>
-
-        <div className="flex justify-end gap-2 pt-2">
-          <button
-            type="button"
-            onClick={props.onClose}
-            className="btn-ghost rounded-lg border px-3.5 py-1.5 font-medium"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            {t(props.lang, 'cancel')}
-          </button>
-          <button
-            type="button"
-            disabled={starting}
-            onClick={() => void handleStart()}
-            className="btn-accent rounded-lg px-4 py-1.5 font-medium"
-          >
-            {t(props.lang, 'startTransfer')}
-          </button>
-        </div>
       </div>
     </Dialog>
   )
@@ -1190,14 +1009,14 @@ export function TransfersDrawer(props: {
   return (
     <section
       aria-label={t(props.lang, 'transferQueueTitle')}
-      className="surface-glass animate-modal fixed bottom-12 left-4 z-40 w-[420px] max-w-[92vw] overflow-hidden rounded-2xl border"
+      className="surface-float animate-modal fixed bottom-12 left-4 z-40 w-[420px] max-w-[92vw] overflow-hidden rounded-2xl border"
       style={{ borderColor: 'var(--border-strong)' }}
     >
       <div
         className="flex items-center justify-between border-b px-4 py-3"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <span className="font-semibold text-[13px] tracking-tight">
+        <span className="font-semibold text-[13px] ">
           {t(props.lang, 'transferQueueTitle')} ({props.jobs.length})
         </span>
         <div className="flex items-center gap-2">
@@ -1242,18 +1061,18 @@ export function TransfersDrawer(props: {
             return (
               <div
                 key={j.id}
-                className="rounded-xl border p-3 text-[12px]"
+                className="rounded-xl border p-3 text-xs"
                 style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-semibold">{serverText(j.title)}</span>
                   <span
-                    className={`shrink-0 font-mono-num text-[11px] font-semibold uppercase ${
+                    className={`shrink-0 font-mono-num text-[11px] font-semibold ${
                       j.status === 'completed'
                         ? 'text-emerald-600 dark:text-emerald-400'
                         : j.status === 'failed' || j.status === 'partial'
                           ? 'text-rose-600 dark:text-rose-400'
-                          : 'text-indigo-600 dark:text-indigo-400'
+                          : 'text-[var(--accent-text)]'
                     }`}
                   >
                     {statusLabel(j.status)}
@@ -1269,7 +1088,7 @@ export function TransfersDrawer(props: {
                         ? 'bg-rose-500'
                         : j.status === 'completed'
                           ? 'bg-emerald-500'
-                          : 'bg-indigo-500'
+                          : 'bg-[var(--accent)]'
                     }`}
                     style={{ width: `${pct}%` }}
                   />

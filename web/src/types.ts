@@ -156,6 +156,8 @@ export interface FolderReport {
   prefix: string
   state: ReadState
   reason?: string
+  /** Files of a lakehouse table were among the objects. */
+  tables?: boolean
   requests: number
   requestBudget: number
   elapsedMs: number
@@ -349,6 +351,17 @@ export interface PublicAccessBlock {
 export type ConfigSection =
   'acl' | 'policy' | 'cors' | 'lifecycle' | 'publicAccessBlock' | 'encryption' | 'referer'
 
+export interface LifecycleRule {
+  id: string
+  status: 'Enabled' | 'Disabled'
+  prefix?: string
+  minObjectSizeBytes?: number
+  transitions?: { days?: number; storageClass: string }[]
+  expirationDays?: number
+  noncurrentExpirationDays?: number
+  abortIncompleteMultipartDays?: number
+}
+
 export interface BucketView {
   bucket: string
   provider: CloudProvider
@@ -358,7 +371,7 @@ export interface BucketView {
   acl?: string
   publicAccessBlock?: PublicAccessBlock | null
   policy?: Record<string, unknown> | null
-  lifecycleRules: unknown[]
+  lifecycleRules: LifecycleRule[]
   corsRules: CorsRule[]
   /** Sections that could not be read. Their value above is a placeholder. */
   unreadableSections?: string[]
@@ -388,20 +401,35 @@ export interface CorsProbeResult {
   suggestedRule: CorsRule
 }
 
+/** Objects and folders, and where they go. */
+export interface Transfer {
+  keys?: string[]
+  prefixes?: string[]
+  destConnectionId?: string
+  destBucket: string
+  destPrefix?: string
+  /** What is cut off the front of each key before it is put under `destPrefix`. */
+  base?: string
+  /** The new name of the only object or folder. */
+  destKey?: string
+}
+
 export type Intent =
   | { type: 'config'; section: ConfigSection; value: unknown; baseVersion: string }
   | { type: 'fix'; fix: FixId; corsRule?: CorsRule }
   | { type: 'goal'; goal: string }
-  | { type: 'delete'; items: Array<{ key: string; versionId?: string }> }
-  | { type: 'undelete'; keys: string[] }
+  /** Delete rules that a goal made, which it no longer asks for. */
+  | { type: 'goal_leftovers'; change: string }
   | {
-      type: 'copy'
-      keys: string[]
-      destConnectionId?: string
-      destBucket: string
-      destPrefix?: string
-      storageClass?: string
+      type: 'delete'
+      items?: Array<{ key: string; versionId?: string }>
+      /** Folders with everything in them, each ending in "/". */
+      prefixes?: string[]
     }
+  | { type: 'undelete'; keys: string[] }
+  | ({ type: 'copy'; storageClass?: string } & Transfer)
+  /** Checks each copy before it deletes the original. Replaces nothing. */
+  | ({ type: 'move' } & Transfer)
   | {
       type: 'sync'
       prefix: string
@@ -435,6 +463,7 @@ export type ChangeOp = {
     | 'undelete'
     | 'abort_multiparts'
     | 'copy'
+    | 'move'
     | 'storage_class'
     | 'tags'
     | 'folder'
@@ -448,6 +477,8 @@ export type ChangeOp = {
   independent?: boolean
   /** An undo that also edits goals: its steps are one decision. */
   goals?: unknown[]
+  /** How many buckets keep a delete rule that the goal no longer asks for. */
+  leftovers?: number
   section?: ConfigSection
   key?: string
   prefix?: string
@@ -557,7 +588,7 @@ export interface ChangeView {
 
 export interface TransferJob {
   id: string
-  kind: 'upload' | 'copy' | 'storage-class'
+  kind: 'upload' | 'copy' | 'move' | 'delete' | 'restore' | 'storage-class'
   changeId: string
   title: string
   source?: string

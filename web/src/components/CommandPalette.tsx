@@ -99,7 +99,7 @@ export function CommandPaletteModal(props: {
     },
     {
       id: 'tab-cors',
-      label: zh ? '诊断工具：CORS 跨域预检探针' : 'Diagnostics: CORS Preflight Probe',
+      label: zh ? '测试网页能否访问（跨域）' : 'Test whether a web page gets in (CORS)',
       group: zh ? '诊断' : 'Tools',
       run: () => {
         props.onOpenGovTool('cors')
@@ -107,7 +107,7 @@ export function CommandPaletteModal(props: {
     },
     {
       id: 'tab-xray',
-      label: zh ? '诊断工具：预签名 URL 403 透视' : 'Diagnostics: Presigned URL X-Ray',
+      label: zh ? '检查临时链接' : 'Check a temporary link',
       group: zh ? '诊断' : 'Tools',
       run: () => {
         props.onOpenGovTool('xray')
@@ -254,9 +254,9 @@ export function CommandPaletteModal(props: {
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           {matchedStatic.length === 0 && raw.length >= 2 ? (
-            <Sparkles className="h-4 w-4 text-indigo-500" />
+            <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
           ) : (
-            <Search className="h-4 w-4 text-indigo-500" />
+            <Search className="h-4 w-4 text-[var(--accent-text)]" />
           )}
           <input
             autoFocus
@@ -311,12 +311,14 @@ export function CommandPaletteModal(props: {
                   }}
                   className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition ${
                     selected
-                      ? 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
-                      : 'hover:bg-indigo-500/8'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'hover:bg-[var(--accent-soft)]'
                   }`}
                 >
                   <span className="flex min-w-0 items-center gap-2">
-                    {it.accent && <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-500" />}
+                    {it.accent && (
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                    )}
                     <span className="truncate font-medium">{it.label}</span>
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
@@ -335,7 +337,7 @@ export function CommandPaletteModal(props: {
                     <span
                       className={`rounded-md px-1.5 py-0.5 font-mono-num text-[11px] ${
                         it.accent
-                          ? 'bg-indigo-500/15 font-semibold text-indigo-600 dark:text-indigo-300'
+                          ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
                           : ''
                       }`}
                       style={

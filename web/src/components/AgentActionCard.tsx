@@ -38,7 +38,7 @@ function ChangeCardView(props: { lang: Lang; changeId: string }) {
 
   const zh = props.lang === 'zh'
   return (
-    <div data-action-card="change" className="surface-card space-y-2 rounded-xl p-3 text-[12px]">
+    <div data-action-card="change" className="surface-card space-y-2 rounded-xl p-3 text-xs">
       {change ? (
         <>
           <div className="flex items-start justify-between gap-2">
@@ -113,13 +113,11 @@ export function AgentActionCardView(props: {
         ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
         : card.severity === 'high'
           ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-          : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+          : 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
     return (
-      <div data-action-card="fix" className="surface-card space-y-2 rounded-xl p-3 text-[12px]">
+      <div data-action-card="fix" className="surface-card space-y-2 rounded-xl p-3 text-xs">
         <div className="flex items-center gap-1.5">
-          <span
-            className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold uppercase ${sevCls}`}
-          >
+          <span className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${sevCls}`}>
             {SEVERITY[card.severity]?.[props.lang] ?? card.severity}
           </span>
           <span className="truncate font-mono-num text-[11px] opacity-70">{card.bucket}</span>
@@ -141,10 +139,10 @@ export function AgentActionCardView(props: {
     const visibleCols = card.columns.slice(0, 5)
     const visibleRows = card.rows.slice(0, 4)
     return (
-      <div data-action-card="sql" className="surface-card space-y-2 rounded-xl p-3 text-[12px]">
+      <div data-action-card="sql" className="surface-card space-y-2 rounded-xl p-3 text-xs">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5 font-medium">
-            <Database className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+            <Database className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
             <span className="truncate font-mono-num text-[11px]">
               {card.key.split('/').pop() || card.key}
             </span>
@@ -202,7 +200,7 @@ export function AgentActionCardView(props: {
         <button
           type="button"
           onClick={() => props.onOpenSqlStudio(card)}
-          className="btn-ghost inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400"
+          className="btn-ghost inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium text-[var(--accent-text)]"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <Database className="h-3 w-3" />
@@ -216,10 +214,10 @@ export function AgentActionCardView(props: {
   return (
     <div
       data-action-card="insight"
-      className="surface-card flex items-center justify-between gap-2 rounded-xl p-3 text-[12px]"
+      className="surface-card flex items-center justify-between gap-2 rounded-xl p-3 text-xs"
     >
       <div className="flex min-w-0 items-center gap-1.5 font-semibold">
-        <BarChart3 className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+        <BarChart3 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
         <span className="shrink-0">{VIEW_TITLE[card.view][props.lang]}</span>
         <span className="truncate font-mono-num text-[11px] font-normal opacity-70">
           {card.bucket}

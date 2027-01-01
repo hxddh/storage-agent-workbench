@@ -13,7 +13,8 @@ const destination = {
   destPrefix: z.string().optional(),
 }
 const storageClass = z.string().min(1).optional()
-const selection = { keys: Keys.optional(), prefixes: Keys.optional() }
+/** An empty list is no list. That something is chosen at all is checked where it is looked up. */
+const selection = { keys: z.array(Key).optional(), prefixes: z.array(Key).optional() }
 const naming = { base: z.string().optional(), destKey: Key.optional() }
 
 const intentSchema = z.discriminatedUnion('type', [
@@ -39,9 +40,8 @@ const intentSchema = z.discriminatedUnion('type', [
     type: z.literal('delete'),
     items: z
       .array(z.strictObject({ key: Key, versionId: z.string().min(1).optional() }))
-      .min(1)
       .optional(),
-    prefixes: Keys.optional(),
+    prefixes: z.array(Key).optional(),
   }),
   z.strictObject({ type: z.literal('undelete'), keys: Keys }),
   z.strictObject({

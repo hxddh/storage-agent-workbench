@@ -890,7 +890,7 @@ export function CopilotSidebar(props: {
           className="flex h-[52px] shrink-0 items-center justify-between border-b px-4"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2 font-semibold tracking-tight">
+          <div className="flex items-center gap-2 font-semibold ">
             <span
               className="flex h-6 w-6 items-center justify-center rounded-lg border"
               style={{
@@ -932,7 +932,7 @@ export function CopilotSidebar(props: {
                 setSessionsOpen(next)
                 if (next) void loadSessions()
               }}
-              className={`btn-ghost rounded-lg p-1.5 disabled:cursor-not-allowed disabled:opacity-40 ${sessionsOpen ? 'text-indigo-600 dark:text-indigo-400' : ''}`}
+              className={`btn-ghost rounded-lg p-1.5 disabled:cursor-not-allowed disabled:opacity-40 ${sessionsOpen ? 'text-[var(--accent-text)]' : ''}`}
             >
               <History className="h-3.5 w-3.5" />
             </button>
@@ -950,7 +950,7 @@ export function CopilotSidebar(props: {
               className="btn-ghost ml-1 flex items-center gap-1 rounded-lg border bg-[var(--bg-panel)] px-2 py-1 font-mono-num text-[11px]"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
-              <Cpu className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+              <Cpu className="h-3 w-3 text-[var(--accent-text)]" />
               <span className="max-w-[88px] truncate">
                 {props.model || t(props.lang, 'connectModel')}
               </span>
@@ -973,7 +973,7 @@ export function CopilotSidebar(props: {
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
           >
             <div
-              className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider"
+              className="mb-1.5 px-2 text-[11px] font-semibold tracking-wider"
               style={{ color: 'var(--text-muted)' }}
             >
               {t(props.lang, 'recentSessions')} ({sessions.length})
@@ -990,9 +990,9 @@ export function CopilotSidebar(props: {
                     type="button"
                     disabled={busy}
                     onClick={() => void resumeSession(s.id)}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-indigo-500/10 disabled:cursor-not-allowed disabled:opacity-45 ${
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-[var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-45 ${
                       s.id === sessionId
-                        ? 'bg-indigo-500/12 font-semibold text-indigo-700 dark:text-indigo-300'
+                        ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
                         : ''
                     }`}
                   >
@@ -1026,7 +1026,7 @@ export function CopilotSidebar(props: {
               </span>
             )}
             {props.selectedKeys.length > 0 && (
-              <span className="shrink-0 text-indigo-600 dark:text-indigo-400">
+              <span className="shrink-0 text-[var(--accent-text)]">
                 · {props.selectedKeys.length} {t(props.lang, 'selectedCount')}
               </span>
             )}
@@ -1060,11 +1060,11 @@ export function CopilotSidebar(props: {
               >
                 <BrandMark className="h-5.5 w-5.5" />
               </div>
-              <div className="mt-3 text-[14px] font-semibold tracking-[-0.015em]">
+              <div className="mt-3 text-base font-semibold ">
                 {props.lang === 'zh' ? 'Storage Agent 智能体' : 'Storage Agent'}
               </div>
               <p
-                className="mt-1 max-w-[280px] text-[12px] leading-relaxed"
+                className="mt-1 max-w-[280px] text-xs leading-relaxed"
                 style={{ color: 'var(--text-muted)' }}
               >
                 {props.configured
@@ -1077,7 +1077,7 @@ export function CopilotSidebar(props: {
                 <button
                   type="button"
                   onClick={props.onOpenModelSetup}
-                  className="btn-primary mt-3 rounded-xl px-4 py-1.5 text-[12px] font-medium"
+                  className="btn-primary mt-3 rounded-xl px-4 py-1.5 text-xs font-medium"
                 >
                   DeepSeek / Qwen / Claude / Ollama →
                 </button>
@@ -1088,7 +1088,7 @@ export function CopilotSidebar(props: {
           {messages.length === 0 && (
             <div className="space-y-2 pt-2">
               <div
-                className="px-0.5 text-[11px] font-semibold uppercase tracking-wider"
+                className="px-0.5 text-[11px] font-semibold tracking-wider"
                 style={{ color: 'var(--text-muted)' }}
               >
                 {t(props.lang, 'quickActions')}
@@ -1099,10 +1099,10 @@ export function CopilotSidebar(props: {
                   type="button"
                   disabled={busy}
                   onClick={() => void sendPrompt(qp)}
-                  className="surface-card group flex w-full items-start justify-between gap-2 rounded-xl p-3 text-left text-[12px] leading-relaxed transition hover:border-indigo-500/40 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="surface-card group flex w-full items-start justify-between gap-2 rounded-xl p-3 text-left text-xs leading-relaxed transition hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <span>{qp}</span>
-                  <ArrowUpRight className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-30 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-indigo-500 group-hover:opacity-100" />
+                  <ArrowUpRight className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-30 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--accent-text)] group-hover:opacity-100" />
                 </button>
               ))}
             </div>
@@ -1112,16 +1112,16 @@ export function CopilotSidebar(props: {
             m.role === 'user' ? (
               <div
                 key={m.id}
-                className="ml-8 break-words rounded-2xl bg-indigo-500/10 px-3.5 py-2.5 text-[13px] leading-relaxed text-slate-900 dark:text-slate-100"
+                className="ml-8 break-words rounded-2xl bg-[var(--accent-soft)] px-3.5 py-2.5 text-[13px] leading-relaxed text-slate-900 dark:text-slate-100"
               >
                 {m.text}
               </div>
             ) : m.role === 'steer' ? (
               <div
                 key={m.id}
-                className="ml-8 flex items-start gap-1.5 break-words rounded-xl border border-indigo-500/25 bg-indigo-500/8 px-3 py-1.5 text-[12px] leading-relaxed text-indigo-800 dark:text-indigo-200"
+                className="ml-8 flex items-start gap-1.5 break-words rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs leading-relaxed text-[var(--accent-text)]"
               >
-                <span className="shrink-0 font-mono-num text-[11px] font-semibold uppercase opacity-75">
+                <span className="shrink-0 font-mono-num text-[11px] font-semibold opacity-75">
                   ↪ {zh ? '纠偏' : 'Steer'}
                 </span>
                 <span>{m.text}</span>
@@ -1147,7 +1147,7 @@ export function CopilotSidebar(props: {
                   ) : m.ok === false ? (
                     <XCircle className="h-3 w-3 text-rose-600 dark:text-rose-400" />
                   ) : (
-                    <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />
+                    <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-text)]" />
                   )}
                 </span>
                 <Terminal className="h-3 w-3 shrink-0 opacity-55" />
@@ -1160,14 +1160,14 @@ export function CopilotSidebar(props: {
               <div
                 key={m.id}
                 data-testid="agent-notice"
-                className="break-words rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-[12px] text-amber-800 dark:text-amber-300"
+                className="break-words rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300"
               >
                 {m.text}
               </div>
             ) : m.role === 'error' ? (
               <div
                 key={m.id}
-                className="break-words rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-[12px] text-rose-700 dark:text-rose-300"
+                className="break-words rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300"
               >
                 {m.text}
               </div>
@@ -1195,7 +1195,7 @@ export function CopilotSidebar(props: {
                       }
                       className="flex w-full items-center gap-1.5 font-medium opacity-80 hover:opacity-100"
                     >
-                      <Brain className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />
+                      <Brain className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                       <span>{t(props.lang, 'reasoning')}</span>
                       {expandedThinking[m.id] ? (
                         <ChevronDown className="ml-auto h-3 w-3" />
@@ -1220,7 +1220,7 @@ export function CopilotSidebar(props: {
                     className="flex items-center gap-1.5 text-xs"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-text)]" />
                     {t(props.lang, 'thinking')}
                   </div>
                 ) : null}
@@ -1233,7 +1233,7 @@ export function CopilotSidebar(props: {
             <div
               ref={approvalCardRef}
               data-testid="agent-approval-card"
-              className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-[12px]"
+              className="space-y-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
@@ -1261,7 +1261,7 @@ export function CopilotSidebar(props: {
                 </>
               ) : (
                 <>
-                  <div className="text-[12px] leading-relaxed">{approval.reason}</div>
+                  <div className="text-xs leading-relaxed">{approval.reason}</div>
                   <pre
                     className="max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-xl border p-2.5 font-mono-num text-[11px]"
                     style={{
@@ -1328,7 +1328,7 @@ export function CopilotSidebar(props: {
               </span>
             </div>
           )}
-          <div className="surface-card flex items-end gap-1.5 rounded-2xl p-2.5 transition focus-within:border-indigo-500/60 focus-within:ring-2 focus-within:ring-indigo-500/15">
+          <div className="surface-card flex items-end gap-1.5 rounded-2xl p-2.5 transition focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent)]">
             <textarea
               rows={2}
               disabled={resuming}

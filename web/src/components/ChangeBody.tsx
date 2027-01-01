@@ -2,7 +2,7 @@
 import { AlertTriangle, Check, CheckCircle2, CircleHelp, Copy, XCircle } from 'lucide-react'
 import { useId, useState } from 'react'
 import { copyToClipboard, serverText } from '../api'
-import { formatBytes, type Lang } from '../i18n'
+import { formatBytes, formatCount, type Lang } from '../i18n'
 import type { ChangeStatus, ChangeView, PlanStep, RiskCode } from '../types'
 
 const SECTION_ZH: Record<string, string> = {
@@ -24,7 +24,7 @@ const STATUS: Record<ChangeStatus, { zh: string; en: string; cls: string }> = {
   applying: {
     zh: '执行中',
     en: 'Running',
-    cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
+    cls: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
   },
   applied: {
     zh: '已执行',
@@ -70,6 +70,18 @@ export const ACTOR = {
   mcp: { zh: '由 MCP 客户端提议', en: 'proposed by an MCP client' },
 }
 
+/** The server writes the folder and the size into the title. */
+function deleteTitle(title: string, n: number): string {
+  const size = / \(([\d.]+ [KMGTP]?i?B)\)/.exec(title)?.[1]
+  const folder = /Delete folder (.+?) with /.exec(title)?.[1]
+  const what = `${formatCount(n)} 个对象${size ? `（${size}）` : ''}`
+  return folder ? `删除目录 ${folder}，共 ${what}` : `删除 ${what}`
+}
+function moveTitle(c: ChangeView | PlanStep): string {
+  const [, what, to] = /^(?:Undo: )?Move (.+?) from .+? to (.+)$/.exec(c.title) ?? []
+  return `移动 ${what && !/^[\d,]+ object/.test(what) ? what : `${formatCount(c.itemsTotal ?? 0)} 个对象`} 到 ${to ?? ''}`
+}
+
 export function changeTitle(lang: Lang, c: ChangeView | PlanStep): string {
   if (lang !== 'zh') return c.title
   if (c.op.kind === 'goal') return serverText(c.title)
@@ -77,10 +89,11 @@ export function changeTitle(lang: Lang, c: ChangeView | PlanStep): string {
   const n = c.itemsTotal ?? 0
   const title = {
     config: `修改${SECTION_ZH[op.section ?? ''] ?? '桶配置'}`,
-    delete: `删除 ${n} 个对象`,
+    delete: deleteTitle(c.title, n),
     undelete: `恢复 ${n} 个已删除对象`,
     abort_multiparts: `清理 ${n} 个未完成的分片上传`,
     copy: `拷贝 ${n} 个对象到 ${op.destConnectionId}/${op.destBucket}`,
+    move: moveTitle(c),
     storage_class: `将 ${n} 个对象改为 ${op.storageClass}`,
     tags: `修改标签：${op.key}`,
     folder: `新建目录 ${op.prefix}`,
@@ -111,7 +124,7 @@ function DiffView(props: { diff: string }) {
   return (
     <pre
       data-testid="change-diff"
-      className="max-h-64 overflow-auto rounded-xl border p-3.5 font-mono-num text-[12px] leading-relaxed"
+      className="max-h-64 overflow-auto rounded-xl border p-3.5 font-mono-num text-xs leading-relaxed"
       style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
     >
       {props.diff.split('\n').map((line, i) => (
@@ -143,7 +156,7 @@ function CopyButton(props: { lang: Lang; text: string; label: string }) {
           if (ok) setTimeout(() => setDone(false), 1500)
         })
       }
-      className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+      className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
     >
       {done ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
       {done ? (props.lang === 'zh' ? '已复制' : 'Copied') : props.label}
@@ -164,7 +177,7 @@ function Diff(props: { lang: Lang; diff: string; hcl?: string }) {
             <CopyButton lang={props.lang} text={props.hcl} label={zh ? '复制 HCL' : 'Copy HCL'} />
           </div>
           <pre
-            className="mt-1 max-h-56 overflow-auto rounded-xl border p-3.5 font-mono-num text-[12px] leading-relaxed"
+            className="mt-1 max-h-56 overflow-auto rounded-xl border p-3.5 font-mono-num text-xs leading-relaxed"
             style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
           >
             {props.hcl}
@@ -487,7 +500,7 @@ function PlanSteps(props: {
         type="button"
         onClick={() => props.onUndo!([i])}
         aria-label={zh ? `撤销 ${s.bucket}` : `Undo ${s.bucket}`}
-        className="shrink-0 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+        className="shrink-0 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
       >
         {zh ? '撤销' : 'Undo'}
       </button>
@@ -745,7 +758,7 @@ function Progress(props: { lang: Lang; change: ChangeView }) {
       </div>
       <div className="h-1.5 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
         <div
-          className="h-full rounded-full bg-indigo-500 transition-[width]"
+          className="h-full rounded-full bg-[var(--accent)] transition-[width]"
           style={{ width: `${run.length > 0 ? (ended / run.length) * 100 : 0}%` }}
         />
       </div>
@@ -854,7 +867,16 @@ function stepCount(lang: Lang, c: ChangeView): string {
 /** The one button that says yes: for a plan it names how many steps will run. */
 export function applyLabel(lang: Lang, c: ChangeView, dropped: number[]): string {
   const zh = lang === 'zh'
-  if (c.op.kind !== 'plan') return zh ? '确认执行' : 'Apply'
+  if (c.op.kind !== 'plan') {
+    const n = formatCount(c.itemsTotal ?? 0)
+    const s = c.itemsTotal === 1 ? '' : 's'
+    // The button says what happens, so that it can be understood without the text above it.
+    if (c.op.kind === 'delete') return zh ? `删除 ${n} 个对象` : `Delete ${n} object${s}`
+    if (c.op.kind === 'move') return zh ? `移动 ${n} 个对象` : `Move ${n} object${s}`
+    if (c.op.kind === 'copy') return zh ? `拷贝 ${n} 个对象` : `Copy ${n} object${s}`
+    if (c.op.kind === 'put') return zh ? '覆盖' : 'Overwrite'
+    return zh ? '执行' : 'Apply'
+  }
   const n = (c.op.steps?.length ?? 0) - dropped.length
   return zh ? `执行 ${n} 步` : `Run ${n} step${n === 1 ? '' : 's'}`
 }

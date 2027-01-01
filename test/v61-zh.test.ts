@@ -15,6 +15,7 @@ const FILES = [
     'jobs',
     'kernel',
     'resolve',
+    'select',
     'plan',
     'risk',
     'store',

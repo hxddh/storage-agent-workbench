@@ -279,7 +279,7 @@ export function GoalDialog(props: {
             data-testid="goal-save"
             disabled={!goal || !preview || Boolean(error) || saving}
             onClick={() => void save()}
-            className="btn-accent rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-60"
+            className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-60"
           >
             {props.id ? (zh ? '保存修改' : 'Save') : zh ? '确认目标' : 'Set this goal'}
           </button>
@@ -464,7 +464,7 @@ export function GoalDialog(props: {
             onClick={() =>
               set({ exceptions: [...d.exceptions, { bucket: '', prefix: '', reason: '' }] })
             }
-            className="flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+            className="flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline"
           >
             <Plus className="h-3.5 w-3.5" />
             {zh ? '添加例外' : 'Add an exception'}
@@ -518,7 +518,7 @@ export function GoalDialog(props: {
                 </div>
               )}
               {count('unmet') > 0 && (
-                <div className="break-words font-mono-num text-[12px]" style={muted}>
+                <div className="break-words font-mono-num text-xs" style={muted}>
                   {zh ? '不符合：' : 'Not met: '}
                   {preview.buckets
                     .filter((b) => b.status === 'unmet')

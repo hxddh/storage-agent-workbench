@@ -1,4 +1,4 @@
-import { AlertCircle, CheckCircle2, FolderOpen, PanelLeft, RefreshCw } from 'lucide-react'
+import { AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react'
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { apiJson, checkForUpdate, messageOf, qs, serverText, setServerTextLang } from './api'
 import {
@@ -16,18 +16,17 @@ import { Dialog } from './components/Dialog'
 import { GovernanceOpsView } from './components/GovernanceOpsView'
 import { HomeView } from './components/HomeView'
 import { Kept } from './components/Kept'
-import {
-  ConnectCloudModal,
-  CopySyncModal,
-  ModelSetupModal,
-  TransfersDrawer,
-} from './components/Modals'
+import { LinkCheckDialog } from './components/LinkCheckDialog'
+import { ConnectCloudModal, ModelSetupModal, TransfersDrawer } from './components/Modals'
 import { ObjectExplorer } from './components/ObjectExplorer'
+import { ShellProvider, type ShellState, StatusBar, Toolbar } from './components/Shell'
 import { Sidebar } from './components/Sidebar'
 import { SpaceAnalyticsView } from './components/SpaceAnalyticsView'
+import { TransferDialog, type TransferRequest } from './components/TransferDialog'
 import { guard, setDiscardPrompt } from './dirty'
 import { type Lang, t } from './i18n'
-import { IS_MAC, isTyping, mod, revealLabel } from './platform'
+import { forgetLists } from './lists'
+import { IS_MAC, isTyping, revealLabel } from './platform'
 import type {
   ActiveTab,
   BucketInfo,
@@ -138,21 +137,12 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
   return (
     <div
       data-tauri-drag-region="deep"
-      className="ambient-mesh flex h-screen w-screen flex-col items-center justify-center gap-4 select-none"
+      className="flex h-screen w-screen flex-col items-center justify-center gap-4 select-none"
     >
-      <div
-        className="flex h-14 w-14 items-center justify-center rounded-2xl border"
-        style={{
-          backgroundColor: 'var(--bg-panel)',
-          borderColor: 'var(--border-subtle)',
-          boxShadow: 'var(--shadow-sheet)',
-        }}
-      >
-        <BrandMark className={`h-7 w-7 ${effectiveError ? '' : 'animate-pulse'}`} />
-      </div>
+      <BrandMark className={`h-7 w-7 ${effectiveError ? '' : 'animate-pulse'}`} />
       <div className="text-center">
-        <div className="text-[14px] font-semibold tracking-[-0.02em]">Storage Agent</div>
-        <div className="mt-1 max-w-sm px-4 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+        <div className="text-base font-semibold ">Storage Agent</div>
+        <div className="mt-1 max-w-sm px-4 text-xs" style={{ color: 'var(--text-muted)' }}>
           {effectiveError || t(props.lang, 'bootingEngine')}
         </div>
       </div>
@@ -170,7 +160,7 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
               props.onRetry()
             }
           }}
-          className="btn-primary mt-1 flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-medium"
+          className="btn-primary"
         >
           <RefreshCw className="h-3.5 w-3.5" />
           {t(props.lang, 'bootRetry')}
@@ -191,7 +181,7 @@ const useSystemDark = () =>
     () => window.matchMedia(DARK_QUERY).matches,
   )
 
-const SIDEBAR = { min: 200, usual: 248, max: 480 }
+const SIDEBAR = { min: 180, usual: 220, max: 480 }
 const clampSidebar = (width: number) =>
   Math.round(Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, width)))
 
@@ -209,6 +199,10 @@ interface Step {
 }
 const placeKey = (conn: string, bucket: string) => JSON.stringify([conn, bucket])
 const stepNow = () => window.history.state as Step | null
+const go = (by: -1 | 1) => {
+  if (by > 0) window.history.forward()
+  else if ((stepNow()?.step ?? 0) > 0) window.history.back()
+}
 const samePlace = (a: Place | undefined, b: Place) =>
   a?.conn === b.conn && a.bucket === b.bucket && a.prefix === b.prefix && a.tab === b.tab
 
@@ -216,7 +210,10 @@ const samePlace = (a: Place | undefined, b: Place) =>
 const TABS: ActiveTab[] = ['home', 'objects', 'insights', 'governance']
 function lastPlace(): Place | null {
   try {
-    const p = JSON.parse(sessionStorage.getItem(PLACE_KEY) || 'null')
+    // This window after a reload, else where the last window was.
+    const p = JSON.parse(
+      sessionStorage.getItem(PLACE_KEY) || localStorage.getItem(PLACE_KEY) || 'null',
+    )
     const ok = [p?.conn, p?.bucket, p?.prefix].every((v) => typeof v === 'string') && p.bucket
     return ok && TABS.includes(p.tab) ? p : null
   } catch {
@@ -253,7 +250,7 @@ function SidebarHandle(props: { lang: Lang; width: number; onWidth: (width: numb
       }}
       className="group absolute inset-y-0 right-0 z-10 hidden w-1.5 cursor-col-resize outline-none md:block"
     >
-      <div className="mx-auto h-full w-0.5 rounded-full transition-colors group-hover:bg-indigo-500/60 group-focus-visible:bg-indigo-500/60" />
+      <div className="mx-auto h-full w-0.5 rounded-full transition-colors group-hover:bg-[var(--accent-soft)] group-focus-visible:bg-[var(--accent-soft)]" />
     </div>
   )
 }
@@ -282,7 +279,6 @@ export function App() {
   const [activeConn, setActiveConn] = useState('sandbox')
   const [activeBucket, setActiveBucket] = useState('')
   const [prefix, setPrefix] = useState('')
-  /** Goes up when a name can now mean another account, so nothing a view keeps may stay. */
   /** How often each connection was saved. The same name can be another account afterwards. */
   const [savedTimes, setSavedTimes] = useState<Record<string, number>>({})
   const [sidebarWidth, setSidebarWidth] = useState(() =>
@@ -297,8 +293,7 @@ export function App() {
     nonce: number
   } | null>(null)
   const [govFocusTool, setGovFocusTool] = useState<{
-    tool: 'undelete' | 'cors' | 'xray'
-    xrayUrl?: string
+    tool: 'undelete' | 'cors'
     nonce: number
   } | null>(null)
   const [govRefreshNonce, setGovRefreshNonce] = useState(0)
@@ -329,11 +324,8 @@ export function App() {
     tab: 'new',
   })
   const [modelModalOpen, setModelModalOpen] = useState(false)
-  const [copyModal, setCopyModal] = useState<{ open: boolean; keys: string[]; prefix: string }>({
-    open: false,
-    keys: [],
-    prefix: '',
-  })
+  const [linkCheck, setLinkCheck] = useState<{ url?: string } | null>(null)
+  const [transfer, setTransfer] = useState<TransferRequest | null>(null)
   const [changesOpen, setChangesOpen] = useState(false)
   const [discard, setDiscard] = useState<((ok: boolean) => void) | null>(null)
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -463,7 +455,7 @@ export function App() {
     paletteOpen,
     connectOpen: connectModal.open,
     modelOpen: modelModalOpen,
-    copyOpen: copyModal.open,
+    copyOpen: Boolean(transfer),
     transfersOpen,
     copilotOpen,
     sidebarOpen,
@@ -549,8 +541,7 @@ export function App() {
         if (back || forward) {
           e.preventDefault()
           if (isBlockingModalOpen()) return
-          if (forward) window.history.forward()
-          else if ((stepNow()?.step ?? 0) > 0) window.history.back()
+          go(forward ? 1 : -1)
           return
         }
       }
@@ -656,6 +647,7 @@ export function App() {
     const here: Place = { conn: activeConn, bucket: activeBucket, prefix, tab: activeTab }
     try {
       sessionStorage.setItem(PLACE_KEY, JSON.stringify(here))
+      localStorage.setItem(PLACE_KEY, JSON.stringify(here))
     } catch {
       // Without storage the page starts at the first bucket.
     }
@@ -663,6 +655,8 @@ export function App() {
 
   const placeRef = useRef<Place>({ conn: '', bucket: '', prefix: '', tab: 'home' })
   const stepRef = useRef(stepNow()?.step ?? 0)
+  /** How far the person can go back and forward. */
+  const [trail, setTrail] = useState({ step: stepRef.current, last: stepRef.current })
   const booted = Boolean(state)
   useEffect(() => {
     if (!booted) return
@@ -677,6 +671,10 @@ export function App() {
     const next: Step = { place, step: stepRef.current }
     if (now?.place && chosen) window.history.pushState(next, '')
     else window.history.replaceState(next, '')
+    setTrail((t) => ({
+      step: next.step,
+      last: now?.place && chosen ? next.step : Math.max(t.last, next.step),
+    }))
   }, [booted, activeConn, activeBucket, prefix, activeTab])
 
   const bucketsRef = useRef(bucketsByConn)
@@ -706,6 +704,7 @@ export function App() {
       const go = (moved: boolean) => {
         asked = null
         stepRef.current = step
+        setTrail((t) => ({ step, last: Math.max(t.last, step) }))
         if (moved && knownConnsRef.current.has(place.conn)) {
           navigateLocation(place.conn, place.bucket, place.prefix)
           setExpandedConns((m) => ({ ...m, [place.conn]: true }))
@@ -792,13 +791,20 @@ export function App() {
     const es = new EventSource('/api/events')
     let opened = false
     let timer = 0
-    /** Many changes can end at once, so read the new state once. */
-    const refreshSoon = () => {
-      window.clearTimeout(timer)
-      timer = window.setTimeout(() => {
-        setViewRefreshNonce((n) => n + 1)
-        setGovRefreshNonce((n) => n + 1)
-      }, 150)
+    let lastRead = 0
+    const due = new Set<'state' | 'view' | 'audit'>()
+    const read = () => {
+      lastRead = Date.now()
+      timer = 0
+      if (due.has('state')) void apiJson<WorkbenchState>('/api/state').then(setState, () => {})
+      if (due.has('view')) setViewRefreshNonce((n) => n + 1)
+      if (due.has('view') || due.has('audit')) setGovRefreshNonce((n) => n + 1)
+      due.clear()
+    }
+    /** Hundreds of changes can end one after the other. Everything is read once a second at most. */
+    const readSoon = (...what: Array<'state' | 'view' | 'audit'>) => {
+      for (const w of what) due.add(w)
+      timer ||= window.setTimeout(read, Math.max(60, lastRead + 1000 - Date.now()))
     }
     es.addEventListener('transfers', (ev) => {
       setTransfers((JSON.parse((ev as MessageEvent).data) as { jobs: TransferJob[] }).jobs)
@@ -822,7 +828,7 @@ export function App() {
     })
     const onChange = (ev: Event) => {
       const { status, kind, places } = (ev as CustomEvent<ChangeEventDetail>).detail
-      void apiJson<WorkbenchState>('/api/state').then(setState, () => {})
+      readSoon('state')
       if (status === 'pending' || status === 'rejected' || status === 'applying') return
       const { conn, bucket } = scopeRef.current
       if (kind !== 'share') {
@@ -830,9 +836,9 @@ export function App() {
         changedPlacesRef.current.delete(placeKey(conn, bucket))
       }
       const here = !places || places.some((p) => p.conn === conn && p.bucket === bucket)
-      if (here && kind !== 'share') refreshSoon()
+      if (here && kind !== 'share') readSoon('view')
       // The audit leaves out what a goal judges, whichever bucket the goal is about.
-      else if (kind === 'goal') setGovRefreshNonce((n) => n + 1)
+      else if (kind === 'goal') readSoon('audit')
     }
     window.addEventListener(CHANGE_EVENT, onChange)
     return () => {
@@ -1027,53 +1033,37 @@ export function App() {
     })
   }
 
-  const activeJobs = transfers.filter((j) => j.status === 'running')
-  const totalSpeed = activeJobs.reduce((s, j) => s + j.speedBytesPerSec, 0)
   const anyModalOpen =
     connectModal.open ||
     modelModalOpen ||
-    copyModal.open ||
+    transfer !== null ||
+    linkCheck !== null ||
     changesOpen ||
     changes.dialogOpen ||
     Boolean(discard) ||
     Boolean(checkupConn) ||
     paletteOpen
 
-  const headerLeading = (
-    <button
-      type="button"
-      onClick={() => setSidebarOpen((v) => !v)}
-      title={`${t(lang, 'toggleSidebar')} (${mod('B')})`}
-      className={`btn-ghost mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-[margin] duration-150 ${
-        sidebarOpen ? 'md:hidden' : ''
-      } ${!sidebarOpen && IS_TAURI_MAC && !isFullscreen ? 'ml-[66px]' : ''}`}
-    >
-      <PanelLeft className="h-4 w-4" />
-    </button>
-  )
-
-  const copilotTrigger = (
-    <>
-      <div className="mx-1 h-4 w-px shrink-0" style={{ backgroundColor: 'var(--border-subtle)' }} />
-      <button
-        type="button"
-        onClick={() => setCopilotOpen((v) => !v)}
-        title={`Agent (${mod('L')})`}
-        className={`relative flex shrink-0 items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
-          copilotOpen ? 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300' : 'btn-ghost'
-        }`}
-      >
-        <BrandMark className="h-3.5 w-3.5" />
-        <span className="hidden sm:inline">{t(lang, 'agent')}</span>
-        {state.configured && (
-          <span
-            className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-            title={state.model || 'AI Ready'}
-          />
-        )}
-      </button>
-    </>
-  )
+  const askAgent = (prompt: string) => {
+    setCopilotOpen(true)
+    setQueuedPrompt(prompt)
+  }
+  const shell: ShellState = {
+    lang,
+    sidebarOpen,
+    besideWindowButtons: IS_TAURI_MAC && !isFullscreen,
+    tab: activeTab,
+    canBack: trail.step > 0,
+    canForward: trail.step < trail.last,
+    agentOpen: copilotOpen,
+    canAsk: Boolean(state.configured),
+    jobs: transfers,
+    onTab: setActiveTab,
+    onGo: go,
+    onSidebar: () => setSidebarOpen((v) => !v),
+    onAgent: () => setCopilotOpen((v) => !v),
+    onTransfers: () => setTransfersOpen((v) => !v),
+  }
 
   const activeConnInfo = state.connections.find((c) => c.id === activeConn)
 
@@ -1128,505 +1118,469 @@ export function App() {
 
   return (
     <ChangesProvider value={changes.api}>
-      <div className="ambient-mesh animate-app-reveal relative flex h-screen w-screen overflow-hidden">
-        {/* Mobile Drawer Backdrop */}
-        {sidebarOpen && (
-          <div
-            className="fixed inset-0 z-30 bg-black/45 backdrop-blur-xs md:hidden"
-            onClick={() => setSidebarOpen(false)}
-          />
-        )}
+      <ShellProvider value={shell}>
+        <div className="relative flex h-screen w-screen overflow-hidden">
+          {sidebarOpen && (
+            <div
+              className="fixed inset-0 z-30 bg-black/40 md:hidden"
+              onClick={() => setSidebarOpen(false)}
+            />
+          )}
+          {/* A drawer over the page on a narrow screen. */}
+          {sidebarOpen && (
+            <div
+              className="fixed inset-y-0 left-0 z-40 h-full shrink-0 border-r bg-[var(--bg-sidebar)] md:relative"
+              style={{ width: sidebarWidth, borderColor: 'var(--border-subtle)' }}
+            >
+              <Sidebar
+                lang={lang}
+                underWindowButtons={shell.besideWindowButtons}
+                activeTab={activeTab}
+                connections={state.connections}
+                bucketsByConn={bucketsByConn}
+                loadingConn={loadingConn}
+                expandedConns={expandedConns}
+                activeConn={activeConn}
+                activeBucket={activeTab === 'home' ? '' : activeBucket}
+                connErrors={connErrors}
+                legacyHome={state.legacyHome}
+                pendingChanges={state.pendingChanges}
+                version={state.version}
+                availableUpdate={availableUpdate}
+                onHome={() => {
+                  setActiveTab('home')
+                  closeSidebarOnMobile()
+                }}
+                onCollapse={() => setSidebarOpen(false)}
+                onOpenPalette={() => {
+                  closeSidebarOnMobile()
+                  setPaletteOpen(true)
+                }}
+                onOpenChanges={() => {
+                  closeSidebarOnMobile()
+                  setChangesOpen(true)
+                }}
+                onToggleConn={(id) => {
+                  const nextOpen = !expandedConns[id]
+                  setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
+                  if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
+                  // With no bucket open, the connection that was opened is the one the assistant is asked about.
+                  if (nextOpen && !activeBucket) {
+                    userNavigatedRef.current = true
+                    setActiveConn(id)
+                  }
+                }}
+                onRefreshConn={(id) => void loadBuckets(id)}
+                onCheckConn={setCheckupConn}
+                onCreateBucket={async (connId, name) => {
+                  const done = await changes.api.run({
+                    conn: connId,
+                    bucket: name,
+                    intent: { type: 'create_bucket' },
+                  })
+                  if (done?.status !== 'applied') return false
+                  await loadBuckets(connId)
+                  guard(() => navigateLocation(connId, name, ''))
+                  return true
+                }}
+                onNotify={notify}
+                onSelectBucket={(connId, bucket, tab) => {
+                  guard(() => {
+                    navigateLocation(connId, bucket, '')
+                    if (tab) setActiveTab(tab)
+                  })
+                  closeSidebarOnMobile()
+                }}
+                onSetDefaultConn={(connId) => {
+                  void apiJson(`/api/connections/${encodeURIComponent(connId)}/default`, {
+                    method: 'POST',
+                  })
+                    .then(() => refreshState(false))
+                    .then(() =>
+                      notify(
+                        lang === 'zh'
+                          ? `${connId} 现在是默认连接`
+                          : `${connId} is the default connection now`,
+                      ),
+                    )
+                    .catch((err) => notify(messageOf(err), 'err'))
+                }}
+                onDeleteConn={(connId) => {
+                  const remove = async () => {
+                    try {
+                      await apiJson(`/api/connections/${encodeURIComponent(connId)}`, {
+                        method: 'DELETE',
+                      })
+                      setBucketsByConn((m) => {
+                        const next = { ...m }
+                        delete next[connId]
+                        return next
+                      })
+                      setExpandedConns((m) => {
+                        const next = { ...m }
+                        delete next[connId]
+                        return next
+                      })
+                      notify(
+                        lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`,
+                      )
+                      const nextState = await refreshState(false)
+                      if (connId === activeConn) {
+                        setActiveBucket('')
+                        setPrefix('')
+                        setInspectedKey(null)
+                        setSelectedKeys([])
+                        const fallback =
+                          nextState?.connections.find((c) => c.isDefault) ||
+                          nextState?.connections[0]
+                        if (fallback) {
+                          userNavigatedRef.current = false
+                          setActiveConn(fallback.id)
+                          setExpandedConns((m) => ({ ...m, [fallback.id]: true }))
+                          void loadBuckets(fallback.id, true)
+                        } else {
+                          setActiveConn('')
+                        }
+                      }
+                    } catch (err) {
+                      notify(messageOf(err), 'err')
+                    }
+                  }
+                  if (connId === activeConn) guard(() => void remove())
+                  else void remove()
+                }}
+                onOpenConnect={(tab = 'new') => {
+                  closeSidebarOnMobile()
+                  setConnectModal({ open: true, tab })
+                }}
+                onOpenSettings={() => {
+                  closeSidebarOnMobile()
+                  setModelModalOpen(true)
+                }}
+              />
+              <SidebarHandle lang={lang} width={sidebarWidth} onWidth={setSidebarWidth} />
+            </div>
+          )}
 
-        {/* Recessed macOS Left Rail (Overlay drawer on <768px so narrow screens never clip) */}
-        {sidebarOpen && (
-          <div
-            className="fixed inset-y-0 left-0 z-40 h-full shrink-0 bg-[var(--bg-sidebar)] shadow-2xl md:relative md:inset-auto md:z-auto md:bg-transparent md:shadow-none"
-            style={{ width: sidebarWidth }}
-          >
-            <Sidebar
+          <div className="flex min-w-0 flex-1 overflow-hidden">
+            <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+              <Kept active={activeTab === 'home'} className="h-full">
+                <HomeView
+                  lang={lang}
+                  connections={state.connections}
+                  onOpenBucket={(conn, name) => guard(() => openListed(conn, name))}
+                  onOpenSize={(conn, name) =>
+                    guard(() => {
+                      openListed(conn, name)
+                      setActiveTab('insights')
+                      setInsightsMode({ mode: 'space', nonce: Date.now() })
+                    })
+                  }
+                  onAskCopilot={askAgent}
+                  onConnect={() => setConnectModal({ open: true, tab: 'new' })}
+                  onNotify={notify}
+                />
+              </Kept>
+              {activeTab !== 'home' && !activeBucket && (
+                <div className="flex h-full flex-col">
+                  <Toolbar title={null} />
+                  <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
+                    {t(lang, 'selectBucketHint')}
+                    <button
+                      type="button"
+                      onClick={() => setConnectModal({ open: true, tab: 'new' })}
+                      className="btn"
+                    >
+                      {t(lang, 'addConnection')}…
+                    </button>
+                  </div>
+                  <StatusBar />
+                </div>
+              )}
+              {activeBucket && (
+                <Fragment key={savedTimes[activeConn] ?? 0}>
+                  <Kept active={activeTab === 'objects'} className="h-full">
+                    <ObjectExplorer
+                      lang={lang}
+                      conn={activeConn}
+                      provider={activeConnInfo?.provider}
+                      bucket={activeBucket}
+                      prefix={prefix}
+                      refreshNonce={viewRefreshNonce}
+                      selectedKeys={selectedKeys}
+                      modalOpen={anyModalOpen}
+                      maxUploadBytes={
+                        activeConn === 'sandbox'
+                          ? state.sandboxMaxUploadBytes
+                          : state.maxUploadBytes
+                      }
+                      externalInspect={externalInspect}
+                      onConsumeExternalInspect={() => setExternalInspect(null)}
+                      onPrefixChange={handlePrefixChange}
+                      onSelectedKeysChange={setSelectedKeys}
+                      onInspectedKeyChange={setInspectedKey}
+                      onOpenLakehouse={() => {
+                        setActiveTab('insights')
+                        setInsightsMode({ mode: 'lakehouse', nonce: Date.now() })
+                      }}
+                      onOpenInsights={(at) =>
+                        guard(() => {
+                          handlePrefixChange(at)
+                          setActiveTab('insights')
+                          setInsightsMode({ mode: 'space', nonce: Date.now() })
+                        })
+                      }
+                      onOpenTransfer={setTransfer}
+                      onOpenDeleted={() => {
+                        setActiveTab('governance')
+                        setGovFocusTool({ tool: 'undelete', nonce: Date.now() })
+                      }}
+                      onAskCopilot={askAgent}
+                      onNotify={notify}
+                    />
+                  </Kept>
+                  <Kept active={activeTab === 'insights'} className="h-full">
+                    <SpaceAnalyticsView
+                      lang={lang}
+                      conn={activeConn}
+                      provider={activeConnInfo?.provider}
+                      bucket={activeBucket}
+                      prefix={prefix}
+                      refreshNonce={viewRefreshNonce}
+                      initialMode={insightsMode}
+                      onConsumeInitialMode={() => setInsightsMode(null)}
+                      initialInventory={insightsInventory}
+                      onConsumeInitialInventory={() => setInsightsInventory(null)}
+                      onDrillPrefix={(p) => guard(() => handlePrefixChange(p))}
+                      onJumpToObject={(key) =>
+                        guard(() => {
+                          const slash = key.lastIndexOf('/')
+                          handlePrefixChange(slash >= 0 ? key.slice(0, slash + 1) : '')
+                          setActiveTab('objects')
+                          setExternalInspect({ key, tab: 'preview', nonce: Date.now() })
+                        })
+                      }
+                      onAskCopilot={askAgent}
+                      onNotify={notify}
+                    />
+                  </Kept>
+                  <Kept active={activeTab === 'governance'} className="h-full">
+                    <GovernanceOpsView
+                      lang={lang}
+                      conn={activeConn}
+                      bucket={activeBucket}
+                      prefix={prefix}
+                      refreshNonce={govRefreshNonce}
+                      focusTool={govFocusTool}
+                      onConsumeFocusTool={() => setGovFocusTool(null)}
+                      onHome={() => setActiveTab('home')}
+                      onAskCopilot={askAgent}
+                      onNotify={notify}
+                    />
+                  </Kept>
+                </Fragment>
+              )}
+            </main>
+
+            <CopilotSidebar
               lang={lang}
-              dark={dark}
-              isTauriMac={IS_TAURI_MAC}
-              isFullscreen={isFullscreen}
+              open={copilotOpen}
+              configured={Boolean(state.configured)}
+              model={state.model || null}
+              conn={activeConn}
+              bucket={activeBucket}
+              prefix={prefix}
+              inspectedKey={inspectedKey}
+              selectedKeys={selectedKeys}
               activeTab={activeTab}
+              queuedPrompt={queuedPrompt}
+              onConsumeQueuedPrompt={() => setQueuedPrompt(null)}
+              onOpenModelSetup={() => setModelModalOpen(true)}
+              onJumpUri={(u) => void jumpToUri(u)}
+              onFix={handleFixCard}
+              onOpenSqlStudio={handleOpenSqlStudioCard}
+              onOpenInsight={handleOpenInsightCard}
+              onClose={() => setCopilotOpen(false)}
+            />
+          </div>
+
+          <ConnectCloudModal
+            lang={lang}
+            open={connectModal.open}
+            initialTab={connectModal.tab}
+            catalog={state.providerCatalog || []}
+            onClose={() => setConnectModal((m) => ({ ...m, open: false }))}
+            onSaved={(name) => {
+              setExpandedConns((m) => ({ ...m, [name]: true }))
+              // Nothing of the old account may stay, also not in a view that is hidden now.
+              forgetLists()
+              setSavedTimes((m) => ({ ...m, [name]: (m[name] ?? 0) + 1 }))
+              // Whoever adds the first storage of their own is done with the demo.
+              const first = activeConn === 'sandbox' && state.connections.every((c) => c.builtIn)
+              const show = name === activeConn || first
+              if (show) {
+                navigateLocation(name, '', '')
+                userNavigatedRef.current = false
+              }
+              void refreshState(false).then(() => loadBuckets(name, show))
+            }}
+            onNotify={notify}
+          />
+
+          {checkupConn && (
+            <CheckupDialog
+              lang={lang}
+              conn={checkupConn}
+              bucket={checkupConn === activeConn ? activeBucket || undefined : undefined}
+              onClose={() => setCheckupConn('')}
+            />
+          )}
+
+          <ModelSetupModal
+            lang={lang}
+            open={modelModalOpen}
+            presets={state.modelPresets || []}
+            current={state.modelSettings ?? null}
+            savedKeys={state.savedKeys ?? []}
+            autoUpdateCheck={Boolean(state.autoUpdateCheck)}
+            updateCheckDisabledByEnv={Boolean(state.updateCheckDisabledByEnv)}
+            availableUpdate={availableUpdate}
+            theme={theme}
+            version={state.version}
+            onLang={setLang}
+            onTheme={setTheme}
+            onToggleAutoUpdate={handleToggleAutoUpdate}
+            onManualUpdateCheck={handleManualUpdateCheck}
+            onClose={() => setModelModalOpen(false)}
+            onSaved={() => void refreshState(false)}
+            onNotify={notify}
+          />
+
+          {linkCheck && (
+            <LinkCheckDialog
+              lang={lang}
+              initial={linkCheck.url}
+              onNotify={notify}
+              onClose={() => setLinkCheck(null)}
+            />
+          )}
+          {transfer && (
+            <TransferDialog
+              lang={lang}
+              request={transfer}
+              conn={activeConn}
+              bucket={activeBucket}
+              prefix={prefix}
               connections={state.connections}
               bucketsByConn={bucketsByConn}
-              loadingConn={loadingConn}
-              expandedConns={expandedConns}
-              activeConn={activeConn}
-              activeBucket={activeTab === 'home' ? '' : activeBucket}
-              activeTransferCount={activeJobs.length}
-              totalTransferSpeed={totalSpeed}
-              totalTransfers={transfers.length}
-              connErrors={connErrors}
-              legacyHome={state.legacyHome}
-              pendingChanges={state.pendingChanges}
-              version={state.version}
-              availableUpdate={availableUpdate}
-              onSelectTab={(tab) => {
-                setActiveTab(tab)
-                closeSidebarOnMobile()
+              onEnsureBuckets={(id) => {
+                if (!bucketsByConn[id]) void loadBuckets(id, false)
               }}
-              onCollapse={() => setSidebarOpen(false)}
-              onOpenPalette={() => {
-                closeSidebarOnMobile()
-                setPaletteOpen(true)
-              }}
-              onToggleLang={() => setLang((l) => (l === 'zh' ? 'en' : 'zh'))}
-              onToggleTheme={toggleTheme}
-              onToggleTransfers={() => {
-                closeSidebarOnMobile()
-                setTransfersOpen((v) => !v)
-              }}
-              onOpenChanges={() => {
-                closeSidebarOnMobile()
-                setChangesOpen(true)
-              }}
-              onToggleConn={(id) => {
-                const nextOpen = !expandedConns[id]
-                setExpandedConns((m) => ({ ...m, [id]: nextOpen }))
-                if (nextOpen && !bucketsByConn[id]) void loadBuckets(id)
-                // With no bucket open, the connection that was opened is the one the assistant is asked about.
-                if (nextOpen && !activeBucket) {
-                  userNavigatedRef.current = true
-                  setActiveConn(id)
-                }
-              }}
-              onRefreshConn={(id) => void loadBuckets(id)}
-              onCheckConn={setCheckupConn}
-              onCreateBucket={async (connId, name) => {
-                const done = await changes.api.run({
-                  conn: connId,
-                  bucket: name,
-                  intent: { type: 'create_bucket' },
-                })
-                if (done?.status !== 'applied') return false
-                await loadBuckets(connId)
-                guard(() => navigateLocation(connId, name, ''))
-                return true
-              }}
-              onNotify={notify}
-              onSelectBucket={(connId, bucket, tab) => {
-                guard(() => {
-                  navigateLocation(connId, bucket, '')
-                  if (tab) setActiveTab(tab)
-                })
-                closeSidebarOnMobile()
-              }}
-              onSetDefaultConn={(connId) => {
-                void apiJson(`/api/connections/${encodeURIComponent(connId)}/default`, {
-                  method: 'POST',
-                })
-                  .then(() => refreshState(false))
-                  .then(() =>
-                    notify(
-                      lang === 'zh'
-                        ? `${connId} 现在是默认连接`
-                        : `${connId} is the default connection now`,
-                    ),
-                  )
-                  .catch((err) => notify(messageOf(err), 'err'))
-              }}
-              onDeleteConn={(connId) => {
-                const remove = async () => {
-                  try {
-                    await apiJson(`/api/connections/${encodeURIComponent(connId)}`, {
-                      method: 'DELETE',
-                    })
-                    setBucketsByConn((m) => {
-                      const next = { ...m }
-                      delete next[connId]
-                      return next
-                    })
-                    setExpandedConns((m) => {
-                      const next = { ...m }
-                      delete next[connId]
-                      return next
-                    })
-                    notify(lang === 'zh' ? `已移除连接 ${connId}` : `Removed connection ${connId}`)
-                    const nextState = await refreshState(false)
-                    if (connId === activeConn) {
-                      setActiveBucket('')
-                      setPrefix('')
-                      setInspectedKey(null)
-                      setSelectedKeys([])
-                      const fallback =
-                        nextState?.connections.find((c) => c.isDefault) || nextState?.connections[0]
-                      if (fallback) {
-                        userNavigatedRef.current = false
-                        setActiveConn(fallback.id)
-                        setExpandedConns((m) => ({ ...m, [fallback.id]: true }))
-                        void loadBuckets(fallback.id, true)
-                      } else {
-                        setActiveConn('')
-                      }
-                    }
-                  } catch (err) {
-                    notify(messageOf(err), 'err')
-                  }
-                }
-                if (connId === activeConn) guard(() => void remove())
-                else void remove()
-              }}
-              onOpenConnect={(tab = 'new') => {
-                closeSidebarOnMobile()
-                setConnectModal({ open: true, tab })
-              }}
+              onClose={() => setTransfer(null)}
             />
-            <SidebarHandle lang={lang} width={sidebarWidth} onWidth={setSidebarWidth} />
-          </div>
-        )}
+          )}
 
-        {/* Floating Workspace Sheet Container */}
-        <div
-          data-tauri-drag-region
-          className={`flex min-w-0 flex-1 gap-2 overflow-hidden py-2 pr-2 ${
-            sidebarOpen ? 'pl-2 md:pl-0' : 'pl-2'
-          }`}
-        >
-          <main className="workspace-sheet flex min-w-0 flex-1 flex-col overflow-hidden">
-            <Kept active={activeTab === 'home'} className="h-full">
-              <HomeView
-                lang={lang}
-                connections={state.connections}
-                canAsk={Boolean(state.configured)}
-                headerLeading={headerLeading}
-                headerTrailing={copilotTrigger}
-                onOpenBucket={(conn, name) => guard(() => openListed(conn, name))}
-                onOpenSize={(conn, name) =>
-                  guard(() => {
-                    openListed(conn, name)
-                    setActiveTab('insights')
-                    setInsightsMode({ mode: 'space', nonce: Date.now() })
-                  })
-                }
-                onAskCopilot={(p) => {
-                  setCopilotOpen(true)
-                  setQueuedPrompt(p)
-                }}
-                onConnect={() => setConnectModal({ open: true, tab: 'new' })}
-                onNotify={notify}
-              />
-            </Kept>
-            {activeTab !== 'home' && !activeBucket && (
-              <div className="flex h-full flex-col">
-                <div
-                  data-tauri-drag-region="deep"
-                  className="flex h-[52px] shrink-0 items-center justify-between border-b px-5"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="flex items-center">{headerLeading}</div>
-                  <div className="flex items-center">{copilotTrigger}</div>
-                </div>
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
-                  <div
-                    className="flex h-12 w-12 items-center justify-center rounded-2xl border"
-                    style={{
-                      backgroundColor: 'var(--bg-panel)',
-                      borderColor: 'var(--border-subtle)',
-                      boxShadow: 'var(--shadow-card)',
-                    }}
-                  >
-                    <FolderOpen className="h-5 w-5 opacity-45" />
-                  </div>
-                  <div className="text-sm font-medium">{t(lang, 'selectBucketHint')}</div>
+          <CommandPaletteModal
+            lang={lang}
+            open={paletteOpen}
+            connections={state.connections}
+            bucketsByConn={bucketsByConn}
+            onClose={() => setPaletteOpen(false)}
+            onSelectBucket={(c, b) => guard(() => navigateLocation(c, b, ''))}
+            onSelectTab={setActiveTab}
+            onOpenInsightsMode={(mode) => {
+              setActiveTab('insights')
+              setInsightsMode({ mode, nonce: Date.now() })
+            }}
+            onOpenGovTool={(tool, xrayUrl) => {
+              if (tool === 'xray') return setLinkCheck({ url: xrayUrl })
+              setActiveTab('governance')
+              setGovFocusTool({ tool, nonce: Date.now() })
+            }}
+            onOpenChanges={() => setChangesOpen(true)}
+            onJumpUri={(u) => void jumpToUri(u)}
+            onAskCopilot={(prompt) => {
+              setCopilotOpen(true)
+              setQueuedPrompt(prompt)
+            }}
+            onOpenConnect={() => setConnectModal({ open: true, tab: 'new' })}
+            onOpenModel={() => setModelModalOpen(true)}
+            onToggleTheme={toggleTheme}
+            onFollowSystem={() => setTheme(null)}
+            onToggleCopilot={() => setCopilotOpen((v) => !v)}
+            onToggleSidebar={() => setSidebarOpen((v) => !v)}
+          />
+
+          <TransfersDrawer
+            lang={lang}
+            open={transfersOpen}
+            jobs={transfers}
+            onNotify={notify}
+            onClose={() => setTransfersOpen(false)}
+          />
+
+          {changesOpen && (
+            <ChangesModal lang={lang} notify={notify} onClose={() => setChangesOpen(false)} />
+          )}
+          {changes.dialog}
+          {discard && (
+            <Dialog
+              testId="discard-dialog"
+              label={lang === 'zh' ? '放弃未保存的修改？' : 'Discard unsaved edits?'}
+              title={lang === 'zh' ? '放弃未保存的修改？' : 'Discard unsaved edits?'}
+              width="max-w-sm"
+              onClose={() => discard(false)}
+              footer={
+                <>
                   <button
                     type="button"
-                    onClick={() => setConnectModal({ open: true, tab: 'new' })}
-                    className="btn-primary rounded-xl px-4 py-1.5 text-xs font-medium"
+                    data-autofocus
+                    onClick={() => discard(false)}
+                    className="btn-primary"
                   >
-                    + {t(lang, 'addConnection')}
+                    {lang === 'zh' ? '继续编辑' : 'Keep editing'}
                   </button>
-                </div>
-              </div>
-            )}
-            {activeBucket && (
-              <Fragment key={savedTimes[activeConn] ?? 0}>
-                <Kept active={activeTab === 'objects'} className="h-full">
-                  <ObjectExplorer
-                    lang={lang}
-                    conn={activeConn}
-                    provider={activeConnInfo?.provider}
-                    bucket={activeBucket}
-                    prefix={prefix}
-                    refreshNonce={viewRefreshNonce}
-                    selectedKeys={selectedKeys}
-                    modalOpen={anyModalOpen}
-                    maxUploadBytes={
-                      activeConn === 'sandbox' ? state.sandboxMaxUploadBytes : state.maxUploadBytes
-                    }
-                    externalInspect={externalInspect}
-                    onConsumeExternalInspect={() => setExternalInspect(null)}
-                    headerLeading={headerLeading}
-                    headerTrailing={copilotTrigger}
-                    onPrefixChange={handlePrefixChange}
-                    onSelectedKeysChange={setSelectedKeys}
-                    onInspectedKeyChange={setInspectedKey}
-                    onOpenLakehouse={() => {
-                      setActiveTab('insights')
-                      setInsightsMode({ mode: 'lakehouse', nonce: Date.now() })
-                    }}
-                    onOpenInsights={(at) =>
-                      guard(() => {
-                        handlePrefixChange(at)
-                        setActiveTab('insights')
-                        setInsightsMode({ mode: 'space', nonce: Date.now() })
-                      })
-                    }
-                    onOpenCopySync={(keys, from) =>
-                      setCopyModal({ open: true, keys, prefix: from ?? prefix })
-                    }
-                    onAskCopilot={(p) => {
-                      setCopilotOpen(true)
-                      setQueuedPrompt(p)
-                    }}
-                    onNotify={notify}
-                  />
-                </Kept>
-                <Kept active={activeTab === 'insights'} className="h-full">
-                  <SpaceAnalyticsView
-                    lang={lang}
-                    conn={activeConn}
-                    provider={activeConnInfo?.provider}
-                    bucket={activeBucket}
-                    prefix={prefix}
-                    refreshNonce={viewRefreshNonce}
-                    initialMode={insightsMode}
-                    onConsumeInitialMode={() => setInsightsMode(null)}
-                    initialInventory={insightsInventory}
-                    onConsumeInitialInventory={() => setInsightsInventory(null)}
-                    headerLeading={headerLeading}
-                    headerTrailing={copilotTrigger}
-                    onDrillPrefix={(p) => guard(() => handlePrefixChange(p))}
-                    onJumpToObject={(key) =>
-                      guard(() => {
-                        const slash = key.lastIndexOf('/')
-                        handlePrefixChange(slash >= 0 ? key.slice(0, slash + 1) : '')
-                        setActiveTab('objects')
-                        setExternalInspect({ key, tab: 'preview', nonce: Date.now() })
-                      })
-                    }
-                    onAskCopilot={(p) => {
-                      setCopilotOpen(true)
-                      setQueuedPrompt(p)
-                    }}
-                    onNotify={notify}
-                  />
-                </Kept>
-                <Kept active={activeTab === 'governance'} className="h-full">
-                  <GovernanceOpsView
-                    lang={lang}
-                    conn={activeConn}
-                    bucket={activeBucket}
-                    prefix={prefix}
-                    refreshNonce={govRefreshNonce}
-                    focusTool={govFocusTool}
-                    onConsumeFocusTool={() => setGovFocusTool(null)}
-                    headerLeading={headerLeading}
-                    headerTrailing={copilotTrigger}
-                    onAskCopilot={(p) => {
-                      setCopilotOpen(true)
-                      setQueuedPrompt(p)
-                    }}
-                    onNotify={notify}
-                  />
-                </Kept>
-              </Fragment>
-            )}
-          </main>
-
-          {/* Floating Copilot Sheet (glides in cleanly beside the main sheet) */}
-          <CopilotSidebar
-            lang={lang}
-            open={copilotOpen}
-            configured={Boolean(state.configured)}
-            model={state.model || null}
-            conn={activeConn}
-            bucket={activeBucket}
-            prefix={prefix}
-            inspectedKey={inspectedKey}
-            selectedKeys={selectedKeys}
-            activeTab={activeTab}
-            queuedPrompt={queuedPrompt}
-            onConsumeQueuedPrompt={() => setQueuedPrompt(null)}
-            onOpenModelSetup={() => setModelModalOpen(true)}
-            onJumpUri={(u) => void jumpToUri(u)}
-            onFix={handleFixCard}
-            onOpenSqlStudio={handleOpenSqlStudioCard}
-            onOpenInsight={handleOpenInsightCard}
-            onClose={() => setCopilotOpen(false)}
-          />
-        </div>
-
-        {/* Modals & Floating Drawers */}
-        <ConnectCloudModal
-          lang={lang}
-          open={connectModal.open}
-          initialTab={connectModal.tab}
-          catalog={state.providerCatalog || []}
-          onClose={() => setConnectModal((m) => ({ ...m, open: false }))}
-          onSaved={(name) => {
-            setExpandedConns((m) => ({ ...m, [name]: true }))
-            // Nothing of the old account may stay, also not in a view that is hidden now.
-            setSavedTimes((m) => ({ ...m, [name]: (m[name] ?? 0) + 1 }))
-            // Whoever adds the first storage of their own is done with the demo.
-            const first = activeConn === 'sandbox' && state.connections.every((c) => c.builtIn)
-            const show = name === activeConn || first
-            if (show) {
-              navigateLocation(name, '', '')
-              userNavigatedRef.current = false
-            }
-            void refreshState(false).then(() => loadBuckets(name, show))
-          }}
-          onNotify={notify}
-        />
-
-        {checkupConn && (
-          <CheckupDialog
-            lang={lang}
-            conn={checkupConn}
-            bucket={checkupConn === activeConn ? activeBucket || undefined : undefined}
-            onClose={() => setCheckupConn('')}
-          />
-        )}
-
-        <ModelSetupModal
-          lang={lang}
-          open={modelModalOpen}
-          presets={state.modelPresets || []}
-          current={state.modelSettings ?? null}
-          savedKeys={state.savedKeys ?? []}
-          autoUpdateCheck={Boolean(state.autoUpdateCheck)}
-          updateCheckDisabledByEnv={Boolean(state.updateCheckDisabledByEnv)}
-          availableUpdate={availableUpdate}
-          onToggleAutoUpdate={handleToggleAutoUpdate}
-          onManualUpdateCheck={handleManualUpdateCheck}
-          onClose={() => setModelModalOpen(false)}
-          onSaved={() => void refreshState(false)}
-          onNotify={notify}
-        />
-
-        <CopySyncModal
-          lang={lang}
-          open={copyModal.open}
-          sourceConn={activeConn}
-          sourceBucket={activeBucket}
-          sourcePrefix={copyModal.prefix}
-          sourceKeys={copyModal.keys}
-          connections={state.connections}
-          bucketsByConn={bucketsByConn}
-          onEnsureBuckets={(connId) => {
-            if (!bucketsByConn[connId]) void loadBuckets(connId, false)
-          }}
-          onClose={() => setCopyModal((m) => ({ ...m, open: false, keys: [] }))}
-          onStarted={() => setTransfersOpen(true)}
-          onNotify={notify}
-        />
-
-        <CommandPaletteModal
-          lang={lang}
-          open={paletteOpen}
-          connections={state.connections}
-          bucketsByConn={bucketsByConn}
-          onClose={() => setPaletteOpen(false)}
-          onSelectBucket={(c, b) => guard(() => navigateLocation(c, b, ''))}
-          onSelectTab={setActiveTab}
-          onOpenInsightsMode={(mode) => {
-            setActiveTab('insights')
-            setInsightsMode({ mode, nonce: Date.now() })
-          }}
-          onOpenGovTool={(tool, xrayUrl) => {
-            setActiveTab('governance')
-            setGovFocusTool({ tool, xrayUrl, nonce: Date.now() })
-          }}
-          onOpenChanges={() => setChangesOpen(true)}
-          onJumpUri={(u) => void jumpToUri(u)}
-          onAskCopilot={(prompt) => {
-            setCopilotOpen(true)
-            setQueuedPrompt(prompt)
-          }}
-          onOpenConnect={() => setConnectModal({ open: true, tab: 'new' })}
-          onOpenModel={() => setModelModalOpen(true)}
-          onToggleTheme={toggleTheme}
-          onFollowSystem={() => setTheme(null)}
-          onToggleCopilot={() => setCopilotOpen((v) => !v)}
-          onToggleSidebar={() => setSidebarOpen((v) => !v)}
-        />
-
-        <TransfersDrawer
-          lang={lang}
-          open={transfersOpen}
-          jobs={transfers}
-          onNotify={notify}
-          onClose={() => setTransfersOpen(false)}
-        />
-
-        {changesOpen && (
-          <ChangesModal lang={lang} notify={notify} onClose={() => setChangesOpen(false)} />
-        )}
-        {changes.dialog}
-        {discard && (
-          <Dialog
-            testId="discard-dialog"
-            label={lang === 'zh' ? '放弃未保存的修改？' : 'Discard unsaved edits?'}
-            title={lang === 'zh' ? '放弃未保存的修改？' : 'Discard unsaved edits?'}
-            width="max-w-sm"
-            onClose={() => discard(false)}
-            footer={
-              <>
-                <button
-                  type="button"
-                  data-autofocus
-                  onClick={() => discard(false)}
-                  className="btn-primary rounded-lg px-3.5 py-1.5 text-xs font-medium"
-                >
-                  {lang === 'zh' ? '继续编辑' : 'Keep editing'}
-                </button>
-                <button
-                  type="button"
-                  data-testid="discard-confirm"
-                  onClick={() => discard(true)}
-                  className="rounded-lg border border-rose-500/30 px-3.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400"
-                >
-                  {lang === 'zh' ? '放弃修改' : 'Discard'}
-                </button>
-              </>
-            }
-          >
-            <div className="p-5 text-xs">
-              {lang === 'zh'
-                ? '离开后，还没保存的内容会丢失。'
-                : 'What you have not saved will be lost.'}
-            </div>
-          </Dialog>
-        )}
-
-        {/* Frosted Glass Floating Toasts */}
-        <div className="pointer-events-none fixed right-4 bottom-4 z-[60] flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2 sm:right-5 sm:bottom-5 sm:max-w-md">
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className="surface-glass animate-modal pointer-events-auto flex max-w-full items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium"
+                  <button
+                    type="button"
+                    data-testid="discard-confirm"
+                    onClick={() => discard(true)}
+                    className="btn"
+                  >
+                    {lang === 'zh' ? '放弃修改' : 'Discard'}
+                  </button>
+                </>
+              }
             >
-              {toast.tone === 'err' ? (
-                <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
-              ) : (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
-              )}
-              <span className="break-words">{toast.msg}</span>
-              {toast.actionLabel && toast.onAction && (
-                <button
-                  type="button"
-                  onClick={toast.onAction}
-                  className="ml-1 shrink-0 rounded-lg bg-indigo-500/12 px-2 py-0.5 text-[11px] font-medium text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
-                >
-                  {toast.actionLabel}
-                </button>
-              )}
-            </div>
-          ))}
+              <div className="p-5 text-xs">
+                {lang === 'zh'
+                  ? '离开后，还没保存的内容会丢失。'
+                  : 'What you have not saved will be lost.'}
+              </div>
+            </Dialog>
+          )}
+
+          <div className="pointer-events-none fixed bottom-9 left-1/2 z-[60] flex w-max max-w-[min(calc(100vw-32px),520px)] -translate-x-1/2 flex-col items-center gap-2">
+            {toasts.map((toast) => (
+              <div
+                key={toast.id}
+                className="surface-float animate-modal pointer-events-auto flex max-w-full items-center gap-2 rounded-lg px-3 py-2"
+              >
+                {toast.tone === 'err' ? (
+                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                )}
+                <span className="break-words">{toast.msg}</span>
+                {toast.actionLabel && toast.onAction && (
+                  <button type="button" onClick={toast.onAction} className="link ml-1 shrink-0">
+                    {toast.actionLabel}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
-      </div>
+      </ShellProvider>
     </ChangesProvider>
   )
 }

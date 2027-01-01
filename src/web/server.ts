@@ -29,6 +29,7 @@ import {
   proposeUndo,
   rejectChange,
 } from '../change/kernel.js'
+import { type Found, select } from '../change/select.js'
 import { externalWriteCounter, getChange, listChanges } from '../change/store.js'
 import type { Change, ChangeOp } from '../change/types.js'
 import {
@@ -88,6 +89,7 @@ import {
 } from '../state/files.js'
 import { listSkillSummaries } from '../state/skills.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
+import { writeZip } from '../storage/zip.js'
 import { type ConnectedMcp, connectMcpServers } from '../tools/mcp.js'
 import {
   errorResponse,
@@ -156,6 +158,10 @@ type Handler = (c: Ctx) => unknown
 
 const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
 const optional = (v: unknown) => text(v) || undefined
+
+/** Saves under this name. Old clients read the plain form, all others the one in UTF-8. */
+const disposition = (name: string) =>
+  `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`
 
 function required(source: URLSearchParams | Record<string, unknown>, name: string): string {
   const raw = source instanceof URLSearchParams ? source.get(name) : source[name]
@@ -508,6 +514,20 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     return DONE
   }
 
+  /** What was chosen for a download, for the address the browser then opens. */
+  const zips = new Map<
+    string,
+    {
+      conn?: string
+      bucket: string
+      base: string
+      name: string
+      found: Found[]
+      zh: boolean
+      until: number
+    }
+  >()
+
   const routes: Array<[method: string, path: string, handler: Handler]> = [
     // ── State and connections ───────────────────────────────────────────────────────────
     [
@@ -710,7 +730,6 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const bucket = required(query, 'bucket')
         const key = required(query, 'key')
         const name = (key.split('/').pop() || 'download').replace(/[\r\n]/g, '')
-        const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
         // Stored compressed under a name that does not say so, such as app.js: the browser unpacks it.
         const encodingOf = (encoding: string | undefined) => {
           const one = encoding?.trim().toLowerCase() ?? ''
@@ -725,7 +744,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           ...encodingOf(encoding),
           'content-type': type || 'application/octet-stream',
           ...(size >= 0 ? { 'content-length': String(size) } : {}),
-          'content-disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+          'content-disposition': disposition(name),
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
         })
@@ -743,6 +762,72 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         stream.on('error', () => res.destroy())
         res.on('close', () => stream.destroy())
         stream.pipe(res)
+        return DONE
+      },
+    ],
+    [
+      'POST',
+      '/api/objects/zip',
+      async (c) => {
+        const body = await c.json()
+        const conn = optional(body.conn)
+        const bucket = required(body, 'bucket')
+        const strings = (v: unknown) =>
+          Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
+        const notes: string[] = []
+        const found = await select(
+          getDriver(conn),
+          bucket,
+          { keys: strings(body.keys), prefixes: strings(body.prefixes) },
+          notes,
+          untilClosed(c.res),
+        )
+        for (const [id, z] of zips) if (z.until < Date.now()) zips.delete(id)
+        const id = randomBytes(16).toString('hex')
+        const name = text(body.name).replace(/[\r\n/]/g, '') || bucket
+        zips.set(id, {
+          conn,
+          bucket,
+          base: text(body.base),
+          name: `${name}.zip`,
+          found,
+          zh: body.lang === 'zh',
+          until: Date.now() + 10 * 60_000,
+        })
+        return { id, objects: found.length, bytes: found.reduce((n, o) => n + o.size, 0), notes }
+      },
+    ],
+    [
+      'GET',
+      '/api/objects/zip',
+      async ({ query, req, res }) => {
+        const zip = zips.get(required(query, 'id'))
+        if (!zip) throw new HttpError(404, 'This download is no longer there. Start it again.')
+        res.writeHead(200, {
+          'content-type': 'application/zip',
+          'content-disposition': disposition(zip.name),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        })
+        if (req.method === 'HEAD') {
+          res.end()
+          return DONE
+        }
+        const driver = getDriver(zip.conn)
+        await writeZip(
+          res,
+          zip.found.map((o) => ({
+            name: o.key.startsWith(zip.base) ? o.key.slice(zip.base.length) || o.key : o.key,
+            size: o.size,
+            modified: o.lastModified,
+            open: () => driver.getObjectStream(zip.bucket, o.key),
+          })),
+          zip.zh
+            ? { name: '没有下载的文件.txt', intro: '下面的对象没有下载：' }
+            : { name: 'not-downloaded.txt', intro: 'These objects were not downloaded:' },
+          untilClosed(res),
+          // Ending the connection is the only way to say that the archive is not whole.
+        ).catch(() => res.destroy())
         return DONE
       },
     ],

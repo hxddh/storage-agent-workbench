@@ -324,6 +324,27 @@ describe('reads over HTTP', () => {
     expect(res.headers.get('x')).toBeNull()
   })
 
+  it('downloads chosen files and folders as one archive', async () => {
+    const { call, json } = await boot()
+    const driver = getSandboxDriver()
+    for (const key of ['z/a.txt', 'z/in/b.txt', 'z/other/c.txt']) {
+      await driver.putObject(LAKE, key, Buffer.from(key))
+    }
+    const chosen = { conn: 'sandbox', bucket: LAKE, keys: ['z/a.txt'], prefixes: ['z/in/'] }
+    const { body: made } = await json('POST', '/api/objects/zip', {
+      ...chosen,
+      base: 'z/',
+      name: 'z',
+    })
+    expect(made).toMatchObject({ objects: 2, bytes: 17 })
+    const res = await call('GET', `/api/objects/zip?id=${made.id}`)
+    expect(res.headers.get('content-disposition')).toContain('filename="z.zip"')
+    const data = Buffer.from(await res.arrayBuffer()).toString('latin1')
+    expect(data).toContain('in/b.txt')
+    expect(data).not.toContain('c.txt')
+    expect((await call('GET', '/api/objects/zip?id=nothing')).status).toBe(404)
+  })
+
   it('never gives secrets of a connection to the page', async () => {
     const { json } = await boot()
     const connection = {
