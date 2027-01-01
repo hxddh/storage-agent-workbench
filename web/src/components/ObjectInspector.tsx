@@ -25,7 +25,7 @@ import {
 import { useChanges } from '../changes'
 import { guard, useDirty } from '../dirty'
 import { classLabel, formatBytes, formatDateTime, type Lang, t } from '../i18n'
-import { mod, uriSchemeOf } from '../platform'
+import { isComposing, mod, uriSchemeOf } from '../platform'
 import type { ObjectPreviewResult, ObjectStat, ObjectVersion } from '../types'
 
 type SqlResult = SqlQueryResponse
@@ -936,7 +936,7 @@ export function ObjectInspector(props: {
                   disabled={sqlAssisting}
                   onChange={(e) => setSqlAssistInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                    if (isComposing(e.nativeEvent)) return
                     if (e.key === 'Enter') {
                       e.preventDefault()
                       void handleSqlAssist()

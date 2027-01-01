@@ -1432,6 +1432,15 @@ const TEXT: Array<[en: string, zh: string]> = [
     'In {} bucket(s) a rule that was made for this goal goes on as before: {}. The next step is to remove it.',
     '有 $1 个桶里，当初为这个目标写的规则还在照旧执行：$2。下一步是删除它们。',
   ],
+  [
+    'In {} bucket(s) a rule of your own does exactly what this goal asked for. It may have been changed for it and stays as it is, so look at it: {}.',
+    '有 $1 个桶里，你自己的一条规则正好和这个目标的要求一样。它可能是为这个目标改过的，现在保持不变，请看一下：$2。',
+  ],
+  [
+    'The empty folder "{*}" itself stays, because the top level has no name.',
+    '空文件夹“$1”本身留在原处，因为最上层没有名字。',
+  ],
+  ['There is nothing here to move.', '这里没有可以移动的内容。'],
   ['Remove the old rules of the goal "{*}"', '删除目标“$1”留下的旧规则'],
   ['The goal left no rules behind.', '这个目标没有留下旧规则。'],
   ['"{}" did not change or remove a goal.', '"$1" 没有修改或删除过目标。'],

@@ -18,6 +18,13 @@ export function revealLabel(lang: Lang): string {
 export const uriSchemeOf = (provider?: string) =>
   provider === 'oss' || provider === 'cos' ? provider : 's3'
 
+/**
+ * Whether a key belongs to an input method, such as the Enter that takes a Chinese word. WebKit, and
+ * so the Mac app, sends that one after the composition has ended, with this key code.
+ */
+export const isComposing = (e: Pick<KeyboardEvent, 'isComposing' | 'keyCode'>) =>
+  e.isComposing || e.keyCode === 229
+
 /** Whether keys go into a text here. A checkbox has the focus too, but takes only the space bar. */
 export function isTyping(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false

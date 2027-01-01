@@ -40,6 +40,8 @@ export interface GoalSpec {
    * when a connection is renamed or replaced, and so do the goals about them.
    */
   stores?: Record<string, string>
+  /** And the account that it showed, under which its buckets are known. */
+  accounts?: Record<string, string>
 }
 
 export interface Goal extends GoalSpec {

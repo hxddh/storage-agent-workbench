@@ -8,7 +8,7 @@
  * Shell to page, as window events:
  * - `sagent:menu`: a menu item was chosen, `detail` is its `MenuAction`
  * - `sagent:zoom`: `detail` is the new zoom of the page
- * - `sagent:quit`: a change is running, so ask whether to quit (components/QuitDialog.tsx)
+ * - `sagent:quit`: a change is running or edits are not saved, so ask whether to quit (components/QuitDialog.tsx)
  *
  * On <html>: `desktop` in the app, `mac` on a Mac (browser too), `window-inactive` while another
  * window is in front, and `--desktop-zoom`, by which lengths that belong to the window, like the
@@ -85,7 +85,13 @@ let wanted: MenuState | null = null
 function showMenu() {
   if (!wanted) return
   const typing = isTyping(document.activeElement)
-  const enabled = wanted.enabled.filter((id) => !(typing && NOT_WHILE_TYPING.includes(id)))
+  // The key for deleting files does nothing in the panels beside the list, so neither does the menu.
+  const beside = document.activeElement?.closest(
+    '[data-inspector-panel], [data-agent-panel], aside',
+  )
+  const enabled = wanted.enabled.filter(
+    (id) => !(typing && NOT_WHILE_TYPING.includes(id)) && !(beside && id === 'delete'),
+  )
   sendMenu({ menu: { enabled, open: wanted.open ?? [] } })
 }
 
@@ -106,9 +112,12 @@ const sendLanguage = teller('set_language')
 export const setLanguage = (lang: Lang) => sendLanguage({ lang })
 
 const sendProgress = teller('set_progress')
-/** The bar on the Dock icon, 0 to 1. While it is there, quitting asks first. */
-export const setProgress = (fraction: number | null) =>
-  sendProgress({ fraction: fraction === null ? null : Math.round(fraction * 100) / 100 })
+/** The bar on the Dock icon, 0 to 1. While it is there, or something is `held`, quitting asks first. */
+export const setProgress = (fraction: number | null, held: string | null) =>
+  sendProgress({
+    fraction: fraction === null ? null : Math.round(fraction * 100) / 100,
+    held: held !== null,
+  })
 
 /** How far all running transfers are together, or null when none runs. */
 export function progressOf(jobs: TransferJob[]): number | null {

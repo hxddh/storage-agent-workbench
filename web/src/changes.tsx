@@ -171,8 +171,11 @@ export function useChangeFlow(
   const [choice, setChoice] = useState<UndoChoice | null>(null)
   /** Changes this window started in the background, to report when they end. */
   const background = useRef(new Set<string>())
-  /** What can be taken back with the keyboard, the last one at the end. */
-  const done = useRef<string[]>([])
+  /**
+   * What the keyboard takes back, the last one at the end. Null is a change it cannot take back,
+   * so that it never reaches past that one to an older change without a word.
+   */
+  const done = useRef<Array<string | null>>([])
   const latest = useRef({ lang, notify })
   latest.current = { lang, notify }
 
@@ -207,6 +210,11 @@ export function useChangeFlow(
         })
       })
 
+    const remember = (c: ChangeView) => {
+      if (c.title.startsWith('Undo: ') || done.current.includes(c.id)) return
+      done.current.push(c.undoable ? c.id : null)
+    }
+
     /** Tells how a change went. `key` is its own dialog; the others are never touched. */
     const tell = (c: ChangeView, key?: number) => {
       const title = changeTitle(latest.current.lang, c)
@@ -229,7 +237,7 @@ export function useChangeFlow(
         return
       }
       const ok = c.status === 'applied'
-      if (ok && c.undoable && !c.title.startsWith('Undo: ')) done.current.push(c.id)
+      if (ok) remember(c)
       const plain =
         ok && !plan && c.receipt?.verified !== 'mismatch' && !c.receipt?.warnings?.length
       if (plain) {
@@ -382,6 +390,7 @@ export function useChangeFlow(
         remove(yes.key)
       }
       count = 0
+      let written = 0
       report(false)
       const results = await each(changes, async (c, i) => {
         const f = files[i]!
@@ -399,7 +408,8 @@ export function useChangeFlow(
             if (files.length === 1) tell(sent)
             else failed(f.key, new Error(sent.receipt?.error || sent.status))
           } else {
-            if (sent.undoable && files.length === 1) done.current.push(sent.id)
+            written += 1
+            if (files.length === 1) remember(sent)
             if (sent.receipt?.warnings?.length) {
               latest.current.notify(`${f.key}: ${serverText(sent.receipt.warnings[0]!)}`, 'err')
             }
@@ -413,6 +423,7 @@ export function useChangeFlow(
           report(false)
         }
       })
+      if (files.length > 1 && written > 0) done.current.push(null)
       return results
     }
 
@@ -461,6 +472,7 @@ export function useChangeFlow(
         let change = await proposeUndo(id, opts)
         setChoice(null)
         if (key !== undefined) close(key)
+        done.current = done.current.filter((d) => d !== id)
         // Like the original change, undoing it is shown before it runs.
         if (
           !change.needsConfirm &&
@@ -468,7 +480,10 @@ export function useChangeFlow(
         ) {
           change = await applyChange(change.id, false)
         }
-        void decide(change)
+        void decide(change).then((c) => {
+          // It was not taken back after all.
+          if (!c) done.current.push(id)
+        })
         return true
       } catch (err) {
         error(err)
@@ -515,7 +530,15 @@ export function useChangeFlow(
       undoLast: () => {
         const id = done.current.pop()
         if (id) void undo(id)
-        return Boolean(id)
+        else if (id === null) {
+          latest.current.notify(
+            say(
+              '上一步修改不能用快捷键撤销，可以到变更记录里查看',
+              'The last change cannot be undone from the keyboard. See the change history.',
+            ),
+          )
+        }
+        return id !== undefined
       },
     }
 
@@ -529,7 +552,10 @@ export function useChangeFlow(
         (done) => {
           // It was opened to see what happens, so the result stays on screen.
           if (done.status === 'applying') tell(done, entry.key)
-          else patch(entry.key, { changes: [done], busy: false })
+          else {
+            if (done.status === 'applied') remember(done)
+            patch(entry.key, { changes: [done], busy: false })
+          }
         },
         (err) => {
           error(err)

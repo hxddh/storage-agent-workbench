@@ -14,7 +14,7 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { copyToClipboard } from '../api'
 import { type Lang, t } from '../i18n'
-import { mod, uriSchemeOf } from '../platform'
+import { isComposing, mod, uriSchemeOf } from '../platform'
 import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
 import { ContextMenu, type MenuItem, menuPoint } from './ContextMenu'
 
@@ -291,7 +291,7 @@ export function Sidebar(props: {
                     value={newBucketName}
                     onChange={(e) => setNewBucketName(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                      if (isComposing(e.nativeEvent)) return
                       if (e.key === 'Enter') void submitCreateBucket(conn.id)
                       else if (e.key === 'Escape') {
                         e.preventDefault()

@@ -3,6 +3,8 @@
  * goals. Reads settings and monitoring, never a listing of objects, so a bucket costs the same at any
  * size. What was read is stored, so the page has something to show before anything is read again.
  */
+
+import { sameJson } from '../change/config.js'
 import { eachLimit } from '../change/jobs.js'
 import type { Change } from '../change/types.js'
 import { getDriver, listConnections } from '../drivers/registry.js'
@@ -10,7 +12,7 @@ import type { BucketTotals, StorageDriver } from '../drivers/types.js'
 import { waitFor } from '../engine/space.js'
 import { redactSecrets } from '../safety/redact.js'
 import { evaluate, growthOf, isPublic } from './evaluate.js'
-import { covers, exceptionsFor, goalText } from './scope.js'
+import { covers, exceptionsFor, goalText, withStores } from './scope.js'
 import {
   factsOf,
   historyOf,
@@ -20,6 +22,7 @@ import {
   loadFacts,
   placeOf,
   recordTotals,
+  replaceGoal,
   type StoredFacts,
   saveFacts,
   storeOf,
@@ -352,6 +355,14 @@ export function report(goal: Goal, facts = storedFacts([goal])): GoalReport {
   const counts = { met: 0, unmet: 0, unknown: 0, exempt: 0 }
   for (const b of buckets) counts[b.status]++
   return { goal, text: goalText(goal), counts, buckets }
+}
+
+/** Goals of before this was noted get it while the connections they name are still there. */
+export function noteConnections(): void {
+  for (const g of listGoals()) {
+    const after = withStores(g)
+    if (!sameJson(after, g)) replaceGoal(g, after)
+  }
 }
 
 export const listingFailed = (connection: string, err: unknown) =>

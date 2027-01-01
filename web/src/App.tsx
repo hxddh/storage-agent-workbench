@@ -32,7 +32,7 @@ import {
   setMenuState,
   setProgress,
 } from './desktop'
-import { guard, setDiscardPrompt } from './dirty'
+import { guard, heldBy, onHeld, setDiscardPrompt } from './dirty'
 import { type Lang, t } from './i18n'
 import { forgetLists } from './lists'
 import { IS_MAC, isTyping, revealLabel } from './platform'
@@ -379,7 +379,10 @@ export function App() {
   const [trail, setTrail] = useState({ step: stepRef.current, last: stepRef.current })
   undoLast.current = changes.api.undoLast
   useEffect(() => setLanguage(lang), [lang])
-  useEffect(() => setProgress(progressOf(transfers)), [transfers])
+  const transfersRef = useRef(transfers)
+  transfersRef.current = transfers
+  useEffect(() => setProgress(progressOf(transfers), heldBy()), [transfers])
+  useEffect(() => onHeld(() => setProgress(progressOf(transfersRef.current), heldBy())), [])
   useEffect(() => setBadge(state?.pendingChanges ?? null), [state?.pendingChanges])
   useEffect(() => {
     if (!state) return
@@ -645,7 +648,7 @@ export function App() {
         action === 'tab:insights' ||
         action === 'tab:governance'
       ) {
-        if (!isBlockingModalOpen() && !isTyping(document.activeElement)) {
+        if (!isBlockingModalOpen()) {
           const tab = action.slice(4) as ActiveTab
           setActiveTab(tab)
         }
@@ -1118,15 +1121,24 @@ export function App() {
     setExpandedConns((m) => ({ ...m, [name]: true }))
     // Nothing of the old account may stay, also not in a view that is hidden now.
     forgetLists()
-    setSavedTimes((m) => ({ ...m, [name]: (m[name] ?? 0) + 1 }))
     // Whoever adds the first storage of their own is done with the demo.
     const first = activeConn === 'sandbox' && state.connections.every((c) => c.builtIn)
     const show = name === activeConn || first
-    if (show) {
-      navigateLocation(name, '', '')
-      userNavigatedRef.current = false
+    const go = (moved: boolean) => {
+      setSavedTimes((m) => ({ ...m, [name]: (m[name] ?? 0) + 1 }))
+      if (moved) {
+        navigateLocation(name, '', '')
+        userNavigatedRef.current = false
+      }
+      void refreshState(false).then(() => loadBuckets(name, moved))
     }
-    void refreshState(false).then(() => loadBuckets(name, show))
+    // Unsaved edits are asked about, as everywhere. Who keeps them stays where they are.
+    if (!show) go(false)
+    else
+      guard(
+        () => go(true),
+        () => void refreshState(false).then(() => loadBuckets(name)),
+      )
   }
 
   const activeConnInfo = state.connections.find((c) => c.id === activeConn)

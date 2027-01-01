@@ -1,7 +1,7 @@
 import { Search } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { type Lang, t } from '../i18n'
-import { mod } from '../platform'
+import { isComposing, mod } from '../platform'
 import type { ActiveTab, BucketInfo, ConnectionSummary } from '../types'
 
 interface Item {
@@ -202,7 +202,7 @@ export function CommandPaletteModal(props: {
               setActiveIndex(0)
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (isComposing(e.nativeEvent)) return
               if (e.key === 'ArrowDown') {
                 e.preventDefault()
                 setActiveIndex((i) => Math.min(filtered.length - 1, i + 1))

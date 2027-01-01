@@ -14,7 +14,7 @@ import { S3StorageDriver, serializeS3LifecycleRule } from '../src/drivers/s3.js'
 import type { BucketGovernance, LifecycleRuleView } from '../src/drivers/types.js'
 import { parseGoal } from '../src/goals/input.js'
 import { affected, judge, refreshOverview, storedFacts } from '../src/goals/overview.js'
-import { listGoals } from '../src/goals/store.js'
+import { listGoals, placeOf, recordTotals } from '../src/goals/store.js'
 import { removeStorageProfile, upsertStorageProfile } from '../src/state/files.js'
 import { freshHome } from './helpers/home.js'
 
@@ -279,6 +279,7 @@ describe('a goal follows the bucket, not the name of the connection', () => {
   it('guards a bucket through the connection that took the place of another', async () => {
     add('a', { publicAccessBlock: on })
     await setGoal({ kind: 'private', connections: ['prod'] })
+    await refreshOverview({ force: true })
     second('prod-2027')
     removeStorageProfile('prod')
     await expect(open('prod-2027')).rejects.toMatchObject({ code: 'goal' })
@@ -296,6 +297,29 @@ describe('a goal follows the bucket, not the name of the connection', () => {
     removeStorageProfile('prod')
     await refreshOverview({ force: true })
     expect(judge(goal, storedFacts([goal])).map((x) => x.status)).toEqual(['exempt'])
+  })
+
+  it('never turns to the buckets of another account', async () => {
+    add('a')
+    const goal = await setGoal({ ...logs(30), prefixes: [], connections: ['prod'] })
+    await refreshOverview({ force: true })
+    second('personal')
+    removeStorageProfile('prod')
+    buckets.clear()
+    add('photos')
+    await refreshOverview({ force: true })
+    expect(affected(goal).map((b) => b.bucket)).toEqual([])
+    await expect(meet(goal.id)).rejects.toMatchObject({ code: 'noop' })
+  })
+
+  it('says so when the connection that took its place cannot be read', async () => {
+    add('a')
+    const goal = await setGoal({ ...logs(30), connections: ['prod'] })
+    await refreshOverview({ force: true })
+    second('prod-new')
+    removeStorageProfile('prod')
+    vi.mocked(proto.listBuckets).mockRejectedValue(new Error('denied'))
+    await expect(meet(goal.id)).rejects.toThrow(/"prod-new" could not be read/)
   })
 
   it('does not follow a name to another store', async () => {
@@ -356,4 +380,52 @@ describe('a bucket in an account that blocks public access', () => {
   it('is public when neither does', async () => {
     expect(await status({ publicAccessBlock: null, accountPublicAccessBlock: null })).toBe('unmet')
   })
+})
+
+it('points at a rule of a person that the goal may have shortened', async () => {
+  add('a', { lifecycleRules: [rule({ id: 'mine', prefix: 'logs/', expirationDays: 365 })] })
+  const goal = await setGoal(logs(30))
+  await yes(await meet(goal.id))
+  expect(rulesOf('a').find((r) => r.id === 'mine')?.expirationDays).toBe(30)
+  await refreshOverview({ force: true })
+  expect(change(goal.id, null).notes.join()).toContain('a rule of your own does exactly')
+})
+
+it('leaves no rule behind that another goal asks for', async () => {
+  add('a')
+  const goal = await setGoal(logs(30))
+  await setGoal({ ...logs(30), buckets: ['a'] })
+  await yes(await meet(goal.id))
+  await refreshOverview({ force: true })
+  expect(change(goal.id, null).notes.join()).not.toContain('The next step is to remove it')
+})
+
+it('warns about the size of the place that gets the objects', async () => {
+  add('src')
+  add('dst')
+  objects.set('src', [_old('big/x', 1, 50)])
+  vi.spyOn(proto, 'statObject').mockImplementation(async (b, key) => {
+    const o = (objects.get(b) ?? []).find((x) => x.key === key)
+    if (!o) throw Object.assign(new Error('none'), { name: 'NotFound' })
+    return { ...o, metadata: {}, tags: {} } as never
+  })
+  vi.spyOn(proto, 'getVersioning').mockResolvedValue('Disabled')
+  await setGoal({ kind: 'capacity', maxBytes: 100 })
+  for (const b of ['src', 'dst']) {
+    recordTotals(placeOf('prod'), b, {
+      totalBytes: 80,
+      objectCount: 1,
+      asOf: new Date().toISOString(),
+      trend: [],
+    } as never)
+  }
+  const move = (destBucket: string) =>
+    proposeChange({
+      connectionId: 'prod',
+      bucket: 'src',
+      actor: 'human',
+      intent: { type: 'move', prefixes: ['big/'], destBucket, destPrefix: 'new/' },
+    })
+  expect((await move('dst')).notes.join()).toContain('After this, "dst" no longer meets')
+  expect((await move('src')).notes.join()).not.toContain('no longer meets')
 })

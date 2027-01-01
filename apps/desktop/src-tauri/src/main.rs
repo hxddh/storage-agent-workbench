@@ -51,7 +51,7 @@ struct AppState {
   boot_url: Mutex<Option<tauri::Url>>,
   downloads: Arc<Mutex<DownloadTracker>>,
   menu: AppMenu,
-  /// The page shows progress of something that runs.
+  /// The page shows progress of something that runs, or has edits that are not saved.
   page_busy: AtomicBool,
   /// Quit was chosen and is being looked into.
   quitting: AtomicBool,
@@ -112,10 +112,16 @@ fn set_menu_state(state: tauri::State<'_, AppState>, menu: MenuState) {
   state.menu.apply(Some(menu));
 }
 
-/// The bar on the Dock or taskbar icon, from 0 to 1. `None` takes it away.
+/// The bar on the Dock or taskbar icon, from 0 to 1. `None` takes it away. `held`: something would
+/// be lost by quitting, such as edits that are not saved.
 #[tauri::command]
-fn set_progress(app: tauri::AppHandle, state: tauri::State<'_, AppState>, fraction: Option<f64>) {
-  state.page_busy.store(fraction.is_some(), Ordering::SeqCst);
+fn set_progress(
+  app: tauri::AppHandle,
+  state: tauri::State<'_, AppState>,
+  fraction: Option<f64>,
+  held: bool,
+) {
+  state.page_busy.store(held || fraction.is_some(), Ordering::SeqCst);
   if let Some(win) = app.get_webview_window("main") {
     let _ = win.set_progress_bar(ProgressBarState {
       status: Some(match fraction {
@@ -810,7 +816,7 @@ fn create_main_window(
         let app = win.app_handle();
         let state = app.state::<AppState>();
         state.menu.apply(None);
-        set_progress(app.clone(), state, None);
+        set_progress(app.clone(), state, None, false);
         set_badge(app.clone(), None);
       }
     })

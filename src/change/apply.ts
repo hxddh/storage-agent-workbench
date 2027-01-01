@@ -123,14 +123,15 @@ async function checkDestination(
 /**
  * Runs one object write. A lost answer, or a retry the SDK made after one, looks like a failure or a
  * conflict although the object was stored, so look before saying so. `ours` proves it is our write.
+ * Returns the ETag of what was written.
  */
 async function writeObject(
   at: { driver: StorageDriver; bucket: string; key: string; before: ObjectStat | null },
   write: () => Promise<unknown>,
   ours: (now: ObjectStat) => boolean,
-): Promise<void> {
+): Promise<string | undefined> {
   try {
-    await write()
+    return ((await write()) as { etag?: string } | undefined)?.etag
   } catch (err) {
     const kind = classifyStorageError(err)
     if (err instanceof ChangeError || kind === 'forbidden' || kind === 'not_found') throw err
@@ -138,7 +139,7 @@ async function writeObject(
     if (now === undefined) {
       throw new Error(`${describeError(err)} It is unknown whether it was written.`)
     }
-    if (now && ours(now)) return
+    if (now && ours(now)) return now.etag
     const same =
       now?.etag === at.before?.etag &&
       now?.lastModified === at.before?.lastModified &&
@@ -552,7 +553,7 @@ async function copyOne(
   signal: AbortSignal,
   /** Of the original, when it is to be kept. */
   acl?: string,
-): Promise<void> {
+): Promise<string | undefined> {
   const dest = connect(op.destConnectionId)
   const source = await statOrNull(driver, bucket, item.key)
   if (!source || (item.etag && source.etag !== item.etag)) {
@@ -580,8 +581,9 @@ async function copyOne(
         storageClass,
         ...(acl ? { acl } : {}),
       })
-    await writeObject(at, copy, ours)
-    return warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
+    const written = await writeObject(at, copy, ours)
+    await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
+    return written
   }
   if (source.tagsUnreadable) tally.warn(`${item.key}: tags could not be read and were not copied.`)
   if (Object.keys(source.native ?? {}).some((k) => /^(expires|websiteredirect)/i.test(k))) {
@@ -613,8 +615,9 @@ async function copyOne(
         tags: source.tags,
         storageClass,
       })
-    await writeObject(at, put, ours)
+    const written = await writeObject(at, put, ours)
     await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
+    return written
   } finally {
     signal.removeEventListener('abort', stop)
     stream.destroy()
@@ -662,7 +665,7 @@ async function moveOne(
     )
   }
   const own = new Tally(1)
-  await copyOne(
+  const written = await copyOne(
     item,
     { ...op, kind: 'copy', skipped: 0 },
     ctx,
@@ -677,7 +680,8 @@ async function moveOne(
   const why = !copy
     ? 'The copy could not be found afterwards.'
     : copy.size !== source.size ||
-        (other && plain(copy) && plain(source) && copy.etag !== source.etag)
+        (plain(copy) && plain(source) && copy.etag !== source.etag) ||
+        (written && copy.etag && copy.etag !== written)
       ? 'The copy does not look like the original.'
       : kms(source) && !kms(copy)
         ? 'The original is encrypted with a KMS key and the copy is not.'
@@ -829,7 +833,9 @@ export async function executeOp(
     case 'copy': {
       const init = job('copy', `${op.destConnectionId}/${op.destBucket}`, op.items)
       return asJob(ctx, { ...init, skipped: op.skipped }, (j, signal) =>
-        applyBatch(op.items, j, signal, (item, tally) => copyOne(item, op, ctx, tally, signal)),
+        applyBatch(op.items, j, signal, async (item, tally) => {
+          await copyOne(item, op, ctx, tally, signal)
+        }),
       )
     }
     case 'move': {

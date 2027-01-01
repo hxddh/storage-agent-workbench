@@ -13,8 +13,8 @@ import {
   storedFacts,
 } from '../goals/overview.js'
 import { leftoverRules, sectionsToChange } from '../goals/remedy.js'
-import { covers, ruleText } from '../goals/scope.js'
-import { getGoal, storeOf } from '../goals/store.js'
+import { asksOf, covers, ruleText } from '../goals/scope.js'
+import { getGoal, listGoals, storeOf } from '../goals/store.js'
 import type { Goal } from '../goals/types.js'
 import { executeOp, type Outcome } from './apply.js'
 import { sameJson, sectionFrom, sectionVersion } from './config.js'
@@ -68,11 +68,12 @@ export function unitsOf(change: Change): Unit[] {
 }
 
 /** Buckets where a rule made for the old goal still does more than the new one asks, as last read. */
-export function leftoverPlaces(before: Goal, after: Goal | null) {
+export function leftoverPlaces(before: Goal, after: Goal | null, find = leftoverRules) {
+  const others = listGoals().filter((g) => g.id !== before.id)
   return once(storedFacts([before]), () => false).filter((f) => {
     if (!covers(before, f.connection, f.bucket)) return false
     const s = f.settings
-    return s && !('error' in s) && leftoverRules(before, after, f, s.lifecycleRules).length > 0
+    return s && !('error' in s) && find(before, after, f, s.lifecycleRules, others).length > 0
   })
 }
 
@@ -97,9 +98,8 @@ async function everyBucket(asked: StepRequest[], notes: string[]): Promise<StepR
     const only = req.connectionId && getDriver(req.connectionId).id
     // A connection that is named is asked itself: another one can reach the same buckets.
     const places = judge(goal, storedFacts([goal], only || undefined))
-    const scope = goal.scope.connections.map((c) => c.toLowerCase())
-    const unread = failuresOf(only ? [only] : connectionsInUse([goal])).filter(
-      (f) => scope.length === 0 || scope.includes(f.connection.toLowerCase()),
+    const unread = failuresOf(only ? [only] : connectionsInUse([goal])).filter((f) =>
+      asksOf(goal, f.connection),
     )
     for (const f of unread) {
       notes.push(`"${f.connection}" could not be read, so buckets may be missing: ${f.error}`)

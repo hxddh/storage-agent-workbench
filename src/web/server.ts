@@ -56,7 +56,13 @@ import { MAX_FOLDER_REQUESTS, readSpace } from '../engine/space.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { APP_VERSION } from '../generated/assets.js'
 import { goalInput, parseGoal } from '../goals/input.js'
-import { affected, overview, refreshOverview, sizesSince } from '../goals/overview.js'
+import {
+  affected,
+  noteConnections,
+  overview,
+  refreshOverview,
+  sizesSince,
+} from '../goals/overview.js'
 import { exceptionsFor, goalText } from '../goals/scope.js'
 import { dismiss, getGoal, listGoals, placeOf } from '../goals/store.js'
 import { dismissCode, findUnmanaged, unmanaged } from '../goals/unmanaged.js'
@@ -329,6 +335,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const token = opts.token || randomBytes(24).toString('hex')
   registerRuntimeSecret(token)
   const tokenHash = createHash('sha256').update(token).digest()
+  noteConnections()
   let port = opts.port ?? 7420
 
   let mode: SafetyMode = opts.mode

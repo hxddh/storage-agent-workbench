@@ -219,23 +219,45 @@ export function leftoverRules(
   after: GoalSpec | null,
   at: Pick<Place, 'connection' | 'bucket'>,
   rules: LifecycleRuleView[],
+  others: GoalSpec[] = [],
+  made = (r: LifecycleRuleView) => r.id.startsWith('goal-'),
 ): LifecycleRuleView[] {
   const had = actionsOf(before)
-  const stays =
-    after &&
-    covers(after, at.connection, at.bucket) &&
-    !exceptionsFor(after, at.connection, at.bucket).some((e) => !e.prefix)
-  const now = (prefix: string) =>
-    stays && prefixesOf(after).includes(prefix) ? actionsOf(after) : {}
+  const stay = [...(after ? [after] : []), ...others].filter(
+    (g) =>
+      covers(g, at.connection, at.bucket) &&
+      !exceptionsFor(g, at.connection, at.bucket).some((e) => !e.prefix),
+  )
+  /** The earliest that a goal still asks for. */
+  const now = (prefix: string, field: keyof ReturnType<typeof actionsOf>) =>
+    Math.min(
+      ...stay
+        .filter((g) => prefixesOf(g).includes(prefix))
+        .map((g) => actionsOf(g)[field] ?? Infinity),
+    )
   return rules.filter((r) => {
     const prefix = r.prefix ?? ''
-    if (!r.id.startsWith('goal-') || r.status !== 'Enabled' || !fullyDescribed(r)) return false
+    if (!made(r) || r.status !== 'Enabled' || !fullyDescribed(r)) return false
     if (!prefixesOf(before).includes(prefix)) return false
     const own = { ...r, moveDays: r.transitions?.[0]?.days }
     return ([...DAY_FIELDS, 'moveDays'] as const).some(
-      (f) => had[f] !== undefined && own[f] === had[f] && (now(prefix)[f] ?? Infinity) > own[f]!,
+      (f) => had[f] !== undefined && own[f] === had[f] && now(prefix, f) > own[f]!,
     )
   })
+}
+
+/**
+ * Rules of a person that do what the goal asked for, to the day. They may have been shortened for
+ * it, which nobody can tell from the rule.
+ */
+export function adjustedRules(
+  before: GoalSpec,
+  after: GoalSpec | null,
+  at: Pick<Place, 'connection' | 'bucket'>,
+  rules: LifecycleRuleView[],
+  others: GoalSpec[] = [],
+): LifecycleRuleView[] {
+  return leftoverRules(before, after, at, rules, others, (r) => !r.id.startsWith('goal-'))
 }
 
 /** The goals that are about the lifecycle of this bucket. */
@@ -272,7 +294,7 @@ export function withoutLeftovers(
   versioned: boolean,
   others: GoalSpec[],
 ): LifecycleRuleView[] {
-  const old = leftoverRules(before, after, at, rules)
+  const old = leftoverRules(before, after, at, rules, others)
   const kept = rules.filter((r) => !old.includes(r))
   return keepOthers(rules, kept, at, [...(after ? [after] : []), ...others], versioned)
 }

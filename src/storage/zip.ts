@@ -42,9 +42,44 @@ function dosTime(iso?: string): { time: number; date: number } {
   }
 }
 
-const plain = (stream: Readable, name: string, encoding?: string): Readable => {
+/** Looks at the start of a stream without taking it away. */
+async function firstBytes(stream: Readable, count: number): Promise<Buffer> {
+  const parts: Buffer[] = []
+  let size = 0
+  while (size < count) {
+    const part = stream.read() as Buffer | null
+    if (part) {
+      parts.push(part)
+      size += part.length
+      continue
+    }
+    if (stream.readableEnded || stream.destroyed) break
+    await new Promise<void>((done, fail) => {
+      const stop = () => {
+        stream.off('readable', next).off('end', next).off('close', next).off('error', failed)
+      }
+      const next = () => {
+        stop()
+        done()
+      }
+      const failed = (err: unknown) => {
+        stop()
+        fail(err)
+      }
+      stream.on('readable', next).on('end', next).on('close', next).on('error', failed)
+    })
+  }
+  const all = Buffer.concat(parts)
+  if (all.length > 0 && !stream.readableEnded) stream.unshift(all)
+  return all
+}
+
+const plain = async (stream: Readable, name: string, encoding?: string): Promise<Readable> => {
   const packed = encoding?.trim().toLowerCase() === 'gzip' && !/\.(gz|gzip|tgz)$/i.test(name)
   if (!packed) return stream
+  // Some objects only say that they are.
+  const first = await firstBytes(stream, 2)
+  if (!(first[0] === 0x1f && first[1] === 0x8b)) return stream
   const out = createGunzip()
   stream.on('error', (err) => out.destroy(err))
   out.on('close', () => stream.destroy())
@@ -76,9 +111,22 @@ export async function writeZip(
   const central: Buffer[] = []
   const skipped: string[] = []
   const used = new Set<string>()
+  // With content, an object is a file, also when its name ends like that of a folder.
+  const nameOf = (e: ZipEntry) => {
+    const name = zipName(e.name)
+    return e.size > 0 ? name.replace(/\/$/, '') : name
+  }
+  // A file cannot have the name of a folder, which an object store does not mind.
+  const folders = new Set(
+    entries.flatMap((e) => {
+      const parts = nameOf(e).toLowerCase().split('/')
+      return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join('/'))
+    }),
+  )
   const unique = (name: string) => {
     let next = name
-    for (let n = 2; used.has(next.toLowerCase()); n++) {
+    const taken = (n: string) => used.has(n) || folders.has(n)
+    for (let n = 2; taken(next.toLowerCase()); n++) {
       next = name.replace(/(\.[^./]*)?(\/?)$/, (_, ext = '', end = '') => ` (${n})${ext}${end}`)
     }
     used.add(next.toLowerCase())
@@ -86,7 +134,7 @@ export async function writeZip(
   }
 
   const add = async (entry: ZipEntry, source: Readable) => {
-    const name = Buffer.from(unique(zipName(entry.name)))
+    const name = Buffer.from(unique(nameOf(entry)))
     const { time, date } = dosTime(entry.modified)
     const long = entry.size >= LONG_FROM
     const offset = at
@@ -169,9 +217,9 @@ export async function writeZip(
   type Opened = { source?: Readable; error?: unknown }
   const open = async (e: ZipEntry): Promise<Opened> => {
     try {
-      if (e.name.endsWith('/')) return { source: Readable.from([]) }
+      if (e.name.endsWith('/') && e.size === 0) return { source: Readable.from([]) }
       const got = await e.open()
-      const stream = plain(got.stream, e.name, got.contentEncoding)
+      const stream = await plain(got.stream, e.name, got.contentEncoding)
       if (e.size > SMALL) return { source: stream }
       const data = await readAll(stream)
       return { source: Readable.from(data.length > 0 ? [data] : []) }

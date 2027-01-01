@@ -365,7 +365,10 @@ export async function moveObjects(
       `${cold.length} archived object(s) stay where they are, because they must be restored first: ${some(cold)}`,
     )
   }
-  if (moving.length === 0) throw new ChangeError('conflict', notes.at(-1)!)
+  if (moving.length === 0) {
+    throw new ChangeError('conflict', notes.at(-1) ?? 'There is nothing here to move.')
+  }
+  if (from.driver.provider !== to.driver.provider) notes.push(CLASS_LOST)
   const bytes = moving.reduce((n, p) => n + p.src.size, 0)
   const keeps = await keepsVersions(from.driver, from.bucket)
   if (keeps) {
@@ -416,6 +419,9 @@ export async function assertNoSuchBucket(driver: StorageDriver, bucket: string):
 }
 
 /** What the copies are stored as, where that is not simply "the same". */
+const CLASS_LOST =
+  "The copies get the destination's default storage class, because providers name them differently."
+
 function copyNotes(from: StorageDriver, to: StorageDriver, storageClass?: string): string[] {
   const own = ['aws', 'oss', 'cos'].includes(from.provider)
     ? [
@@ -424,10 +430,7 @@ function copyNotes(from: StorageDriver, to: StorageDriver, storageClass?: string
     : []
   if (storageClass) return [`The copies are stored as ${storageClass}.`, ...own]
   if (from.provider === to.provider) return own
-  return [
-    "The copies get the destination's default storage class, because providers name them differently.",
-    ...own,
-  ]
+  return [CLASS_LOST, ...own]
 }
 
 /** The person may not know that such objects cannot simply be opened again. */
@@ -737,6 +740,11 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       const found = await select(driver, bucket, intent, notes, ctx.signal)
       const pairs = found.flatMap((src) => {
         const destKey = newKey(src.key, intent, found.length)
+        if (!destKey && intent.type === 'move') {
+          notes.push(
+            `The empty folder "${src.key}" itself stays, because the top level has no name.`,
+          )
+        }
         return destKey ? [{ src, destKey }] : []
       })
       const to = `${dest.id}/${intent.destBucket}/${intent.destKey ?? into}`

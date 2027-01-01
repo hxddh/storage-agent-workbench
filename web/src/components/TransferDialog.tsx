@@ -1,10 +1,12 @@
 /** Where the selected files and folders are copied or moved to. The person chooses; nothing is preset. */
+
 import { ChevronRight, CornerLeftUp, Folder } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { messageOf } from '../api'
 import { useChanges } from '../changes'
 import { classLabel, formatCount, type Lang, t } from '../i18n'
 import { readPage } from '../lists'
+import { isComposing } from '../platform'
 import type { BucketInfo, ConnectionSummary, Intent } from '../types'
 import { Dialog } from './Dialog'
 import { getStorageClassOptions } from './ObjectExplorer'
@@ -202,7 +204,7 @@ export function TransferDialog(props: {
             value={dest}
             onChange={(e) => setDest(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void start()
+              if (e.key === 'Enter' && !isComposing(e.nativeEvent)) void start()
             }}
             placeholder={zh ? '留空是桶的最上层' : 'Empty is the top of the bucket'}
             className="field w-full"

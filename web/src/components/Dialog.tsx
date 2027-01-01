@@ -1,7 +1,9 @@
 /** Modal shell: backdrop, title, focus trap, focus return, and Esc for the topmost dialog only. */
+
 import { X } from 'lucide-react'
 import { type ReactNode, useEffect, useRef } from 'react'
 import { serverText } from '../api'
+import { isComposing } from '../platform'
 
 const stack: symbol[] = []
 /** A button that is disabled while it works loses the focus before its dialog opens. */
@@ -46,7 +48,7 @@ export function Dialog(props: {
     const onKey = (e: KeyboardEvent) => {
       if (stack.at(-1) !== me) return
       if (e.key === 'Escape') {
-        if (e.isComposing) return
+        if (isComposing(e)) return
         e.preventDefault()
         e.stopPropagation()
         if (live.current.closable) live.current.close()
@@ -96,7 +98,10 @@ export function Dialog(props: {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 dark:bg-black/45"
-      onClick={closable ? props.onClose : undefined}
+      onClick={(e) => {
+        // The second click of a double click was meant for what the dialog came up over.
+        if (closable && e.detail < 2) props.onClose()
+      }}
     >
       <div
         ref={panelRef}

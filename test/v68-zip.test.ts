@@ -72,6 +72,24 @@ describe('zip', () => {
     expect(got['left-out.txt']).toContain('cold.bin: It is archived.')
   })
 
+  it('keeps what an object store allows and a folder does not', async () => {
+    const wrong = Buffer.alloc(2 * 1024 * 1024, 'no gzip at all ')
+    const { data, skipped } = await zip([
+      file('data/', 'important'),
+      file('logs', 'a file'),
+      file('logs/x', 'in a folder'),
+      file('wrong.js', wrong, {
+        open: async () => ({ stream: Readable.from([wrong]), contentEncoding: 'gzip' }),
+      }),
+    ])
+    expect(skipped).toEqual([])
+    const got = read(data)
+    expect(got.data).toBe('important')
+    expect(got['logs/x']).toBe('in a folder')
+    expect(got['logs (2)']).toBe('a file')
+    expect(got['wrong.js']).toHaveLength(wrong.length)
+  })
+
   it('fails instead of ending a file early when a large object breaks off', async () => {
     const broken = async () => ({
       stream: Readable.from(

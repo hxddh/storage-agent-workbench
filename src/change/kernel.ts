@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events'
 import { assertGoalsKept, exceptionsAt } from '../goals/guard.js'
 import { goalInput, MAX_EXCEPTIONS, newGoal } from '../goals/input.js'
 import { affected, rereadBuckets } from '../goals/overview.js'
+import { adjustedRules } from '../goals/remedy.js'
 import {
   contradiction,
   covers,
@@ -281,6 +282,15 @@ function recordGoal(
         )}${left.length > NAMES_SHOWN ? ` and ${left.length - NAMES_SHOWN} more` : ''}. The next step is to remove it.`,
     )
   }
+  const own = before ? leftoverPlaces(before, after, adjustedRules) : []
+  if (own.length > 0) {
+    notes.push(
+      `In ${own.length} bucket(s) a rule of your own does exactly what this goal asked for. It may have been changed for it and stays as it is, so look at it: ${own
+        .slice(0, NAMES_SHOWN)
+        .map((p) => p.bucket)
+        .join(', ')}${own.length > NAMES_SHOWN ? ` and ${own.length - NAMES_SHOWN} more` : ''}.`,
+    )
+  }
   const verb = after ? (before ? 'Change goal' : 'New goal') : 'Remove goal'
   const now = new Date().toISOString()
   const reason = visible(meta.reason?.trim() ?? '').slice(0, MAX_REASON)
@@ -393,8 +403,8 @@ export async function applyChange(
     await assertGoalsKept([{ ...proposed, op }])
   }
   let change = claimChange(id, {
-    mine: writtenSettings(proposed, drop),
-    of: (c) => writtenSettings(c),
+    mine: placesWritten(proposed, drop),
+    of: (c) => placesWritten(c),
   })
   if (edits?.some(({ before }) => !sameJson(getGoal(before.id), before))) {
     change = saveChange({
@@ -471,20 +481,59 @@ export async function applyChange(
   })
 }
 
-/** The bucket settings that a change has still to write or is writing, and how to name them. */
-function writtenSettings(change: Change, drop?: Set<number>): Map<string, string> {
+/**
+ * The bucket settings and objects that a change has still to write or is writing, and how to name
+ * them. Two changes must not write the same thing at once: two moves to one place would both find
+ * it free, and then delete both originals.
+ */
+function placesWritten(change: Change, drop?: Set<number>): Map<string, string> {
   return new Map(
     unitsOf(change).flatMap((u, i) => {
       const { op, status } = u
-      if (op.kind !== 'config' || drop?.has(i)) return []
+      if (drop?.has(i)) return []
       if (change.op.kind === 'plan' && status !== 'pending' && status !== 'applying') return []
-      let store = u.connectionId
-      try {
-        store = storeOf(u.connectionId)
-      } catch {
-        // The connection is gone, and with it every way to write there.
+      const store = (connection: string) => {
+        try {
+          return storeOf(connection)
+        } catch {
+          // The connection is gone, and with it every way to write there.
+          return connection
+        }
       }
-      return [[JSON.stringify([store, u.bucket, op.section]), `${op.section} of "${u.bucket}"`]]
+      const objects = (connection: string, bucket: string, keys: string[]) => {
+        const at = store(connection)
+        return keys.map((key): [string, string] => [
+          JSON.stringify([at, bucket, 'object', key]),
+          `object "${key}" in "${bucket}"`,
+        ])
+      }
+      const here = (keys: string[]) => objects(u.connectionId, u.bucket, keys)
+      switch (op.kind) {
+        case 'config':
+          return [
+            [
+              JSON.stringify([store(u.connectionId), u.bucket, op.section]),
+              `${op.section} of "${u.bucket}"`,
+            ],
+          ]
+        case 'copy':
+        case 'move':
+          return [
+            ...objects(
+              op.destConnectionId,
+              op.destBucket,
+              op.items.map((o) => o.destKey),
+            ),
+            ...(op.kind === 'move' ? here(op.items.map((o) => o.key)) : []),
+          ]
+        case 'delete':
+        case 'storage_class':
+          return here(op.items.map((o) => o.key))
+        case 'put':
+          return here([op.key])
+        default:
+          return []
+      }
     }),
   )
 }

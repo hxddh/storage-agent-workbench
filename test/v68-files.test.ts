@@ -171,6 +171,40 @@ describe('a move', () => {
     expect(keys()).toContain('top.txt')
   })
 
+  it('never runs beside another change that writes the same place', async () => {
+    server.buckets.get('b')!.set('in/a.txt', Buffer.from('CONTENT OF LOGS/A'))
+    const first = await ask(logsTo('out/', { base: 'logs/' }))
+    const second = await ask({
+      type: 'move',
+      keys: ['in/a.txt'],
+      base: 'in/',
+      destBucket: 'b',
+      destPrefix: 'out/',
+    })
+    const results = await Promise.allSettled([yes(first), yes(second)])
+    const refused = results.flatMap((r) => (r.status === 'rejected' ? [String(r.reason)] : []))
+    expect(refused).toHaveLength(1)
+    expect(refused[0]).toMatch(/Another change is writing the object "out\/a.txt"/)
+    const all = keys().map((k) => text(k))
+    expect(all).toContain('content of logs/a.txt')
+    expect(all).toContain('CONTENT OF LOGS/A')
+  })
+
+  it('keeps the original when the copy is somebody else’s', async () => {
+    const copy = proto.copyObject
+    vi.spyOn(proto, 'copyObject').mockImplementation(async function (this: any, ...args) {
+      const done = await copy.apply(this, args)
+      server.buckets.get('b')!.set('new.txt', Buffer.from('CONTENT OF TOP.TXT'))
+      return done
+    })
+    const done = await yes(
+      await ask({ type: 'move', keys: ['top.txt'], destBucket: 'b', destKey: 'new.txt' }),
+    )
+    expect(done.status).toBe('failed')
+    expect(JSON.stringify(done.receipt)).toContain('does not look like the original')
+    expect(text('top.txt')).toBe('content of top.txt')
+  })
+
   it('stops where it is cancelled, and can go back from there', async () => {
     const files = server.buckets.get('b')!
     for (let i = 0; i < 300; i++) files.set(`many/${i}`, Buffer.from(String(i)))

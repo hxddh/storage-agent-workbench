@@ -54,7 +54,7 @@ import {
   rememberScroll,
   size,
 } from '../lists'
-import { IS_MAC, isTyping, mod, uriSchemeOf } from '../platform'
+import { IS_MAC, isComposing, isTyping, mod, uriSchemeOf } from '../platform'
 import type { Intent, ListPage, ObjectEntry } from '../types'
 import { ContextMenu, type MenuItem, menuPoint } from './ContextMenu'
 import { useShown } from './Kept'
@@ -317,6 +317,8 @@ export function ObjectExplorer(props: {
   }
   useLayoutEffect(() => {
     searchAbort.current?.abort()
+    window.clearTimeout(settle.current)
+    setMoreFailed(false)
     anchor.current = null
     const before = recall(place)
     if (scrollRef.current) scrollRef.current.scrollTop = before?.scroll ?? 0
@@ -326,6 +328,7 @@ export function ObjectExplorer(props: {
   /** Reads the same view again: what was loaded and searched stays on screen. */
   const reload = () => {
     const nonce = props.refreshNonce
+    setMoreFailed(false)
     if (search) void runSearch(filter, true)
     void load(place, page ? size(page) : 0).then((last) => last && setLoadedNonce(nonce))
   }
@@ -341,17 +344,23 @@ export function ObjectExplorer(props: {
     reloadRef.current()
   }, [props.refreshNonce])
 
+  /** What failed is not asked for again and again. A reload or the button tries once more. */
+  const [moreFailed, setMoreFailed] = useState(false)
   const loadMore = async () => {
     if (!page?.nextCursor || loadingMore || checking) return
     const seq = listSeq.current
     setLoadingMore(true)
+    setMoreFailed(false)
     try {
       const next = join(page, await readPage(place, page.nextCursor))
       if (seq !== listSeq.current) return
       remember(place, next)
       setPage(next)
     } catch (err) {
-      if (seq === listSeq.current) fail(messageOf(err))
+      if (seq === listSeq.current) {
+        setMoreFailed(true)
+        fail(messageOf(err))
+      }
     } finally {
       if (seq === listSeq.current) setLoadingMore(false)
     }
@@ -426,10 +435,11 @@ export function ObjectExplorer(props: {
     const keys = chosen.map((e) => e.key)
     onSelectedKeysChange(keys)
     const open = inspectedRef.current
+    if (!open) setLead((cur) => (cur !== null && indexOf.has(cur) ? cur : null))
     if (!open || !selectedKeys.includes(open) || keys.includes(open) || hasDrafts()) return
     setLead(null)
     setInspected(null)
-  }, [page, chosen, selectedKeys, onSelectedKeysChange])
+  }, [page, chosen, selectedKeys, indexOf, onSelectedKeysChange])
   useEffect(() => setListedNonce(loadedNonce), [loadedNonce])
 
   const virtual = useVirtualizer({
@@ -450,8 +460,8 @@ export function ObjectExplorer(props: {
   const wantMore =
     shown && Boolean(page?.nextCursor) && !search && !filter.trim() && lastSeen > rows.length - 200
   useEffect(() => {
-    if (wantMore && !checking && !loadingMore) void loadMoreRef.current()
-  }, [wantMore, checking, loadingMore])
+    if (wantMore && !checking && !loadingMore && !moreFailed) void loadMoreRef.current()
+  }, [wantMore, checking, loadingMore, moreFailed])
 
   // ── Selection ────────────────────────────────────────────────────────────────────────────
   const inspect = (key: string | null, wait = 0) => {
@@ -466,20 +476,31 @@ export function ObjectExplorer(props: {
   }
   useEffect(() => () => window.clearTimeout(settle.current), [])
 
+  /** How often the person has chosen something. */
+  const choices = useRef(0)
   /** The one way to choose something. Unsaved edits of the file that is shown are asked about. */
-  const choose = (keys: string[], next: string | null, opts: { wait?: number } = {}) => {
+  const choose = (
+    keys: string[],
+    next: string | null,
+    opts: { wait?: number; then?: () => void } = {},
+  ) => {
     const go = () => {
+      // Whatever was about to be chosen or shown by itself is out of date now.
+      cameFrom.current = null
+      choices.current += 1
+      window.clearTimeout(settle.current)
       onSelectedKeysChange(keys)
       setLead(next)
       const file = next !== null && !rows[indexOf.get(next) ?? -1]?.isFolder ? next : null
       if (file !== inspectedRef.current) inspect(file, opts.wait)
+      opts.then?.()
     }
     if (next === inspectedRef.current || inspectedRef.current === null) go()
     else guard(go)
   }
-  const only = (key: string, wait?: number) => {
+  const only = (key: string, wait?: number, then?: () => void) => {
     anchor.current = key
-    choose([key], key, { wait })
+    choose([key], key, { wait, then })
   }
   const toggle = (key: string) => {
     anchor.current = key
@@ -514,6 +535,7 @@ export function ObjectExplorer(props: {
     anchor.current = key
     setLead(key)
     onSelectedKeysChange([key])
+    if (!hasDrafts()) inspect(key.endsWith('/') ? null : key)
     virtual.scrollToIndex(indexOf.get(key)!, { align: 'auto' })
   }, [page, indexOf, onSelectedKeysChange, virtual])
 
@@ -537,11 +559,12 @@ export function ObjectExplorer(props: {
   }
   const open = (entry: ObjectEntry, tab: InspectorTab = 'preview') => {
     if (entry.isFolder) return goTo(entry.key)
-    only(entry.key)
-    inspect(entry.key)
-    setInspectorTab(tab)
-    setInspector(true)
-    setExpanded(true)
+    only(entry.key, 0, () => {
+      inspect(entry.key)
+      setInspectorTab(tab)
+      setInspector(true)
+      setExpanded(true)
+    })
   }
 
   const consume = useRef(props.onConsumeExternalInspect)
@@ -599,10 +622,12 @@ export function ObjectExplorer(props: {
   const createFolder = async () => {
     const clean = (newFolder ?? '').trim().replace(/^\/+|\/+$/g, '')
     if (!clean) return
+    const before = choices.current
     const done = await run({ type: 'folder', prefix: `${prefix}${clean}/` })
     if (done?.status !== 'applied') return
     setNewFolder(null)
-    cameFrom.current = `${prefix}${clean.split('/')[0]}/`
+    if (placeRef.current === place && choices.current === before)
+      cameFrom.current = `${prefix}${clean.split('/')[0]}/`
   }
   const startRename = (entry: ObjectEntry) => {
     const name = entry.key.replace(/\/$/, '').split('/').pop() ?? ''
@@ -621,6 +646,7 @@ export function ObjectExplorer(props: {
     }
     const next = `${bare.slice(0, bare.length - old.length)}${name}${folder ? '/' : ''}`
     const to = { destConnectionId: conn, destBucket: bucket }
+    const before = choices.current
     const done = await run(
       folder
         ? { type: 'move', prefixes: [key], base: key, destPrefix: next, ...to }
@@ -628,7 +654,7 @@ export function ObjectExplorer(props: {
     )
     if (done && done.status !== 'applied' && done.status !== 'applying') return
     setRenaming(null)
-    if (done && placeRef.current === place) cameFrom.current = next
+    if (done && placeRef.current === place && choices.current === before) cameFrom.current = next
   }
   const download = (entries: ObjectEntry[]) => {
     const [first] = entries
@@ -873,7 +899,7 @@ export function ObjectExplorer(props: {
   }
   const onKey = (e: KeyboardEvent) => {
     // An open menu takes the keys itself.
-    if (props.modalOpen || !shown || menu || e.isComposing) return
+    if (props.modalOpen || !shown || menu || isComposing(e)) return
     const cmd = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey
     const bare = !e.metaKey && !e.ctrlKey && !e.altKey
     const letter = e.key.toLowerCase()
@@ -1030,7 +1056,7 @@ export function ObjectExplorer(props: {
         value={filter}
         onChange={(e) => changeFilter(e.target.value)}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return
+          if (isComposing(e.nativeEvent)) return
           if (e.key === 'Enter') {
             e.preventDefault()
             void runSearch(filter)
@@ -1346,10 +1372,10 @@ export function ObjectExplorer(props: {
                   <input
                     autoFocus
                     value={newFolder}
-                    disabled={busy}
+                    readOnly={busy}
                     onChange={(e) => setNewFolder(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing) return
+                      if (isComposing(e.nativeEvent)) return
                       if (e.key === 'Enter') void createFolder()
                       else if (e.key === 'Escape') {
                         e.preventDefault()
@@ -1452,8 +1478,9 @@ export function ObjectExplorer(props: {
                         onContextMenu={(e) => {
                           e.preventDefault()
                           const about = on ? chosen : [entry]
-                          if (!on) only(entry.key)
-                          setMenu({ ...menuPoint(e), items: itemsFor(about) })
+                          const show = { ...menuPoint(e), items: itemsFor(about) }
+                          if (on) setMenu(show)
+                          else only(entry.key, 0, () => setMenu(show))
                         }}
                       >
                         <div className="flex min-w-0 items-center gap-2">
@@ -1462,7 +1489,7 @@ export function ObjectExplorer(props: {
                             <input
                               autoFocus
                               value={edit.name}
-                              disabled={busy}
+                              readOnly={busy}
                               aria-label={zh ? '新名称' : 'New name'}
                               onFocus={(e) => {
                                 const dot = entry.isFolder ? -1 : edit.name.lastIndexOf('.')
@@ -1472,7 +1499,7 @@ export function ObjectExplorer(props: {
                                 setRenaming({ key: entry.key, name: e.target.value })
                               }
                               onKeyDown={(e) => {
-                                if (e.nativeEvent.isComposing) return
+                                if (isComposing(e.nativeEvent)) return
                                 if (e.key === 'Enter') void rename()
                                 else if (e.key === 'Escape') {
                                   e.preventDefault()
@@ -1614,6 +1641,11 @@ export function ObjectExplorer(props: {
         )}
         {cut && <span className="truncate">{cut}</span>}
         {loadingMore && <span>{zh ? '正在载入更多…' : 'Loading more…'}</span>}
+        {moreFailed && !loadingMore && (
+          <button type="button" className="underline" onClick={() => void loadMore()}>
+            {zh ? '没有载入完，重试' : 'Not everything was loaded. Retry'}
+          </button>
+        )}
         {checking && page && (
           <span data-testid="list-checking">{zh ? '正在核对…' : 'Checking…'}</span>
         )}

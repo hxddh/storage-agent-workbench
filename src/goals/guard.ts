@@ -292,7 +292,6 @@ export async function assertGoalsKept(
     }
   })
   const notes = new Set<string>()
-  const added = new Map<string, number>()
   for (const { step, index, at, id, about } of asked) {
     const why = failed.get(id)
     if (why) {
@@ -300,13 +299,7 @@ export async function assertGoalsKept(
       continue
     }
     const gov = settings.get(id)
-    const to = writtenPlace(step)
-    const key = JSON.stringify([storeOf(to.connection), to.bucket])
-    added.set(key, (added.get(key) ?? 0) + addedBytes(step))
     for (const { goal, exceptions } of about) {
-      if (pastLimit(goal, at, added.get(key)!)) {
-        notes.add(`After this, "${at.bucket}" no longer meets the goal "${goalText(goal)}".`)
-      }
       const broken = breaks(goal, exceptions, step, gov)
       if (!broken) continue
       throw new ChangeError(
@@ -317,6 +310,22 @@ export async function assertGoalsKept(
     // The next step meets the bucket as this one leaves it.
     if (gov && step.op.kind === 'config') {
       settings.set(id, withSection(gov, step.op.section, step.op.after))
+    }
+  }
+  const added = new Map<string, number>()
+  for (const step of steps) {
+    const to = writtenPlace(step)
+    const store = storeOf(to.connection)
+    const moves = step.op.kind === 'move' && storeOf(step.connectionId) === store
+    // What only gets another name takes no more room.
+    if (moves && step.bucket === to.bucket) continue
+    const key = JSON.stringify([store, to.bucket])
+    added.set(key, (added.get(key) ?? 0) + addedBytes(step))
+    for (const goal of goals) {
+      if (goal.rule.kind !== 'capacity' || !exceptionsAt(goal, to)) continue
+      if (pastLimit(goal, to, added.get(key)!)) {
+        notes.add(`After this, "${to.bucket}" no longer meets the goal "${goalText(goal)}".`)
+      }
     }
   }
   return [...notes]

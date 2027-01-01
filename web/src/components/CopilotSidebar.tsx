@@ -15,7 +15,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, messageOf, serverText } from '../api'
 import { type Lang, t } from '../i18n'
-import { mod } from '../platform'
+import { isComposing, mod } from '../platform'
 import type {
   ActiveTab,
   AgentActionCard,
@@ -247,7 +247,7 @@ export function CopilotSidebar(props: {
   useEffect(() => {
     if (!props.open || !approval || approving) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented) return
+      if (isComposing(e) || e.defaultPrevented) return
       if (document.querySelector('[role="dialog"]')) return
       const target = e.target as HTMLElement | null
       const isEditable =
@@ -1228,7 +1228,7 @@ export function CopilotSidebar(props: {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                if (isComposing(e.nativeEvent)) return
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
                   void sendPrompt(input)
