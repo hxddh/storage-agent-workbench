@@ -99,10 +99,10 @@ describe('runAudit coverage', () => {
       expect(text).not.toMatch(/score|\d+ ?\/ ?100/i)
   })
 
-  it('reports the bucket cap', async () => {
+  it('says how many buckets the time was not enough for', async () => {
     const listBuckets = async () => Array.from({ length: 5 }, (_, i) => ({ name: `b${i}` }))
-    const report = await runAudit(fakeDriver('aws', {}, { listBuckets }), { maxBuckets: 2 })
-    expect(report).toMatchObject({ bucketsTotal: 5, bucketsScanned: 2, complete: false })
+    const report = await runAudit(fakeDriver('aws', {}, { listBuckets }), { timeLimitMs: 0 })
+    expect(report).toMatchObject({ bucketsTotal: 5, bucketsScanned: 1, complete: false })
   })
 
   it.each([

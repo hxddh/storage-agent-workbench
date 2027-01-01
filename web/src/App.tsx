@@ -1005,6 +1005,13 @@ export function App() {
     })
   }
 
+  /** A bucket from the first page, whose connection may still be closed in the sidebar. */
+  const openListed = (conn: string, name: string) => {
+    navigateLocation(conn, name)
+    setExpandedConns((m) => ({ ...m, [conn]: true }))
+    if (!bucketsByConn[conn]) void loadBuckets(conn)
+  }
+
   const handleOpenInsightCard = (card: InsightCard) => {
     openFromCard(card, card.prefix, () => {
       setActiveTab('insights')
@@ -1285,11 +1292,12 @@ export function App() {
                 canAsk={Boolean(state.configured)}
                 headerLeading={headerLeading}
                 headerTrailing={copilotTrigger}
-                onOpenBucket={(conn, name) =>
+                onOpenBucket={(conn, name) => guard(() => openListed(conn, name))}
+                onOpenSize={(conn, name) =>
                   guard(() => {
-                    navigateLocation(conn, name)
-                    setExpandedConns((m) => ({ ...m, [conn]: true }))
-                    if (!bucketsByConn[conn]) void loadBuckets(conn)
+                    openListed(conn, name)
+                    setActiveTab('insights')
+                    setInsightsMode({ mode: 'space', nonce: Date.now() })
                   })
                 }
                 onAskCopilot={(p) => {

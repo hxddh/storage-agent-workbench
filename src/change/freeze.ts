@@ -94,7 +94,7 @@ export function freeze(
   resolved: Resolved,
   { driver, bucket, solves }: { driver: StorageDriver; bucket: string; solves?: string[] },
 ): PlanStep {
-  const { op, title, notes, keepsVersions } = resolved
+  const { op, title, notes, keepsVersions, impact } = resolved
   const risks = [...assessRisks(op, { driver, keepsVersions }), ...(resolved.risks ?? [])]
   const why = permanent(op)
   return {
@@ -119,6 +119,7 @@ export function freeze(
       : {}),
     status: 'pending',
     ...(solves?.length ? { solves } : {}),
+    ...(impact ? { impact } : {}),
     ...(why ? { permanent: why } : {}),
   }
 }

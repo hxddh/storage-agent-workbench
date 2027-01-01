@@ -224,7 +224,10 @@ describe('impact of a lifecycle rule', () => {
     expect(plain.notes[0]).toMatch(/plain text, not a folder.*"abc\.txt", "archive\/"/)
     expect(plain.notes[1]).toMatch(/applies to 3 objects under "a"/)
     const folder = await impact({ prefix: 'archive/', expirationDays: 1 })
-    expect(folder.notes).toEqual([expect.stringMatching(/applies to 2 objects/)])
+    expect(folder.notes).toEqual([
+      expect.stringMatching(/applies to 2 objects/),
+      expect.stringMatching(/deletes 2 of them .* soon/),
+    ])
     const typo = await impact({ prefix: 'log/', expirationDays: 1 })
     expect(typo.notes).toEqual([expect.stringMatching(/typo/)])
     expect(typo.risks).toEqual([])
@@ -281,7 +284,11 @@ describe('impact of a lifecycle rule', () => {
 
   it('ignores rules that are off', async () => {
     const off = { ...rule({ expirationDays: 1 }), status: 'Disabled' as const }
-    expect(await lifecycleImpact(bucketOf(data), 'b', [off])).toEqual({ notes: [], risks: [] })
+    expect(await lifecycleImpact(bucketOf(data), 'b', [off])).toEqual({
+      notes: [],
+      risks: [],
+      impact: {},
+    })
   })
 })
 

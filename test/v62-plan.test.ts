@@ -161,7 +161,7 @@ describe('running', () => {
     expect(done.receipt!.error).toMatch(/^Stopped at step 2/)
     expect(await exists('late/')).toBe(false)
 
-    const undo = await proposeUndo(done.id, 'human')
+    const undo = await proposeUndo(done.id, { actor: 'human' })
     expect((await apply(undo.id)).status).toBe('applied')
     expect((await readBucket(driver(), CDN)).encryption).toBe('None')
     expect(getChange(done.id)!.undoneBy).toBe(undo.id)
@@ -211,7 +211,7 @@ describe('running', () => {
       folder('a/'),
     ])
     await apply(change.id)
-    const undo = await proposeUndo(change.id, 'human')
+    const undo = await proposeUndo(change.id, { actor: 'human' })
     expect(stepsOf(undo).map((s) => s.op.kind)).toEqual(['config', 'undelete'])
     expect(undo.notes.join()).toMatch(/Not undone: Create folder/)
     await apply(undo.id)
@@ -305,12 +305,12 @@ describe('found in review', () => {
     await apply(change.id)
     const wrote = (await readBucket(driver(), LAKE)).encryption
     await driver().putBucketEncryption!(LAKE, null)
-    const undo = await proposeUndo(change.id, 'human')
+    const undo = await proposeUndo(change.id, { actor: 'human' })
     expect(undo.op.kind).toBe('undelete')
     await apply(undo.id)
     expect(getChange(change.id)!.undoneBy).toBeUndefined()
     await driver().putBucketEncryption!(LAKE, { algorithm: wrote as 'AES256' })
-    await apply((await proposeUndo(change.id, 'human')).id)
+    await apply((await proposeUndo(change.id, { actor: 'human' })).id)
     expect((await readBucket(driver(), LAKE)).encryption).toBe('None')
   })
 
@@ -323,7 +323,7 @@ describe('found in review', () => {
       { bucket: LAKE, intent: config('policy') },
     ])
     await apply(change.id)
-    const undo = await proposeUndo(change.id, 'human')
+    const undo = await proposeUndo(change.id, { actor: 'human' })
     expect(stepsOf(undo).map((s) => s.op.kind === 'config' && s.op.section)).toEqual([
       'publicAccessBlock',
       'policy',
@@ -348,5 +348,16 @@ describe('found in review', () => {
       folder('x/'),
     ])
     expect(JSON.stringify(changeForModel(changeView(change)))).toMatch(/do not exist/)
+  })
+
+  it('keeps the original when the copy lost who may read it', async () => {
+    vi.spyOn(driver(), 'getObjectAcl').mockResolvedValue('public-read' as never)
+    const change = await plan([
+      { bucket: LAKE, intent: { type: 'copy', keys: [CSV], destBucket: CDN } },
+      remove(CSV),
+    ])
+    const done = await apply(change.id)
+    expect(states(done)).toEqual(['applied', 'skipped'])
+    expect(done.receipt!.error).toMatch(/access settings \(ACL\) of their own/)
   })
 })

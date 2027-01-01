@@ -15,7 +15,7 @@ import {
   Table2,
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
-import { apiJson, messageOf, qs, serverText } from '../api'
+import { apiJson, fetchOverview, messageOf, qs, serverText } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import type {
   ClassCost,
@@ -24,6 +24,7 @@ import type {
   InventoryReport,
   ReadState,
   SpaceReport,
+  UnmanagedFolder,
 } from '../types'
 import { Kept } from './Kept'
 import { LakehouseView } from './LakehouseView'
@@ -33,6 +34,7 @@ import { TrendLine } from './TrendLine'
 const FIRST_LOOK = 20
 const FULL_READ = 1000
 const FOLDERS_FIRST = 24
+const CAUSES = 5
 
 type Numbers = Omit<FolderReport, 'requestBudget'>
 
@@ -172,6 +174,55 @@ function BucketCard(props: {
           {totals.notes.map(serverText).join(' ')}
         </div>
       )}
+    </div>
+  )
+}
+
+/** Why the bucket is as large as it is, as far as that is known without reading it in full. */
+function Causes(props: {
+  lang: Lang
+  folders: UnmanagedFolder[]
+  old?: FolderReport['oldVersions']
+  onDrill: (prefix: string) => void
+}) {
+  const { lang, folders, old } = props
+  const zh = lang === 'zh'
+  const versions = (old?.bytes ?? 0) > 0
+  if (folders.length === 0 && !versions) return null
+  return (
+    <div data-testid="size-causes" className="surface-card rounded-2xl px-4 py-3.5 text-[12px]">
+      <h3 className="text-[13px] font-semibold tracking-tight">
+        {zh ? '可能在占空间的内容' : 'What may take the space'}
+      </h3>
+      <ul className="mt-1.5 space-y-1" style={secondary}>
+        {versions && (
+          <li>
+            {zh ? '旧版本：' : 'Old versions: '}
+            {bound(lang, old!.state, formatBytes(old!.bytes!))}
+          </li>
+        )}
+        {folders.slice(0, CAUSES).map((f) => (
+          <li key={f.prefix} className="break-words">
+            <button
+              type="button"
+              onClick={() => props.onDrill(f.prefix)}
+              className="break-all font-mono-num font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+            >
+              {f.prefix || '/'}
+            </button>{' '}
+            {zh
+              ? `按日期存放，最早 ${f.since}，没有删除规则`
+              : `is kept by date, from ${f.since} on, and no rule deletes any of it`}
+          </li>
+        ))}
+        {folders.length > CAUSES && (
+          <li>
+            {zh
+              ? `还有 ${folders.length - CAUSES} 个这样的目录，见首页“没有规则管的数据”`
+              : `and ${folders.length - CAUSES} more such folders, listed on the first page`}
+          </li>
+        )}
+      </ul>
     </div>
   )
 }
@@ -357,6 +408,30 @@ export function SpaceAnalyticsView(props: {
     // Coming back later starts at the numbers again.
     onConsumeModeRef.current?.()
   }, [props.initialMode])
+
+  /** Folders of this bucket that only grow. Found on the first page, and only read from there. */
+  const [growing, setGrowing] = useState<UnmanagedFolder[]>([])
+  useEffect(() => {
+    let gone = false
+    setGrowing([])
+    if (props.bucket && mode === 'space')
+      fetchOverview().then(
+        ({ unmanaged }) => {
+          if (gone) return
+          setGrowing(
+            unmanaged.folders.filter(
+              (f) => f.connection === props.conn && f.bucket === props.bucket,
+            ),
+          )
+        },
+        () => {
+          // Only a hint. The numbers below do not need it.
+        },
+      )
+    return () => {
+      gone = true
+    }
+  }, [props.conn, props.bucket, mode])
 
   const load = useCallback(
     async (force = false) => {
@@ -684,6 +759,15 @@ export function SpaceAnalyticsView(props: {
                 bucket={props.bucket}
                 totals={totals}
                 classes={!exact || !knownClasses}
+              />
+            )}
+
+            {props.prefix === '' && !effectiveInventory && (
+              <Causes
+                lang={props.lang}
+                folders={growing}
+                old={report?.oldVersions}
+                onDrill={props.onDrillPrefix}
               />
             )}
 

@@ -70,7 +70,7 @@ describe('undo', () => {
     const del = await run({ type: 'delete', items: [{ key: 'a' }, { key: 'b' }] })
     await put('a', 'newer')
     await driver().deleteObjects(LAKE, [{ key: 'a' }])
-    const undo = await proposeUndo(del.id, 'human')
+    const undo = await proposeUndo(del.id, { actor: 'human' })
     expect(undo.op).toMatchObject({ items: [{ key: 'b' }] })
     expect(undo.notes[0]).toMatch(/deleted again/)
     expect((await applyChange(undo.id, { confirmed: true })).status).toBe('applied')

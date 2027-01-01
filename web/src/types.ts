@@ -444,6 +444,10 @@ export type ChangeOp = {
     | 'plan'
     | 'goal'
   steps?: PlanStep[]
+  /** One step that fails does not stop the others. */
+  independent?: boolean
+  /** An undo that also edits goals: its steps are one decision. */
+  goals?: unknown[]
   section?: ConfigSection
   key?: string
   prefix?: string
@@ -453,7 +457,22 @@ export type ChangeOp = {
   expiresInSec?: number
 }
 
-export type RiskCode = 'data_loss' | 'public_access' | 'lockout' | 'overwrite' | 'cost' | 'goal'
+export type RiskCode =
+  'data_loss' | 'public_access' | 'lockout' | 'overwrite' | 'cost' | 'goal' | 'closes_more'
+
+/** What a step does to the data that is there now. */
+export interface StepImpact {
+  /** `atMost`: only a total is known, not how old the objects are. */
+  removes?: { objects: number; bytes: number; bound: 'exact' | 'atLeast' | 'atMost' }
+  /** A new rule deletes objects here, but how many could not be found out. */
+  uncounted?: true
+  /** A new rule deletes old versions, which are never counted. */
+  oldVersions?: true
+  /** The folders it is about, when the bucket has none of them. */
+  noFolder?: string[]
+  /** Anyone can read something in this bucket at the moment. */
+  publicNow?: true
+}
 
 export interface PlanStep {
   connectionId: string
@@ -478,6 +497,9 @@ export interface PlanStep {
   solves?: string[]
   /** Why it cannot be undone, if known before it runs. */
   permanent?: string
+  impact?: StepImpact
+  /** The change that took back this step alone. */
+  undoneBy?: string
 }
 
 export interface ChangeView {
@@ -503,6 +525,9 @@ export interface ChangeView {
   undoneBy?: string
   undoable: boolean
   undoBlocker?: string
+  /** Goals that stand in the way of an undo: the bucket becomes an exception, or they go too. */
+  behind?: Array<{ id: string; text: string }>
+  impact?: StepImpact
   /** Two measurements of the buckets whose lifecycle rules it changed. Only with a single change. */
   sizes?: Array<{
     connection: string
@@ -642,6 +667,8 @@ export interface GoalBucket {
   /** What is wrong, or why it is not known. */
   why: string[]
   notes: string[]
+  /** Anyone can read something in it at the moment. */
+  publicNow?: true
   /** Of the exception. */
   reason?: string
   checkedAt?: string

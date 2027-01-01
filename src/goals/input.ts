@@ -5,6 +5,8 @@ import { ChangeError } from '../change/errors.js'
 import type { Goal, GoalSpec } from './types.js'
 
 const Days = z.number().int().min(1).max(36_500)
+/** More than that is not one rule with exceptions any more. */
+export const MAX_EXCEPTIONS = 200
 const Bytes = z.number().int().min(1)
 /** People write "logs/*" for a folder. A `*` elsewhere would be a pattern, which rules cannot have. */
 const Prefix = z
@@ -38,7 +40,7 @@ export const goalShape = {
         reason: z.string().trim().min(1).max(200),
       }),
     )
-    .max(200)
+    .max(MAX_EXCEPTIONS)
     .optional(),
 }
 const schema = z.strictObject(goalShape)

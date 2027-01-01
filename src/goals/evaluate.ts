@@ -44,7 +44,7 @@ export const allBlocked = (b?: PublicAccessBlockConfig | null) =>
 const isResource = (field: string) => field.toLowerCase() === 'resource'
 
 /** Which keys a statement reaches, as patterns. */
-function statementReach(statement: Record<string, unknown>, bucket: string): string[] {
+export function statementReach(statement: Record<string, unknown>, bucket: string): string[] {
   const field = Object.entries(statement).find(([k]) => isResource(k))?.[1]
   const list = Array.isArray(field) ? field : field === undefined ? [] : [field]
   if (list.length === 0) return ['*']
@@ -56,7 +56,7 @@ function statementReach(statement: Record<string, unknown>, bucket: string): str
   })
 }
 const nameIn = (bucket: string) => new RegExp(`[:/]${bucket.replace(/[.\\]/g, '\\$&')}/`)
-const startOf = (pattern: string) => pattern.replace(/[*?$].*$/s, '')
+export const startOf = (pattern: string) => pattern.replace(/[*?$].*$/s, '')
 
 export interface AccessSettings {
   acl?: string
@@ -64,6 +64,13 @@ export interface AccessSettings {
   block?: PublicAccessBlockConfig | null
   ownership?: string
 }
+
+/**
+ * The goal leaves some of the bucket alone. What may be public there must stay so, and Block Public
+ * Access knows only whole buckets.
+ */
+export const onlyPart = (goal: GoalSpec, exceptions: GoalException[]) =>
+  goal.scope.prefixes.length > 0 || exceptions.length > 0
 
 const objectsCanBePublic = (s: AccessSettings) =>
   s.ownership !== 'BucketOwnerEnforced' && !s.block?.ignorePublicAcls
@@ -104,7 +111,7 @@ export function accessProblems(
     }
   }
   // With ACLs turned off for the bucket, a public object needs a public policy, which is seen above.
-  if (aws && objectsCanBePublic(s) && exceptions.length === 0) {
+  if (aws && objectsCanBePublic(s) && !onlyPart(goal, exceptions)) {
     out.push({
       key: 'block',
       message: 'Block Public Access is not fully on, so single objects can still be made public.',
@@ -112,6 +119,14 @@ export function accessProblems(
   }
   return out
 }
+
+/** Anyone can read something the goal is about now. The other problem is only that this could happen. */
+export const isPublic = (problems: Problem[]) => problems.some((p) => p.key !== 'block')
+export const publicNow = (
+  goal: GoalSpec,
+  at: Pick<BucketFacts, 'connection' | 'bucket' | 'provider'>,
+  s: BucketGovernance,
+) => isPublic(judgeAccess(goal, exceptionsFor(goal, at.connection, at.bucket), at, s).problems)
 
 export function judgeAccess(
   goal: GoalSpec,
@@ -148,9 +163,16 @@ export function judgeAccess(
   if (!readable('acl') && !readable('policy') && unread.length === 0) {
     out.unknown.push('This storage does not say who can read the bucket.')
   }
-  if (isAws(f.provider) && exceptions.length > 0 && !unread.length && objectsCanBePublic(seen)) {
+  if (
+    isAws(f.provider) &&
+    onlyPart(goal, exceptions) &&
+    !unread.length &&
+    objectsCanBePublic(seen)
+  ) {
     out.unknown.push(
-      'Single objects outside the public folder can be public too, because ACLs are on for this bucket.',
+      goal.scope.prefixes.length > 0
+        ? 'Single objects in these folders can still be public, because ACLs are on for this bucket.'
+        : 'Single objects outside the public folder can be public too, because ACLs are on for this bucket.',
     )
   }
   if (!isAws(f.provider)) {
@@ -196,7 +218,11 @@ const covers = (r: LifecycleRuleView, prefix: string) => prefix.startsWith(r.pre
 
 type DaysField = 'expirationDays' | 'noncurrentExpirationDays' | 'abortIncompleteMultipartDays'
 
-/** The shortest time after which some rule surely does this for every object under the prefix. */
+/**
+ * The shortest time after which some rule surely does this for every object under the prefix. A rule
+ * for a narrower folder never does, however clear it is. `maybe` reaches the prefix, but under
+ * conditions that are not understood here.
+ */
 function soonest(
   rules: LifecycleRuleView[],
   prefix: string,
@@ -208,9 +234,10 @@ function soonest(
   for (const r of rules) {
     const n = days(r)
     if (r.status !== 'Enabled' || n === undefined) continue
-    if (covers(r, prefix) && certain(r) && (r.minObjectSizeBytes ?? 0) <= maxSkippedBytes) {
+    if (!covers(r, prefix)) continue
+    if (certain(r) && (r.minObjectSizeBytes ?? 0) <= maxSkippedBytes) {
       sure = Math.min(sure ?? Infinity, n)
-    } else if (overlap(r.prefix ?? '', prefix)) maybe = r
+    } else maybe = r
   }
   return { sure, maybe }
 }
@@ -344,7 +371,7 @@ export function lifecycleProblems(
       const custom = rules.find(
         (r) =>
           r.status === 'Enabled' &&
-          overlap(r.prefix ?? '', p) &&
+          covers(r, p) &&
           r.transitions?.some(
             (t) => t.days === undefined || coldness(t.storageClass) === undefined,
           ),

@@ -1,6 +1,6 @@
 /** What a change or a plan will do, or did. Shared by the dialog, the list of changes and the chat. */
 import { AlertTriangle, Check, CheckCircle2, CircleHelp, Copy, XCircle } from 'lucide-react'
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { copyToClipboard, serverText } from '../api'
 import { formatBytes, type Lang } from '../i18n'
 import type { ChangeStatus, ChangeView, PlanStep, RiskCode } from '../types'
@@ -60,6 +60,7 @@ export const RISK: Record<RiskCode, { zh: string; en: string }> = {
     en: 'Overwrites objects with no old version',
   },
   goal: { zh: '会改变你定下的目标', en: 'Changes a goal you set' },
+  closes_more: { zh: '会关闭更多公开内容', en: 'Closes more than the goal is about' },
   cost: { zh: '可能产生明显费用，或让读取变慢', en: 'May cost a lot or slow down reads' },
 }
 
@@ -281,75 +282,328 @@ const CHECK = {
   },
 }
 
+/** 1, 2, 3, 7 as "1-3, 7". */
+function ranges(steps: number[]): string {
+  const out: Array<[number, number]> = []
+  for (const i of [...steps].sort((a, b) => a - b)) {
+    const last = out.at(-1)
+    if (last && i === last[1] + 1) last[1] = i
+    else out.push([i, i])
+  }
+  return out.map(([a, b]) => (a === b ? `${a + 1}` : `${a + 1}-${b + 1}`)).join(', ')
+}
+
+/** The same change with the same consequences in many buckets is read, and decided, once. */
+function groupsOf(lang: Lang, steps: PlanStep[]): Array<{ title: string; steps: number[] }> {
+  const groups = new Map<string, { title: string; steps: number[] }>()
+  for (const [i, s] of steps.entries()) {
+    const title = changeTitle(lang, s).replaceAll(` in ${s.bucket}`, '')
+    const same = [title, s.diff, s.risks, s.permanent, s.impact?.publicNow]
+    const id = s.op.kind === 'config' ? JSON.stringify(same) : String(i)
+    const group = groups.get(id)
+    if (group) group.steps.push(i)
+    else groups.set(id, { title, steps: [i] })
+  }
+  return [...groups.values()]
+}
+
+const LARGEST = 5
+
+/** How much of what is there goes soon, in all steps that are still part of the plan. */
+function Removal(props: { lang: Lang; steps: PlanStep[] }) {
+  const zh = props.lang === 'zh'
+  const all = props.steps.flatMap((s) =>
+    s.impact?.removes ? [{ bucket: s.bucket, ...s.impact.removes }] : [],
+  )
+  const uncounted = props.steps.filter((s) => s.impact?.uncounted).length
+  const versions = props.steps.some((s) => s.impact?.oldVersions)
+  if (all.length === 0 && uncounted === 0 && !versions) return null
+  const counted = all.filter((r) => r.bound !== 'atMost')
+  const totals = all.filter((r) => r.bound === 'atMost')
+  const size = (list: typeof all) => {
+    const objects = list.reduce((n, r) => n + r.objects, 0).toLocaleString()
+    const bytes = formatBytes(list.reduce((n, r) => n + r.bytes, 0))
+    return zh ? `${objects} 个对象（${bytes}）` : `${objects} objects (${bytes})`
+  }
+  const due = counted.filter((r) => r.objects > 0).sort((a, b) => b.bytes - a.bytes)
+  const part = counted.some((r) => r.bound === 'atLeast')
+  const least = part || uncounted > 0
+  return (
+    <div data-testid="plan-removal" className="space-y-1">
+      {due.length > 0 ? (
+        <div className="font-semibold">
+          {zh
+            ? `已经到期、很快会被删除：${least ? '至少 ' : ''}${size(due)}`
+            : `Old enough already, so deleted soon: ${least ? 'at least ' : ''}${size(due)}`}
+        </div>
+      ) : (
+        counted.length > 0 && (
+          <div>
+            {least
+              ? zh
+                ? '看过的对象里还没有到期的，但没有全部看完。'
+                : 'None of the objects that were looked at is old enough to be deleted, but not all were looked at.'
+              : zh
+                ? '现在还没有到期的对象。'
+                : 'No object is old enough to be deleted now.'}
+          </div>
+        )
+      )}
+      {due.length > 1 && (
+        <div className="break-words">
+          {zh ? '最多的桶：' : 'Most of it: '}
+          {due
+            .slice(0, LARGEST)
+            .map((r) => `${r.bucket} ${formatBytes(r.bytes)}`)
+            .join(zh ? '、' : ', ')}
+        </div>
+      )}
+      {totals.length > 0 && (
+        <div className="break-words">
+          {zh
+            ? `${totals.length} 个桶只知道上限：最多 ${size(totals)}，其中到期的会被删除。`
+            : `In ${totals.length} bucket${totals.length === 1 ? '' : 's'} only an upper limit is known: ${size(totals)}. Those of them that are old enough are deleted.`}
+        </div>
+      )}
+      {uncounted > 0 && (
+        <div>
+          {zh
+            ? `${uncounted} 个桶没能算出会删除多少。`
+            : `In ${uncounted} bucket${uncounted === 1 ? '' : 's'} it could not be counted how much is deleted.`}
+        </div>
+      )}
+      {versions && (
+        <div>
+          {zh
+            ? '旧版本也会被删除，这里没有计入。'
+            : 'Old versions are deleted too. They are not counted here.'}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** The settings that decide who can read a bucket. */
+const ACCESS = ['policy', 'acl', 'publicAccessBlock']
+
+const ROWS_OPEN = 8
+
 function PlanSteps(props: {
   lang: Lang
   change: ChangeView
   compact?: boolean
   dropped: number[]
   onDrop?: (next: number[]) => void
+  /** Takes back only these steps. */
+  onUndo?: (steps: number[]) => void
 }) {
-  const { change: c, lang, dropped, onDrop } = props
+  const { change: c, lang, dropped } = props
   const zh = lang === 'zh'
   const steps = c.op.steps ?? []
   const waiting = c.status === 'pending'
-  const risky = steps.flatMap((s, i) =>
-    waiting && s.risks.length > 0 && !dropped.includes(i) ? [i] : [],
-  )
+  // An undo that edits goals belongs together.
+  const onDrop = waiting && !c.op.goals ? props.onDrop : undefined
+  const isOut = (i: number) => waiting && dropped.includes(i)
+  const rank = (i: number) =>
+    ({ dropped: 2, applied: 1, pending: 1, applying: 1 })[steps[i]!.status as string] ?? 0
+  const inPlan = steps.flatMap((_, i) => (isOut(i) ? [] : [i]))
+  const groups = groupsOf(lang, steps)
+  const risky = groups.flatMap((g) => {
+    const own = g.steps.filter((i) => waiting && steps[i]!.risks.length > 0 && !isOut(i))
+    return own.length > 0 ? [{ ...g, steps: own }] : []
+  })
+  const riskyCount = risky.reduce((n, g) => n + g.steps.length, 0)
+  /** What they do to the data, whatever exactly is written: one line for each. */
+  const dangers = new Map<string, { title: string; codes: RiskCode[]; steps: number[] }>()
+  for (const g of risky) {
+    const codes = [...new Set(steps[g.steps[0]!]!.risks.map((r) => r.code))]
+    const id = JSON.stringify([g.title, codes])
+    const same = dangers.get(id)
+    if (same) same.steps.push(...g.steps)
+    else dangers.set(id, { title: g.title, codes, steps: [...g.steps] })
+  }
+  // Buckets, not steps: one bucket can need several. Afterwards they are no longer public.
+  const closing = (waiting ? inPlan : []).map((i) => steps[i]!)
+  const places = (list: PlanStep[]) =>
+    new Set(list.map((s) => JSON.stringify([s.connectionId, s.bucket]))).size
+  const open = places(closing.filter((s) => s.impact?.publicNow))
+  const shut =
+    places(closing.filter((s) => s.op.kind === 'config' && ACCESS.includes(s.op.section ?? ''))) -
+    open
+  const empty = steps.flatMap((s, i) => (s.impact?.noFolder ? [i] : []))
+  const folders = [...new Set(empty.flatMap((i) => steps[i]!.impact!.noFolder!))]
   // The place is only news when it differs from step to step.
-  const places = new Set(steps.map((s) => `${s.connectionId} / ${s.bucket}`))
+  const many = new Set(steps.map((s) => `${s.connectionId} / ${s.bucket}`)).size > 1
+  const connections = new Set(steps.map((s) => s.connectionId)).size > 1
+  const noFolderId = useId()
+
+  const toggle = (which: number[]) => {
+    const out = which.every(isOut)
+    const rest = dropped.filter((d) => !which.includes(d))
+    onDrop?.(out ? rest : [...rest, ...which])
+  }
+  const box = (which: number[], label: string) =>
+    onDrop && (
+      <input
+        type="checkbox"
+        ref={(el) => {
+          if (el) el.indeterminate = which.some(isOut) && !which.every(isOut)
+        }}
+        checked={!which.some(isOut)}
+        aria-label={label}
+        onChange={() => toggle(which)}
+        className="mt-0.5 h-3.5 w-3.5 shrink-0"
+      />
+    )
+  const badge = (s: PlanStep) => {
+    const { [lang]: text, cls } = STEP[s.status]
+    const shown = s.undoneBy
+      ? zh
+        ? '已撤销'
+        : 'Undone'
+      : c.op.independent && s.status === 'failed'
+        ? STATUS.failed[lang]
+        : c.op.independent && s.status === 'conflict'
+          ? zh
+            ? '有冲突，未执行'
+            : 'Conflict'
+          : text
+    return (
+      shown && (
+        <span
+          className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${s.undoneBy ? STATUS.rejected.cls : cls}`}
+        >
+          {shown}
+        </span>
+      )
+    )
+  }
+  const undo = (i: number) => {
+    const s = steps[i]!
+    if (!props.onUndo || !c.undoable || s.status !== 'applied') return null
+    if (s.undoneBy || s.permanent || s.op.kind !== 'config' || steps.length === 1) return null
+    return (
+      <button
+        type="button"
+        onClick={() => props.onUndo!([i])}
+        aria-label={zh ? `撤销 ${s.bucket}` : `Undo ${s.bucket}`}
+        className="shrink-0 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+      >
+        {zh ? '撤销' : 'Undo'}
+      </button>
+    )
+  }
+  const facts = (s: PlanStep) => {
+    const r = s.impact?.removes
+    return [
+      connections && s.connectionId,
+      waiting && r && r.objects > 0 && r.bound !== 'atMost'
+        ? zh
+          ? `${r.bound === 'atLeast' ? '至少 ' : ''}${formatBytes(r.bytes)} 已到期`
+          : `${r.bound === 'atLeast' ? 'at least ' : ''}${formatBytes(r.bytes)} due`
+        : '',
+      waiting && s.impact?.noFolder && (zh ? '没有这个目录' : 'no such folder'),
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  }
+
   return (
     <>
-      {risky.length > 0 && (
+      {(risky.length > 0 || open > 0) && (
         <div
           data-testid="plan-risks"
           className="flex gap-2 rounded-xl border border-rose-500/30 bg-rose-500/8 px-3 py-2.5 text-rose-700 dark:text-rose-300"
         >
           <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
-          <div className="min-w-0 space-y-0.5">
-            <div className="font-semibold">
-              {zh ? `${risky.length} 步有高风险` : `High-risk steps: ${risky.length}`}
-            </div>
-            {risky.map((i) => (
-              <div key={i} className="break-words">
-                {zh ? `第 ${i + 1} 步` : `Step ${i + 1}`} · {changeTitle(lang, steps[i]!)}:{' '}
-                {[...new Set(steps[i]!.risks.map((r) => RISK[r.code]?.[lang] ?? r.code))].join(
-                  zh ? '，' : ', ',
-                )}
+          <div className="min-w-0 space-y-1">
+            {open > 0 && (
+              <div data-testid="plan-public" className="font-semibold">
+                {zh
+                  ? `${open} 个桶现在是公开的${shut > 0 ? `，另外 ${shut} 个只是没有防护` : ''}`
+                  : `${open} bucket${open === 1 ? ' is' : 's are'} public now${shut > 0 ? `, ${shut} only lack protection` : ''}`}
+              </div>
+            )}
+            {waiting && <Removal lang={lang} steps={inPlan.map((i) => steps[i]!)} />}
+            {risky.length > 0 && (
+              <div className="font-semibold">
+                {zh ? `${riskyCount} 步有高风险` : `High-risk steps: ${riskyCount}`}
+              </div>
+            )}
+            {[...dangers.values()].map((d) => (
+              <div key={d.steps[0]} className="break-words">
+                {zh ? `第 ${ranges(d.steps)} 步` : `Step ${ranges(d.steps)}`} · {d.title}:{' '}
+                {d.codes.map((code) => RISK[code]?.[lang] ?? code).join(zh ? '，' : ', ')}
               </div>
             ))}
           </div>
         </div>
       )}
+      {waiting && empty.length > 0 && empty.length < steps.length && (
+        <div
+          data-testid="plan-no-folder"
+          className="flex items-start gap-2 rounded-xl border px-3 py-2.5"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          {onDrop && (
+            <input
+              id={noFolderId}
+              type="checkbox"
+              checked={empty.every(isOut)}
+              onChange={() => toggle(empty)}
+              className="mt-0.5 h-3.5 w-3.5 shrink-0"
+            />
+          )}
+          <label htmlFor={noFolderId} className="min-w-0 break-words">
+            {zh
+              ? `${empty.length} 个桶里没有 ${folders.join('、')}${onDrop ? '，这次不处理它们' : ''}`
+              : `${empty.length} bucket${empty.length === 1 ? ' has' : 's have'} no ${folders.join(', ')}${onDrop ? '. Leave them out this time' : ''}`}
+          </label>
+        </div>
+      )}
       <ol className="space-y-1.5">
-        {steps.map((s, i) => {
-          const out = waiting && dropped.includes(i)
+        {groups.map((g) => {
+          const all = g.steps.map((i) => steps[i]!)
+          const s = all[0]!
+          const single = all.length === 1
+          const out = g.steps.every(isOut)
           const danger = waiting && s.risks.length > 0
-          const details = Boolean(s.diff.trim() || s.terraformHcl || s.notes.length)
+          // What is said about every bucket is said once. The rest belongs to its bucket.
+          const notes = s.notes.filter((n) => all.every((o) => o.notes.includes(n)))
+          const details = Boolean(s.diff.trim() || s.terraformHcl || notes.length)
+          const done = all.filter((o) => o.status === 'applied').length
+          const asked = all.filter((o) => o.status !== 'dropped').length
+          const at = ranges(g.steps)
+          // What did not work is never hidden behind what did.
+          const order = waiting ? g.steps : [...g.steps].sort((a, b) => rank(a) - rank(b))
           return (
             <li
-              key={i}
+              key={g.steps[0]}
               data-testid="plan-step"
-              className={`rounded-xl border px-3 py-2.5 ${out || s.status === 'dropped' ? 'opacity-50' : ''} ${
+              className={`rounded-xl border px-3 py-2.5 ${out || (single && s.status === 'dropped') ? 'opacity-50' : ''} ${
                 danger && !out ? 'border-rose-500/40' : ''
               }`}
               style={danger && !out ? undefined : { borderColor: 'var(--border-subtle)' }}
             >
               <div className="flex items-start gap-2">
-                {waiting && onDrop && (
-                  <input
-                    type="checkbox"
-                    checked={!out}
-                    aria-label={zh ? `执行第 ${i + 1} 步` : `Run step ${i + 1}`}
-                    onChange={() => onDrop(out ? dropped.filter((d) => d !== i) : [...dropped, i])}
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0"
-                  />
-                )}
-                <span className="shrink-0 font-mono-num" style={{ color: 'var(--text-muted)' }}>
-                  {i + 1}.
+                {box(g.steps, zh ? `执行第 ${at} 步` : `Run step ${at}`)}
+                <span
+                  className="max-w-[40%] shrink-0 break-words font-mono-num"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {at}.
                 </span>
                 <div className="min-w-0 flex-1">
-                  <div className="break-words font-semibold">{changeTitle(lang, s)}</div>
-                  {places.size > 1 && (
+                  <div className="break-words font-semibold">
+                    {g.title}
+                    {!single && (zh ? ` · ${all.length} 个桶` : ` · ${all.length} buckets`)}
+                    {s.impact?.publicNow && waiting && (
+                      <span className="text-rose-600 dark:text-rose-400">
+                        {zh ? ' · 现在公开' : ' · public now'}
+                      </span>
+                    )}
+                  </div>
+                  {single && many && (
                     <div
                       className="break-all font-mono-num text-[11px]"
                       style={{ color: 'var(--text-muted)' }}
@@ -358,12 +612,17 @@ function PlanSteps(props: {
                     </div>
                   )}
                 </div>
-                {STEP[s.status][lang] && (
-                  <span
-                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${STEP[s.status].cls}`}
-                  >
-                    {STEP[s.status][lang]}
-                  </span>
+                {single ? (
+                  <>
+                    {undo(g.steps[0]!)}
+                    {badge(s)}
+                  </>
+                ) : (
+                  !waiting && (
+                    <span className="shrink-0 font-mono-num" style={{ color: 'var(--text-muted)' }}>
+                      {done}/{asked}
+                    </span>
+                  )
                 )}
               </div>
               {!out && (
@@ -386,19 +645,80 @@ function PlanSteps(props: {
                       <b>{zh ? '不能撤销' : 'Cannot be undone'}</b>: {serverText(s.permanent)}
                     </div>
                   )}
-                  {s.receipt && <Outcome lang={lang} receipt={s.receipt} />}
+                  {single && s.receipt && <Outcome lang={lang} receipt={s.receipt} />}
                   {details && !props.compact && (
                     <details open={danger}>
                       <summary
                         className="cursor-pointer text-[11px]"
                         style={{ color: 'var(--text-muted)' }}
                       >
-                        {zh ? '改动内容' : 'What changes'}
+                        {single
+                          ? zh
+                            ? '改动内容'
+                            : 'What changes'
+                          : zh
+                            ? '每个桶的改动内容'
+                            : 'What changes in each bucket'}
                       </summary>
                       <div className="mt-1.5 space-y-2">
-                        <Notes notes={s.notes} />
-                        <Diff lang={lang} diff={s.diff} hcl={s.terraformHcl} />
+                        <Notes notes={notes} />
+                        <Diff lang={lang} diff={s.diff} hcl={single ? s.terraformHcl : undefined} />
                       </div>
+                    </details>
+                  )}
+                  {!single && (
+                    <details
+                      open={
+                        all.length <= ROWS_OPEN ||
+                        (c.status !== 'applying' && !waiting && done < asked)
+                      }
+                    >
+                      <summary
+                        className="cursor-pointer text-[11px]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {zh ? `${all.length} 个桶` : `${all.length} buckets`}
+                      </summary>
+                      <ul data-testid="plan-buckets" className="mt-1 max-h-64 overflow-y-auto">
+                        {order.map((i) => {
+                          const o = steps[i]!
+                          const own = o.notes.filter((n) => !notes.includes(n))
+                          return (
+                            <li
+                              key={i}
+                              className={`flex items-start gap-2 py-1 ${isOut(i) ? 'opacity-50' : ''}`}
+                            >
+                              {box([i], zh ? `处理 ${o.bucket}` : `Include ${o.bucket}`)}
+                              <div className="min-w-0 flex-1">
+                                <span className="break-all font-mono-num">{o.bucket}</span>
+                                {facts(o) && (
+                                  <span style={{ color: 'var(--text-muted)' }}> · {facts(o)}</span>
+                                )}
+                                {o.receipt && o.status !== 'applied' && (
+                                  <Outcome lang={lang} receipt={o.receipt} />
+                                )}
+                                {waiting && !props.compact && own.length > 0 && (
+                                  <details>
+                                    <summary
+                                      className="cursor-pointer text-[11px]"
+                                      style={{ color: 'var(--text-muted)' }}
+                                    >
+                                      {zh ? '说明' : 'Notes'}
+                                    </summary>
+                                    {own.map((n) => (
+                                      <div key={n} className="break-words">
+                                        {serverText(n)}
+                                      </div>
+                                    ))}
+                                  </details>
+                                )}
+                              </div>
+                              {undo(i)}
+                              {badge(o)}
+                            </li>
+                          )
+                        })}
+                      </ul>
                     </details>
                   )}
                 </div>
@@ -408,6 +728,33 @@ function PlanSteps(props: {
         })}
       </ol>
     </>
+  )
+}
+
+/** How far a plan is. It can take minutes, and goes on when the window is closed. */
+function Progress(props: { lang: Lang; change: ChangeView }) {
+  const run = (props.change.op.steps ?? []).filter((s) => s.status !== 'dropped')
+  const ended = run.filter((s) => s.status !== 'pending' && s.status !== 'applying').length
+  const failed = run.filter((s) => ['failed', 'conflict', 'partial'].includes(s.status)).length
+  const zh = props.lang === 'zh'
+  return (
+    <div data-testid="plan-progress" className="space-y-1.5">
+      <div className="font-semibold">
+        {zh ? `已处理 ${ended}/${run.length}` : `${ended} of ${run.length} done`}
+        {failed > 0 && (zh ? `，${failed} 个没有成功` : `, ${failed} did not work`)}
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+        <div
+          className="h-full rounded-full bg-indigo-500 transition-[width]"
+          style={{ width: `${run.length > 0 ? (ended / run.length) * 100 : 0}%` }}
+        />
+      </div>
+      <div style={{ color: 'var(--text-muted)' }}>
+        {zh
+          ? '可以关闭这个窗口，执行会继续，完成后会通知你。'
+          : 'You can close this window. It goes on, and you are told when it ends.'}
+      </div>
+    </div>
   )
 }
 
@@ -422,26 +769,49 @@ const FINDING: Record<string, { zh: string; en: string }> = {
   VERSIONING_NO_EXPIRE: { zh: '旧版本的过期规则', en: 'Rule that expires old versions' },
 }
 
+/** More buckets than this are counted instead. */
+const NAMED = 10
+
 function Checks(props: { lang: Lang; change: ChangeView }) {
   const checks = props.change.receipt?.checks
   if (!checks?.length) return null
   const zh = props.lang === 'zh'
   const many = new Set(checks.map((c) => `${c.connectionId}/${c.bucket}`)).size > 1
+  // What is true of many buckets is said once. What is not solved comes first.
+  const same = new Map<string, typeof checks>()
+  for (const c of checks) {
+    const id = JSON.stringify([c.result, c.code, c.message])
+    same.set(id, [...(same.get(id) ?? []), c])
+  }
+  const groups = [...same.values()].sort(
+    (a, b) => Number(a[0]!.result === 'solved') - Number(b[0]!.result === 'solved'),
+  )
   return (
     <div data-testid="goal-checks" className="space-y-1.5">
       <div className="font-semibold">{zh ? '执行后重新检查' : 'Checked again afterwards'}</div>
-      {checks.map((c, i) => {
+      {groups.map((group, i) => {
+        const c = group[0]!
         const { Icon, cls, text } = CHECK[c.result]
+        const names = group.map((g) => g.bucket)
+        const more = names.length - NAMED
         return (
           <div key={i} className="flex items-start gap-1.5">
             <Icon className={`mt-px h-3.5 w-3.5 shrink-0 ${cls}`} />
             <div className="min-w-0 break-words">
-              <b>{text[props.lang]}</b> ·{' '}
+              <b>{text[props.lang]}</b>
+              {names.length > 1 && (zh ? ` · ${names.length} 个桶` : ` · ${names.length} buckets`)}{' '}
+              ·{' '}
               {c.result !== 'open' &&
                 !c.code.startsWith('goal_') &&
                 `${FINDING[c.code]?.[props.lang] ?? c.code}: `}
               {serverText(c.message)}
-              {many && <span className="font-mono-num opacity-70"> ({c.bucket})</span>}
+              {many && (names.length <= NAMED || c.result !== 'solved') && (
+                <span className="break-all font-mono-num opacity-70">
+                  {' '}
+                  ({names.slice(0, NAMED).join(', ')}
+                  {more > 0 && (zh ? `，另外 ${more} 个` : ` and ${more} more`)})
+                </span>
+              )}
             </div>
           </div>
         )
@@ -496,6 +866,7 @@ export function ChangeBody(props: {
   /** 0-based steps of a plan that the person took out. */
   dropped?: number[]
   onDrop?: (next: number[]) => void
+  onUndo?: (steps: number[]) => void
 }) {
   const { change: c, lang } = props
   const zh = lang === 'zh'
@@ -513,9 +884,10 @@ export function ChangeBody(props: {
   return (
     <div className="space-y-3 text-xs">
       <Purpose lang={lang} change={c} />
+      {plan && c.status === 'applying' && <Progress lang={lang} change={c} />}
       {c.status === 'pending' &&
-        !plan &&
-        c.risks.map((risk, i) => (
+        // The steps of a plan have their own. What it does to the goals is about all of them.
+        (plan ? c.risks.filter((r) => r.code === 'goal' && c.op.goals) : c.risks).map((risk, i) => (
           <div
             key={i}
             data-testid={`risk-${risk.code}`}
@@ -580,6 +952,7 @@ export function ChangeBody(props: {
             compact={props.compact}
             dropped={props.dropped ?? []}
             onDrop={props.onDrop}
+            onUndo={props.onUndo}
           />
           <Checks lang={lang} change={c} />
         </>

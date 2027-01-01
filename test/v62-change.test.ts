@@ -67,7 +67,7 @@ describe('lifecycle', () => {
       baseVersion: versions.lifecycle!,
     })
     expect(done.receipt!.verified).toBe('verified')
-    await apply((await proposeUndo(done.id, 'human')).id)
+    await apply((await proposeUndo(done.id, { actor: 'human' })).id)
     expect(state.rules).toHaveLength(1)
   })
 
@@ -123,7 +123,7 @@ describe('when the answer to a write is lost', () => {
     })
     const done = await run({ type: 'delete', items: [{ key: CSV }] })
     expect(done.status).toBe('applied')
-    await apply((await proposeUndo(done.id, 'human')).id)
+    await apply((await proposeUndo(done.id, { actor: 'human' })).id)
     expect((await d.statObject(LAKE, CSV)).key).toBe(CSV)
   })
 

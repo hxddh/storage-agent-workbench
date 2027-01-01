@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
 import type { S3Client } from '@aws-sdk/client-s3'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { fullyDescribed } from '../src/change/config.js'
 import { CosStorageDriver } from '../src/drivers/cos.js'
 import { classifyStorageError } from '../src/drivers/errors.js'
 import { OssStorageDriver } from '../src/drivers/oss.js'
@@ -976,5 +977,40 @@ describe('OSS V4 signatures', () => {
     const canonical = `PUT\n/bkt/a/b%20c\n${query}\n\n\nUNSIGNED-PAYLOAD`
     expect(q.get('x-oss-expires')).toBe('600')
     expect(q.get('x-oss-signature')).toBe(sign(canonical, q.get('x-oss-date')!))
+  })
+})
+
+describe('lifecycle rules of several kinds in one bucket', () => {
+  const own = {
+    id: 'mine',
+    status: 'Enabled' as const,
+    prefix: '',
+    abortIncompleteMultipartDays: 7,
+  }
+
+  it('AWS: a rule in the old form, or with an empty filter, is written with a filter', async () => {
+    handler = (r) =>
+      r.method === 'GET' && r.query.has('lifecycle')
+        ? xml(
+            `<LifecycleConfiguration><Rule><ID>old</ID><Prefix>logs/</Prefix><Status>Enabled</Status><Expiration><Days>30</Days></Expiration></Rule><Rule><ID>all</ID><Filter/><Status>Enabled</Status><Expiration><Days>900</Days></Expiration></Rule></LifecycleConfiguration>`,
+          )
+        : {}
+    const d = s3()
+    const { lifecycleRules } = await d.getBucketGovernance('b')
+    expect(lifecycleRules.map((r) => [r.prefix, fullyDescribed(r)])).toEqual([
+      ['logs/', true],
+      ['', true],
+    ])
+    await d.putBucketLifecycle('b', [...lifecycleRules, own])
+    const { body } = lastOf((r) => r.method === 'PUT' && r.query.has('lifecycle'))
+    expect(String(body)).toContain('<Filter><Prefix>logs/</Prefix></Filter>')
+    expect(String(body).replace(/<Filter>.*?<\/Filter>/g, '')).not.toContain('<Prefix>')
+    expect(String(body).match(/<Filter>/g)).toHaveLength(3)
+  })
+
+  it('OSS: rules that overlap are allowed', async () => {
+    await oss().putBucketLifecycle!('bkt', [own, { ...own, id: 'logs', prefix: 'logs/' }])
+    const put = lastOf((r) => r.method === 'PUT' && r.query.has('lifecycle'))
+    expect(put.headers['x-oss-allow-same-action-overlap']).toBe('true')
   })
 })

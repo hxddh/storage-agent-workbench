@@ -192,7 +192,9 @@ describe('a person at a terminal', () => {
   it('sees numbered steps with the risks first, and can leave some out', async () => {
     const id = await newPlan(['b1', folder('a/')], ['b1', expire], ['b1', folder('b/')])
     const shown = (await cli('changes', id)).stderr
-    expect(shown).toMatch(/Tidy up[\s\S]*Why: Seen in the audit[\s\S]*! Step 2:[\s\S]*\n {2}1\. /)
+    expect(shown).toMatch(
+      /Tidy up[\s\S]*Why: Seen in the audit[\s\S]*! Step 2, b1:[\s\S]*\n {2}1\. /,
+    )
     for (const bad of ['0', '4', 'x', '1,2,3']) {
       expect((await cli('apply', id, '--drop', bad)).code).toBe(64)
     }

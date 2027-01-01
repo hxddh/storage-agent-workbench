@@ -3,8 +3,9 @@
  * its prefix matches, how many objects, and what a move costs. A few requests per rule. Every
  * statement has a number or a listing behind it; what could not be found out is said as such.
  */
-import type { Risk } from '../change/types.js'
+import type { Risk, StepImpact } from '../change/types.js'
 import type { LifecycleRuleView, StorageDriver } from '../drivers/types.js'
+import { bytesText } from '../goals/scope.js'
 import {
   archiveOverhead,
   classPricing,
@@ -15,6 +16,9 @@ import {
 import { readTotals, waitFor } from './space.js'
 
 const MAX_REQUESTS_PER_RULE = 20
+/** So many objects of a whole bucket are listed, to know their age. For more the total must do. */
+const LIST_WHOLE = 10_000
+const DAY = 86_400_000
 const TIME_LIMIT_MS = 30_000
 const CONCURRENCY = 4
 const NAMES_SHOWN = 5
@@ -33,17 +37,52 @@ interface Matched {
   /** Monitoring counts old versions too, and knows nothing of a size filter. */
   atMost?: boolean
   source: string
+  bytes?: number
+  /** The size of each that is older than the rule allows. Absent when only a total is known. */
+  due?: Map<string, number>
 }
 
 /** True when the rule also filters by tag, which a listing does not show. */
 const hasTagFilter = (rule: LifecycleRuleView) => /"tags?":/i.test(JSON.stringify(rule.raw ?? {}))
+
+/** All rules together. An object that several rules delete is counted once. */
+function impactOfAll(
+  results: Array<{ rule: LifecycleRuleView; matched: Matched; noFolder?: string }>,
+): StepImpact {
+  const noFolder = results.flatMap((r) => r.noFolder ?? [])
+  const about = results.filter((r) => !r.noFolder)
+  const out: StepImpact = {
+    ...(noFolder.length > 0 && about.length === 0 ? { noFolder } : {}),
+    ...(about.some((r) => r.rule.noncurrentExpirationDays !== undefined)
+      ? { oldVersions: true as const }
+      : {}),
+  }
+  const deleting = about.filter((r) => r.rule.expirationDays !== undefined)
+  if (deleting.length === 0) return out
+  // A total is of the whole bucket, so it holds what every other rule is about.
+  const total = deleting.find((r) => !r.matched.due)?.matched
+  if (total) {
+    const { count: objects, bytes } = total
+    if (objects === undefined || bytes === undefined) return { ...out, uncounted: true }
+    return { ...out, removes: { objects, bytes, bound: 'atMost' } }
+  }
+  const due = new Map(deleting.flatMap((r) => [...r.matched.due!]))
+  const tagged = deleting.some((r) => hasTagFilter(r.rule))
+  const atLeast = deleting.some((r) => r.matched.atLeast)
+  // Some of them may not have the tag, and there may be more: that is no limit in any direction.
+  if (tagged && atLeast) return { ...out, uncounted: true }
+  const bound = tagged ? 'atMost' : atLeast ? 'atLeast' : 'exact'
+  return { ...out, removes: { objects: due.size, bytes: sizeOf(due), bound } }
+}
+
+const sizeOf = (due: Map<string, number>) => [...due.values()].reduce((n, size) => n + size, 0)
 
 export async function lifecycleImpact(
   driver: StorageDriver,
   bucket: string,
   rules: LifecycleRuleView[],
   signal?: AbortSignal,
-): Promise<{ notes: string[]; risks: Risk[] }> {
+): Promise<{ notes: string[]; risks: Risk[]; impact: StepImpact }> {
   const deadline = Date.now() + TIME_LIMIT_MS
   const active = rules.filter(
     (r) =>
@@ -90,16 +129,22 @@ export async function lifecycleImpact(
 
   const countObjects = async (rule: LifecycleRuleView, limit: number): Promise<Matched> => {
     const min = rule.minObjectSizeBytes ?? -1
+    const before = Date.now() - (rule.expirationDays ?? Infinity) * DAY
+    const due = new Map<string, number>()
     let count = 0
     let cursor: string | undefined
     for (let i = 0; i < limit; i++) {
       const page = await list(rule.prefix ?? '', '', cursor)
-      count += page.objects.filter((o) => !o.isFolder && o.size > min).length
-      if (!page.truncated) return { count, atLeast: false, source: 'listed now' }
+      const matched = page.objects.filter((o) => !o.isFolder && o.size > min)
+      count += matched.length
+      for (const o of matched) {
+        if (Date.parse(o.lastModified ?? '') < before) due.set(o.key, o.size)
+      }
+      if (!page.truncated) return { count, atLeast: false, source: 'listed now', due }
       cursor = page.nextCursor
       if (!cursor) break
     }
-    return { count, atLeast: true, source: 'listed now' }
+    return { count, atLeast: true, source: 'listed now', due }
   }
 
   // Several rules for the whole bucket share one read of its totals.
@@ -107,8 +152,14 @@ export async function lifecycleImpact(
   const monitoredCount = async () => {
     const report = await readTotals(driver, bucket, signal)
     if (report.state === 'unknown' || report.totals.objectCount === undefined) return undefined
-    const { objectCount, source, asOf } = report.totals
-    return { count: objectCount, atLeast: false, atMost: true, source: `${source}, ${asOf}` }
+    const { objectCount, totalBytes, source, asOf } = report.totals
+    return {
+      count: objectCount,
+      bytes: totalBytes,
+      atLeast: false,
+      atMost: true,
+      source: `${source}, ${asOf}`,
+    }
   }
 
   const impactOf = async (rule: LifecycleRuleView) => {
@@ -117,13 +168,17 @@ export async function lifecycleImpact(
     const label = `Rule "${rule.id}"`
     const prefix = rule.prefix ?? ''
     let matched: Matched = { atLeast: true, source: '' }
+    let noFolder: string | undefined
     try {
       if (prefix && !(await checkPrefix(label, prefix, notes))) {
         matched = { count: 0, atLeast: false, source: 'listed now' }
+        noFolder = prefix
       } else if (rule.transitions?.length || rule.expirationDays !== undefined) {
         if (!prefix) {
           bucketCount ??= monitoredCount()
-          matched = (await bucketCount) ?? matched
+          const total = await bucketCount
+          const few = rule.expirationDays !== undefined && (total?.count ?? 0) <= LIST_WHOLE
+          if (total && !few) matched = total
         }
         if (matched.count === undefined) {
           matched = await countObjects(rule, MAX_REQUESTS_PER_RULE - 1)
@@ -135,6 +190,12 @@ export async function lifecycleImpact(
             matched.count === 1 ? 'object' : 'objects'
           } ${where}${filter} (${matched.source}${matched.atMost ? ', old versions included' : ''}).`,
         )
+        const { due } = matched
+        if (rule.expirationDays !== undefined && due && due.size > 0) {
+          notes.push(
+            `${label} deletes ${matched.atLeast ? 'at least ' : ''}${num(due.size)} of them (${bytesText(sizeOf(due))}) soon, because they are older than ${rule.expirationDays} days.`,
+          )
+        }
       }
     } catch (err) {
       if (signal?.aborted) throw err
@@ -191,7 +252,7 @@ export async function lifecycleImpact(
         )
       }
     }
-    return { notes, risks }
+    return { notes, risks, rule, matched, noFolder }
   }
 
   const results: Array<Awaited<ReturnType<typeof impactOf>>> = []
@@ -204,5 +265,9 @@ export async function lifecycleImpact(
       }
     }),
   )
-  return { notes: results.flatMap((r) => r.notes), risks: results.flatMap((r) => r.risks) }
+  return {
+    notes: results.flatMap((r) => r.notes),
+    risks: results.flatMap((r) => r.risks),
+    impact: impactOfAll(results),
+  }
 }

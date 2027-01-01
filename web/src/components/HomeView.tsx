@@ -168,6 +168,11 @@ function BucketLine(props: {
           {b.bucket}
         </button>
         {props.many && b.connection && <span style={muted}> · {b.connection}</span>}
+        {b.publicNow && (
+          <span className="font-medium text-rose-600 dark:text-rose-400">
+            {lang === 'zh' ? ' · 现在公开' : ' · public now'}
+          </span>
+        )}
         {[...why, ...notes].map((text, i) => (
           <div key={i} className="break-words" style={muted}>
             {text}
@@ -202,6 +207,7 @@ function GoalCard(props: {
   const [all, setAll] = useState(false)
   const [busy, setBusy] = useState(false)
   const unmet = g.buckets.filter((b) => b.status === 'unmet')
+  const publicNow = unmet.filter((b) => b.publicNow).length
   const shown = all ? g.buckets : g.buckets.filter((b) => b.status !== 'met').slice(0, ROWS)
   const sentence = serverText(g.text)
   // No setting limits the size of a bucket, so this one needs a decision about the data.
@@ -239,6 +245,14 @@ function GoalCard(props: {
           </span>
         </button>
         <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-[11px]">
+          {publicNow > 0 && (
+            <span
+              data-testid="goal-public"
+              className="rounded-md bg-rose-600 px-1.5 py-0.5 font-medium text-white"
+            >
+              {zh ? `${publicNow} 个现在公开` : `${publicNow} public now`}
+            </span>
+          )}
           {ORDER.filter((s) => g.counts[s] > 0).map((s) => (
             <span
               key={s}
@@ -425,6 +439,8 @@ function Buckets(props: {
   many: boolean
   checking: boolean
   onOpenBucket: (conn: string, bucket: string) => void
+  /** What its size is made of. */
+  onOpenSize: (conn: string, bucket: string) => void
 }) {
   const { lang, rows } = props
   const zh = lang === 'zh'
@@ -481,6 +497,19 @@ function Buckets(props: {
   }
   const ownReason = (b: BucketRow) =>
     b.sizeError && reasons.get(reasonOf(b))!.n === 1 ? serverText(b.sizeError) : ''
+  const why = (b: BucketRow, text: string) => (
+    <button
+      type="button"
+      title={zh ? '看容量由什么组成' : 'See what takes the space'}
+      onClick={(e) => {
+        e.stopPropagation()
+        props.onOpenSize(b.connection, b.bucket)
+      }}
+      className="hover:underline"
+    >
+      {text}
+    </button>
+  )
   const unknown = (b: BucketRow) =>
     b.sizeError ? (zh ? '未知' : 'unknown') : props.checking ? '…' : '—'
 
@@ -577,13 +606,13 @@ function Buckets(props: {
                   )}
                 </td>
                 <td className="whitespace-nowrap px-3 py-2 text-right font-mono-num">
-                  {b.bytes === undefined ? unknown(b) : formatBytes(b.bytes)}
+                  {b.bytes === undefined ? unknown(b) : why(b, formatBytes(b.bytes))}
                 </td>
                 <td className={`whitespace-nowrap px-3 py-2 text-right font-mono-num ${wide}`}>
                   {b.objects === undefined ? unknown(b) : b.objects.toLocaleString()}
                 </td>
                 <td className="whitespace-nowrap px-3 py-2 text-right font-mono-num">
-                  {b.growth ? signed(b.growth.bytes) : '—'}
+                  {b.growth ? why(b, signed(b.growth.bytes)) : '—'}
                   {b.growth && b.growth.days < 25 && (
                     <span style={muted}>
                       {zh ? `（${b.growth.days} 天）` : ` (${b.growth.days} d)`}
@@ -641,6 +670,7 @@ export function HomeView(props: {
   headerLeading?: ReactNode
   headerTrailing?: ReactNode
   onOpenBucket: (conn: string, bucket: string) => void
+  onOpenSize: (conn: string, bucket: string) => void
   onAskCopilot: (prompt: string) => void
   onConnect: () => void
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
@@ -867,6 +897,7 @@ export function HomeView(props: {
           many={many}
           checking={checking}
           onOpenBucket={props.onOpenBucket}
+          onOpenSize={props.onOpenSize}
         />
       </div>
       {form && (

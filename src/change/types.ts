@@ -169,6 +169,8 @@ export type ChangeOp =
       steps: PlanStep[]
       /** The steps do not depend on each other, so one that fails does not stop the rest. */
       independent?: boolean
+      /** An undo that a goal would stop: how the goal changes first, so that both are one decision. */
+      goals?: Array<{ before: Goal; after: Goal | null }>
     }
   /** Adds, changes or removes a goal. Writes to no cloud. */
   | { kind: 'goal'; before: Goal | null; after: Goal | null }
@@ -189,6 +191,20 @@ export type PlanStepStatus =
   | 'skipped'
 
 /** One step, frozen like a change of its own. */
+/** What a step means for the data that is there now. Counted with a few requests, so mostly bounds. */
+export interface StepImpact {
+  /** Objects that are older than a new rule allows, so they go as soon as it runs. */
+  removes?: { objects: number; bytes: number; bound: 'exact' | 'atLeast' | 'atMost' }
+  /** A new rule deletes objects here, but how many could not be found out. */
+  uncounted?: true
+  /** A new rule deletes old versions, which are never counted. */
+  oldVersions?: true
+  /** Folders that a new rule is for and that the bucket does not have. */
+  noFolder?: string[]
+  /** Anyone can read something in the bucket now. */
+  publicNow?: true
+}
+
 export interface PlanStep {
   connectionId: string
   provider: string
@@ -206,6 +222,11 @@ export interface PlanStep {
   solves?: string[]
   /** Why it cannot be undone, if that is known before it runs. */
   permanent?: string
+  impact?: StepImpact
+  /** In an undo: the 0-based step of the original that it takes back. */
+  reverses?: number
+  /** The change that took this step back. */
+  undoneBy?: string
 }
 
 /** What a fresh audit said after the plan ran. `unknown`: it could not be checked. */
@@ -228,6 +249,8 @@ export type RiskCode =
   | 'overwrite'
   /** It can cost a lot, or make objects slow or expensive to read. */
   | 'cost'
+  /** More becomes closed than was asked for, because the setting cannot be limited to a folder. */
+  | 'closes_more'
   /** A goal is changed or removed, so what it stopped becomes possible. */
   | 'goal'
 
@@ -302,8 +325,11 @@ export interface Change {
   status: ChangeStatus
   diff: string
   terraformHcl?: string
+  impact?: StepImpact
   jobId?: string
   undoOf?: string
+  /** The step of `undoOf` it takes back, when that is a plan and this is a single change. */
+  reverses?: number
   undoneBy?: string
   receipt?: ChangeReceipt
 }

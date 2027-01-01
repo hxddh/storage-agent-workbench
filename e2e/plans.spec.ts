@@ -35,13 +35,13 @@ test('a plan is approved once, without the step that was taken out, and undone a
   await expect(changeDialog(page)).toContainText('Close the bucket')
   await expect(steps(page)).toHaveCount(3)
   // The risks come first, but the steps keep their order.
-  await expect(changeDialog(page).getByTestId('plan-risks')).toContainText('第 2 步')
+  await expect(changeDialog(page).getByTestId('plan-risks')).toContainText('第 2-3 步')
   await expect(steps(page).nth(0)).toContainText('公共访问阻止')
   await expect(steps(page).nth(1).getByTestId('step-permanent')).toBeVisible()
   await expect(steps(page).nth(2).getByTestId('step-permanent')).toHaveCount(0)
   await expect(confirm(page)).toHaveText('执行 3 步')
   await steps(page).nth(1).getByRole('checkbox').uncheck()
-  await expect(changeDialog(page).getByTestId('plan-risks')).not.toContainText('第 2 步')
+  await expect(changeDialog(page).getByTestId('plan-risks')).toContainText('第 3 步')
   await confirm(page).click()
 
   await expect(steps(page).nth(0)).toContainText('已完成')
