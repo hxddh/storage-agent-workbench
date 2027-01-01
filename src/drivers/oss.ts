@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
+import { isIP } from 'node:net'
 import type { Readable } from 'node:stream'
 import OSS from 'ali-oss'
 import { assertSafeExternalUrl } from '../safety/url.js'
@@ -18,6 +19,7 @@ import {
   notAStore,
   requireEtag,
   storageErrorCode,
+  storageErrorStatus,
 } from './errors.js'
 import { proxyAgent } from './proxy.js'
 import {
@@ -81,6 +83,18 @@ export function ossRegionOfHost(endpoint: string): string | undefined {
     ?.toLowerCase()
 }
 
+/**
+ * A domain that somebody bound to one bucket of OSS. An OSS of your own (Apsara Stack) has names that
+ * begin with "oss", and addresses of this network are test servers.
+ */
+export const isOssDomain = (host: string): boolean =>
+  host.includes('.') &&
+  !isIP(host) &&
+  !/(^oss[.-].*|\.aliyuncs\.com|\.(local|internal|lan|localhost))$/i.test(host)
+
+export const DOMAIN_NEEDS_BUCKET =
+  'This address is no address of OSS itself, so it must be a domain that is bound to one bucket. Enter the name of that bucket as the default bucket.'
+
 type Xml = Record<string, unknown>
 
 const list = (v: unknown): Xml[] =>
@@ -139,13 +153,17 @@ export class OssStorageDriver implements StorageDriver {
   private readonly profile: StorageProfile
   private readonly regions = new Map<string, Promise<string>>()
   private readonly proxy = proxyAgent()
+  /** Set when the address is a domain bound to the default bucket. */
+  private readonly domain?: string
 
   constructor(profile: StorageProfile) {
     this.id = profile.name
     this.endpoint = profile.endpoint?.trim() || undefined
     // V4 signs the region, so it has to be the one of the endpoint.
     this.region = normalizeOssRegion(ossRegionOfHost(this.endpoint ?? '') ?? profile.region)
-    if (!this.endpoint || /\.aliyuncs\.com(?:[:/]|$)/i.test(this.endpoint)) {
+    const host = this.endpoint?.replace(/^https?:\/\//i, '').split(/[/:]/)[0] ?? ''
+    if (isOssDomain(host)) this.domain = host
+    if (!host || this.domain || /\.aliyuncs\.com$/i.test(host)) {
       this.getBucketTotals = (bucket) => this.readBucketStat(bucket)
     }
     if (this.endpoint) {
@@ -159,6 +177,12 @@ export class OssStorageDriver implements StorageDriver {
   }
 
   private newClient(region: string, bucket?: string, agents?: Record<string, http.Agent>): any {
+    if (this.domain && !this.defaultBucket) throw new Error(DOMAIN_NEEDS_BUCKET)
+    if (this.domain && bucket !== this.defaultBucket) {
+      throw new Error(
+        `${this.domain} serves only the bucket "${this.defaultBucket}". Connect without an address, or with the domain of the other bucket, to use others.`,
+      )
+    }
     const client: any = new OSS({
       region,
       ...(this.endpoint ? { endpoint: this.endpoint } : {}),
@@ -166,6 +190,7 @@ export class OssStorageDriver implements StorageDriver {
       accessKeySecret: this.profile.secretAccessKey,
       ...(this.profile.sessionToken ? { stsToken: this.profile.sessionToken } : {}),
       ...(bucket ? { bucket } : {}),
+      ...(this.domain ? { cname: true } : {}),
       // V1 signatures are switched off for new accounts and buckets. V4 signs the region too.
       authorizationV4: true,
       // Sign and send header text as UTF-8.
@@ -355,7 +380,9 @@ export class OssStorageDriver implements StorageDriver {
   async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {
     const c = await this.clientFor(bucket)
     const res = await c.getStream(checkKey(key)).catch(async (err: unknown) => {
-      // The SDK throws away the reason of a failed streamed read. Archived objects are the common one.
+      // The SDK throws away the reason of a failed streamed read. HEAD gives it for a refused address.
+      if (storageErrorStatus(err) === 400) await c.head(key)
+      // Archived objects are the common one.
       const head =
         classifyStorageError(err) === 'forbidden' &&
         (await c.head(key).catch(() => undefined))?.res.headers

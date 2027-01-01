@@ -117,6 +117,15 @@ export function explainError(raw: unknown): unknown {
       'This object is archived, so its content cannot be read. Restore it in the console of your cloud first, which can take hours and cost money.'
     return err
   }
+  if (
+    storageErrorCode(err) === 'PublicEndpointForbidden' ||
+    (err as { ecCode?: unknown }).ecCode === '0048-00000401'
+  ) {
+    // https://help.aliyun.com/zh/oss/user-guide/access-oss-via-bind-custom-domain-name
+    err.message =
+      'Alibaba Cloud does not let this account read or write objects in mainland China over the public address of OSS. This is so for accounts that started to use OSS after 20 March 2025. Bind a domain of your own to the bucket in the OSS console. Then enter that domain as the address of the connection, and the bucket as its default bucket.'
+    return err
+  }
   // ali-oss appends the whole page it could not parse.
   err.message = err.message.split('\nraw xml:')[0]!
   // With no answer at all, it appends the state of its sockets.

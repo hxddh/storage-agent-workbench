@@ -5,7 +5,7 @@
 import { AWS_HOST, awsOrCompatible } from '../state/ambient.js'
 import type { StorageProfile } from '../state/files.js'
 import { resolveCosEndpoint } from './cos.js'
-import { normalizeOssRegion, ossRegionOfHost } from './oss.js'
+import { isOssDomain, normalizeOssRegion, ossRegionOfHost } from './oss.js'
 import { asBosProfile } from './s3.js'
 
 type Cloud = 'aws' | 'oss' | 'cos' | 'bos' | 'r2'
@@ -59,8 +59,45 @@ export function placeOf(
   }
 }
 
-/** The profile as a connection of the cloud that its address belongs to. */
+/** Regional address of AWS that says no more than its region. */
+const AWS_PLAIN = /^s3(?:[.-]([a-z]{2}(?:-[a-z]+)+-\d+))?\.amazonaws\.com(?:\.cn)?$/i
+
+/** An address for everybody, typed out, limits a connection to one region. Leaving it empty does not. */
+function withoutPlainAddress(profile: StorageProfile): StorageProfile {
+  const url = urlOf(profile.endpoint)
+  if (url?.protocol !== 'https:' || url.port || url.pathname !== '/' || url.search) return profile
+  const { provider } = profile
+  if (provider === 'aws') {
+    const plain = AWS_PLAIN.exec(url.hostname)
+    return plain
+      ? { ...profile, endpoint: undefined, region: plain[1]?.toLowerCase() ?? profile.region }
+      : profile
+  }
+  if (provider !== 'oss' && provider !== 'cos') return profile
+  const { region, endpoint } = placeOf(provider, profile.endpoint, profile.region)
+  return endpoint ? profile : { ...profile, region, endpoint }
+}
+
+/** Nobody has a certificate for these, so an address without "https://" means http. */
+const isNearby = (host: string) =>
+  !host.includes('.') ||
+  /\.(local|internal|lan|localhost)$/i.test(host) ||
+  /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[)/.test(host)
+
+export function withScheme(endpoint: string | undefined): string | undefined {
+  const text = endpoint?.trim()
+  const url = urlOf(text)
+  if (!text || !url || text.includes('://')) return text || undefined
+  return `${isNearby(url.hostname) ? 'http' : 'https'}://${text}`
+}
+
+/** What a connection is, from what was typed or saved. */
 export function asKnownCloud(profile: StorageProfile): StorageProfile {
+  return withoutPlainAddress(identified({ ...profile, endpoint: withScheme(profile.endpoint) }))
+}
+
+/** The profile as a connection of the cloud that its address belongs to. */
+function identified(profile: StorageProfile): StorageProfile {
   const url = urlOf(profile.endpoint)
   const cloud = url && cloudOf(url.hostname)
   if (!url || !cloud) {
@@ -108,9 +145,9 @@ function addressOf(endpoint: string | undefined): string {
   return `${url.protocol}//${host}${url.pathname.replace(/\/+$/, '')}`
 }
 
-/** Provider and address of a connection. */
+/** Provider and address of a connection, as it was saved: old changes are kept under this name. */
 export function placeOfProfile(profile: StorageProfile): string {
-  const { provider, endpoint, region } = asKnownCloud(profile)
+  const { provider, endpoint, region } = identified(profile)
   // Whether a server is called MinIO or "S3-compatible" makes no difference to what is on it.
   const kind = provider === 'minio' ? 's3-compatible' : provider
   // BOS has one address for each region, which a connection may or may not write out.
@@ -126,7 +163,7 @@ export function placeOfProfile(profile: StorageProfile): string {
 export function storeOfProfile(profile: StorageProfile): string {
   const { provider, endpoint, region } = asKnownCloud(profile)
   const host = urlOf(endpoint)?.hostname
-  const cloud = host ? cloudOf(host) : provider
+  const cloud = host && !(provider === 'oss' && isOssDomain(host)) ? cloudOf(host) : provider
   if (cloud && /^(aws|oss|cos|bos)$/.test(cloud)) {
     return `${cloud}${cloud === 'aws' ? partitionOf(region) : ''}`
   }

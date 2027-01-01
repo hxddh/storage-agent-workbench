@@ -138,7 +138,8 @@ export type GovernanceSection =
 export interface BucketGovernance {
   bucket: string
   provider: CloudProvider
-  region: string
+  /** Absent when the store does not tell. */
+  region?: string
   versioning: 'Enabled' | 'Suspended' | 'Disabled' | 'Unknown'
   encryption: string
   encryptionKmsKeyId?: string
@@ -148,6 +149,11 @@ export interface BucketGovernance {
   /** The ACL also has grants that this name does not say, for example to another account. */
   aclHasMore?: boolean
   publicAccessBlock?: PublicAccessBlockConfig | null
+  /**
+   * The same setting for the whole AWS account, which counts as well. Null when the account has
+   * none, absent when it could not be read.
+   */
+  accountPublicAccessBlock?: PublicAccessBlockConfig | null
   referer?: RefererConfig | null
   policy?: Record<string, unknown> | null
   lifecycleRules: LifecycleRuleView[]
@@ -315,6 +321,8 @@ export interface StorageDriver {
   ): Promise<void>
   /** Throws when the store cannot hold these rules, before anything is proposed. */
   checkLifecycle?(bucket: string, rules: LifecycleRuleView[]): void
+  /** This server said before that it has no keys to encrypt with. */
+  readonly lacksKms?: boolean
   /** `null` removes the default-encryption configuration. */
   putBucketEncryption?(bucket: string, cfg: EncryptionConfig | null): Promise<void>
   /** A standard ACL. It replaces every grant there is. */
@@ -369,6 +377,8 @@ export interface DiscoveredConnection {
   accessKeyId: string
   secretAccessKey: string
   sessionToken?: string
+  /** Set for AWS credentials: then the import refers to them, and copies no key. */
+  credentialsFrom?: string
   forcePathStyle?: boolean
   defaultBucket?: string
   detail: string
