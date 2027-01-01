@@ -1,5 +1,69 @@
 # Changelog
 
+## 68.0.0
+
+Files work as they do in Finder, and everything is faster.
+
+### Before you upgrade
+
+- **Not tested by us with a real cloud account, a real AI model or on a real Mac.** Tested against real MinIO and Versity Gateway servers and simulated clouds. `scripts/check-cloud.mjs` tries a version on a test bucket of a real account, and `apps/desktop/MAC-CHECKLIST.md` lists what to try in the Mac app.
+- **A click now chooses a file or folder, and a double click or Enter opens it.**
+- **A size goal only warns.** It no longer stops uploads and copies, because the provider's number is a day old.
+- AWS keys found on this computer are no longer used unasked. The workbench offers them, and you decide. The command line uses them as before.
+
+### One selection
+
+- What you click is what is shown, and what the menus, the keyboard and the agent act on.
+- Arrows move and show each file, typing jumps to a name, `Home` and `End`, `F2` renames, `⌘Z` takes the last change back.
+- Rows are 28 pixels instead of 46, columns stay in line, and the count and progress are in a bar at the bottom. No more boxes in boxes, one accent colour, no text below 11 pixels.
+- The sidebar holds the first page and your buckets. Files, Insights and Governance are in the toolbar, with back and forward.
+- Without an AI model, "Ask Agent" is not shown everywhere. Data lake is shown where there is a table.
+
+### Files
+
+- **Rename, move and delete whole folders.** The number of objects and their size are shown first. A move deletes an original only after its copy was checked, and replaces nothing.
+- Up to 20,000 objects in one change. For more, a lifecycle rule is suggested.
+- **Download several files or a folder** as one zip. The upload button takes folders.
+- A copy or move lets you pick the bucket and folder.
+- A folder that is not read to its end says so, for its count, for sorting and for "select all". There is one search field.
+
+### Faster
+
+Measured with 80 ms to the storage server:
+
+| | Before | Now |
+| --- | --- | --- |
+| A folder you have seen | 125 ms, from the top | 25 ms, where you left it |
+| 50 small uploads | 18 s, the first 5 s silent | 5 s, progress at once |
+| The end of 20,000 files | 99 clicks on "load more" | 3 s of scrolling |
+| The text of a file | 210 ms | 127 ms |
+| The list on the first page | 1.65 s | 0.3 s |
+
+### Put right
+
+- **When a goal is loosened or removed, the rules it had written stayed and went on deleting.** They are listed, and can be taken away in one step.
+- Undo no longer gets stuck behind a goal or a later change.
+- Renaming or replacing a connection no longer switches off its goals and exceptions. They follow the bucket.
+- The audit counts public buckets as serious, and reads the setting of the whole AWS account.
+- AWS: a new bucket is created in the region of the connection, and typing the usual address no longer breaks other regions.
+- OSS: a custom domain works, which new accounts need. BOS: the bucket is part of the address.
+- MinIO: encryption without a key service and storage classes that do not exist are no longer suggested.
+- COS: files over 5 GB. No endless waiting when the network is gone.
+
+### Agent
+
+- The model is chosen from the list your provider gives, not from one that gets old.
+- It finds objects by age, size, type or name, and its proposal is about exactly those.
+- Its overview of a bucket list has totals and estimated cost, and is not cut at 50.
+- Long conversations no longer get stuck, and repeated text is cached where the provider can.
+- It can propose to move, rename or delete whole folders. Your deny rules see every object in them.
+
+### Mac app
+
+- A complete menu in your language, acting on what is chosen.
+- It asks before it quits while something runs, shows progress in the Dock, tells you when a long job is done, and opens where you left it.
+- "Show in Finder" and following the system's dark mode were refused before. They work now.
+
 ## 67.0.0
 
 One plan for a hundred buckets that you can read, approve and take back. No new pages and nothing new to learn.

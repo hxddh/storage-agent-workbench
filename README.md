@@ -36,7 +36,7 @@ irm https://raw.githubusercontent.com/hxddh/storage-agent-workbench/main/scripts
 sagent
 ```
 
-`sagent` opens the workbench in your browser, in 中文 or English. `⌘K` opens the command palette, `⌘B` hides the sidebar and `⌘L` opens the agent (`Ctrl` on Windows and Linux). In the file list, Shift and `⌘` click choose several files, and a right click shows what can be done. `sagent --help` lists the commands.
+`sagent` opens the workbench in your browser, in 中文 or English. `⌘K` opens the command palette, `⌘B` hides the sidebar and `⌘L` opens the agent (`Ctrl` on Windows and Linux). In the file list a click chooses and a double click or Enter opens, as in Finder: arrows move, typing jumps to a name, `F2` renames, `⌘Z` takes the last change back, Shift and `⌘` click choose several, and a right click shows what can be done. `sagent --help` lists the commands.
 
 <details>
 <summary>China / Proxy Mirror and Local Tauri Desktop Build</summary>
@@ -77,7 +77,7 @@ A goal is a lasting requirement. Say it in one sentence to the agent, or fill in
 
 - **The first page** counts for every goal how many buckets meet it, do not, or cannot be judged, and lists all buckets with size, object count and growth. It reads settings and monitoring and never lists objects, so the size of a bucket makes no difference.
 - **Fix** puts what is needed in all those buckets into one plan. You approve once, and the buckets are checked again.
-- **A change that breaks a goal is refused**, whether you, the agent or an MCP client proposes it. Change the goal first, or add an exception with a reason. Only what goes through this tool can be stopped: "keep for at least" does not replace an object lock. Size goals are compared with the last size the provider measured.
+- **A change that breaks a goal is refused**, whether you, the agent or an MCP client proposes it. Change the goal first, or add an exception with a reason. Only what goes through this tool can be stopped: "keep for at least" does not replace an object lock. A size goal only warns: it is compared with the last size the provider measured and stops nothing.
 - **"Met" is about the settings.** The provider runs lifecycle rules on its own schedule, and old objects can stay for some days.
 - **In CI:** `sagent goals export > goals.json`, then `sagent check --goals goals.json` exits 2 when a goal is not met and 3 when something could not be checked.
 
@@ -104,13 +104,13 @@ One goal can need several steps, such as fixing every finding of a bucket. They 
 
 ## What it does
 
-- **Files:** browse, search, upload folders, copy and sync within and across clouds, edit text in place, share links, tags, storage classes, restore deleted objects in versioned buckets.
+- **Files:** browse, search, upload and download files and whole folders, rename, move and delete them, copy and sync within and across clouds, edit text in place, share links, tags, storage classes, restore deleted objects in versioned buckets. One change holds at most 20,000 objects; a bigger folder is work for a lifecycle rule.
 - **Look inside data:** Parquet, CSV, TSV and JSON Lines previews, and SQL (SQLite) on them without downloading the whole file.
 - **Connections:** the first one is the default until you choose another: right-click it in the sidebar, or `sagent s3 default <name>`. OSS, COS, BOS and R2 are recognised by their address, so one bucket is one bucket however you reach it.
 - **Connection check:** tries each read of a connection and shows what the provider answers, without keys or names, so you can send the result to someone.
 - **Insights:** size, cost and trend of a bucket from the provider's own monitoring (AWS, OSS, COS, BOS), whatever its size. For a folder you choose: what takes the space, object sizes, storage classes and the largest objects, read within a fixed number of requests. It also reads Delta Lake, Iceberg and Lance table metadata.
 - **Governance:** suggestions about access, encryption and lifecycle rules (each can be put away), an editor for bucket settings, Terraform for the result, a CORS check and an offline explanation of failing presigned URLs.
-- **Agent:** knows the connection, bucket, folder and selection you are looking at. In a terminal it uses your default connection, or the one you name with `--connection`. It reads freely and proposes changes. Works with Anthropic, OpenAI, Google Gemini, DeepSeek, Qwen, GLM, SiliconFlow, OpenRouter, local Ollama and OpenAI-compatible endpoints.
+- **Agent:** knows the connection, bucket, folder and selection you are looking at. In a terminal it uses your default connection, or the one you name with `--connection`. It reads freely, finds objects by age, size, type or name, and proposes changes for exactly what it found. Works with Anthropic, OpenAI, Google Gemini, DeepSeek, Qwen, GLM, SiliconFlow, OpenRouter, local Ollama and OpenAI-compatible endpoints.
 - **MCP:** `sagent mcp config` prints the setup for Claude Code, Cursor or Codex. They get the same read tools and the same proposals. Only a person can apply one.
 - **Model check:** `sagent doctor --live` tries your AI model with four small tasks on demo data.
 - **CI:** `sagent audit <bucket> --fail-on high` exits 2 on findings and 3 when something could not be checked.
