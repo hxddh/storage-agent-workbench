@@ -24,11 +24,27 @@ class BosError extends Error {
   }
 }
 
-type Section = 'cors' | 'lifecycle' | 'acl'
+type Section = 'cors' | 'lifecycle' | 'acl' | 'location'
 
 /** The own address of a region answers over HTTPS everywhere, unlike the one for the S3 protocol. */
 const nativeEndpoint = (s3Endpoint: string): string =>
   s3Endpoint.replace(/^https?:\/\/s3\.([a-z0-9-]+)\.bcebos\.com\/?$/i, 'https://$1.bcebos.com')
+
+/**
+ * BOS takes the name of a bucket made since 2024-06 only in the host. A name with dots cannot be
+ * there over HTTPS, because no certificate would match it.
+ */
+function addressOf(s3Endpoint: string, bucket: string, section: Section): URL {
+  const url = new URL(
+    nativeEndpoint(s3Endpoint.includes('://') ? s3Endpoint : `https://${s3Endpoint}`),
+  )
+  if (bucket && /\.bcebos\.com$/i.test(url.hostname) && /^[a-z0-9-]+$/.test(bucket)) {
+    url.hostname = `${bucket}.${url.hostname}`
+    url.pathname = '/'
+  } else url.pathname = `/${encodeURIComponent(bucket)}`
+  url.search = bucket ? `?${section}=` : ''
+  return url
+}
 
 async function request(
   profile: StorageProfile,
@@ -38,10 +54,7 @@ async function request(
   section: Section,
   body?: unknown,
 ): Promise<Record<string, unknown>> {
-  const url = new URL(
-    `/${encodeURIComponent(bucket)}?${section}=`,
-    nativeEndpoint(s3Endpoint.includes('://') ? s3Endpoint : `https://${s3Endpoint}`),
-  )
+  const url = addressOf(s3Endpoint, bucket, section)
   const now = new Date()
   const headers: Record<string, string> = {
     'x-bce-date': now.toISOString().replace(/\.\d+/, ''),
@@ -242,6 +255,22 @@ export class BosSettings {
 
   async getAcl(bucket: string) {
     return parseBosAcl(await this.send('GET', bucket, 'acl'))
+  }
+
+  /** GetBucketLocation of the own API of BOS. */
+  async getLocation(bucket: string): Promise<string | undefined> {
+    const { locationConstraint: at } = await this.send('GET', bucket, 'location')
+    return typeof at === 'string' && at ? at : undefined
+  }
+
+  /** The region of every bucket, in one request. */
+  async getLocations(): Promise<Map<string, string>> {
+    const { buckets } = await this.send('GET', '', 'location')
+    return new Map(
+      (Array.isArray(buckets) ? buckets : [])
+        .filter((b) => b?.name && b.location)
+        .map((b) => [String(b.name), String(b.location)]),
+    )
   }
 
   /** The code is `NoLifecycleConfiguration` when there are no rules. */

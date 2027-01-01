@@ -28,6 +28,65 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['expired', '已过期'],
   ['interrupted', '已中断'],
 
+  [
+    'This connection has no server address. Enter it in the connection settings.',
+    '这个连接没有填服务器地址。请在连接设置里填写。',
+  ],
+  [
+    'Enter the address of the server, for example http://127.0.0.1:9000.',
+    '请填写服务器地址，例如 http://127.0.0.1:9000。',
+  ],
+  ['{} does not answer.', '$1 没有响应。'],
+  ['{} sent and took nothing for {} seconds.', '$1 已有 $2 秒没有收发任何数据。'],
+  [
+    '{} serves only the bucket "{}". Connect without an address, or with the domain of the other bucket, to use others.',
+    '$1 只对应存储桶 "$2"。要用别的桶，请新建一个不填地址的连接，或填那个桶自己的域名。',
+  ],
+  [
+    'This address is no address of OSS itself, so it must be a domain that is bound to one bucket. Enter the name of that bucket as the default bucket.',
+    '这不是 OSS 自己的地址，所以应当是绑定到某个桶的自定义域名。请把那个桶的名称填为默认存储桶。',
+  ],
+  [
+    'Alibaba Cloud does not let this account read or write objects in mainland China over the public address of OSS. This is so for accounts that started to use OSS after 20 March 2025. Bind a domain of your own to the bucket in the OSS console. Then enter that domain as the address of the connection, and the bucket as its default bucket.',
+    '阿里云不允许这个账号通过 OSS 的公网默认域名读写中国内地的对象，2025 年 3 月 20 日之后开通 OSS 的账号都是这样。请在 OSS 控制台给这个桶绑定你自己的域名，然后把该域名填为连接地址，把这个桶填为默认存储桶。',
+  ],
+  [
+    'This connection uses the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY of the environment, and they are not set now.',
+    '这个连接使用环境变量 AWS_ACCESS_KEY_ID 和 AWS_SECRET_ACCESS_KEY，但它们现在没有设置。',
+  ],
+  [
+    'The AWS profile "{}" on this computer gives no credentials now. If it signs in with SSO, run "aws sso login --profile {}".',
+    '本机的 AWS 配置 "$1" 现在拿不到凭证。如果它用 SSO 登录，请运行 "aws sso login --profile $2"。',
+  ],
+  [
+    'Block Public Access of the AWS account protects this bucket',
+    'AWS 账号级的公共访问阻止保护着这个桶',
+  ],
+  [
+    'The bucket does not have all four protections itself, but those of the account apply to it. It could become public if they are turned off for the account.',
+    '桶本身没有把四项保护全部打开，但账号级的设置对它同样生效。如果账号级设置被关闭，这个桶就可能变成公开。',
+  ],
+  [
+    'Nothing to do while the setting of the account stays on.',
+    '只要账号级设置保持开启，就不需要处理。',
+  ],
+  [
+    'Policy statement {} allows everyone, but it has no effect',
+    '策略语句 $1 允许所有人访问，但目前不生效',
+  ],
+  [
+    'Block Public Access of the AWS account keeps everyone outside this account out. The statement would work again if that is turned off.',
+    'AWS 账号级的公共访问阻止把账号以外的人都挡住了。如果它被关闭，这条语句会重新生效。',
+  ],
+  [
+    'Remove the statement if nobody outside the account needs it.',
+    '如果账号以外没有人需要它，请删除这条语句。',
+  ],
+  [
+    'This server said that it has no keys to encrypt with. Set up a KMS for the server first.',
+    '这台服务器表示没有可用的加密密钥。请先为服务器配置 KMS。',
+  ],
+
   // Parts of a plan, and what a lifecycle rule would do. Before the sentences they contain.
   ['Left out for "{}": {*}', '"$1" 有一步已略过：$2'],
   ['Step {}, {}: {*}', '第 $1 步（$2）：$3'],

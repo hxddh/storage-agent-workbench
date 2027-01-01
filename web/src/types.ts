@@ -10,6 +10,18 @@ export interface ConnectionSummary {
   defaultBucket?: string
   isDefault: boolean
   builtIn: boolean
+  /** `aws-env` or `aws:<profile>`: it uses AWS credentials of this computer. */
+  credentialsFrom?: string
+}
+
+/** AWS credentials on this computer that no connection uses. `/api/connections/import` adds them. */
+export interface AmbientConnection {
+  suggestedName: string
+  /** Name of the AWS profile. Absent for the AWS_* variables. */
+  profile?: string
+  provider: CloudProvider
+  region: string
+  endpoint?: string
 }
 
 export interface ProviderCatalogItem {
@@ -370,6 +382,8 @@ export interface BucketView {
   ownership?: string
   acl?: string
   publicAccessBlock?: PublicAccessBlock | null
+  /** The same for the whole AWS account. Null: it has none. Absent: it could not be read. */
+  accountPublicAccessBlock?: PublicAccessBlock | null
   policy?: Record<string, unknown> | null
   lifecycleRules: LifecycleRule[]
   corsRules: CorsRule[]
@@ -626,6 +640,7 @@ export interface WorkbenchState {
   maxUploadBytes?: number
   sandboxMaxUploadBytes?: number
   connections: ConnectionSummary[]
+  ambient?: AmbientConnection
   /** Folder of an older version's data, which is not read. */
   legacyHome?: string
   providerCatalog: ProviderCatalogItem[]

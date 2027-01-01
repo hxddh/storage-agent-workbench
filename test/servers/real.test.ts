@@ -275,6 +275,41 @@ describe.each(['minio', 'versitygw'] as const)('%s', (name) => {
     expect(notRead[0]!.error).toMatch(/does not show its lifecycle rules/)
   })
 
+  it.runIf(minio)('does not offer encryption again that the server has no keys for', async () => {
+    const offered = async () =>
+      (await runAudit(driver, { bucket })).buckets[0]!.findings.find(
+        (f) => f.code === 'NO_DEFAULT_ENCRYPTION',
+      )
+    expect(await offered()).toMatchObject({ severity: 'info', fix: 'enable_encryption' })
+    await expect(driver.putBucketEncryption!(bucket, { algorithm: 'AES256' })).rejects.toThrow()
+    expect(driver.lacksKms).toBe(true)
+    expect((await offered())!.fix).toBeUndefined()
+  })
+
+  it('takes uploads in parts, and deletes, rules and policies with an MD5', async () => {
+    const big = Buffer.alloc(17 * 1024 * 1024, 'part')
+    await driver.putObject(other, 'big.bin', big)
+    expect((await driver.statObject(other, 'big.bin')).size).toBe(big.length)
+    const done = await driver.deleteObjects(other, [{ key: 'big.bin' }, { key: 'not there' }])
+    expect(done.errors).toEqual([])
+    const policy = {
+      Version: '2012-10-17',
+      Statement: [
+        {
+          Effect: 'Allow',
+          Principal: { AWS: ['*'] },
+          Action: ['s3:GetObject'],
+          Resource: [`arn:aws:s3:::${other}/open/*`],
+        },
+      ],
+    }
+    await driver.putBucketPolicy!(other, policy)
+    expect((await driver.getBucketGovernance(other)).policy).toMatchObject({
+      Statement: [{ Effect: 'Allow' }],
+    })
+    await driver.putBucketPolicy!(other, null)
+  })
+
   it.runIf(minio)('does not offer what MinIO refuses', async () => {
     const goal = proposeGoal({
       spec: parseGoal({ kind: 'cleanup', uploadsDays: 3, connections: [name] }),

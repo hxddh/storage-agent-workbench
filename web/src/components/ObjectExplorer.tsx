@@ -28,6 +28,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { storageClassesOf } from '../../../src/storage/classes'
 import {
   copyToClipboard,
   downloadZip,
@@ -58,12 +59,8 @@ import { useShown } from './Kept'
 import { isQueryableKey, ObjectInspector } from './ObjectInspector'
 import { StatusBar, Toolbar, useShell } from './Shell'
 
-export function getStorageClassOptions(provider?: string): string[] {
-  if (provider === 'oss') return ['Standard', 'IA', 'Archive', 'ColdArchive']
-  if (provider === 'bos') return ['STANDARD', 'STANDARD_IA']
-  if (provider === 'cos') return ['STANDARD', 'STANDARD_IA', 'ARCHIVE', 'DEEP_ARCHIVE']
-  return ['STANDARD', 'STANDARD_IA', 'GLACIER_IR', 'DEEP_ARCHIVE']
-}
+/** What can be chosen for this provider, the same as on the server. */
+export const getStorageClassOptions = storageClassesOf
 
 // Recursively traverse dropped files and folders via FileSystemEntry API,
 // capturing all entries synchronously before any await so Chromium/Safari never invalidate DataTransferItemList.

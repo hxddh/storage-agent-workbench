@@ -32,7 +32,10 @@ import {
 import { type Found, select } from '../change/select.js'
 import { externalWriteCounter, getChange, listChanges, runningHere } from '../change/store.js'
 import type { Change, ChangeOp } from '../change/types.js'
+import { withScheme } from '../drivers/identify.js'
+import { DOMAIN_NEEDS_BUCKET, isOssDomain } from '../drivers/oss.js'
 import {
+  ambientConnection,
   clearDriverCache,
   createDriverFromProfile,
   discoverAmbientConnections,
@@ -83,6 +86,7 @@ import {
   removeStorageProfile,
   type SessionData,
   type StorageProfile,
+  setAmbientByDefault,
   setDefaultStorageProfile,
   updateUserConfig,
   upsertStorageProfile,
@@ -239,12 +243,15 @@ function profileFrom(body: Record<string, unknown>): StorageProfile {
     name,
     provider,
     region: text(body.region) || DEFAULT_REGION[provider],
-    endpoint: optional(body.endpoint),
+    endpoint: withScheme(optional(body.endpoint)),
     accessKeyId: text(body.accessKeyId),
     secretAccessKey: text(body.secretAccessKey),
     sessionToken: optional(body.sessionToken),
     defaultBucket: optional(body.defaultBucket),
     forcePathStyle: typeof body.forcePathStyle === 'boolean' ? body.forcePathStyle : undefined,
+  }
+  if (!profile.endpoint && PROVIDER_CATALOG.some((p) => p.id === provider && p.requiresEndpoint)) {
+    throw new HttpError(400, 'Enter the address of the server, for example http://127.0.0.1:9000.')
   }
   if (!profile.accessKeyId || !profile.secretAccessKey) {
     throw new HttpError(400, 'Access Key ID and Secret Access Key are required.')
@@ -254,13 +261,14 @@ function profileFrom(body: Record<string, unknown>): StorageProfile {
       if (provider === 'cos') {
         assertSafeCosEndpoint(profile.endpoint, profile.region, profile.defaultBucket)
       } else {
-        assertSafeExternalUrl(
-          profile.endpoint.includes('://') ? profile.endpoint : `https://${profile.endpoint}`,
-          'storage endpoint',
-        )
+        assertSafeExternalUrl(profile.endpoint, 'storage endpoint')
       }
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : String(err))
+    }
+    if (provider === 'oss' && !profile.defaultBucket) {
+      const host = URL.parse(profile.endpoint)?.hostname ?? ''
+      if (isOssDomain(host)) throw new HttpError(400, DOMAIN_NEEDS_BUCKET)
     }
   }
   return profile
@@ -377,6 +385,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     if (change.status !== 'pending' && change.status !== 'rejected') scans.clear()
   }
   changeEvents.on('change', onChange)
+  // The page says which AWS credentials it found, and uses them only after a person added them.
+  setAmbientByDefault(false)
 
   const modelState = () => {
     const parsed = parseModelSpec(modelSpec)
@@ -544,6 +554,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           maxUploadBytes: getMaxUploadBytes(),
           sandboxMaxUploadBytes: getMaxUploadBytes('sandbox'),
           connections,
+          ambient: ambientConnection(),
           /** Data of an older version exists and is not read. Tell the person to connect again. */
           ...(legacyHome ? { legacyHome } : {}),
           providerCatalog: PROVIDER_CATALOG,
@@ -1555,6 +1566,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       for (const { abort } of turns.values()) abort.abort(new Error('Shutting down'))
       for (const settle of [...approvals.values()]) settle('dismissed')
       scans.close()
+      setAmbientByDefault(true)
       await mcp.close().catch(() => {})
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))
