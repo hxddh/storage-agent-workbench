@@ -281,6 +281,10 @@ export async function runStorageSetupWizard(): Promise<boolean> {
     rl.close()
   }
 
+  if (preset.requiresEndpoint && !endpoint) {
+    console.log(c.yellow('Cancelled: this storage needs an Endpoint URL.'))
+    return false
+  }
   if (!accessKeyId) {
     console.log(c.yellow('Cancelled: Access Key ID is required.'))
     return false
@@ -298,7 +302,7 @@ export async function runStorageSetupWizard(): Promise<boolean> {
     ...(endpoint ? { endpoint } : {}),
     accessKeyId,
     secretAccessKey,
-    forcePathStyle: ['r2', 'minio', 'bos', 's3-compatible'].includes(preset.id),
+    forcePathStyle: ['r2', 'minio', 's3-compatible'].includes(preset.id),
     ...(defaultBucket ? { defaultBucket } : {}),
   }
 
