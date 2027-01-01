@@ -187,11 +187,14 @@ export async function proposePlan(req: {
   steps: StepRequest[]
   actor: Actor
   signal?: AbortSignal
+  /** Throws when these exact steps may not even be proposed. */
+  check?: (steps: PlanStep[]) => void
 }): Promise<Change> {
   if (req.steps.length > 1 && !req.goal?.trim()) {
     throw new ChangeError('invalid', 'A plan needs a goal.')
   }
   const { steps, notes, independent } = await freezeSteps(req.steps, req.signal)
+  req.check?.(steps)
   return record(steps, { ...req, notes, independent })
 }
 

@@ -147,9 +147,10 @@ describe('a goal in many buckets', () => {
     for (let i = 0; i < 230; i++) add(`b${i}`)
     add('fine', { lifecycleRules: [rule({ abortIncompleteMultipartDays: 3 })] })
     const goal = await setGoal({ kind: 'cleanup', uploadsDays: 7 })
-    const view = await propose(
+    const { change: view } = await propose(
       { goal: 'Clean up', steps: [{ type: 'goal', goalId: goal.id }] } as never,
       'agent',
+      { allow: () => {} },
     )
     const plan = getChange(view.id)!
     expect(stepsOf(plan)).toHaveLength(230)
@@ -182,7 +183,9 @@ describe('a goal in many buckets', () => {
 
   it('a step without a bucket is only for goals', async () => {
     await expect(
-      propose({ goal: 'x', steps: [{ type: 'create_bucket' }] } as never, 'agent'),
+      propose({ goal: 'x', steps: [{ type: 'create_bucket' }] } as never, 'agent', {
+        allow: () => {},
+      }),
     ).rejects.toThrow(/needs a bucket/)
   })
 })

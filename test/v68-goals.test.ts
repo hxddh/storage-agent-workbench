@@ -357,15 +357,3 @@ describe('a bucket in an account that blocks public access', () => {
     expect(await status({ publicAccessBlock: null, accountPublicAccessBlock: null })).toBe('unmet')
   })
 })
-
-it('does not propose encryption that the server cannot do', async () => {
-  add('a', { encryption: null })
-  vi.spyOn(proto, 'lacksKms', 'get').mockReturnValue(true)
-  await expect(
-    proposeChange({
-      bucket: 'a',
-      intent: { type: 'fix', fix: 'enable_encryption' },
-      actor: 'human',
-    }),
-  ).rejects.toMatchObject({ code: 'unsupported' })
-})

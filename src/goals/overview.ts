@@ -362,9 +362,10 @@ export const failuresOf = (connections: string[]) =>
     return error ? [{ connection, error }] : []
   })
 
-export function overview(goals = listGoals()): Overview {
-  const facts = storedFacts(goals)
-  const inUse = connectionsInUse(goals)
+/** `only`: what one connection shows, also where another one reaches the same buckets. */
+export function overview(goals = listGoals(), only?: string): Overview {
+  const facts = storedFacts(goals, only)
+  const inUse = only ? [only] : connectionsInUse(goals)
   const reports = goals.map((g) => report(g, facts))
   const times = [
     ...facts.map((f) => f.totalsAt),

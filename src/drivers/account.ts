@@ -18,6 +18,11 @@ interface Hosts {
   control: (account: string) => string
 }
 
+interface Told {
+  account: string
+  block: PublicAccessBlockConfig | null
+}
+
 const hostsIn = (region: string): Hosts => {
   const domain = `${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`
   return {
@@ -27,7 +32,7 @@ const hostsIn = (region: string): Hosts => {
 }
 
 export class AwsAccount {
-  private last?: { at: number; told: Promise<PublicAccessBlockConfig | null | undefined> }
+  private last?: { at: number; told: Promise<Told> }
 
   constructor(
     private readonly profile: StorageProfile,
@@ -35,15 +40,31 @@ export class AwsAccount {
     private readonly hosts = hostsIn(region),
   ) {}
 
-  /** Null when the account has no such setting, undefined when it cannot be read. Never throws. */
-  publicAccessBlock(): Promise<PublicAccessBlockConfig | null | undefined> {
+  /**
+   * Null when the account has no such setting, undefined when it cannot be read. Never throws.
+   * `owns` fails for a bucket of another account, where the setting of that one counts.
+   */
+  async publicAccessBlock(
+    owns: (account: string) => Promise<unknown>,
+  ): Promise<PublicAccessBlockConfig | null | undefined> {
     if (!this.last || Date.now() - this.last.at > KEPT_MS) {
-      this.last = { at: Date.now(), told: this.read().catch(() => undefined) }
+      const last = { at: Date.now(), told: this.read() }
+      this.last = last
+      last.told.catch(() => {
+        if (this.last === last) this.last = undefined
+      })
     }
-    return this.last.told
+    try {
+      const { account, block } = await this.last.told
+      // Without a setting there is nothing that could be taken for that of another account.
+      if (block) await owns(account)
+      return block
+    } catch {
+      return undefined
+    }
   }
 
-  private async read(): Promise<PublicAccessBlockConfig | null> {
+  private async read(): Promise<Told> {
     // https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html
     const who = await this.ask('sts', 'POST', `${this.hosts.sts}/`, {
       body: 'Action=GetCallerIdentity&Version=2011-06-15',
@@ -58,16 +79,21 @@ export class AwsAccount {
       `${this.hosts.control(account)}/v20180820/configuration/publicAccessBlock`,
       { body: '', headers: { 'x-amz-account-id': account } },
     )
-    if (status === 404 && text.includes('NoSuchPublicAccessBlockConfiguration')) return null
+    if (status === 404 && text.includes('NoSuchPublicAccessBlockConfiguration')) {
+      return { account, block: null }
+    }
     if (status !== 200 || !text.includes('PublicAccessBlockConfiguration')) {
       throw new Error(`S3 Control answered with status ${status}.`)
     }
     const on = (name: string) => new RegExp(`<${name}>\\s*true\\s*</${name}>`, 'i').test(text)
     return {
-      blockPublicAcls: on('BlockPublicAcls'),
-      ignorePublicAcls: on('IgnorePublicAcls'),
-      blockPublicPolicy: on('BlockPublicPolicy'),
-      restrictPublicBuckets: on('RestrictPublicBuckets'),
+      account,
+      block: {
+        blockPublicAcls: on('BlockPublicAcls'),
+        ignorePublicAcls: on('IgnorePublicAcls'),
+        blockPublicPolicy: on('BlockPublicPolicy'),
+        restrictPublicBuckets: on('RestrictPublicBuckets'),
+      },
     }
   }
 

@@ -4,7 +4,6 @@ import { ChangeError } from '../change/errors.js'
 import { INTENT_TYPES, parseIntent } from '../change/intent.js'
 import { type ChangeView, changeView, proposeGoal, proposePlan } from '../change/kernel.js'
 import type { StepRequest } from '../change/plan.js'
-import { select } from '../change/select.js'
 import { groupsOf, rangesText, removalText } from '../change/summary.js'
 import {
   type Actor,
@@ -88,14 +87,12 @@ const TAKES_FOUND = ['delete', 'copy', 'move', 'storage_class']
 
 /**
  * Puts the exact keys in place of each `found` id. What changed since it was found is left out, and
- * `leftOut` says how much. `judged` is for the deny rules: it also names what is in whole folders.
+ * `leftOut` says how much.
  */
-export async function withFoundKeys(
+async function withFoundKeys(
   input: ProposeInput,
   signal?: AbortSignal,
-  /** The connection of steps that name none. */
-  current?: string,
-): Promise<{ input: ProposeInput; judged: ProposeInput; leftOut: object }> {
+): Promise<{ input: ProposeInput; leftOut: object }> {
   const notes: string[] = []
   const invalid = (why: string) => new ChangeError('invalid', why)
   const steps: ProposeInput['steps'] = []
@@ -136,25 +133,8 @@ export async function withFoundKeys(
     }
     steps.push({ ...rest, connection: found.connection, bucket: found.bucket, keys })
   }
-  const judged: ProposeInput['steps'] = []
-  for (const step of steps) {
-    const { prefixes, bucket } = step
-    if (!prefixes?.length || !bucket) {
-      judged.push(step)
-      continue
-    }
-    const inside = await select(
-      getDriver(step.connection || current),
-      bucket,
-      { prefixes },
-      [],
-      signal,
-    )
-    judged.push({ ...step, keys: [...(step.keys ?? []), ...inside.map((o) => o.key)] })
-  }
   return {
     input: { ...input, steps },
-    judged: { ...input, steps: judged },
     leftOut: notes.length > 0 ? { leftOut: notes } : {},
   }
 }
@@ -184,16 +164,64 @@ function stepRequest(
   return { connectionId: connection || undefined, bucket: '', intent: parseIntent(raw), solves }
 }
 
+/** What the steps really do, in the words of a proposal: every bucket and every key, old and new. */
+function exactSteps(asked: ProposeInput['steps'], frozen: PlanStep[]): object[] {
+  return frozen.flatMap(({ connectionId, bucket, op }) => {
+    const place = { connection: connectionId, bucket }
+    // A goal step that named no bucket is about this one.
+    const wide = asked.filter((s) => !s.bucket?.trim()).map((s) => ({ ...s, ...place }))
+    if (!('items' in op)) return [...wide, { type: op.kind, ...place, ...op }]
+    const to =
+      op.kind === 'copy' || op.kind === 'move'
+        ? {
+            destConnection: op.destConnectionId,
+            destBucket: op.destBucket,
+            destKeys: op.items.map((i) => i.destKey),
+          }
+        : {}
+    const keys = op.items.map((i) => i.key)
+    const syncs = op.kind === 'copy' && asked.some((s) => s.type === 'sync')
+    const copies = op.kind !== 'copy' || asked.some((s) => s.type === 'copy')
+    return [
+      ...wide,
+      ...(syncs ? [{ type: 'sync', ...place, ...to, keys }] : []),
+      ...(copies ? [{ type: op.kind, ...place, ...to, keys }] : []),
+    ]
+  })
+}
+
+/** `allow` throws when the person's deny rules forbid these steps. */
 export async function propose(
   input: ProposeInput,
   actor: Actor,
-  signal?: AbortSignal,
-  /** The connection of steps that name none. */
-  current?: string,
-): Promise<ChangeView> {
-  const { goal, reason } = input
-  const steps = input.steps.map((s) => stepRequest(s, current))
-  return changeView(await proposePlan({ goal, reason, steps, actor, signal }))
+  {
+    signal,
+    current,
+    allow,
+  }: {
+    signal?: AbortSignal
+    /** The connection of steps that name none. */
+    current?: string
+    allow: (input: { steps: object[] }) => void
+  },
+): Promise<{ change: ChangeView; leftOut: object }> {
+  // First as it was sent, so that a forbidden place is not even read.
+  allow({
+    steps: input.steps.map((s) =>
+      s.found || (s.type === 'goal' && !s.bucket?.trim())
+        ? s
+        : { ...s, connection: s.connection || current },
+    ),
+  })
+  const { input: exact, leftOut } = await withFoundKeys(input, signal)
+  allow(exact)
+  const { goal, reason } = exact
+  const steps = exact.steps.map((s) => stepRequest(s, current))
+  const check = (frozen: PlanStep[]) => allow({ steps: exactSteps(exact.steps, frozen) })
+  return {
+    change: changeView(await proposePlan({ goal, reason, steps, actor, signal, check })),
+    leftOut,
+  }
 }
 
 export const PROPOSE_GOAL_DESCRIPTION = `Turn what the person requires into a goal that is checked from then on, or change (goalId) or remove (goalId, remove) one. They confirm the exact sentence; it changes nothing in the cloud. Only when they state a lasting requirement, never on your own idea.

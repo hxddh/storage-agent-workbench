@@ -940,7 +940,11 @@ export class S3StorageDriver implements StorageDriver {
       send: (cmd: never) =>
         this.send(
           cmd,
-          (cmd as unknown) instanceof AbortMultipartUploadCommand ? {} : { abortSignal: signal },
+          // Ending the start of an upload would lose its id, and with it the way to remove its parts.
+          (cmd as unknown) instanceof AbortMultipartUploadCommand ||
+            (cmd as unknown) instanceof CreateMultipartUploadCommand
+            ? {}
+            : { abortSignal: signal },
         ),
     } as unknown as S3Client
     const upload = new Upload({
@@ -1284,7 +1288,9 @@ export class S3StorageDriver implements StorageDriver {
         }),
         read('multiparts', () => this.listMultipartUploads(bucket, { maxUploads: 200 })),
         this.regionOf(bucket),
-        this.account?.publicAccessBlock(),
+        this.account?.publicAccessBlock((id) =>
+          this.send(new HeadBucketCommand({ Bucket, ExpectedBucketOwner: id })),
+        ),
       ])
 
     const encRule = enc?.ServerSideEncryptionConfiguration?.Rules?.[0]
@@ -1497,6 +1503,7 @@ export class S3StorageDriver implements StorageDriver {
           id: cfg.Id || 'inventory',
           destinationBucket: (dest?.Bucket || '').replace(/^arn:aws[^:]*:s3:::/i, '') || bucket,
           destinationPrefix: prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix,
+          sourcePrefix: cfg.Filter?.Prefix || undefined,
           format: dest?.Format,
           enabled: cfg.IsEnabled !== false,
         })

@@ -6,22 +6,26 @@ import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import type { ModelMessage } from 'ai'
+import { APICallError, type ModelMessage } from 'ai'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { limitsFor, sizeOf, summariseIfLong } from '../src/agent/context.js'
+import { limitsFor, sizeOf, summariseIfLong, trimToolResults } from '../src/agent/context.js'
 import { type AgentEvent, type RunTurnOptions, runAgentTurn } from '../src/agent/loop.js'
 import {
   contextWindow,
   explainModelError,
+  isContextLengthError,
   pickModel,
   resolveLanguageModel,
   verifyModelConnection,
   WORKBENCH_MODEL_PRESETS,
 } from '../src/agent/model.js'
+import { applyChange, proposeGoal } from '../src/change/kernel.js'
 import { listChanges } from '../src/change/store.js'
 import { getSandboxDriver } from '../src/drivers/registry.js'
 import type { StorageDriver } from '../src/drivers/types.js'
 import { findObjects, foundBefore, recheck } from '../src/engine/find.js'
+import { parseGoal } from '../src/goals/input.js'
+import { listGoals } from '../src/goals/store.js'
 import { createMcpServer } from '../src/mcp-server.js'
 import { PermissionGate } from '../src/safety/policy.js'
 import {
@@ -842,4 +846,140 @@ describe('the overview for the agent', () => {
     expect(one.bucketsNotShown.count).toBe(totals.buckets - 1)
     await expect(ask({ orderBy: 'age' })).rejects.toThrow(/growth, size or cost/)
   })
+})
+
+describe('the deny rules', () => {
+  const deny = (...rules: string[]) =>
+    writeFileSync(join(env.home, 'policy.json'), JSON.stringify({ deny: rules }))
+  const put = (key: string) => getSandboxDriver().putObject(LAKE, key, Buffer.from(key))
+  const run = (name: string, input: object, connection?: string) => {
+    const gate = new PermissionGate('default')
+    const tools = buildCoreTools({
+      cwd: env.home,
+      gate,
+      connection,
+      onSpawnSubagent: async () => '',
+    } as never)
+    return (tools[name] as any).execute(
+      (tools[name] as any).inputSchema.parse(input),
+      {},
+    ) as Promise<string>
+  }
+  const propose = (step: object, connection = 'sandbox') =>
+    run('propose_change', { goal: 'g', steps: [{ bucket: LAKE, ...step }] }, connection)
+  const BLOCKED = /Blocked by your deny rule/
+
+  it('see the connection that a call without one uses', async () => {
+    upsertStorageProfile({
+      name: 'main',
+      provider: 'minio',
+      endpoint: 'http://127.0.0.1:1',
+      accessKeyId: 'a',
+      secretAccessKey: 'b',
+    } as never)
+    await put('tmp/a')
+    const list = { operation: 'list', bucket: LAKE }
+    expect(await run('inspect_storage', list, 'sandbox')).toContain('tmp/')
+    deny('"connection":"sandbox"')
+    await expect(run('inspect_storage', list, 'sandbox')).rejects.toThrow(BLOCKED)
+    await expect(propose({ type: 'delete', keys: ['tmp/a'] })).rejects.toThrow(BLOCKED)
+    expect(listChanges()).toEqual([])
+  })
+
+  it('see where things end up, and what a sync takes', async () => {
+    await put('staging/live/x')
+    deny('prod/live/')
+    const step = { destBucket: LAKE, destPrefix: 'prod/' }
+    for (const s of [
+      { type: 'copy', prefixes: ['staging/'], base: 'staging/' },
+      { type: 'move', keys: ['staging/live/x'], base: 'staging/' },
+      { type: 'sync', prefix: 'staging/' },
+    ]) {
+      await expect(propose({ ...step, ...s })).rejects.toThrow(BLOCKED)
+    }
+    deny('staging/live')
+    await expect(
+      propose({ type: 'sync', prefix: 'staging/', destBucket: LAKE, destPrefix: 'q/' }),
+    ).rejects.toThrow(BLOCKED)
+    expect(listChanges()).toEqual([])
+  })
+
+  it('see the buckets of a goal step that names none', async () => {
+    const goal = proposeGoal({
+      spec: parseGoal({ kind: 'cleanup', uploadsDays: 7, connections: ['sandbox'] }),
+      actor: 'human',
+    })
+    await applyChange(goal.id, { confirmed: true })
+    const step = { type: 'goal', goalId: listGoals()[0]!.id, bucket: undefined }
+    deny(`propose_change .*"type":"goal".*${LAKE}`)
+    await expect(propose(step)).rejects.toThrow(BLOCKED)
+    deny('no such thing')
+    expect(await propose(step)).toContain(LAKE)
+  })
+
+  it('come before anything is read', async () => {
+    deny(LAKE)
+    const list = vi.spyOn(getSandboxDriver(), 'listObjects')
+    await expect(propose({ type: 'delete', prefixes: ['nothing/'] })).rejects.toThrow(BLOCKED)
+    expect(list).not.toHaveBeenCalled()
+  })
+})
+
+it('keeps secrets out of the words of an error', async () => {
+  const tools = buildCoreTools({
+    cwd: env.home,
+    gate: new PermissionGate('default'),
+    onSpawnSubagent: async () => '',
+    extraTools: {
+      x: {
+        execute: async () => {
+          throw new Error('failed: secretAccessKey=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY')
+        },
+      },
+    },
+  } as never)
+  await expect((tools.x as any).execute({}, {})).rejects.toThrow(
+    'secretAccessKey=[REDACTED_SECRET]',
+  )
+})
+
+it('shortens the results of one large step until it fits', () => {
+  const call = (i: number) => ({
+    type: 'tool-result' as const,
+    toolCallId: `c${i}`,
+    toolName: 'inspect_storage',
+    output: {
+      type: 'text' as const,
+      value: i === 0 ? 'short' : `${i}start${'"x",'.repeat(8000)}end`,
+    },
+  })
+  const messages = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'calls' },
+    { role: 'tool', content: Array.from({ length: 10 }, (_, i) => call(i)) },
+  ] as ModelMessage[]
+  const out = trimToolResults(messages, 100_000)
+  expect(sizeOf(out)).toBeLessThanOrEqual(100_000)
+  expect(sizeOf(out)).toBeGreaterThan(60_000)
+  const parts = out[2]!.content as any[]
+  expect(parts.map((p) => p.toolCallId)).toEqual(Array.from({ length: 10 }, (_, i) => `c${i}`))
+  expect(parts[0].output.value).toBe('short')
+  expect(parts[3].output.value).toMatch(/^3start[\s\S]*removed to save space[\s\S]*end$/)
+})
+
+it('tells the limit of an answer from that of a conversation', () => {
+  const err = (message: string) =>
+    new APICallError({ message, statusCode: 400, url: 'x', requestBodyValues: {} })
+  for (const m of [
+    'max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens',
+    "Invalid 'max_output_tokens': maximum is 4096 tokens",
+  ]) {
+    expect(isContextLengthError(err(m))).toBe(false)
+  }
+  for (const m of [
+    'prompt is too long: 210000 tokens > 200000 maximum',
+    "This model's maximum context length is 8192 tokens, however you requested 9000 (8000 in the messages, 1000 max_tokens).",
+  ]) {
+    expect(isContextLengthError(err(m))).toBe(true)
+  }
 })

@@ -14,7 +14,7 @@ const LIMITS = {
   serverWork: 15 * 60_000,
   /**
    * Bytes per second. Neither Node (over TLS) nor Bun tells how much of an upload has left, so one
-   * gets the time that this speed needs.
+   * gets the time that this speed of the whole line needs.
    */
   slowestUpload: 16 * 1024,
 }
@@ -38,6 +38,12 @@ const serverWorks = (request: http.ClientRequest) =>
 
 function limit<A extends http.Agent>(agent: A, limits: typeof LIMITS): A {
   const guarded = new WeakSet<Socket>()
+  /** Requests that share the line now. */
+  const inUse = () =>
+    Math.max(
+      1,
+      Object.values(agent.sockets).reduce((sum, list) => sum + (list?.length ?? 0), 0),
+    )
   const guard = (socket: Socket, host: string) => {
     if (guarded.has(socket)) return
     guarded.add(socket)
@@ -58,7 +64,7 @@ function limit<A extends http.Agent>(agent: A, limits: typeof LIMITS): A {
       const upload = request.res ? 0 : Number(request.getHeader('content-length')) || 0
       const allowed = serverWorks(request)
         ? limits.serverWork
-        : limits.idle + (upload / limits.slowestUpload) * 1000
+        : limits.idle + ((upload * inUse()) / limits.slowestUpload) * 1000
       if (waitsForUs(request) || silent.ms < allowed) {
         socket.setTimeout(limits.idle)
         return

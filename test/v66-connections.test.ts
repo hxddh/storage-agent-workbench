@@ -305,7 +305,10 @@ describe('the connection that is meant', () => {
       connectionId: 'sandbox',
     })
     const step = { type: 'folder', bucket: 'prod-datalake', prefix: 'new/' }
-    const change = await propose({ goal: 'g', steps: [step] }, 'agent', undefined, 'sandbox')
+    const { change } = await propose({ goal: 'g', steps: [step] }, 'agent', {
+      current: 'sandbox',
+      allow: () => {},
+    })
     expect(change.connectionId).toBe('sandbox')
   })
 })

@@ -22,6 +22,7 @@ import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import { goalInput } from '../goals/input.js'
 import {
   type BucketRow,
+  connectionsInUse,
   type GoalResult,
   overview,
   refreshOverview,
@@ -415,11 +416,13 @@ export async function inspectStorage(
   }
 
   if (input.operation === 'goals' || input.operation === 'overview') {
+    const only = input.connection ? getDriver(input.connection).id : undefined
+    if (only && !connectionsInUse(listGoals()).includes(only)) {
+      throw new Error(`"${only}" is not part of the overview. Leave the connection out.`)
+    }
     await refreshOverview()
-    const now = overview()
-    const mine = (b: { connection: string; bucket: string }) =>
-      (!input.connection || b.connection.toLowerCase() === input.connection.toLowerCase()) &&
-      (!input.bucket || b.bucket === input.bucket)
+    const now = overview(undefined, only)
+    const mine = (b: { bucket: string }) => !input.bucket || b.bucket === input.bucket
     const shared = { failures: now.failures, ...(now.demo ? { demo: true } : {}) }
     if (input.operation === 'overview') {
       const { orderBy = 'growth' } = input

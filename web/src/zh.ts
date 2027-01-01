@@ -47,8 +47,8 @@ const TEXT: Array<[en: string, zh: string]> = [
     '这不是 OSS 自己的地址，所以应当是绑定到某个桶的自定义域名。请把那个桶的名称填为默认存储桶。',
   ],
   [
-    'Alibaba Cloud does not let this account read or write objects in mainland China over the public address of OSS. This is so for accounts that started to use OSS after 20 March 2025. Bind a domain of your own to the bucket in the OSS console. Then enter that domain as the address of the connection, and the bucket as its default bucket.',
-    '阿里云不允许这个账号通过 OSS 的公网默认域名读写中国内地的对象，2025 年 3 月 20 日之后开通 OSS 的账号都是这样。请在 OSS 控制台给这个桶绑定你自己的域名，然后把该域名填为连接地址，把这个桶填为默认存储桶。',
+    'Alibaba Cloud does not let this account read or write objects in mainland China over the public address of OSS. This is so for accounts that started to use OSS after 20 March 2025. Bind a domain of your own to the bucket in the OSS console. Then enter that domain as the address of the connection, and the bucket as its default bucket. A domain that begins with "oss" is taken for an address of OSS itself.',
+    '阿里云不允许这个账号通过 OSS 的公网默认域名读写中国内地的对象，2025 年 3 月 20 日之后开通 OSS 的账号都是这样。请在 OSS 控制台给这个桶绑定你自己的域名，然后把该域名填为连接地址，把这个桶填为默认存储桶。以“oss”开头的域名会被当作 OSS 自己的地址。',
   ],
   [
     'This connection uses the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY of the environment, and they are not set now.',

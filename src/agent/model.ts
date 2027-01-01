@@ -642,8 +642,16 @@ export async function verifyModelConnection(opts: {
 export function isContextLengthError(err: unknown): boolean {
   if (RetryError.isInstance(err)) return isContextLengthError(err.lastError)
   if (!APICallError.isInstance(err) || ![400, 413, 422].includes(err.statusCode ?? 0)) return false
+  const words = `${err.message} ${err.responseBody ?? ''}`
+  // The limit of an answer is another one: a shorter conversation does not help.
+  if (
+    /max_(?:output_|completion_)?tokens|output tokens/i.test(words) &&
+    !/context|prompt/i.test(words)
+  ) {
+    return false
+  }
   return /context.{0,20}(?:length|window|limit|size)|(?:prompt|input|request).{0,40}too (?:long|large)|too many (?:input )?tokens|maximum.{0,40}tokens|exceeds?.{0,40}tokens/i.test(
-    `${err.message} ${err.responseBody ?? ''}`,
+    words,
   )
 }
 

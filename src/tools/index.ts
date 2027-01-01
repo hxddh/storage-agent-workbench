@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { applyChange, type ChangeView, changeView, rejectChange } from '../change/kernel.js'
 import { getChange } from '../change/store.js'
 import type { PermissionGate } from '../safety/policy.js'
+import { redactSecrets } from '../safety/redact.js'
 import { listSkillSummaries, loadSkill } from '../state/skills.js'
 import { toolArgs } from './args.js'
 import { allowLocalPath, readLocalFile } from './files.js'
@@ -17,7 +18,6 @@ import {
   proposeArgs,
   proposeGoalArgs,
   proposeGoalFrom,
-  withFoundKeys,
 } from './propose.js'
 
 /** Long copies keep running; the model gets their progress instead of waiting for the end. */
@@ -45,6 +45,27 @@ export function skillText(cwd: string, name?: string): string {
   return `# Skill: ${skill.name}\n${skill.description}\n\n${skill.body}`
 }
 
+/** The words of an error go to the model and into the saved session, as results do. */
+function withoutSecrets(tools: ToolSet): ToolSet {
+  const safe = (t: ToolSet[string]): ToolSet[string] => {
+    const run = t.execute
+    if (!run) return t
+    return {
+      ...t,
+      execute: async (...args: Parameters<typeof run>) => {
+        try {
+          return await run(...args)
+        } catch (err) {
+          const words = err instanceof Error ? err.message : String(err)
+          const clean = redactSecrets(words)
+          throw clean === words ? err : new Error(clean)
+        }
+      },
+    }
+  }
+  return Object.fromEntries(Object.entries(tools).map(([name, t]) => [name, safe(t)]))
+}
+
 export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   const readOnly = !ctx.onSpawnSubagent
   const askRead = (folder: string, path: string) => ctx.gate.askRead(folder, path)
@@ -53,7 +74,14 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       description: INSPECT_DESCRIPTION,
       inputSchema: inspectArgs,
       execute: async (input, { abortSignal }) => {
-        ctx.gate.assertAllowed('inspect_storage', input, ctx.cwd)
+        // These are about every connection when they name none.
+        const wide = ['goals', 'overview', 'unmanaged', 'changes'].includes(input.operation)
+        const asked = wide || !ctx.connection ? {} : { connection: ctx.connection }
+        ctx.gate.assertAllowed(
+          'inspect_storage',
+          input.connection ? input : { ...input, ...asked },
+          ctx.cwd,
+        )
         return toolText(
           await inspectStorage(input, {
             cwd: ctx.cwd,
@@ -84,7 +112,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       execute: async ({ name }) => skillText(ctx.cwd, name),
     }),
   }
-  if (readOnly) return tools
+  if (readOnly) return withoutSecrets(tools)
 
   /** Shows the proposal to the person and carries out what they decide. */
   const decide = async (proposed: ChangeView, leftOut = {}): Promise<string> => {
@@ -144,10 +172,12 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     description: PROPOSE_DESCRIPTION,
     inputSchema: proposeArgs,
     execute: async (input, { abortSignal }) => {
-      const signal = abortSignal ?? ctx.signal
-      const { input: exact, judged, leftOut } = await withFoundKeys(input, signal, ctx.connection)
-      ctx.gate.assertAllowed('propose_change', judged)
-      return decide(await propose(exact, 'agent', signal, ctx.connection), leftOut)
+      const { change, leftOut } = await propose(input, 'agent', {
+        signal: abortSignal ?? ctx.signal,
+        current: ctx.connection,
+        allow: (steps) => ctx.gate.assertAllowed('propose_change', steps),
+      })
+      return decide(change, leftOut)
     },
   })
   tools.propose_goal = tool({
@@ -168,5 +198,5 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     }),
     execute: async (input) => spawn(input),
   })
-  return { ...ctx.extraTools, ...tools }
+  return withoutSecrets({ ...ctx.extraTools, ...tools })
 }

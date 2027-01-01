@@ -281,6 +281,8 @@ describe('the setting of the whole account', () => {
       control: (id) => `${endpoint}/${id}`,
     })
 
+  const mine = async () => {}
+
   it('is read with two signed requests, and kept', async () => {
     handler = (r) =>
       caller(r) || {
@@ -293,8 +295,8 @@ describe('the setting of the whole account', () => {
       blockPublicPolicy: false,
       restrictPublicBuckets: true,
     }
-    expect(await a.publicAccessBlock()).toEqual(want)
-    expect(await a.publicAccessBlock()).toEqual(want)
+    expect(await a.publicAccessBlock(mine)).toEqual(want)
+    expect(await a.publicAccessBlock(mine)).toEqual(want)
     expect(log).toHaveLength(2)
     expect(log[0]!.body.toString()).toContain('Action=GetCallerIdentity')
     expect(log[0]!.headers.authorization).toContain('/us-east-1/sts/aws4_request')
@@ -307,11 +309,31 @@ describe('the setting of the whole account', () => {
 
   it('tells none from not readable', async () => {
     handler = (r) => caller(r) || xmlError(404, 'NoSuchPublicAccessBlockConfiguration')
-    expect(await account().publicAccessBlock()).toBeNull()
+    expect(await account().publicAccessBlock(mine)).toBeNull()
     handler = (r) => caller(r) || xmlError(403, 'AccessDenied')
-    expect(await account().publicAccessBlock()).toBeUndefined()
+    expect(await account().publicAccessBlock(mine)).toBeUndefined()
     handler = () => xmlError(403, 'InvalidClientTokenId')
-    expect(await account().publicAccessBlock()).toBeUndefined()
+    expect(await account().publicAccessBlock(mine)).toBeUndefined()
+  })
+
+  it('is asked for again after a failure', async () => {
+    const a = account()
+    handler = () => xmlError(503, 'ServiceUnavailable')
+    expect(await a.publicAccessBlock(mine)).toBeUndefined()
+    handler = (r) => caller(r) || xmlError(404, 'NoSuchPublicAccessBlockConfiguration')
+    expect(await a.publicAccessBlock(mine)).toBeNull()
+  })
+
+  it('says nothing about a bucket of another account', async () => {
+    handler = (r) =>
+      caller(r) || {
+        body: '<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls></PublicAccessBlockConfiguration>',
+      }
+    const owns = vi.fn(async () => {
+      throw new Error('403')
+    })
+    expect(await account().publicAccessBlock(owns)).toBeUndefined()
+    expect(owns).toHaveBeenCalledWith('123456789012')
   })
 
   it('is asked only of AWS itself', () => {

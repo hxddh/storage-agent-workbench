@@ -375,6 +375,8 @@ export interface BucketInventoryConfig {
   id: string
   destinationBucket: string
   destinationPrefix: string
+  /** It is only about objects below this. */
+  sourcePrefix?: string
   format?: string
   enabled?: boolean
 }

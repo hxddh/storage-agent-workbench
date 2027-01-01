@@ -154,5 +154,43 @@ export function trimToolResults(messages: ModelMessage[], above = TRIM_ABOVE): M
     }
     size -= before - sizeOf([out[i]!])
   }
-  return out
+  return size > above ? shortenResults(out, size, above) : out
+}
+
+/** One step can bring more than fits. Then each of its long results keeps its start and its end. */
+function shortenResults(messages: ModelMessage[], size: number, above: number): ModelMessage[] {
+  const textOf = (output: { type: string; value?: unknown }) =>
+    output.type === 'text' || output.type === 'error-text'
+      ? String(output.value)
+      : JSON.stringify(output.value ?? '')
+  const sizes = messages
+    .flatMap((m) => (m.role === 'tool' ? m.content : []))
+    .flatMap((part) => (part.type === 'tool-result' ? [JSON.stringify(part.output).length] : []))
+    .sort((a, b) => a - b)
+  // The largest size that lets all of them fit: short ones leave their share to the long ones.
+  let room = Math.max(above * 0.8 - (size - sizes.reduce((a, b) => a + b, 0)), above / 5)
+  let most = 0
+  for (const [i, n] of sizes.entries()) {
+    most = room / (sizes.length - i)
+    if (n > most) break
+    room -= n
+  }
+  const note = '\n[… The middle was removed to save space. Ask for less, or page with offset. …]\n'
+  return messages.map((m) =>
+    m.role !== 'tool'
+      ? m
+      : {
+          ...m,
+          content: m.content.map((part) => {
+            if (part.type !== 'tool-result') return part
+            const whole = JSON.stringify(part.output).length
+            if (whole <= most) return part
+            const text = textOf(part.output)
+            // Quotes and line breaks count twice once they are sent.
+            const half = Math.floor((most * text.length) / whole / 2)
+            const value = `${text.slice(0, half)}${note}${text.slice(text.length - half)}`
+            return { ...part, output: { type: 'text' as const, value } }
+          }),
+        },
+  )
 }

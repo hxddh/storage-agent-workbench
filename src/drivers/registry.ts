@@ -98,10 +98,11 @@ export function getDriver(connectionId?: string): StorageDriver {
     throw err
   }
 
-  // A driver reads the keys it refers to again by itself.
-  const keys = chosen.credentialsFrom
-    ? ['', '', chosen.credentialsFrom]
-    : [chosen.secretAccessKey || '', chosen.sessionToken || '', chosen.accessKeyId]
+  // A driver reads the keys it refers to again by itself, except for that of COS.
+  const keys =
+    chosen.credentialsFrom && asKnownCloud(chosen).provider !== 'cos'
+      ? ['', '', chosen.credentialsFrom]
+      : [chosen.secretAccessKey || '', chosen.sessionToken || '', chosen.accessKeyId]
   const secretHash = createHash('sha256').update(keys.join('\0')).digest('hex')
   const fp = JSON.stringify([
     chosen.name,

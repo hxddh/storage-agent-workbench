@@ -21,7 +21,6 @@ import {
   proposeArgs,
   proposeGoalArgs,
   proposeGoalFrom,
-  withFoundKeys,
 } from './tools/propose.js'
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean }
@@ -69,10 +68,11 @@ export function createMcpServer(cwd: string): McpServer {
     },
     (input, { signal }) =>
       reply(async () => {
-        const { input: exact, judged, leftOut } = await withFoundKeys(input, signal)
-        assertAllowed(deny, 'propose_change', judged)
-        const change = await propose(exact, 'mcp', signal)
-        const demo = exact.steps.some((s) => getDriver(s.connection).id === 'sandbox')
+        const { change, leftOut } = await propose(input, 'mcp', {
+          signal,
+          allow: (steps) => assertAllowed(deny, 'propose_change', steps),
+        })
+        const demo = input.steps.some((s) => getDriver(s.connection).id === 'sandbox')
         return toolText({
           ...leftOut,
           ...changeForModel(change),

@@ -202,6 +202,8 @@ async function fromInventory(
   bucket: string,
   prefix: string,
   matches: () => Matches,
+  /** What a listing of the same place has shown already. */
+  listed: { read: number; sample: Found[] },
   deadline: number,
   signal?: AbortSignal,
 ): Promise<Reading | undefined> {
@@ -209,11 +211,17 @@ async function fromInventory(
   const stop = signal ? AbortSignal.any([signal, time]) : time
   const refs = await discoverBucketInventories(driver, bucket, stop).catch(() => [])
   signal?.throwIfAborted()
-  for (const ref of refs.slice(0, 2)) {
+  const whole = refs.filter((r) => prefix.startsWith(r.sourcePrefix ?? ''))
+  for (const ref of whole.slice(0, 2)) {
     const found = matches()
     try {
       const asOf = await takenAt(driver, ref.bucket, ref.manifestKey)
       if (!asOf || Date.now() - Date.parse(asOf) > INVENTORY_FOR_MS) continue
+      // These were there by then, so an inventory of this place names them.
+      const due = new Set(
+        listed.sample.filter((o) => timeOf(o) < Date.parse(asOf) - 2 * DAY).map((o) => o.key),
+      )
+      const known = due.size
       try {
         const report = await analyzeBucketInventory(driver, bucket, ref.manifestKey, {
           inventoryBucket: ref.bucket,
@@ -221,10 +229,14 @@ async function fromInventory(
           maxRows: 2_000_000,
           maxFiles: 50,
           signal: stop,
-          onObject: (o) => found.add(o),
+          onObject: (o) => {
+            due.delete(o.key)
+            found.add(o)
+          },
         })
-        // Nothing at all under a folder that exists: the inventory leaves it out.
-        if (found.read === 0) continue
+        // It leaves out what is known to be there, or does not say how old things are.
+        if (found.read < listed.read || due.size > known / 10) continue
+        if (found.ageUnknown > found.read / 2) continue
         return { matches: found, complete: report.state === 'complete', asOf, why: report.reason }
       } catch (err) {
         if (!time.aborted || signal?.aborted || found.read === 0) throw err
@@ -277,6 +289,7 @@ export async function findObjects(driver: StorageDriver, bucket: string, opts: F
 
   const listed: Reading = { matches: matches(), complete: false }
   const at: { prefix: string; cursor?: string } = { prefix }
+  const sample: Found[] = []
   const list = async (pages: number) => {
     try {
       listed.complete = await listInto(
@@ -285,7 +298,10 @@ export async function findObjects(driver: StorageDriver, bucket: string, opts: F
         at,
         pages,
         deadline,
-        (o) => listed.matches.add(o),
+        (o) => {
+          listed.matches.add(o)
+          if (listed.matches.read % 20 === 0) sample.push(o)
+        },
         signal,
       )
     } catch (err) {
@@ -303,6 +319,7 @@ export async function findObjects(driver: StorageDriver, bucket: string, opts: F
           bucket,
           prefix,
           matches,
+          { read: listed.matches.read, sample },
           // Leaves time to go on listing when it is of no use.
           Date.now() + Math.floor((deadline - Date.now()) * 0.6),
           signal,

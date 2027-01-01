@@ -302,8 +302,8 @@ export interface UserConfig {
   autoUpdateCheck?: boolean
   /** Optional custom per-upload streaming ceiling in bytes (overridden by SAGENT_MAX_UPLOAD_BYTES). */
   maxUploadBytes?: number
-  /** Addresses of servers that said they have no keys to encrypt with. */
-  serversWithoutKms?: string[]
+  /** When which server said that it has no keys to encrypt with. */
+  serversWithoutKms?: Record<string, number>
 }
 
 function registerConfigSecrets(cfg: UserConfig): void {
@@ -453,7 +453,10 @@ export function resolveStorageProfile(name?: string): StorageProfile {
   const saved = wanted && profiles.find((p) => p.name.toLowerCase() === wanted.toLowerCase())
   if (saved) return withKeys(saved)
   if (!name && profiles[0]) return withKeys(profiles[0])
-  const ambient = name || ambientByDefault ? readAmbientAwsProfile(name) : null
+  // The workbench uses keys of this computer only when they are named as such, never for a name that
+  // is merely not saved any more.
+  const allowed = ambientByDefault || name?.startsWith('aws:')
+  const ambient = allowed ? readAmbientAwsProfile(name) : null
   if (ambient) return ambient
   throw new NoConnectionError(
     name
@@ -537,13 +540,16 @@ export function getMaxUploadBytes(connectionId?: string): number {
   return Math.min(general, positive(process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES) ?? 64 * MIB)
 }
 
-/** What a server said about its keys for encryption, kept because it only says so when asked to. */
+const KMS_KNOWN_MS = 86_400_000
+/**
+ * What a server said about its keys for encryption, kept because it only says so when asked to. For a
+ * day, because somebody may set up a key service.
+ */
 export const serverLacksKms = (address: string): boolean =>
-  Boolean(readUserConfig().serversWithoutKms?.includes(address))
+  Date.now() - (readUserConfig().serversWithoutKms?.[address] ?? 0) < KMS_KNOWN_MS
 
 export function rememberKms(address: string, lacks: boolean): void {
-  const known = readUserConfig().serversWithoutKms ?? []
-  if (known.includes(address) === lacks) return
-  const rest = known.filter((a) => a !== address)
-  writeSettings({ serversWithoutKms: lacks ? [...rest, address] : rest })
+  const { [address]: known, ...rest } = readUserConfig().serversWithoutKms ?? {}
+  if (!lacks && known === undefined) return
+  writeSettings({ serversWithoutKms: lacks ? { ...rest, [address]: Date.now() } : rest })
 }
