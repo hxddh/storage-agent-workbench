@@ -463,7 +463,11 @@ export interface AnalyzeInventoryOptions {
   maxRows?: number
   maxFiles?: number
   signal?: AbortSignal
+  /** Called for every current object that counts. */
+  onObject?: (o: InventoryObject) => void
 }
+
+export type InventoryObject = Pick<ObjectEntry, 'key' | 'size' | 'storageClass' | 'lastModified'>
 
 /**
  * Streams an offline S3/OSS/COS Inventory manifest (`manifest.json`) or direct
@@ -571,6 +575,7 @@ export async function analyzeBucketInventory(
     // An empty "folder/" is a marker. Reading the folder does not count it either.
     if (rec.size === 0 && rec.key.endsWith('/')) return
     usage.addObject(rec.key, rec.size, rec.storageClass, rec.lastModified)
+    opts?.onObject?.(rec)
   }
 
   const filesToProcess = files.slice(0, maxFiles)
