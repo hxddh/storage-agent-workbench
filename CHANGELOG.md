@@ -1,5 +1,50 @@
 # Changelog
 
+## 67.0.0
+
+One plan for a hundred buckets that you can read, approve and take back. No new pages and nothing new to learn.
+
+### Before you upgrade
+
+- **Not tested by us with a real cloud account or a real AI model.** Tested against real MinIO and Versity Gateway servers, and against a simulated account with 121 buckets at AWS and OSS. `scripts/check-cloud.mjs` tries a version on a test bucket of a real account.
+- `sagent audit` looks at every bucket, not only the first 100. A check in CI that passed can now find more, or take longer.
+- The agent reads goals and audits grouped by reason. Your own scripts that use the MCP server get the groups too.
+
+### Read a plan
+
+- **The same change in many buckets is one entry**, with a list of the buckets. Each of them can be taken out.
+- **How much is deleted soon is said before you approve:** how many objects are older than the limit, their size, and the five buckets with most of it. It says "at least" when not everything was counted, and says so when only an upper limit is known or nothing could be counted. Old versions are named, but never counted.
+- **Buckets that are public now come first** and are counted on their own, on the first page too. The others only lack protection.
+- Buckets that do not have the folder the goal is about are named together and left out with one tick.
+- A plan for many buckets prepares and runs several at a time, shows how far it is, and its window can be closed meanwhile.
+
+### Take it back
+
+- **Undo one bucket of a plan, or all of it**, and make it an exception of the goal or remove the goal in the same step.
+- Before, such an undo was refused until you had changed the goal yourself, and only after reading every bucket. It is said at once now.
+- After a crash, the steps that had finished can be undone.
+
+### The agent sees everything
+
+- With many buckets, goals were cut out of its answer. Every goal is there now, with its buckets grouped by reason.
+- One step covers every bucket that does not meet a goal, up to 1,000.
+
+### Judged and written right
+
+- A rule for one folder no longer makes a goal for the whole bucket "unknown".
+- **"Not public" for one folder no longer blocks the whole bucket**, such as a website in another folder of it. When an access rule covers more than the goal, that is said first.
+- OSS: a rule for the whole bucket and one for a folder can stand side by side.
+- AWS: a bucket with lifecycle rules in the old form can get new ones.
+- Two goals that do not go together, such as "keep for a year" and "old versions go after 30 days", are named, and only what both allow is written.
+- A copy keeps its KMS key and redirect in the same bucket. Where access settings of an object or the encryption with a KMS key are seen to be lost, that is said, and the original is not deleted after it.
+- Two windows or programs cannot change the same setting of a bucket at the same time.
+
+### Smaller things
+
+- A search for deleted objects that saw only part no longer says there are none.
+- A click on the size or growth of a bucket opens what it is made of: old versions and folders by date that no rule deletes from.
+- The sidebar shows the open bucket, and its connection stays in sight. Governance names the bucket.
+
 ## 66.0.0
 
 Read real accounts right, and keep the goals on them. No new features to learn.

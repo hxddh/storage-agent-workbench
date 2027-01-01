@@ -181,10 +181,10 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[], name: st
 }
 
 /** Indexes of plan steps to leave out. */
-function stepIndexes(raw: unknown): number[] | undefined {
+function stepIndexes(raw: unknown, name = 'drop'): number[] | undefined {
   if (raw === undefined) return undefined
   if (!Array.isArray(raw) || raw.some((n) => !Number.isInteger(n) || n < 0)) {
-    throw new HttpError(400, 'drop must be a list of step indexes')
+    throw new HttpError(400, `${name} must be a list of step indexes`)
   }
   return raw as number[]
 }
@@ -1177,7 +1177,17 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
     [
       'POST',
       '/api/changes/:id/undo',
-      async ({ params: [id] }) => changeView(await proposeUndo(id!, 'human')),
+      async (c) => {
+        const body = await readJson(c.req)
+        return changeView(
+          await proposeUndo(c.params[0]!, {
+            actor: 'human',
+            steps: stepIndexes(body.steps, 'steps'),
+            exception: optional(body.exception),
+            removeGoals: body.removeGoals === true,
+          }),
+        )
+      },
     ],
     ['GET', '/api/transfers', () => ({ jobs: jobs.list(50) })],
     [

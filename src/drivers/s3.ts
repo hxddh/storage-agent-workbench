@@ -826,15 +826,17 @@ export class S3StorageDriver implements StorageDriver {
       new HeadObjectCommand({ Bucket: sourceBucket, Key: sourceKey }),
     )
     const size = head.ContentLength ?? 0
-    const inPlace = sourceBucket === destBucket && sourceKey === destKey
     const { Expires, ...unchanged } = nativeFields(head)
     const target = {
       Bucket: destBucket,
       Key: destKey,
       StorageClass: opts?.storageClass as StorageClass | undefined,
       ACL: opts?.acl as ObjectCannedACL | undefined,
-      // S3 never copies these; rewriting an object in place must not drop them.
-      ...(inPlace ? unchanged : {}),
+      // S3 never copies these. A key can belong to a region or to what one bucket is for, so another
+      // bucket uses its own.
+      ...(sourceBucket === destBucket
+        ? unchanged
+        : { WebsiteRedirectLocation: unchanged.WebsiteRedirectLocation }),
     }
     const attributes = {
       ContentType: opts?.contentType ?? head.ContentType,
@@ -1390,7 +1392,18 @@ function describeAcl(grants: Grant[], owner?: { ID?: string }): string {
   return sharedWithOthers(grants, owner) ? 'custom' : 'private'
 }
 
-function parseS3LifecycleRule(r: LifecycleRule, idx: number): LifecycleRuleView {
+/**
+ * The old form with `Prefix` beside the actions, and an empty filter, mean what a filter with the
+ * prefix means. AWS refuses a configuration that has both forms, so everything here uses one.
+ */
+function withFilter(r: LifecycleRule): LifecycleRule {
+  const { Prefix, Filter, ...rest } = r
+  if (Filter ? Object.values(Filter).some((v) => v !== undefined) : Prefix === undefined) return r
+  return { ...rest, Filter: { Prefix: Prefix ?? '' } } as LifecycleRule
+}
+
+function parseS3LifecycleRule(rule: LifecycleRule, idx: number): LifecycleRuleView {
+  const r = withFilter(rule)
   return {
     id: r.ID || `rule-${idx + 1}`,
     status: r.Status === 'Enabled' ? 'Enabled' : 'Disabled',
@@ -1422,7 +1435,8 @@ function reviveS3DateFields(rule: Record<string, unknown>): void {
 
 export function serializeS3LifecycleRule(r: LifecycleRuleView): Record<string, unknown> {
   if (r.raw && typeof r.raw === 'object') {
-    const base = structuredClone(r.raw) as LifecycleRule & Record<string, unknown>
+    const base = structuredClone(withFilter(r.raw as LifecycleRule)) as LifecycleRule &
+      Record<string, unknown>
     reviveS3DateFields(base)
     assertRuleMatchesRaw(r, parseS3LifecycleRule(base, 0), Boolean(base.ID))
     return base

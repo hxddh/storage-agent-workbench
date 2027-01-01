@@ -112,7 +112,7 @@ describe('retention', () => {
     ['in time', [rule({ expirationDays: 30 })], 'met'],
     ['too late', [rule({ expirationDays: 31 })], 'unmet'],
     ['switched off', [rule({ expirationDays: 30, status: 'Disabled' })], 'unmet'],
-    ['only another folder', [rule({ expirationDays: 30, prefix: 'tmp/' })], 'unknown'],
+    ['only another folder', [rule({ expirationDays: 30, prefix: 'tmp/' })], 'unmet'],
     ['only large objects', [rule({ expirationDays: 30, minObjectSizeBytes: 5 })], 'unknown'],
   ])('deleted after 30 days: %s is %s', (_name, lifecycleRules, want) => {
     expect(status({ kind: 'retention', deleteAfterDays: 30 }, facts({ lifecycleRules }))).toBe(want)
@@ -339,7 +339,7 @@ describe('a goal in the kernel', () => {
     expect(listGoals()).toHaveLength(0)
     await applyChange(change.id, { confirmed: true })
     expect(listGoals()).toHaveLength(1)
-    const undo = await proposeUndo(change.id, 'human')
+    const undo = await proposeUndo(change.id, { actor: 'human' })
     // Loosening is never silent, not even for a person.
     expect(undo.needsConfirm).toBe(true)
     await applyChange(undo.id, { confirmed: true })
@@ -397,7 +397,7 @@ describe('a goal in the kernel', () => {
     expect(done.receipt?.checks?.map((c) => c.result)).toEqual(['solved', 'solved'])
     expect(overview().goals.map((g) => g.counts.met)).toEqual([1, 1])
     // Undoing would open the bucket again.
-    await expect(proposeUndo(done.id, 'human')).rejects.toMatchObject({ code: 'goal' })
+    await expect(proposeUndo(done.id, { actor: 'human' })).rejects.toMatchObject({ code: 'goal' })
   })
 })
 

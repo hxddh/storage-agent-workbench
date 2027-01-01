@@ -3,7 +3,14 @@ import { getDriver } from '../drivers/registry.js'
 import { runAudit } from '../engine/audit.js'
 import { evaluate } from '../goals/evaluate.js'
 import { assertGoalsKept } from '../goals/guard.js'
-import { rereadBuckets } from '../goals/overview.js'
+import {
+  connectionsInUse,
+  failuresOf,
+  judge,
+  refreshOverview,
+  rereadBuckets,
+  storedFacts,
+} from '../goals/overview.js'
 import { sectionsToChange } from '../goals/remedy.js'
 import { covers, ruleText } from '../goals/scope.js'
 import { getGoal, storeOf } from '../goals/store.js'
@@ -14,6 +21,7 @@ import { assertSameTarget, freeze, permanent } from './freeze.js'
 import type { TransferJob } from './jobs.js'
 import { eachLimit } from './jobs.js'
 import { configOp, describeError, type Resolved, resolveIntent } from './resolve.js'
+import { groupsOf, rangesText } from './summary.js'
 import type {
   Change,
   ChangeReceipt,
@@ -25,11 +33,17 @@ import type {
 } from './types.js'
 
 export const MAX_STEPS = 20
-/** Meeting one goal in many buckets is the same few steps again and again. */
-export const MAX_GOAL_STEPS = 100
+/**
+ * Meeting one goal in many buckets is the same few steps again and again. More than this would make
+ * a record that is slow to save after every step.
+ */
+export const MAX_GOAL_BUCKETS = 1000
+/** Different buckets do not wait for each other. */
+const AT_ONCE = 4
 
 export interface StepRequest {
   connectionId?: string
+  /** Empty only with a goal: every bucket that does not meet it. */
   bucket: string
   intent: Intent
   /** Audit finding codes and goals this step should clear. */
@@ -39,7 +53,7 @@ export interface StepRequest {
 /** The parts a plain change and a step have in common. */
 export type Unit = Pick<
   PlanStep,
-  'connectionId' | 'bucket' | 'title' | 'op' | 'targets' | 'solves' | 'receipt'
+  'connectionId' | 'bucket' | 'title' | 'op' | 'targets' | 'solves' | 'receipt' | 'undoneBy'
 > & { status: Change['status'] | PlanStep['status'] }
 
 /** A plain change, or each step of a plan. */
@@ -47,6 +61,44 @@ export function unitsOf(change: Change): Unit[] {
   const { op } = change
   if (op.kind === 'goal') return []
   return op.kind === 'plan' ? op.steps : [{ ...change, op }]
+}
+
+/** A goal without a bucket is about every bucket that does not meet it. */
+async function everyBucket(requests: StepRequest[], notes: string[]): Promise<StepRequest[]> {
+  const open = requests.filter((r) => r.intent.type === 'goal' && !r.bucket.trim())
+  if (open.length === 0) return requests
+  await refreshOverview()
+  const out = requests.flatMap((req) => {
+    if (!open.includes(req) || req.intent.type !== 'goal') return [req]
+    const goal = getGoal(req.intent.goal)
+    if (!goal) throw new ChangeError('not_found', `There is no goal "${req.intent.goal}".`)
+    const only = req.connectionId && getDriver(req.connectionId).id
+    // A connection that is named is asked itself: another one can reach the same buckets.
+    const places = judge(goal, storedFacts([goal], only || undefined))
+    const scope = goal.scope.connections.map((c) => c.toLowerCase())
+    const unread = failuresOf(only ? [only] : connectionsInUse([goal])).filter(
+      (f) => scope.length === 0 || scope.includes(f.connection.toLowerCase()),
+    )
+    for (const f of unread) {
+      notes.push(`"${f.connection}" could not be read, so buckets may be missing: ${f.error}`)
+    }
+    const unknown = places.filter((p) => p.status === 'unknown').length
+    if (unknown > 0) {
+      notes.push(
+        `${unknown} bucket(s) are not part of this, because it is not known whether they meet the goal.`,
+      )
+    }
+    const unmet = places.filter((p) => p.status === 'unmet')
+    if (unmet.length === 0 && unread.length === 0)
+      notes.push(`No bucket needs anything for "${ruleText(goal.rule)}".`)
+    return unmet.map((p) => ({ ...req, connectionId: p.connection, bucket: p.bucket }))
+  })
+  if (out.length > MAX_GOAL_BUCKETS) {
+    notes.push(
+      `These are the first ${MAX_GOAL_BUCKETS} of ${out.length}. Propose it again afterwards for the rest.`,
+    )
+  }
+  return out.slice(0, MAX_GOAL_BUCKETS)
 }
 
 const nothingLeft = (notes: string[]) =>
@@ -103,7 +155,7 @@ export async function freezeSteps(
 ): Promise<{ steps: PlanStep[]; notes: string[]; independent: boolean }> {
   if (asked.length === 0) throw new ChangeError('invalid', 'A plan needs at least one step.')
   const independent = asked.every((r) => r.intent.type === 'goal')
-  const max = independent ? MAX_GOAL_STEPS : MAX_STEPS
+  const max = independent ? MAX_GOAL_BUCKETS : MAX_STEPS
   if (asked.length > max) {
     throw new ChangeError(
       'invalid',
@@ -111,9 +163,10 @@ export async function freezeSteps(
     )
   }
   const notes: string[] = []
+  const named = await everyBucket(asked, notes)
   // Two connections can reach the same bucket. The second fix would only meet a conflict.
   const seen = new Set<string>()
-  const distinct = asked.filter((r) => {
+  const distinct = named.filter((r) => {
     if (r.intent.type !== 'goal') return true
     const id = JSON.stringify([
       storeOf(getDriver(r.connectionId).id),
@@ -124,7 +177,7 @@ export async function freezeSteps(
   })
   const requests = await expandGoals(distinct, notes, signal)
   if (requests.length === 0) throw nothingLeft(notes)
-  const many = asked.length > 1 || requests.length > 1
+  const many = named.length > 1 || requests.length > 1
   const frozen: Array<{ at: number; step: PlanStep }> = []
 
   const freezeOne = async (req: StepRequest, i: number) => {
@@ -161,6 +214,15 @@ export async function freezeSteps(
             ...resolved,
             title: `${old.step.title}; ${resolved.title}`,
             notes: [...new Set([...old.step.notes, ...resolved.notes])],
+            // The second remedy starts from the result of the first, so it does not see these again.
+            risks: [
+              ...old.step.risks.filter((r) => r.code === 'closes_more'),
+              ...(resolved.risks ?? []),
+            ],
+            impact: {
+              ...resolved.impact,
+              ...(old.step.impact?.publicNow ? { publicNow: true as const } : {}),
+            },
           }
         : resolved,
       { driver, bucket, solves: [...(old?.step.solves ?? []), ...(req.solves ?? [])] },
@@ -201,7 +263,16 @@ export async function freezeSteps(
     })
   } else for (const [i, req] of requests.entries()) await run(req, i)
 
-  const steps = frozen.sort((a, b) => a.at - b.at).map((f) => f.step)
+  // What is public now matters most, so it is read first.
+  const open = (s: PlanStep) => Number(Boolean(s.impact?.publicNow))
+  frozen.sort((a, b) => (independent ? open(b.step) - open(a.step) : 0) || a.at - b.at)
+  // Then the same change in many buckets has one range of numbers. Steps for one bucket stay in order.
+  const once = new Set(frozen.map((f) => placeOf(f.step))).size === frozen.length
+  const order =
+    independent && once
+      ? groupsOf(frozen.map((f) => f.step)).flatMap((g) => g.steps)
+      : [...frozen.keys()]
+  const steps = order.map((i) => frozen[i]!.step)
   if (steps.length === 0) throw nothingLeft(notes)
   if (!independent) notes.push(...(await assertGoalsKept(steps)))
   await confirmFindings(steps, notes, signal)
@@ -271,7 +342,7 @@ export async function checkGoals(units: Unit[]): Promise<GoalCheck[]> {
       ...new Map(units.filter((u) => u.solves?.some(isGoal)).map((u) => [placeOf(u), u])).values(),
     ].map((u) => ({ connection: u.connectionId, bucket: u.bucket })),
   ).catch(() => [])
-  return units.flatMap((u) =>
+  const checks = units.flatMap((u) =>
     (u.solves ?? []).map((code): GoalCheck => {
       const base = { connectionId: u.connectionId, bucket: u.bucket, code }
       if (isGoal(code)) {
@@ -318,6 +389,8 @@ export async function checkGoals(units: Unit[]): Promise<GoalCheck[]> {
         : { ...base, result: 'solved', message: 'A new audit no longer finds it.' }
     }),
   )
+  // A bucket that needed several steps for one goal still has one answer.
+  return [...new Map(checks.map((c) => [JSON.stringify(c), c])).values()]
 }
 
 const failedReceipt = (err: unknown): Outcome => ({
@@ -349,6 +422,15 @@ export async function runUnit(
   }
 }
 
+/** One reason for many steps is said once. */
+function failuresText(failed: Array<{ i: number; why: string }>): string {
+  return [...Map.groupBy(failed, (f) => f.why)]
+    .map(
+      ([why, list]) => `Step ${rangesText(list.map((f) => f.i + 1).sort((a, b) => a - b))}: ${why}`,
+    )
+    .join(' ')
+}
+
 /** Runs the steps in order. Unless they are independent, the first that did not fully work is the last. */
 export async function runSteps(
   changeId: string,
@@ -363,13 +445,10 @@ export async function runSteps(
     publish(now)
   }
   const active = steps.flatMap((s, i) => (s.status === 'dropped' ? [] : [i]))
-  const failed: string[] = []
+  const failed: Array<{ i: number; why: string }> = []
   let stopped: { index: number; why: string; status: Outcome['status'] } | undefined
-  for (const [n, i] of active.entries()) {
-    if (stopped) {
-      set(i, { status: 'skipped' })
-      continue
-    }
+  const runStep = async (i: number, n: number) => {
+    if (stopped) return set(i, { status: 'skipped' })
     set(i, { status: 'applying' })
     const { status, receipt, cancelled } = await runUnit(changeId, now[i]!, { onJob })
     set(i, { status: status as PlanStep['status'], receipt })
@@ -378,13 +457,19 @@ export async function runSteps(
       (receipt.verified && receipt.verified !== 'verified') ||
       (now[i]!.op.kind === 'copy' && receipt.warnings?.length)
     if (independent) {
-      if (status !== 'applied') failed.push(`Step ${i + 1}: ${receipt.error ?? status}`)
+      if (status !== 'applied') failed.push({ i, why: receipt.error ?? status })
     } else if (status !== 'applied') stopped = { index: i, why: receipt.error ?? status, status }
     else if (n < active.length - 1 && (cancelled || unproven)) {
       const why = cancelled ? 'Cancelled by user.' : (receipt.warnings?.[0] ?? 'Not confirmed.')
       stopped = { index: i, why, status }
     }
   }
+  if (independent) {
+    const byBucket = Map.groupBy(active, (i) => placeOf(steps[i]!))
+    await eachLimit([...byBucket.values()], AT_ONCE, async (own) => {
+      for (const i of own) await runStep(i, 0)
+    })
+  } else for (const [n, i] of active.entries()) await runStep(i, n)
   const done = active.filter((i) => now[i]!.status === 'applied').length
   const warnings = active.flatMap((i) =>
     (now[i]!.receipt?.warnings ?? []).map((w) => `Step ${i + 1}: ${w}`),
@@ -399,7 +484,7 @@ export async function runSteps(
     ...(stopped
       ? { error: `Stopped at step ${stopped.index + 1}: ${stopped.why}` }
       : failed.length > 0
-        ? { error: failed.join(' ') }
+        ? { error: failuresText(failed) }
         : {}),
   }
   const status =
@@ -472,28 +557,42 @@ async function reverse(unit: Unit): Promise<PlanStep> {
   return freeze({ ...resolved, title }, { driver, bucket })
 }
 
-/** The reverse of everything that can be undone, last step first. */
-export async function reverseUnits(units: Unit[]): Promise<{ steps: PlanStep[]; notes: string[] }> {
-  if (units.length === 1) return { steps: [await reverse(units[0]!)], notes: [] }
-  const steps: PlanStep[] = []
+/**
+ * The reverse of everything that can be undone, last step first. `only`: the steps the person chose.
+ * Different buckets are read at the same time, or 100 of them would take a minute.
+ */
+export async function reverseUnits(
+  units: Unit[],
+  only?: number[],
+): Promise<{ steps: PlanStep[]; notes: string[] }> {
+  if (units.length === 1) {
+    return { steps: [{ ...(await reverse(units[0]!)), reverses: 0 }], notes: [] }
+  }
+  const found: Array<{ i: number; step: PlanStep }> = []
   const notes: string[] = []
   let refused: unknown
-  for (const unit of [...units].reverse()) {
+  const asked = units
+    .flatMap((unit, i) => (only && !only.includes(i) ? [] : [{ unit, i }]))
+    .reverse()
+  await eachLimit(asked, AT_ONCE, async ({ unit, i }) => {
+    if (unit.undoneBy) return
     const blocker = unitBlocker(unit)
     if (blocker) {
-      if (unit.receipt) notes.push(`Not undone: ${unit.title}. ${blocker}`)
-      continue
+      if (only || unit.receipt || unit.status === 'applying') {
+        notes.push(`Not undone: ${unit.title}. ${blocker}`)
+      }
+      return
     }
     try {
-      steps.push(await reverse(unit))
+      found.push({ i, step: { ...(await reverse(unit)), reverses: i } })
     } catch (err) {
       if (!(err instanceof ChangeError)) throw err
       refused ??= err
       notes.push(`Not undone: ${unit.title}. ${err.message}`)
     }
-  }
-  if (steps.length === 0) throw refused ?? nothingLeft(notes)
-  return { steps: blockFirst(steps), notes }
+  })
+  if (found.length === 0) throw refused ?? nothingLeft(notes)
+  return { steps: blockFirst(found.sort((a, b) => b.i - a.i).map((f) => f.step)), notes }
 }
 
 /** AWS refuses a public policy while Block Public Access is on, so the block is always put back first. */

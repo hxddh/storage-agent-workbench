@@ -1,9 +1,17 @@
 /** What to change in one bucket so that it meets a goal. Only builds the new settings. */
 import { fullyDescribed, policyStatements } from '../change/config.js'
 import { ChangeError } from '../change/errors.js'
-import type { ConfigSection, ConfigValues } from '../change/types.js'
+import type { ConfigSection, ConfigValues, Risk } from '../change/types.js'
 import type { BucketGovernance, CloudProvider, LifecycleRuleView } from '../drivers/types.js'
-import { accessProblems, allBlocked, lifecycleProblems, perPrefix } from './evaluate.js'
+import {
+  accessProblems,
+  allBlocked,
+  lifecycleProblems,
+  onlyPart,
+  perPrefix,
+  startOf,
+  statementReach,
+} from './evaluate.js'
 import { exceptionsFor, overlap, prefixesOf } from './scope.js'
 import type { GoalException, GoalSpec } from './types.js'
 
@@ -37,7 +45,7 @@ export function sectionsToChange(
   }).map((p) => p.key)
   // Turning on Block Public Access covers the ACL and the policy, but would also close a folder
   // that is public on purpose.
-  if (aws(at.provider) && exceptions.length === 0 && !allBlocked(gov.publicAccessBlock)) {
+  if (aws(at.provider) && !onlyPart(goal, exceptions) && !allBlocked(gov.publicAccessBlock)) {
     return keys.length > 0 ? ['publicAccessBlock'] : []
   }
   return [
@@ -187,7 +195,7 @@ export function remedy(
   section: ConfigSection,
   current: ConfigValues[ConfigSection],
   versioned: boolean,
-): { value: ConfigValues[ConfigSection]; notes: string[] } {
+): { value: ConfigValues[ConfigSection]; notes: string[]; risks?: Risk[] } {
   const exceptions = exceptionsFor(goal, at.connection, at.bucket)
   if (section === 'lifecycle') {
     const cur = current as ConfigValues['lifecycle']
@@ -196,7 +204,7 @@ export function remedy(
       notes: [],
     }
   }
-  const notes = ['Whoever reads this bucket without credentials today loses access, a website too.']
+  const notes: string[] = []
   if (section === 'publicAccessBlock') {
     return {
       value: {
@@ -208,7 +216,16 @@ export function remedy(
       notes,
     }
   }
-  if (section === 'acl') return { value: 'private', notes }
+  const part = onlyPart(goal, exceptions)
+  const closesMore = (what: string): Risk[] => [
+    {
+      code: 'closes_more',
+      message: `${what} is about more than this goal, so what is public outside of it closes too.`,
+    },
+  ]
+  if (section === 'acl') {
+    return { value: 'private', notes, ...(part ? { risks: closesMore('The bucket ACL') } : {}) }
+  }
   const policy = current as ConfigValues['policy']
   const fine = (s: Record<string, unknown>) =>
     accessProblems(goal, exceptions, at.bucket, at.provider, {
@@ -220,14 +237,29 @@ export function remedy(
         restrictPublicBuckets: false,
       },
     }).length === 0
+  const outside = (s: Record<string, unknown>) =>
+    statementReach(s, at.bucket).some((pattern) => {
+      const from = startOf(pattern)
+      return (
+        !prefixesOf(goal).some((p) => from.startsWith(p)) ||
+        exceptions.some((e) => e.prefix?.startsWith(from))
+      )
+    })
+  let more = false
   const kept = (policyStatements(policy) as Array<Record<string, unknown>>).flatMap((s) => {
     if (fine(s)) return [s]
     // The part that is public on purpose stays.
     const field = Object.keys(s).find((k) => k.toLowerCase() === 'resource')
     const list = field && Array.isArray(s[field]) ? (s[field] as unknown[]) : []
     const rest = list.filter((r) => fine({ ...s, [field!]: [r] }))
+    const lost = list.filter((r) => !rest.includes(r))
+    more ||= part && outside(lost.length > 0 ? { ...s, [field!]: lost } : s)
     return rest.length > 0 ? [{ ...s, [field!]: rest }] : []
   })
   const field = policy && 'statement' in policy ? 'statement' : 'Statement'
-  return { value: kept.length > 0 ? { ...policy, [field]: kept } : null, notes }
+  return {
+    value: kept.length > 0 ? { ...policy, [field]: kept } : null,
+    notes,
+    ...(more ? { risks: closesMore('A policy statement') } : {}),
+  }
 }

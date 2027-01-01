@@ -6,7 +6,7 @@ import { changeView } from '../change/kernel.js'
 import { getChange, listChanges } from '../change/store.js'
 import { getDriver } from '../drivers/registry.js'
 import type { StorageDriver } from '../drivers/types.js'
-import { runAudit } from '../engine/audit.js'
+import { type AuditFinding, type AuditReport, runAudit } from '../engine/audit.js'
 import { probeCors } from '../engine/cors.js'
 import { scanDeletedObjects } from '../engine/deleted.js'
 import { analyzeBucketInventory, discoverBucketInventories } from '../engine/inventory.js'
@@ -19,7 +19,7 @@ import { queryCloudObjectSql } from '../engine/sql.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import { goalInput } from '../goals/input.js'
-import { overview, refreshOverview } from '../goals/overview.js'
+import { type GoalResult, overview, refreshOverview } from '../goals/overview.js'
 import { findUnmanaged, unmanaged } from '../goals/unmanaged.js'
 import { type StorageTier, simulateStorageTransition } from '../storage/cost.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
@@ -31,8 +31,8 @@ export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes. Ope
 - list_buckets; list (bucket, prefix: one folder level, or recursive=true); search (bucket, query, prefix); stat (bucket, key: metadata, tags, versions)
 - preview (bucket, key: text, CSV, JSON, Parquet rows); sql (bucket, key, sql: SQLite SELECT over table "data")
 - bucket_config (bucket: policy, CORS, lifecycle, public access, encryption... and the "versions" needed to change a section)
-- audit (all buckets, or one bucket: security, protection and cost findings)
-- goals: every goal of the person, and which buckets meet it. Read this before you judge or change a bucket
+- audit (all buckets, grouped by finding, or one bucket in detail: security, protection and cost findings)
+- goals: every goal of the person, how many buckets meet it, and the others grouped by reason. With a bucket: that one in detail. Read this before you judge or change a bucket
 - unmanaged (connection, bucket: optional): folders with dates in their names, such as logs/2023-12-27/, that no lifecycle rule and no goal looks after, oldest first. Names only: no size, and a date in a name is a hint, because rules count from the time an object was written. Use it when storage grows, when a size goal is exceeded, or when the person asks what can be cleaned up
 - overview: every bucket of every connection with size, objects and growth, largest growth first
 - space (bucket): whole-bucket size, cost and trend from the provider's monitoring, at any size. With prefix, also exact numbers for that folder within a fixed number of requests
@@ -130,6 +130,76 @@ function shortSpace(report: SpaceReport) {
   return {
     ...report,
     folder: { ...folder, folders: folder.folders.slice(0, FOLDERS_SHOWN), foldersNotShown: more },
+  }
+}
+
+const NAMES_SHOWN = 20
+/** The names behind one sentence. The count is always whole. */
+const names = (list: string[], limit = NAMES_SHOWN) => ({
+  count: list.length,
+  buckets: list.slice(0, limit),
+  ...(list.length > limit ? { bucketsNotShown: list.length - limit } : {}),
+})
+
+/** "97 buckets: no rule" instead of 97 entries. Numbers and names in a sentence do not split a group. */
+function byReason(rows: GoalResult[], limit?: number) {
+  const kind = (b: GoalResult) =>
+    JSON.stringify([b.status, b.publicNow, b.why.map((w) => w.replace(/"[^"]*"|[\d.,]+/g, '#'))])
+  return [...Map.groupBy(rows, kind).values()]
+    .sort((a, b) => Number(Boolean(b[0]!.publicNow)) - Number(Boolean(a[0]!.publicNow)))
+    .map((list) => {
+      const { status, why, publicNow, reason } = list[0]!
+      const same = list.every((b) => JSON.stringify(b.why) === JSON.stringify(why))
+      return {
+        status,
+        ...(publicNow ? { publicNow } : {}),
+        ...(status === 'exempt' ? { example: reason } : same ? { why } : { whyForExample: why }),
+        ...names(
+          list.map((b) => `${b.connection}/${b.bucket}`),
+          limit,
+        ),
+      }
+    })
+}
+
+const AUDITED_IN_FULL = 10
+
+/** Many buckets: what is wrong, and where. One bucket can be asked for in full. */
+function shortAudit(report: AuditReport) {
+  const { buckets, incompleteReasons, ...rest } = report
+  if (buckets.length <= AUDITED_IN_FULL) return report
+  const order = ['critical', 'high', 'medium', 'info']
+  const all = buckets.flatMap((b) => b.findings)
+  const found = (list: AuditFinding[]) =>
+    [...Map.groupBy(list, (f) => `${f.code}\0${f.severity}`).values()]
+      .sort((a, b) => order.indexOf(a[0]!.severity) - order.indexOf(b[0]!.severity))
+      .map((same) => {
+        const { code, severity, category, title, remediation, fix, goal } = same[0]!
+        return {
+          code,
+          severity,
+          category,
+          title,
+          remediation,
+          ...(fix ? { fix } : {}),
+          ...(goal ? { goal } : {}),
+          ...names(same.map((f) => f.bucket)),
+        }
+      })
+  const unread = Map.groupBy(
+    buckets.filter((b) => b.status !== 'scanned'),
+    (b) => b.error ?? `not checked: ${b.unreadable.join(', ')}`,
+  )
+  const own = new Set(buckets.map((b) => `${b.bucket}: `))
+  return {
+    ...rest,
+    incompleteReasons: incompleteReasons.filter((r) => ![...own].some((b) => r.startsWith(b))),
+    unread: [...unread].map(([why, list]) => ({ why, ...names(list.map((b) => b.bucket)) })),
+    findings: found(all.filter((f) => !f.dismissed)),
+    dismissed: all.filter((f) => f.dismissed).length,
+    withoutFindings: buckets.filter((b) => b.status === 'scanned' && b.findings.length === 0)
+      .length,
+    more: 'Ask with a bucket for the details of one.',
   }
 }
 
@@ -251,8 +321,15 @@ export async function inspectStorage(
         goal: g.text,
         input: goalInput(g.goal),
         counts: g.counts,
-        // Those that meet it are only counted.
-        ...cut(g.buckets.filter((b) => mine(b) && (input.bucket || b.status !== 'met'))),
+        ...(input.bucket
+          ? { buckets: g.buckets.filter(mine) }
+          : // Those that meet it are only counted.
+            {
+              groups: byReason(
+                g.buckets.filter((b) => mine(b) && b.status !== 'met'),
+                input.limit,
+              ),
+            }),
       })),
     }
   }
@@ -281,7 +358,15 @@ export async function inspectStorage(
   const prefix = input.prefix ?? ''
   const read = async (): Promise<object> => {
     if (input.operation === 'list_buckets') return { buckets: await driver.listBuckets() }
-    if (input.operation === 'audit') return runAudit(driver, { bucket: input.bucket, signal })
+    if (input.operation === 'audit') {
+      return shortAudit(
+        await runAudit(driver, {
+          bucket: input.bucket,
+          timeLimitMs: FOLDER_TIME_LIMIT_MS,
+          signal,
+        }),
+      )
+    }
     const bucket = need('bucket')
     switch (input.operation) {
       case 'list':

@@ -690,11 +690,19 @@ export class OssStorageDriver implements StorageDriver {
     }
   }
 
-  private async putConfig(c: any, bucket: string, subres: string, root: string, value: Xml) {
+  private async putConfig(
+    c: any,
+    bucket: string,
+    subres: string,
+    root: string,
+    value: Xml,
+    headers?: Record<string, string>,
+  ) {
     const params = c._bucketRequestParams('PUT', bucket, subres)
     params.content = `<?xml version="1.0" encoding="UTF-8"?>\n${toXml(root, value)}`
     params.mime = 'xml'
     params.successStatuses = [200]
+    if (headers) params.headers = { ...params.headers, ...headers }
     await c.request(params)
   }
 
@@ -748,9 +756,17 @@ export class OssStorageDriver implements StorageDriver {
       await c.deleteBucketLifecycle(bucket)
       return
     }
-    await this.putConfig(c, bucket, 'lifecycle', 'LifecycleConfiguration', {
-      Rule: serializeOssLifecycleRules(rules),
-    })
+    // Without the header OSS refuses a rule for the whole bucket beside one for a folder. The shorter
+    // time wins then, as everywhere else.
+    // https://www.alibabacloud.com/help/en/oss/developer-reference/putbucketlifecycle
+    await this.putConfig(
+      c,
+      bucket,
+      'lifecycle',
+      'LifecycleConfiguration',
+      { Rule: serializeOssLifecycleRules(rules) },
+      { 'x-oss-allow-same-action-overlap': 'true' },
+    )
   }
 
   /** https://www.alibabacloud.com/help/en/oss/developer-reference/getbucketstat */

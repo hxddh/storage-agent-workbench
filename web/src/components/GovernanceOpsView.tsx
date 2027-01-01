@@ -670,6 +670,15 @@ export function GovernanceOpsView(props: {
               )
             })}
           </div>
+          {!(subTab === 'audit' && auditAll) && (
+            <span
+              data-testid="governance-bucket"
+              title={props.bucket}
+              className="hidden min-w-0 truncate font-mono-num text-[12px] font-medium md:inline"
+            >
+              {props.bucket}
+            </span>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
@@ -1180,7 +1189,11 @@ export function GovernanceOpsView(props: {
                 className="surface-card rounded-2xl py-14 text-center text-xs"
                 style={{ color: 'var(--text-muted)' }}
               >
-                {t(props.lang, 'noDeleteMarkers')}
+                {delTruncated
+                  ? props.lang === 'zh'
+                    ? '已扫描的部分里没有被删除的对象，其余部分还没有扫描。'
+                    : 'No deleted object in the part that was scanned. The rest was not scanned.'
+                  : t(props.lang, 'noDeleteMarkers')}
               </div>
             ) : (
               <div className="surface-card overflow-x-auto rounded-2xl">

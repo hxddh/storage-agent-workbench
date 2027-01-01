@@ -98,7 +98,9 @@ The workbench, the agent, MCP clients and the CLI never write to your storage th
 
 A change can be undone only when the old state was kept, such as bucket settings, tags or a versioned delete. The receipt says so when it cannot.
 
-One goal can need several steps, such as fixing every finding of a bucket. They are shown as **one plan** that you approve once, and you can take steps out first. The steps run in order and stop at the first failure. Afterwards the audit findings the plan was meant to clear are checked again.
+What was done for a goal cannot simply go back while the goal stands. So undo asks once: make this bucket an exception, with a reason, or remove the goal. You can take back one bucket of a plan or all of it. On the command line: `sagent undo <id> --steps 3 --except "public website"` or `sagent undo <id> --remove-goal`.
+
+One goal can need several steps, such as fixing every finding of a bucket. They are shown as **one plan** that you approve once, and you can take steps out first. The steps run in order and stop at the first failure. When one goal is met in many buckets, each bucket stands for itself: one that fails does not stop the others. Afterwards the audit findings the plan was meant to clear are checked again.
 
 ## What it does
 

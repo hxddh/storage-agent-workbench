@@ -302,8 +302,7 @@ function addedSince(at: At): number {
 }
 
 /** Throws when a goal would be broken. Returns what could not be checked. */
-export async function assertGoalsKept(steps: Step[]): Promise<string[]> {
-  const goals = listGoals()
+export async function assertGoalsKept(steps: Step[], goals = listGoals()): Promise<string[]> {
   if (goals.length === 0) return []
   await lookForNewBuckets(goals, steps.map(writtenPlace))
   // A bucket is the same one through every connection that reaches it.

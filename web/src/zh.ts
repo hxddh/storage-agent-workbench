@@ -32,6 +32,7 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['Left out for "{}": {*}', '"$1" 有一步已略过：$2'],
   ['Step {}, {}: {*}', '第 $1 步（$2）：$3'],
   ['Step {}: {*}', '第 $1 步：$2'],
+  ['Steps {}: {*}', '第 $1 步：$2'],
   ['Step {} must be an object', '第 $1 步的格式不对'],
   ['Stopped at step {}: {*}', '停在第 $1 步：$2'],
   ['Undo: {*}', '撤销：$1'],
@@ -1423,6 +1424,98 @@ const TEXT: Array<[en: string, zh: string]> = [
   [
     'Whoever reads this bucket without credentials today loses access, a website too.',
     '现在不用密钥就能读取这个桶的人（包括网站访客）将无法访问。',
+  ],
+  [
+    'Some objects have access settings (ACL) of their own. The copies do not have them and follow their new bucket.',
+    '部分对象有单独的访问权限（ACL）。拷贝后不会保留，改为跟随新桶的权限。',
+  ],
+  [
+    'Some objects are encrypted with a KMS key. The copies are not.',
+    '部分对象用 KMS 密钥加密，拷贝后没有用 KMS 加密。',
+  ],
+  [
+    'Access settings (ACL) that single objects have of their own are not copied. Where they cannot be read, the receipt does not mention it.',
+    '对象单独设置的访问权限（ACL）不会一起拷贝。读不到这些权限时，回执里不会提示。',
+  ],
+  ['An exception is added to the goal "{*}".', '会给目标“$1”加上例外。'],
+  ['The goal "{*}" is removed.', '会移除目标“$1”。'],
+  [
+    'The goal "{*}" does not go with this one: removing old versions earlier than that would lose what was replaced or deleted. No rule for old versions can be added where both apply.',
+    '目标“$1”和这个目标有冲突：过早删除旧版本，会让被覆盖或误删的内容提前丢失。两个目标都管的地方，不会添加删除旧版本的规则。',
+  ],
+  [
+    'The steps of this undo belong together. Undo fewer instead.',
+    '这次撤销的各个步骤不能单独去掉。如果只想撤销一部分，请重新选择要撤销的桶。',
+  ],
+  ['There is no such step.', '没有这个步骤。'],
+  ['A goal can have {} exceptions.', '一个目标最多有 $1 个例外。'],
+  [
+    'This was done for the goal "{*}", which still stands. To undo it, leave the bucket out of the goal or remove the goal at the same time.',
+    '这是为了目标“$1”做的修改，而这个目标还在。要撤销，需要同时把桶设为例外，或者移除目标。',
+  ],
+  [
+    'No rule for old versions is added, because of the goal "{*}".',
+    '因为目标“$1”，没有添加删除旧版本的规则。',
+  ],
+  ['The bucket will still not surely meet this goal. {*}', '执行后，这个桶仍不能确定符合目标。$1'],
+  [
+    'Nothing that is seen here is public now. Should single objects be public, they no longer are.',
+    '目前没有看到公开的内容。如果有单独设为公开的对象，它们也会变为不公开。',
+  ],
+  [
+    '{} bucket(s) are not part of this, because it is not known whether they meet the goal.',
+    '有 $1 个桶不在其中，因为不知道它们是否符合目标。',
+  ],
+  [
+    '"{}" could not be read, so buckets may be missing: {*}',
+    '没能读取“$1”，可能漏掉了其中的桶：$2',
+  ],
+  ['The goal was not changed, because nothing was undone.', '没有撤销任何内容，所以目标没有改动。'],
+  [
+    'No exception was added for {}, because nothing was undone there.',
+    '$1 没有撤销成功，所以没有加上例外。',
+  ],
+  ['No bucket needs anything for "{*}".', '没有桶需要为“$1”做修改。'],
+  [
+    'These are the first {} of {}. Propose it again afterwards for the rest.',
+    '这是 $2 个桶中的前 $1 个，完成后请再处理剩下的。',
+  ],
+  [
+    'Another change is writing the {} right now: {*}. Nothing was written. Try again when it is finished.',
+    '另一项变更正在修改同一项设置（$1）：$2。这次没有写入任何内容，请等它完成后再试。',
+  ],
+  [
+    'Only {} of {} buckets were checked, because the time ran out.',
+    '时间不够，$2 个桶里只检查了 $1 个。',
+  ],
+  [
+    '{*} deletes {} of them ({}) soon, because they are older than {} days.',
+    '$1：其中 $2 个对象（$3）已超过 $4 天，很快会被删除。',
+  ],
+  [
+    '{*} deletes at least {} of them ({}) soon, because they are older than {} days.',
+    '$1：其中至少 $2 个对象（$3）已超过 $4 天，很快会被删除。',
+  ],
+  [
+    'Single objects in these folders can still be public, because ACLs are on for this bucket.',
+    '这个桶启用了 ACL，所以这些目录里的单个对象仍可能是公开的。',
+  ],
+  [
+    'The bucket ACL is about more than this goal, so what is public outside of it closes too.',
+    '桶 ACL 对整个桶生效，目标范围以外的公开内容也会一起关闭。',
+  ],
+  [
+    'A policy statement is about more than this goal, so what is public outside of it closes too.',
+    '桶策略的这条规则管的范围比目标更大，目标范围以外的公开内容也会一起关闭。',
+  ],
+  ['Includes old versions and the parts of unfinished uploads.', '包含旧版本和未完成上传的分片。'],
+  [
+    '{} is about more than this goal, so what is public outside of it closes too.',
+    '$1 管的范围比目标更大，目标范围以外的公开内容也会一起关闭。',
+  ],
+  [
+    'The goals stay as they are now. Change them on the first page if they should too.',
+    '目标保持现在的样子。如果也要改回，请到首页修改目标。',
   ],
   ['There is no goal "{}".', '没有这个目标："$1"。'],
   ['Which goal?', '请说明是哪个目标。'],

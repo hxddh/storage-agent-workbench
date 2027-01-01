@@ -20,7 +20,7 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { copyToClipboard } from '../api'
 import { formatBytes, type Lang, t } from '../i18n'
 import { mod, uriSchemeOf } from '../platform'
@@ -103,6 +103,15 @@ export function Sidebar(props: {
   onSetDefaultConn: (connId: string) => void
   onOpenConnect: (tab?: 'new' | 'discover') => void
 }) {
+  /** The open bucket is in sight, also when it was opened somewhere else. */
+  const activeRef = useRef<HTMLButtonElement>(null)
+  const listed = Boolean(
+    props.expandedConns[props.activeConn] && props.bucketsByConn[props.activeConn]?.length,
+  )
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these are what moves it
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [props.activeConn, props.activeBucket, listed])
   const [creatingFor, setCreatingFor] = useState<string | null>(null)
   const [newBucketName, setNewBucketName] = useState('')
   const [creatingBusy, setCreatingBusy] = useState(false)
@@ -305,7 +314,7 @@ export function Sidebar(props: {
                     e.preventDefault()
                     setMenu({ ...menuPoint(e), conn })
                   }}
-                  className="group flex items-center gap-1 rounded-xl px-2 py-1.5 text-[13px] transition hover:bg-black/[0.035] dark:hover:bg-white/[0.04]"
+                  className="group sticky top-0 z-10 flex items-center gap-1 rounded-xl bg-[var(--bg-sidebar)] px-2 py-1.5 text-[13px] transition hover:bg-[var(--bg-elevated)]"
                 >
                   <button
                     type="button"
@@ -483,6 +492,8 @@ export function Sidebar(props: {
                         return (
                           <button
                             key={b.name}
+                            ref={active ? activeRef : undefined}
+                            aria-current={active || undefined}
                             type="button"
                             title={b.name}
                             onClick={() => props.onSelectBucket(conn.id, b.name)}
@@ -490,7 +501,7 @@ export function Sidebar(props: {
                               e.preventDefault()
                               setMenu({ ...menuPoint(e), conn, bucket: b.name })
                             }}
-                            className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition ${
+                            className={`flex w-full scroll-mt-9 items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition ${
                               active ? 'font-medium' : 'btn-ghost'
                             }`}
                             style={{

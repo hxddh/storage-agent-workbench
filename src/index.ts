@@ -6,8 +6,16 @@ import { parseArgs } from 'node:util'
 import { runAgentTurn } from './agent/loop.js'
 import { describeModelError } from './agent/model.js'
 import { readBucket, sameJson } from './change/config.js'
-import { applyChange, changeView, proposeGoal, proposeUndo, rejectChange } from './change/kernel.js'
+import {
+  applyChange,
+  changeView,
+  proposeGoal,
+  proposeUndo,
+  rejectChange,
+  risksOf,
+} from './change/kernel.js'
 import { getChange, listChanges } from './change/store.js'
+import { groupsOf, rangesText, removalText } from './change/summary.js'
 import type { Change, ChangeReceipt } from './change/types.js'
 import {
   openBrowserUrl,
@@ -87,9 +95,12 @@ Read:
 
 Changes (proposed by the agent, an MCP client or the workbench):
   sagent changes [id]                   List changes, or show one in full
-  sagent apply <id> [--drop 2,3] | reject <id> | undo <id>
+  sagent apply <id> [--drop 2,3] | reject <id>
                                         Decide on one. Applying needs a person at a terminal;
                                         --drop leaves out steps of a plan
+  sagent undo <id> [--steps 2,3] [--except "<reason>" | --remove-goal]
+                                        Take it back, or some steps of it. What was done for a goal
+                                        also needs an exception, or the goal removed
 
 Set up:
   sagent setup | storage | doctor [--live] | skills | update | uninstall
@@ -129,6 +140,9 @@ const OPTIONS = {
   to: { type: 'string' },
   days: { type: 'string' },
   drop: { type: 'string' },
+  steps: { type: 'string' },
+  except: { type: 'string' },
+  'remove-goal': { type: 'boolean' },
   goals: { type: 'string' },
 } as const
 type Flag = keyof typeof OPTIONS
@@ -149,7 +163,7 @@ const COMMANDS: Record<string, { flags: Flag[]; args: number }> = {
   changes: { flags: ['json', 'limit'], args: 1 },
   apply: { flags: ['json', 'drop'], args: 1 },
   reject: { flags: ['json'], args: 1 },
-  undo: { flags: ['json'], args: 1 },
+  undo: { flags: ['json', 'steps', 'except', 'remove-goal'], args: 1 },
   setup: { flags: [], args: 0 },
   storage: { flags: [], args: 0 },
   doctor: { flags: ['live', 'model'], args: 0 },
@@ -272,11 +286,40 @@ function printChange(change: Change, full: boolean, drop: number[] = []): void {
     return
   }
   const kept = op.steps.map((step, i) => ({ step, i })).filter(({ i }) => !drop.includes(i))
-  for (const { step, i } of kept) {
-    for (const risk of step.risks) out(red(`  ! Step ${i + 1}: ${plain(risk.message)}`))
-  }
+  for (const risk of risksOf(kept, op.goals)) out(red(`  ! ${plain(risk.message)}`))
+  for (const line of removalText(kept.map((k) => k.step))) out(yellow(`  ${plain(line)}`))
   for (const note of change.notes) out(dim(`  ${plain(note)}`))
+  // The same change in many buckets is shown once, with the name of each bucket.
+  const groups =
+    change.status === 'pending' ? groupsOf(op.steps).filter((g) => g.steps.length > 1) : []
+  const grouped = new Set(groups.flatMap((g) => g.steps))
+  for (const { title, steps: at } of groups) {
+    const own = at.filter((i) => !drop.includes(i))
+    if (own.length === 0) continue
+    const first = op.steps[own[0]!]!
+    const shared = first.notes.filter((n) => own.every((i) => op.steps[i]!.notes.includes(n)))
+    out('')
+    out(`  ${rangesText(own.map((i) => i + 1))}. ${plain(title)}  ${dim(`${own.length} buckets`)}`)
+    for (const i of own) {
+      const { connectionId, bucket, impact } = op.steps[i]!
+      const facts = [
+        impact?.publicNow && 'public now',
+        impact?.noFolder && `has no ${impact.noFolder.join(', ')}`,
+      ].filter(Boolean)
+      out(
+        dim(
+          `     ${i + 1}  ${plain(`${connectionId}/${bucket}`)}${facts.length > 0 ? `  (${plain(facts.join('; '))})` : ''}`,
+        ),
+      )
+      for (const note of op.steps[i]!.notes) {
+        if (!shared.includes(note)) out(dim(`        ${plain(note)}`))
+      }
+    }
+    for (const note of shared) out(dim(`     ${plain(note)}`))
+    printDiff(first.diff, change.id, '     ', full)
+  }
   for (const [i, step] of op.steps.entries()) {
+    if (grouped.has(i)) continue
     out('')
     const state = drop.includes(i) ? 'left out' : step.status
     out(
@@ -346,15 +389,29 @@ function report(change: Change): void {
 }
 
 /** "2,3" as the person counts them, to indexes. */
+const MAX_STEP = 100_000
+/** "2,5-9" as 0-based indexes. */
+function stepList(raw: string | undefined, flag: string, total = MAX_STEP): number[] {
+  if (raw === undefined) return []
+  const out = new Set<number>()
+  for (const part of raw.split(',')) {
+    const [, a, b = a] = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(part) ?? []
+    const [from, to] = [Number(a), Number(b)]
+    if (!(from >= 1 && to >= from && to <= total)) {
+      throw new UsageError(
+        `${flag} takes step numbers${total === MAX_STEP ? '' : ` from 1 to ${total}`}, such as 2,5-9.`,
+      )
+    }
+    for (let n = from; n <= to; n++) out.add(n - 1)
+  }
+  return [...out]
+}
+
 function parseDrop(raw: string | undefined, change: Change): number[] {
   if (raw === undefined) return []
   if (change.op.kind !== 'plan') throw new UsageError('--drop is only for a plan with steps.')
   const total = change.op.steps.length
-  const numbers = raw.split(',').map((s) => (s.trim() ? Number(s) : Number.NaN))
-  if (numbers.some((n) => !Number.isInteger(n) || n < 1 || n > total)) {
-    throw new UsageError(`--drop takes step numbers from 1 to ${total}, such as 2,3.`)
-  }
-  const drop = [...new Set(numbers.map((n) => n - 1))]
+  const drop = stepList(raw, '--drop', total)
   if (drop.length === total) {
     throw new UsageError(`That leaves no step. To decline it: sagent reject ${change.id}`)
   }
@@ -875,7 +932,21 @@ async function main(): Promise<void> {
         else console.log(`Rejected ${rejected.id}.`)
         return
       }
-      const change = command === 'undo' ? await proposeUndo(args[0], 'human') : getChange(args[0])
+      if (values.except !== undefined && !values.except.trim()) {
+        throw new UsageError('--except needs the reason for the exception.')
+      }
+      if (values.except && values['remove-goal']) {
+        throw new UsageError('Use --except or --remove-goal, not both.')
+      }
+      const change =
+        command === 'undo'
+          ? await proposeUndo(args[0], {
+              actor: 'human',
+              steps: stepList(values.steps, '--steps'),
+              exception: values.except,
+              removeGoals: values['remove-goal'],
+            })
+          : getChange(args[0])
       if (!change) throw new UsageError(`Change "${args[0]}" not found.`)
       if (change.status !== 'pending') {
         throw new UsageError(`This change is already ${change.status}.`)

@@ -75,8 +75,14 @@ export function changesSince(time: string): Change[] {
     .map(read)
 }
 
-/** Atomically take a pending change. Only one caller, in any process, can win. */
-export function claimChange(id: string): Change {
+/**
+ * Atomically take a pending change. Only one caller, in any process, can win. `writes`: each write
+ * replaces a whole setting, so two at once would both succeed and one of them be lost.
+ */
+export function claimChange(
+  id: string,
+  writes?: { mine: Map<string, string>; of: (c: Change) => Map<string, string> },
+): Change {
   return transact((db) => {
     const change = getChange(id)
     if (!change) throw new ChangeError('not_found', `Change "${id}" not found.`)
@@ -90,6 +96,19 @@ export function claimChange(id: string): Change {
         'state',
         `This change ${why[change.status] ?? `is already ${change.status}`}.`,
       )
+    }
+    if (writes && writes.mine.size > 0) {
+      for (const row of db.prepare("SELECT * FROM change WHERE status = 'applying'").all()) {
+        const other = read(row)
+        if (other.status !== 'applying') continue
+        const taken = [...writes.of(other).keys()].find((k) => writes.mine.has(k))
+        if (taken) {
+          throw new ChangeError(
+            'state',
+            `Another change is writing the ${writes.mine.get(taken)} right now: ${other.title}. Nothing was written. Try again when it is finished.`,
+          )
+        }
+      }
     }
     db.prepare("UPDATE change SET status = 'applying', owner = ? WHERE id = ?").run(
       `${INSTANCE}:${Date.now()}`,

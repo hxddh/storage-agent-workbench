@@ -439,11 +439,15 @@ async function applyPut(
           : {}),
         onProgress: (loaded) => jobs.progress(job, { bytesDone: Math.max(job.bytesDone, loaded) }),
       })
-    await writeObject(
-      { driver, bucket, key: op.key, before: current },
-      put,
-      (now) => md5 !== undefined && now.etag?.toLowerCase() === md5,
-    )
+    await writeObject({ driver, bucket, key: op.key, before: current }, put, (now) => {
+      if (md5 === undefined) return false
+      const etag = now.etag?.toLowerCase()
+      if (etag === md5) return true
+      // An upload in parts has another kind of ETag. It was not there a moment ago, so a new object
+      // in parts with exactly this size is the one whose answer was lost.
+      const fresh = etag !== current?.etag?.toLowerCase()
+      return fresh && /-\d+$/.test(etag ?? '') && now.size === body.length
+    })
   } finally {
     if (stream instanceof Readable && !stream.destroyed) stream.destroy()
   }
@@ -460,6 +464,39 @@ async function applyPut(
 }
 
 const SOURCE_CHANGED = 'The source object changed or was deleted after this was proposed.'
+
+interface ObjectAt {
+  driver: StorageDriver
+  bucket: string
+  key: string
+}
+
+/**
+ * A copy does not take along who may read the object, nor a KMS key. Passing the access on could
+ * open the new place without anyone having agreed, so it is said instead. In a plan that stops the
+ * step that deletes the original.
+ */
+async function warnOfLoss(
+  source: ObjectStat,
+  from: ObjectAt,
+  to: ObjectAt,
+  tally: Tally,
+): Promise<void> {
+  // The proposal says that this cannot always be seen.
+  const acl = await from.driver.getObjectAcl(from.bucket, from.key).catch(() => null)
+  if (acl) {
+    tally.warn(
+      'Some objects have access settings (ACL) of their own. The copies do not have them and follow their new bucket.',
+    )
+  }
+  const keyOf = (o: ObjectStat | null) => (o?.native as { SSEKMSKeyId?: string })?.SSEKMSKeyId
+  if (keyOf(source)) {
+    const copy = await to.driver.statObject(to.bucket, to.key).catch(() => null)
+    if (!keyOf(copy)) {
+      tally.warn('Some objects are encrypted with a KMS key. The copies are not.')
+    }
+  }
+}
 
 async function copyOne(
   item: CopyItem,
@@ -494,7 +531,8 @@ async function copyOne(
         sourceIfMatch: source.etag,
         storageClass,
       })
-    return writeObject(at, copy, ours)
+    await writeObject(at, copy, ours)
+    return warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
   }
   if (source.tagsUnreadable) tally.warn(`${item.key}: tags could not be read and were not copied.`)
   if (Object.keys(source.native ?? {}).some((k) => /^(expires|websiteredirect)/i.test(k))) {
@@ -527,6 +565,7 @@ async function copyOne(
         storageClass,
       })
     await writeObject(at, put, ours)
+    await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
   } finally {
     signal.removeEventListener('abort', stop)
     stream.destroy()

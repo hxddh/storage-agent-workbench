@@ -2,9 +2,10 @@
 import { classifyStorageError, isNotFound } from '../drivers/errors.js'
 import type { ListPage, ObjectStat, ObjectVersion, StorageDriver } from '../drivers/types.js'
 import { lifecycleImpact } from '../engine/rule-impact.js'
+import { judgeLifecycle, publicNow } from '../goals/evaluate.js'
 import { remedy } from '../goals/remedy.js'
-import { ruleText } from '../goals/scope.js'
-import { getGoal, storeOf } from '../goals/store.js'
+import { exceptionsFor, goalText, ruleText, versionsClash } from '../goals/scope.js'
+import { getGoal, listGoals, storeOf } from '../goals/store.js'
 import { resolveStorageProfile } from '../state/files.js'
 import { needsRestore } from '../storage/cost.js'
 import { publicStatements } from '../storage/policy-eval.js'
@@ -28,6 +29,7 @@ import type {
   Intent,
   Risk,
   SingleOp,
+  StepImpact,
 } from './types.js'
 
 export const MAX_ITEMS = 1000
@@ -41,6 +43,7 @@ export interface Resolved {
   notes: string[]
   /** Found while reading, on top of what the op itself implies. */
   risks?: Risk[]
+  impact?: StepImpact
   /** Versioning of the bucket that is written to. */
   keepsVersions: boolean
 }
@@ -260,6 +263,9 @@ function fixValue(
   }
 }
 
+/** So soon after the first, a second marker comes from the same delete. */
+const SENT_AGAIN_MS = 60_000
+
 /** All delete markers above the newest real version, or why the key cannot be restored. */
 async function markersToRemove(
   driver: StorageDriver,
@@ -279,12 +285,19 @@ async function markersToRemove(
     cursor = page.truncated ? page.nextCursor : undefined
   } while (cursor)
   if (!mine.some((v) => v.isLatest && v.isDeleteMarker)) return { reason: 'is not deleted' }
-  if (own && !mine.some((v) => v.isLatest && v.versionId === own)) {
+  const ownAt = mine.find((v) => v.versionId === own)?.lastModified
+  // A delete whose answer was lost is sent again, and leaves a second marker right above its own.
+  const since = mine.filter(
+    (v) => v.versionId !== own && (v.isLatest || (ownAt && v.lastModified > ownAt)),
+  )
+  const again = (v: ObjectVersion) =>
+    v.isDeleteMarker && ownAt && Date.parse(v.lastModified) - Date.parse(ownAt) < SENT_AGAIN_MS
+  if (own && !(ownAt && since.every(again))) {
     return { reason: 'was changed and deleted again since' }
   }
   const real = mine.filter((v) => !v.isDeleteMarker)
   if (real.length === 0) return { reason: 'has no older version left to restore' }
-  if (own) return { markers: [own] }
+  if (own) return { markers: [own, ...since.map((v) => v.versionId)] }
   const newestReal = real.reduce((a, b) => (a.lastModified >= b.lastModified ? a : b)).lastModified
   const markers = mine.filter(
     (v) => v.isDeleteMarker && (v.isLatest || v.lastModified >= newestReal),
@@ -350,11 +363,17 @@ export async function assertNoSuchBucket(driver: StorageDriver, bucket: string):
 }
 
 /** What the copies are stored as, where that is not simply "the same". */
-function classNote(from: StorageDriver, to: StorageDriver, storageClass?: string): string[] {
-  if (storageClass) return [`The copies are stored as ${storageClass}.`]
-  if (from.provider === to.provider) return []
+function copyNotes(from: StorageDriver, to: StorageDriver, storageClass?: string): string[] {
+  const own = ['aws', 'oss', 'cos'].includes(from.provider)
+    ? [
+        'Access settings (ACL) that single objects have of their own are not copied. Where they cannot be read, the receipt does not mention it.',
+      ]
+    : []
+  if (storageClass) return [`The copies are stored as ${storageClass}.`, ...own]
+  if (from.provider === to.provider) return own
   return [
     "The copies get the destination's default storage class, because providers name them differently.",
+    ...own,
   ]
 }
 
@@ -448,16 +467,41 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       const read = <S extends ConfigSection>(s: S) =>
         planned ? (planned.value as ConfigValues[S]) : sectionFrom(gov, s)
       if (section === 'acl') assertStandardAcl(before as string)
+      let goalRisks: Risk[] = []
+      let reached: StepImpact = {}
       const meet = () => {
-        const { value, notes: more } = remedy(
-          goal!,
-          { connection: driver.id, bucket, provider: driver.provider },
-          section,
-          read(section),
-          gov.versioning !== 'Disabled',
-        )
-        notes.push(...more)
-        return { title: ruleText(goal!.rule), value }
+        const place = { connection: driver.id, bucket, provider: driver.provider }
+        // One part can be impossible because of another goal. The rest is still worth doing.
+        const { rule } = goal!
+        const uploadsDays = rule.kind === 'cleanup' ? rule.uploadsDays : undefined
+        const keeps = uploadsDays
+          ? listGoals().find((g) => versionsClash(g, goal!, place))
+          : undefined
+        const can = keeps ? { ...goal!, rule: { kind: 'cleanup' as const, uploadsDays } } : goal!
+        const made = remedy(can, place, section, read(section), gov.versioning !== 'Disabled')
+        notes.push(...made.notes)
+        if (keeps) {
+          notes.push(`No rule for old versions is added, because of the goal "${goalText(keeps)}".`)
+        } else if (section === 'lifecycle') {
+          const { rules } = made.value as ConfigValues['lifecycle']
+          const after = judgeLifecycle(goal!, exceptionsFor(goal!, driver.id, bucket), {
+            ...gov,
+            lifecycleRules: rules,
+          })
+          const open = after.problems[0]?.message ?? after.unknown[0]
+          if (open) notes.push(`The bucket will still not surely meet this goal. ${open}`)
+        }
+        goalRisks = made.risks ?? []
+        if (rule.kind === 'private') {
+          const open = publicNow(goal!, place, gov)
+          if (open) reached = { publicNow: true }
+          notes.push(
+            open
+              ? 'Whoever reads this bucket without credentials today loses access, a website too.'
+              : 'Nothing that is seen here is public now. Should single objects be public, they no longer are.',
+          )
+        }
+        return { title: ruleText(can.rule), value: made.value }
       }
       const { title, value } =
         intent.type === 'fix'
@@ -474,7 +518,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       }
       if (driver.provider === 'minio') notes.push(...minioNotes(section, value))
       const op = configOp(section, before, value as ConfigValues[typeof section])
-      let risks: Risk[] = []
+      let risks: Risk[] = goalRisks
       if (section === 'lifecycle') {
         const old = (before as ConfigValues['lifecycle']).rules
         const impact = await lifecycleImpact(
@@ -487,12 +531,14 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         )
         notes.push(...impact.notes)
         risks = impact.risks
+        reached = { ...reached, ...impact.impact }
       }
       return {
         title: `${title} ${where}`,
         op,
         notes,
         risks,
+        ...(Object.keys(reached).length > 0 ? { impact: reached } : {}),
         keepsVersions: gov.versioning === 'Enabled',
       }
     }
@@ -620,7 +666,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           storageClass: intent.storageClass,
           skipped: 0,
         },
-        notes: [...notes, ...classNote(driver, dest, intent.storageClass)],
+        notes: [...notes, ...copyNotes(driver, dest, intent.storageClass)],
         risks: archiveRisk(dest, intent.storageClass),
         keepsVersions: await keepsVersions(dest, intent.destBucket),
       }
@@ -712,7 +758,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           storageClass: intent.storageClass,
           skipped,
         },
-        notes: [...notes, ...classNote(driver, dest, intent.storageClass)],
+        notes: [...notes, ...copyNotes(driver, dest, intent.storageClass)],
         risks: archiveRisk(dest, intent.storageClass),
         keepsVersions: await keepsVersions(dest, intent.destBucket),
       }

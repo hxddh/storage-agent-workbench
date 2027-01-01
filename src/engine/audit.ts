@@ -88,8 +88,8 @@ export interface AuditReport {
 
 export interface AuditOptions {
   bucket?: string
-  /** Default 100. */
-  maxBuckets?: number
+  /** No bucket is started after this. The report says how many were not checked. */
+  timeLimitMs?: number
   /** Objects sampled per bucket, default 1000. */
   sampleObjects?: number
   signal?: AbortSignal
@@ -98,7 +98,7 @@ export interface AuditOptions {
 const KIB = 1024
 const DAY_MS = 86_400_000
 const VERSION_SAMPLE = 500
-const CONCURRENCY = 4
+const CONCURRENCY = 6
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err))
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
@@ -656,20 +656,17 @@ export async function runAudit(
       reasons.push('The provider returned no buckets, so nothing was checked.')
   }
 
-  const targets = names.slice(0, Math.max(1, opts.maxBuckets ?? 100))
-  if (targets.length < names.length) {
-    reasons.push(`Only the first ${targets.length} of ${names.length} buckets were checked.`)
-  }
+  const until = Date.now() + (opts.timeLimitMs ?? Infinity)
   const sampleLimit = Math.max(1, opts.sampleObjects ?? 1000)
 
   const buckets: AuditedBucket[] = []
   let next = 0
   await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, targets.length) }, async () => {
-      while (next < targets.length) {
+    Array.from({ length: Math.min(CONCURRENCY, names.length) }, async () => {
+      while (next < names.length && (next === 0 || Date.now() < until)) {
         opts.signal?.throwIfAborted()
         const i = next++
-        const name = targets[i]!
+        const name = names[i]!
         buckets[i] = await auditBucket(driver, name, sampleLimit).catch((err) =>
           failedBucket(name, err),
         )
@@ -677,6 +674,11 @@ export async function runAudit(
     }),
   )
   opts.signal?.throwIfAborted()
+  if (buckets.length < names.length) {
+    reasons.push(
+      `Only ${buckets.length} of ${names.length} buckets were checked, because the time ran out.`,
+    )
+  }
 
   for (const b of buckets) {
     if (b.status === 'failed') reasons.push(`${b.bucket}: could not be read (${b.error}).`)

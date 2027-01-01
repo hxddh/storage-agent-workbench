@@ -1,15 +1,23 @@
 /** The one way the agent and MCP clients can ask for a cloud write. */
 import { z } from 'zod'
+import { ChangeError } from '../change/errors.js'
 import { INTENT_TYPES, parseIntent } from '../change/intent.js'
 import { type ChangeView, changeView, proposeGoal, proposePlan } from '../change/kernel.js'
-import { MAX_GOAL_STEPS, type StepRequest } from '../change/plan.js'
-import { type Actor, type ChangeReceipt, CONFIG_SECTIONS, FIX_IDS } from '../change/types.js'
+import type { StepRequest } from '../change/plan.js'
+import { groupsOf, rangesText, removalText } from '../change/summary.js'
+import {
+  type Actor,
+  type ChangeReceipt,
+  CONFIG_SECTIONS,
+  FIX_IDS,
+  type PlanStep,
+} from '../change/types.js'
 import { goalShape, parseGoal } from '../goals/input.js'
 
 export const PROPOSE_DESCRIPTION = `Propose what reaches the user's goal, as one plan the person approves once. This reads the current state and prepares exact diffs; nothing is written until then.
 goal: what will be true afterwards, in the user's words. reason: what you found that makes this necessary. steps: 1-20 changes, run in order; the run stops at the first step that fails. All steps are prepared against how things are now, so a step cannot use the result of an earlier one. solves: audit finding codes of that bucket that the step clears; they are checked again after the run. Fixes of the same bucket section are merged.
 Each step has a type:
-- goal (goalId): what this bucket needs to meet a goal of the person. Prefer this whenever a goal is not met; one step per bucket, up to 100 when all steps are of this type
+- goal (goalId): what is needed to meet a goal of the person. Prefer this whenever a goal is not met. Leave bucket out to cover every bucket that does not meet it, however many, in this one step; name a bucket, or only a connection, to cover less. Never list the buckets yourself
 - fix (fix, optional days, corsRule): enable_bpa, remove_public_policy, enable_encryption, add_abort_multipart_rule, add_noncurrent_expiration_rule, add_cors_rule
 - config (section, value, baseVersion): replace one whole section. Read it first with bucket_config and pass versions[section] as baseVersion.
   policy: policy JSON or null | cors: rule[] | lifecycle: {rules:[{id,status,prefix,transitions,expirationDays,...}]}, always the complete list | publicAccessBlock: 4 booleans or null | encryption: {algorithm,kmsKeyId} or null | referer: {allowEmpty,referers} or null | acl: private, public-read, public-read-write or authenticated-read
@@ -24,7 +32,7 @@ const TYPES = INTENT_TYPES.filter((t) => t !== 'put') as [string, ...string[]]
 const stepShape = {
   type: z.enum(TYPES),
   connection: z.string().optional(),
-  bucket: z.string().min(1),
+  bucket: z.string().optional().describe('Required, except for a goal step that covers all'),
   goalId: z.string().optional(),
   fix: z.enum(FIX_IDS).optional(),
   days: z.number().int().optional(),
@@ -58,7 +66,7 @@ const stepShape = {
 export const proposeShape = {
   goal: z.string().min(1),
   reason: z.string().optional(),
-  steps: z.array(z.object(stepShape)).min(1).max(MAX_GOAL_STEPS),
+  steps: z.array(z.object(stepShape)).min(1).max(100),
 }
 
 const proposeSchema = z.object(proposeShape)
@@ -80,7 +88,13 @@ function stepRequest(
     if (raw[k] === undefined || (raw[k] === null && !(k === 'value' && input.type === 'config')))
       delete raw[k]
   }
-  return { connectionId: connection || current, bucket, intent: parseIntent(raw), solves }
+  if (bucket?.trim()) {
+    return { connectionId: connection || current, bucket, intent: parseIntent(raw), solves }
+  }
+  if (input.type !== 'goal')
+    throw new ChangeError('invalid', `A ${input.type} step needs a bucket.`)
+  // All buckets of the goal, on whichever connection, unless one was named.
+  return { connectionId: connection || undefined, bucket: '', intent: parseIntent(raw), solves }
 }
 
 export async function propose(
@@ -122,10 +136,79 @@ export function proposeGoalFrom(input: z.infer<typeof proposeGoalSchema>, actor:
 function withoutLink(receipt: ChangeReceipt | undefined) {
   if (!receipt) return {}
   const { shareUrl: _link, observed: _observed, ...safe } = receipt
-  return { receipt: safe }
+  return { receipt: shortChecks(safe) }
 }
 
 const MAX_DIFF_LINES = 100
+/** From here on, steps that say the same are one entry. */
+const STEPS_ONE_BY_ONE = 20
+const NAMES_SHOWN = 20
+
+function stepsForModel(steps: PlanStep[]) {
+  if (steps.length <= STEPS_ONE_BY_ONE) {
+    return {
+      steps: steps.map(({ connectionId, bucket, title, status, solves, notes, receipt }, i) => ({
+        step: i + 1,
+        connectionId,
+        bucket,
+        title,
+        status,
+        solves,
+        notes,
+        ...withoutLink(receipt),
+      })),
+    }
+  }
+  const same = Map.groupBy(
+    groupsOf(steps).flatMap((g) => g.steps.map((i) => ({ i, title: g.title }))),
+    ({ i, title }) =>
+      JSON.stringify([
+        title,
+        steps[i]!.status,
+        steps[i]!.receipt?.error,
+        steps[i]!.receipt?.warnings,
+      ]),
+  )
+  return {
+    stepsTotal: steps.length,
+    stepGroups: [...same.values()].map((list) => {
+      const { status, receipt, notes, solves } = steps[list[0]!.i]!
+      return {
+        steps: rangesText(list.map(({ i }) => i + 1).sort((a, b) => a - b)),
+        count: list.length,
+        title: list[0]!.title,
+        status,
+        solves,
+        ...(list.length === 1 ? { notes } : {}),
+        buckets: list
+          .slice(0, NAMES_SHOWN)
+          .map(({ i }) => `${steps[i]!.connectionId}/${steps[i]!.bucket}`),
+        ...(list.length > NAMES_SHOWN ? { bucketsNotShown: list.length - NAMES_SHOWN } : {}),
+        ...(receipt?.error ? { error: receipt.error } : {}),
+        ...(receipt?.warnings ? { warnings: receipt.warnings } : {}),
+      }
+    }),
+  }
+}
+
+/** Results of a check that say the same are one line, so that the open ones are never cut off. */
+function shortChecks(receipt: ChangeReceipt) {
+  const checks = receipt.checks
+  if (!checks || checks.length <= STEPS_ONE_BY_ONE) return receipt
+  const order = ['open', 'unknown', 'solved']
+  return {
+    ...receipt,
+    checks: [...Map.groupBy(checks, (c) => `${c.code}\0${c.result}\0${c.message}`).values()]
+      .sort((a, b) => order.indexOf(a[0]!.result) - order.indexOf(b[0]!.result))
+      .map((list) => ({
+        code: list[0]!.code,
+        result: list[0]!.result,
+        message: list[0]!.message,
+        count: list.length,
+        buckets: list.slice(0, NAMES_SHOWN).map((c) => `${c.connectionId}/${c.bucket}`),
+      })),
+  }
+}
 
 /** The part of a change a model needs: no 1,000-item lists, no Terraform unless there is some. */
 export function changeForModel(change: ChangeView) {
@@ -144,22 +227,7 @@ export function changeForModel(change: ChangeView) {
       lines.length > MAX_DIFF_LINES
         ? `${lines.slice(0, MAX_DIFF_LINES).join('\n')}\n… ${lines.length - MAX_DIFF_LINES} more lines; the person sees all.`
         : rest.diff,
-    ...(op.kind === 'plan'
-      ? {
-          steps: op.steps.map(
-            ({ connectionId, bucket, title, status, solves, notes, receipt }, i) => ({
-              step: i + 1,
-              connectionId,
-              bucket,
-              title,
-              status,
-              solves,
-              notes,
-              ...withoutLink(receipt),
-            }),
-          ),
-        }
-      : {}),
+    ...(op.kind === 'plan' ? { ...stepsForModel(op.steps), effect: removalText(op.steps) } : {}),
     ...withoutLink(receipt),
     ...(receipt?.shareUrl ? { note: 'The link was created and shown to the person.' } : {}),
   }

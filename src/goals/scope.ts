@@ -143,7 +143,31 @@ export function contradiction(
   const keep = (g: GoalSpec) => (g.rule.kind === 'retention' ? (g.rule.keepDays ?? 0) : 0)
   const gone = (g: GoalSpec) =>
     g.rule.kind === 'retention' ? (g.rule.deleteAfterDays ?? Infinity) : Infinity
-  if (keep(a) <= gone(b) && keep(b) <= gone(a)) return false
+  return (keep(a) > gone(b) || keep(b) > gone(a)) && shareObjects(a, b, at)
+}
+
+/**
+ * One goal keeps objects for longer than the other lets old versions stay. An object that is
+ * replaced or deleted would be gone too early, so no change may add such a rule.
+ */
+export function versionsClash(
+  a: GoalSpec,
+  b: GoalSpec,
+  at?: { connection: string; bucket: string },
+): boolean {
+  const early = (x: GoalSpec, y: GoalSpec) =>
+    x.rule.kind === 'retention' &&
+    y.rule.kind === 'cleanup' &&
+    (x.rule.keepDays ?? 0) > (y.rule.oldVersionsDays ?? Infinity)
+  return (early(a, b) || early(b, a)) && shareObjects(a, b, at)
+}
+
+/** Some object is meant by both goals. */
+function shareObjects(
+  a: GoalSpec,
+  b: GoalSpec,
+  at?: { connection: string; bucket: string },
+): boolean {
   if (at && !(covers(a, at.connection, at.bucket) && covers(b, at.connection, at.bucket))) {
     return false
   }

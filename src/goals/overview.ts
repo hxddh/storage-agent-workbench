@@ -9,7 +9,7 @@ import { getDriver, listConnections } from '../drivers/registry.js'
 import type { BucketTotals, StorageDriver } from '../drivers/types.js'
 import { waitFor } from '../engine/space.js'
 import { redactSecrets } from '../safety/redact.js'
-import { evaluate, growthOf } from './evaluate.js'
+import { evaluate, growthOf, isPublic } from './evaluate.js'
 import { covers, exceptionsFor, goalText } from './scope.js'
 import {
   factsOf,
@@ -264,6 +264,8 @@ export interface BucketRow {
 export interface GoalResult extends Pick<Verdict, 'status' | 'notes' | 'reason'> {
   connection: string
   bucket: string
+  /** Anyone can read something in it now, and the goal says nobody should. */
+  publicNow?: true
   /** What is wrong, or why it is not known. */
   why: string[]
   checkedAt?: string
@@ -322,6 +324,9 @@ export function judge(goal: GoalSpec, facts: StoredFacts[]): GoalResult[] {
         connection: f.connection,
         bucket: f.bucket,
         status: v.status,
+        ...(goal.rule.kind === 'private' && isPublic(v.problems)
+          ? { publicNow: true as const }
+          : {}),
         why: v.status === 'unmet' ? v.problems.map((p) => p.message) : v.unknown,
         notes: v.notes,
         ...(v.reason ? { reason: v.reason } : {}),
@@ -329,7 +334,9 @@ export function judge(goal: GoalSpec, facts: StoredFacts[]): GoalResult[] {
       }
     })
   return once(all, (r) => r.status === 'unknown').sort(
-    (a, b) => order.indexOf(a.status) - order.indexOf(b.status),
+    (a, b) =>
+      order.indexOf(a.status) - order.indexOf(b.status) ||
+      Number(Boolean(b.publicNow)) - Number(Boolean(a.publicNow)),
   )
 }
 

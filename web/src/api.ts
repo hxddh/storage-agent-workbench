@@ -246,8 +246,17 @@ export const applyChange = (id: string, confirm: boolean, drop: number[] = []) =
 export const rejectChange = (id: string) =>
   post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/reject`)
 
-export const proposeUndo = (id: string) =>
-  post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/undo`)
+export interface UndoOptions {
+  /** 0-based steps of a plan. Without it, everything that can go back. */
+  steps?: number[]
+  /** Why these buckets need not meet the goal the change was made for. */
+  exception?: string
+  /** Removes the goals it was made for instead. */
+  removeGoals?: boolean
+}
+
+export const proposeUndo = (id: string, opts: UndoOptions = {}) =>
+  post<ChangeView>(`/api/changes/${encodeURIComponent(id)}/undo`, opts)
 
 /** Sends the content of a proposed upload. XHR, because fetch cannot report upload progress. */
 export function putChangeContent(

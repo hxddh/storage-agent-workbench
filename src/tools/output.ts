@@ -12,6 +12,13 @@ function arraysIn(node: unknown, path: string, out: Array<{ path: string; list: 
   for (const [k, v] of Object.entries(node as Node)) arraysIn(v, path ? `${path}.${k}` : k, out)
 }
 
+/** What a list itself takes, without the lists inside it, which can be cut on their own. */
+function ownSize(list: unknown[]): number {
+  return JSON.stringify(list, (_k, v) =>
+    Array.isArray(v) && v !== list && v.length > 1 ? undefined : v,
+  ).length
+}
+
 function clipStrings(node: unknown): void {
   if (!node || typeof node !== 'object') return
   for (const [k, v] of Object.entries(node)) {
@@ -37,7 +44,7 @@ export function toolText(value: unknown): string {
       arraysIn(plain, '', lists)
       const biggest = lists
         .filter((l) => l.list.length > 1)
-        .map((l) => ({ ...l, size: JSON.stringify(l.list).length }))
+        .map((l) => ({ ...l, size: ownSize(l.list) }))
         .sort((a, b) => b.size - a.size || b.path.length - a.path.length)[0]
       if (!biggest) break
       if (!total.has(biggest.list)) {

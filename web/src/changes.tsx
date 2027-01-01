@@ -30,6 +30,7 @@ import {
   rejectChange,
   saveGoal,
   serverText,
+  type UndoOptions,
 } from './api'
 import {
   ACTOR,
@@ -48,8 +49,8 @@ import type { ChangeStatus, ChangeView, GoalInput } from './types'
 /** Shown before they run even without a risk: one click changes a whole bucket or many objects. */
 const SHOW_FIRST = new Set<ChangeRequest['intent']['type']>(['config', 'fix', 'storage_class'])
 
-/** One plan is one decision, so it stays short enough to be read. */
-export const MAX_FIX = 100
+/** As many buckets as one plan takes. Those that get the same change are shown as one. */
+export const MAX_FIX = 1000
 
 export interface UploadRequest {
   conn: string
@@ -83,7 +84,8 @@ export interface ChangeApi {
   ) => Promise<Array<ChangeView | null>>
   /** Shows a stored change: to decide on it, or to see how it went. */
   open: (id: string) => void
-  undo: (id: string, dialog?: number) => Promise<void>
+  /** `steps`: only these of a plan. `dialog`: the one it was asked in. */
+  undo: (id: string, steps?: number[], dialog?: number) => Promise<void>
 }
 
 const ChangesContext = createContext<ChangeApi | null>(null)
@@ -135,6 +137,8 @@ export function useChangeFlow(
     setQueue(live.current)
   }, [])
   const lastKey = useRef(0)
+  /** An undo that waits for what shall become of the goals behind the change. */
+  const [choice, setChoice] = useState<UndoChoice | null>(null)
   /** Changes this window started in the background, to report when they end. */
   const background = useRef(new Set<string>())
   const latest = useRef({ lang, notify })
@@ -207,13 +211,29 @@ export function useChangeFlow(
     }
 
     /** Tells how background work ended. Does nothing while it runs, or if that was told already. */
+    const reading = new Map<string, boolean>()
     const reportEnd = (id: string) => {
-      void fetchChange(id).then((c) => {
-        const entry = live.current.find((e) => e.changes[0]?.id === id)
-        if (c.status === 'applying') {
-          if (entry) patch(entry.key, { changes: [c] })
-        } else if (background.current.delete(id)) tell(c, entry?.key)
-      }, error)
+      // The steps of a long plan end faster than it can be read, so one look covers several.
+      if (reading.has(id)) return void reading.set(id, true)
+      reading.set(id, false)
+      const next = () => {
+        const again = reading.get(id)
+        reading.delete(id)
+        if (again) reportEnd(id)
+      }
+      void fetchChange(id).then(
+        (c) => {
+          const entry = live.current.find((e) => e.changes[0]?.id === id)
+          if (c.status === 'applying') {
+            if (entry) patch(entry.key, { changes: [c] })
+          } else if (background.current.delete(id)) tell(c, entry?.key)
+          next()
+        },
+        (err) => {
+          error(err)
+          next()
+        },
+      )
     }
 
     const finish = async (key: number, work: () => Promise<ChangeView>, quiet?: boolean) => {
@@ -333,9 +353,31 @@ export function useChangeFlow(
     }
 
     /** `key`: the dialog it was asked in, which stays when it is refused. */
-    const undo = async (id: string, key?: number) => {
+    const undo = async (id: string, steps?: number[], key?: number) => {
       try {
-        let change = await proposeUndo(id)
+        const original = await fetchChange(id)
+        const asked = steps?.flatMap((i) => original.op.steps?.[i]?.solves ?? [])
+        const goals = (original.behind ?? []).filter((g) => !asked || asked.includes(g.id))
+        if (goals.length > 0) {
+          const buckets = (original.op.steps ?? [original])
+            .filter((s, i) => (!steps || steps.includes(i)) && !s.undoneBy && ran(s))
+            .map((s) => s.bucket)
+          setChoice({
+            goals: goals.map((g) => g.text),
+            buckets: [...new Set(buckets)],
+            go: (opts) => propose(id, { ...opts, steps }, key),
+          })
+        } else await propose(id, { steps }, key)
+      } catch (err) {
+        error(err)
+      }
+    }
+
+    /** False if it was refused, so that the person can choose again. */
+    const propose = async (id: string, opts: UndoOptions, key?: number): Promise<boolean> => {
+      try {
+        let change = await proposeUndo(id, opts)
+        setChoice(null)
         if (key !== undefined) close(key)
         // Like the original change, undoing it is shown before it runs.
         if (
@@ -344,9 +386,11 @@ export function useChangeFlow(
         ) {
           change = await applyChange(change.id, false)
         }
-        await decide(change)
+        void decide(change)
+        return true
       } catch (err) {
         error(err)
+        return false
       }
     }
 
@@ -480,7 +524,7 @@ export function useChangeFlow(
             {first.undoable && (
               <button
                 type="button"
-                onClick={() => void api.undo(first.id, entry.key)}
+                onClick={() => void api.undo(first.id, undefined, entry.key)}
                 className={`${btn} flex items-center gap-1.5`}
                 style={edge}
               >
@@ -531,6 +575,7 @@ export function useChangeFlow(
               change={first}
               dropped={entry.dropped}
               onDrop={busy ? undefined : (dropped) => flow.patch(entry.key, { dropped })}
+              onUndo={(only) => void api.undo(first.id, only, entry.key)}
             />
           )}
           {upload && (
@@ -544,7 +589,142 @@ export function useChangeFlow(
       </Dialog>
     ) : null
 
-  return { api, dialog, dialogOpen: Boolean(entry) }
+  return {
+    api,
+    dialog: (
+      <>
+        {dialog}
+        {choice && <UndoDialog lang={lang} {...choice} onClose={() => setChoice(null)} />}
+      </>
+    ),
+    dialogOpen: Boolean(entry || choice),
+  }
+}
+
+interface UndoChoice {
+  goals: string[]
+  buckets: string[]
+  go: (opts: UndoOptions) => Promise<boolean>
+}
+
+/** A single change, or a step of a plan, that wrote something. */
+const ran = (s: { status: string }) => s.status === 'applied' || s.status === 'partial'
+
+/** What was done for a goal cannot be taken back while the goal stands. So this asks which of them goes. */
+function UndoDialog(props: UndoChoice & { lang: Lang; onClose: () => void }) {
+  const { goals, buckets } = props
+  const zh = props.lang === 'zh'
+  const [remove, setRemove] = useState(false)
+  const [reason, setReason] = useState('')
+  const [busy, setBusy] = useState(false)
+  const ready = !busy && (remove || reason.trim() !== '')
+  const names =
+    buckets.length > 3
+      ? zh
+        ? `${buckets.length} 个桶`
+        : `${buckets.length} buckets`
+      : buckets.join(zh ? '、' : ', ')
+  const go = async () => {
+    if (!ready) return
+    setBusy(true)
+    // The dialog is gone when it worked.
+    if (!(await props.go(remove ? { removeGoals: true } : { exception: reason.trim() })))
+      setBusy(false)
+  }
+  const option = (value: boolean, title: string, text: string) => (
+    <label className="flex items-start gap-2.5">
+      <input
+        type="radio"
+        name="undo-goal"
+        checked={remove === value}
+        onChange={() => setRemove(value)}
+        className="mt-0.5 h-3.5 w-3.5 shrink-0"
+      />
+      <span className="min-w-0">
+        <span className="block font-semibold">{title}</span>
+        <span className="block" style={{ color: 'var(--text-muted)' }}>
+          {text}
+        </span>
+      </span>
+    </label>
+  )
+  return (
+    <Dialog
+      testId="undo-dialog"
+      label={zh ? '撤销' : 'Undo'}
+      title={<span className="truncate">{zh ? `撤销：${names}` : `Undo: ${names}`}</span>}
+      width="max-w-lg"
+      closable={!busy}
+      onClose={props.onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={props.onClose}
+            className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            {zh ? '取消' : 'Cancel'}
+          </button>
+          <button
+            type="submit"
+            form="undo-form"
+            disabled={!ready}
+            className="btn-accent rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-60"
+          >
+            {busy ? (zh ? '正在准备…' : 'Preparing…') : zh ? '查看撤销内容' : 'Show what goes back'}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="undo-form"
+        className="flex-1 space-y-4 overflow-y-auto p-5 text-xs leading-relaxed"
+        onSubmit={(e) => {
+          e.preventDefault()
+          void go()
+        }}
+      >
+        <div>
+          {zh ? '这是为了下面的目标做的修改：' : 'This was done for:'}
+          {goals.map((g) => (
+            <div key={g} className="break-words font-semibold">
+              {serverText(g)}
+            </div>
+          ))}
+        </div>
+        {option(
+          false,
+          zh ? '只把这里设为例外' : 'Make an exception here',
+          zh ? '目标继续管其他桶。' : 'The goal still covers every other bucket.',
+        )}
+        {!remove && (
+          <input
+            data-autofocus
+            value={reason}
+            maxLength={200}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder={zh ? '为什么是例外，例如：官网要公开' : 'Why, e.g. a public website'}
+            aria-label={zh ? '例外的理由' : 'Reason for the exception'}
+            className="ml-6 w-[calc(100%-1.5rem)] rounded-lg border bg-transparent px-3 py-2 outline-none"
+            style={{ borderColor: 'var(--border-strong)' }}
+          />
+        )}
+        {option(
+          true,
+          goals.length > 1
+            ? zh
+              ? '移除这些目标'
+              : 'Remove these goals'
+            : zh
+              ? '移除这个目标'
+              : 'Remove this goal',
+          zh ? '之后不再检查任何桶。' : 'No bucket is checked for it any more.',
+        )}
+      </form>
+    </Dialog>
+  )
 }
 
 const LISTED = 200

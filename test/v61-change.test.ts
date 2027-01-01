@@ -150,13 +150,13 @@ describe('configuration', () => {
     const before = await version('publicAccessBlock')
     const done = await run({ type: 'fix', fix: 'enable_bpa' })
     expect(done).toMatchObject({ status: 'applied', receipt: { verified: 'verified' } })
-    const undo = await proposeUndo(done.id, 'human')
+    const undo = await proposeUndo(done.id, { actor: 'human' })
     expect(undo.undoOf).toBe(done.id)
     expect(undo.needsConfirm).toBe(true) // turning protection off again is a risk
     expect((await apply(undo.id)).status).toBe('applied')
     expect(await version('publicAccessBlock')).toBe(before)
     expect(changeView(getChange(done.id)!)).toMatchObject({ undoneBy: undo.id, undoable: false })
-    await expect(proposeUndo(done.id, 'human')).rejects.toMatchObject({ code: 'state' })
+    await expect(proposeUndo(done.id, { actor: 'human' })).rejects.toMatchObject({ code: 'state' })
   })
 
   it('refuses a stale base version', async () => {
@@ -193,7 +193,9 @@ describe('configuration', () => {
   it('refuses to undo over a later edit', async () => {
     const done = await run({ type: 'fix', fix: 'enable_bpa' })
     await driver().putBucketPublicAccessBlock(LAKE, null)
-    await expect(proposeUndo(done.id, 'human')).rejects.toMatchObject({ code: 'conflict' })
+    await expect(proposeUndo(done.id, { actor: 'human' })).rejects.toMatchObject({
+      code: 'conflict',
+    })
   })
 
   it('refuses to change a section it cannot read', async () => {
@@ -287,9 +289,9 @@ describe('what can go wrong with a decision', () => {
   it('applies and undoes a change once each', async () => {
     const done = await run({ type: 'tags', key: CSV, tags: { a: '1' } })
     await expect(apply(done.id)).rejects.toMatchObject({ code: 'state' })
-    const undo = await proposeUndo(done.id, 'human')
+    const undo = await proposeUndo(done.id, { actor: 'human' })
     expect((await apply(undo.id)).status).toBe('applied')
-    await expect(proposeUndo(done.id, 'human')).rejects.toThrow(/already been undone/)
+    await expect(proposeUndo(done.id, { actor: 'human' })).rejects.toThrow(/already been undone/)
     await expect(apply(done.id)).rejects.toMatchObject({ code: 'state' })
   })
 
@@ -341,7 +343,7 @@ describe('what can go wrong with a decision', () => {
   it('says that discarded uploads cannot come back', async () => {
     const done = await run({ type: 'abort_multiparts', olderThanHours: 0 })
     expect(codes(done)).toContain('data_loss')
-    await expect(proposeUndo(done.id, 'human')).rejects.toThrow()
+    await expect(proposeUndo(done.id, { actor: 'human' })).rejects.toThrow()
   })
 })
 
@@ -361,7 +363,9 @@ describe('objects', () => {
   it('undoes a delete in a versioned bucket, and says why it cannot elsewhere', async () => {
     const done = await run({ type: 'delete', items: [{ key: CSV }] })
     expect(await exists(CSV)).toBe(false)
-    expect((await apply((await proposeUndo(done.id, 'human')).id)).status).toBe('applied')
+    expect((await apply((await proposeUndo(done.id, { actor: 'human' })).id)).status).toBe(
+      'applied',
+    )
     expect(await exists(CSV)).toBe(true)
 
     await put('gone', 'x', CDN)
