@@ -587,7 +587,7 @@ describe('when an answer was lost', () => {
     size: 1,
     lastModified: at,
   })
-  const undoDelete = async (second: string) => {
+  const undoDelete = async (second: string, between: Array<ReturnType<typeof version>> = []) => {
     add('a', { versioning: 'Enabled' })
     vi.spyOn(proto, 'statObject').mockResolvedValue({ key: 'k', size: 1, etag: 'e' } as never)
     vi.spyOn(proto, 'deleteObjects').mockResolvedValue({
@@ -613,6 +613,7 @@ describe('when an answer was lost', () => {
     list.mockResolvedValue({
       versions: [
         version('m2', true, second, true),
+        ...between,
         version('m1', true, '2026-01-02T00:00:00Z'),
         version('v1', false, '2026-01-01T00:00:00Z'),
       ],
@@ -624,6 +625,11 @@ describe('when an answer was lost', () => {
   it('a delete that was sent twice is taken back with both markers', async () => {
     const undo = await undoDelete('2026-01-02T00:00:03Z')
     expect(undo.op).toMatchObject({ items: [{ key: 'k', markerVersionIds: ['m1', 'm2'] }] })
+  })
+
+  it('nor when somebody wrote and deleted a new version in the same second', async () => {
+    const at = '2026-01-02T00:00:00Z'
+    await expect(undoDelete(at, [version('v2', false, at)])).rejects.toThrow(/deleted again since/)
   })
 
   it('a later delete by somebody else is not', async () => {
