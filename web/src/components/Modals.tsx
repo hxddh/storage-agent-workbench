@@ -531,6 +531,9 @@ const originOf = (url: string) => {
   }
 }
 
+/** No model has this name. */
+const OTHER_MODEL = '\n'
+
 // ── 2. AI Model & Preferences Modal (China + Global + Local Ollama + Privacy) ────────────────
 export function ModelSetupModal(props: {
   lang: Lang
@@ -549,6 +552,12 @@ export function ModelSetupModal(props: {
 }) {
   const [selectedId, setSelectedId] = useState('')
   const [modelId, setModelId] = useState('')
+  /** Chosen by the person, now or earlier. A suggestion gives way to a better one. */
+  const [chosen, setChosen] = useState(false)
+  /** What the provider has now. Empty: not read, so the name is typed. */
+  const [offered, setOffered] = useState<string[]>([])
+  const [typing, setTyping] = useState(false)
+  const listRead = useRef(0)
   const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [testRes, setTestRes] = useState<{ ok: boolean; msg: string } | null>(null)
@@ -560,13 +569,13 @@ export function ModelSetupModal(props: {
   const openRef = useRef(props.open)
   openRef.current = props.open
   const { presets, current } = props
-  const latest = useRef({ presets, current })
-  latest.current = { presets, current }
+  const latest = useRef({ presets, current, readModels })
+  latest.current = { presets, current, readModels }
 
   // Opens on what is configured, not on a suggestion.
   useEffect(() => {
     if (!props.open) return
-    const { presets, current } = latest.current
+    const { presets, current, readModels } = latest.current
     const p = current
       ? (presets.find(
           (x) =>
@@ -579,8 +588,12 @@ export function ModelSetupModal(props: {
       : presets[0]
     if (!p) return
     setSelectedId(p.id)
-    setModelId(current?.model ?? p.defaultModel)
+    setModelId(current?.model ?? p.models[0] ?? '')
+    setChosen(Boolean(current))
     setBaseUrl(current ? current.baseUrl : p.baseUrl || '')
+    setOffered([])
+    setTyping(false)
+    if (current?.keySource) void readModels(p, { baseUrl: current.baseUrl, chosen: true })
   }, [props.open])
 
   useEffect(() => {
@@ -598,6 +611,40 @@ export function ModelSetupModal(props: {
     }
   }, [props.open])
 
+  const askProvider = (p: ModelPreset, key: string, url: string) =>
+    apiJson<{
+      ok: boolean
+      latencyMs?: number
+      models?: string[]
+      defaultModel?: string
+      message?: string
+      error?: string
+      hint?: string
+    }>('/api/test-model', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: p.provider,
+        apiKey: key.trim() || undefined,
+        baseUrl: url.trim() || undefined,
+      }),
+    })
+
+  /** Fills the list. A failure is only shown when the person asks for a check. */
+  async function readModels(
+    p: ModelPreset,
+    at: { baseUrl: string; apiKey?: string; chosen: boolean },
+  ) {
+    const own = ++listRead.current
+    const r = await askProvider(p, at.apiKey ?? '', at.baseUrl).catch(() => null)
+    if (!openRef.current || own !== listRead.current) return
+    offer(r?.ok ? r : {}, at.chosen)
+  }
+
+  function offer(r: { models?: string[]; defaultModel?: string }, keep: boolean) {
+    setOffered(r.models ?? [])
+    if (!keep && r.defaultModel) setModelId(r.defaultModel)
+  }
+
   if (!props.open) return null
   const preset = props.presets.find((p) => p.id === selectedId) || props.presets[0]
   const zh = props.lang === 'zh'
@@ -611,11 +658,35 @@ export function ModelSetupModal(props: {
   // The keys of the other providers can also come from the environment, so only the server knows.
   const needsKey = preset?.provider === 'compatible' && preset.needsKey && !hasKey && !apiKey.trim()
 
+  const savedFor = (p: ModelPreset, url: string) =>
+    props.savedKeys.includes(url.trim() ? `${p.provider} ${originOf(url)}` : p.provider)
+
   const pickPreset = (p: ModelPreset) => {
     setSelectedId(p.id)
-    setModelId(p.defaultModel)
+    setModelId(p.models[0] ?? '')
+    setChosen(false)
     setBaseUrl(p.baseUrl || '')
     setTestRes(null)
+    setOffered([])
+    setTyping(false)
+    listRead.current++
+    if (!p.needsKey || savedFor(p, p.baseUrl || '')) {
+      void readModels(p, { baseUrl: p.baseUrl || '', chosen: false })
+    }
+  }
+
+  /**
+   * Once a field is complete, and not while it is typed: a key must not go to half an address. The
+   * short wait is for a click on another provider, which the key was then meant for.
+   */
+  const fieldDone = () => {
+    if (!preset || testing || !(apiKey.trim() || hasKey || !preset.needsKey)) return
+    const own = ++listRead.current
+    setTimeout(() => {
+      if (openRef.current && own === listRead.current) {
+        void readModels(preset, { baseUrl, apiKey, chosen })
+      }
+    }, 300)
   }
 
   const handleTest = async () => {
@@ -623,22 +694,10 @@ export function ModelSetupModal(props: {
     setTesting(true)
     setTestRes(null)
     try {
-      const r = await apiJson<{
-        ok: boolean
-        latencyMs?: number
-        models?: string[]
-        message?: string
-        error?: string
-        hint?: string
-      }>('/api/test-model', {
-        method: 'POST',
-        body: JSON.stringify({
-          provider: preset.provider,
-          apiKey: apiKey.trim() || undefined,
-          baseUrl: baseUrl.trim() || undefined,
-        }),
-      })
+      const own = ++listRead.current
+      const r = await askProvider(preset, apiKey, baseUrl)
       if (!openRef.current) return
+      if (own === listRead.current) offer(r.ok ? r : {}, chosen)
       const okMsg =
         (r.message && serverText(r.message)) ||
         (zh
@@ -661,9 +720,9 @@ export function ModelSetupModal(props: {
   }
 
   const handleSave = async () => {
-    if (!preset || saving || needsKey) return
+    const finalModel = modelId.trim()
+    if (!preset || saving || needsKey || !finalModel) return
     setSaving(true)
-    const finalModel = modelId.trim() || preset.defaultModel
     try {
       await apiJson('/api/config', {
         method: 'POST',
@@ -748,14 +807,41 @@ export function ModelSetupModal(props: {
         )}
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          <input
-            value={modelId}
-            onChange={(e) => setModelId(e.target.value)}
-            list="model-suggestions"
-            placeholder={zh ? '模型 ID' : 'Model ID'}
-            className={`font-mono-num ${INPUT_CLS}`}
-            style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
-          />
+          {offered.length > 0 && !typing ? (
+            <select
+              aria-label={zh ? '模型' : 'Model'}
+              value={modelId}
+              onChange={(e) => {
+                if (e.target.value === OTHER_MODEL) return setTyping(true)
+                setModelId(e.target.value)
+                setChosen(true)
+              }}
+              className={`font-mono-num ${INPUT_CLS}`}
+              style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+            >
+              {!offered.includes(modelId) && (
+                <option value={modelId}>{modelId || (zh ? '请选择模型' : 'Choose a model')}</option>
+              )}
+              {offered.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+              <option value={OTHER_MODEL}>{zh ? '输入其他名称…' : 'Type another name…'}</option>
+            </select>
+          ) : (
+            <input
+              value={modelId}
+              onChange={(e) => {
+                setModelId(e.target.value)
+                setChosen(true)
+              }}
+              list="model-suggestions"
+              placeholder={zh ? '模型 ID' : 'Model ID'}
+              className={`font-mono-num ${INPUT_CLS}`}
+              style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+            />
+          )}
           <datalist id="model-suggestions">
             {(preset?.models || []).map((m) => (
               <option key={m} value={m} />
@@ -765,6 +851,7 @@ export function ModelSetupModal(props: {
             type="password"
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
+            onBlur={fieldDone}
             placeholder={
               hasKey
                 ? zh
@@ -786,7 +873,11 @@ export function ModelSetupModal(props: {
         {(preset?.provider === 'compatible' || baseUrl) && (
           <input
             value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
+            onChange={(e) => {
+              setBaseUrl(e.target.value)
+              setOffered([])
+            }}
+            onBlur={fieldDone}
             placeholder={zh ? '接口地址 Base URL (https://.../v1)' : 'Base URL (https://.../v1)'}
             className={`w-full font-mono-num ${INPUT_CLS}`}
             style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
@@ -801,6 +892,14 @@ export function ModelSetupModal(props: {
             {zh
               ? `还没有为 ${originOf(baseUrl) || preset?.label} 保存过密钥，请填写。其他地址的密钥不会发给它。`
               : `No key is saved for ${originOf(baseUrl) || preset?.label}. Enter one: keys of other addresses are never sent to it.`}
+          </div>
+        )}
+
+        {offered.length > 0 && modelId.trim() && !offered.includes(modelId.trim()) && (
+          <div data-testid="model-gone" className="text-[12px] text-amber-700 dark:text-amber-300">
+            {zh
+              ? `服务商的列表里没有模型 ${modelId}，它可能已下线。请从列表中另选一个。`
+              : `The provider does not list the model ${modelId}. It may have been retired. Choose another one from the list.`}
           </div>
         )}
 
@@ -828,7 +927,7 @@ export function ModelSetupModal(props: {
           </button>
           <button
             type="button"
-            disabled={saving || needsKey}
+            disabled={saving || needsKey || !modelId.trim()}
             onClick={() => void handleSave()}
             className="btn-primary rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-50"
           >

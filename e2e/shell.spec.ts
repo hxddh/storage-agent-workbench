@@ -159,6 +159,45 @@ test('a failed model test shows the hint', async ({ page, open }) => {
   await expect(dialog(page).getByText('HTTP 401 — Check the key')).toBeVisible()
 })
 
+test('the model is picked from what the provider offers', async ({ page, open }) => {
+  await patchJson(page, '**/api/state', (state) => {
+    state.modelSettings = {
+      provider: 'anthropic',
+      model: 'claude-old',
+      baseUrl: '',
+      keySource: 'saved',
+    }
+    state.savedKeys = ['anthropic']
+  })
+  const asked: string[] = []
+  await page.route('**/api/test-model', (route) => {
+    const { provider, apiKey } = route.request().postDataJSON()
+    asked.push(`${provider} ${apiKey ?? ''}`.trim())
+    const json =
+      provider === 'openai'
+        ? { ok: true, models: ['gpt-9-luna', 'gpt-9-sol'], defaultModel: 'gpt-9-sol' }
+        : { ok: true, models: ['claude-sonnet-9'], defaultModel: 'claude-sonnet-9' }
+    return route.fulfill({ json })
+  })
+  await open()
+  await page.keyboard.press('ControlOrMeta+Comma')
+  // A saved model that is gone stays visible, with a warning, until another one is chosen.
+  const model = dialog(page).getByLabel('模型', { exact: true })
+  await expect(model).toHaveValue('claude-old')
+  await expect(dialog(page).getByTestId('model-gone')).toBeVisible()
+  await model.selectOption('claude-sonnet-9')
+  await expect(dialog(page).getByTestId('model-gone')).toHaveCount(0)
+  // Another provider: nothing is asked before its key is complete.
+  await dialog(page).getByRole('button', { name: 'OpenAI', exact: true }).click()
+  const key = dialog(page).locator('input[type="password"]')
+  await key.fill('new-key')
+  await key.blur()
+  await expect(model).toHaveValue('gpt-9-sol')
+  expect(asked).toEqual(['anthropic', 'openai new-key'])
+  await model.selectOption({ label: '输入其他名称…' })
+  await expect(dialog(page).getByPlaceholder('模型 ID')).toHaveValue('gpt-9-sol')
+})
+
 test('the model form shows the real settings and asks for a key for a new address', async ({
   page,
   open,
