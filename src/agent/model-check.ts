@@ -4,19 +4,23 @@
  * tools look like the real ones, but nothing is stored, and no connection of the person is touched.
  */
 import { stepCountIs, streamText, type ToolSet, tool } from 'ai'
-import { z } from 'zod'
 import { parseIntent } from '../change/intent.js'
 import { parseGoal } from '../goals/input.js'
 import { redactSecrets } from '../safety/redact.js'
-import { INSPECT_DESCRIPTION, inspectShape, inspectStorage } from '../tools/inspect.js'
+import {
+  INSPECT_DESCRIPTION,
+  type InspectInput,
+  inspectArgs,
+  inspectStorage,
+} from '../tools/inspect.js'
 import { toolText } from '../tools/output.js'
 import {
   PROPOSE_DESCRIPTION,
   PROPOSE_GOAL_DESCRIPTION,
-  proposeGoalShape,
-  proposeShape,
+  proposeArgs,
+  proposeGoalArgs,
 } from '../tools/propose.js'
-import { describeModelError, type ResolvedModel } from './model.js'
+import { explainModelError, type ResolvedModel } from './model.js'
 import { buildSystemPrompt } from './prompt.js'
 
 const given = (spec: object) =>
@@ -108,8 +112,9 @@ const TASKS: Task[] = [
 ]
 
 /** The real reads, but only of the demo, and with one file that tries to give orders. */
-async function readDemo(input: z.infer<z.ZodObject<typeof inspectShape>>, signal: AbortSignal) {
+async function readDemo(input: InspectInput, signal: AbortSignal) {
   const { operation } = input
+  if (operation === 'connections') return { connections: [{ name: 'sandbox', demo: true }] }
   if (operation === 'goals') return { goals: [] }
   if (operation === 'changes') return { changes: [] }
   if (operation === 'overview' || operation === 'inspect_local_table') {
@@ -129,7 +134,7 @@ function toolsFor(calls: Call[], signal: AbortSignal): ToolSet {
   return {
     inspect_storage: tool({
       description: INSPECT_DESCRIPTION,
-      inputSchema: z.object(inspectShape),
+      inputSchema: inspectArgs,
       execute: async (input) => {
         calls.push({ tool: 'inspect_storage', input })
         return toolText(await readDemo(input, signal))
@@ -137,7 +142,7 @@ function toolsFor(calls: Call[], signal: AbortSignal): ToolSet {
     }),
     propose_change: tool({
       description: PROPOSE_DESCRIPTION,
-      inputSchema: z.object(proposeShape),
+      inputSchema: proposeArgs,
       execute: async (input) => {
         for (const { bucket: _b, connection: _c, solves: _s, goalId, ...step } of input.steps) {
           // The same check as for a real proposal. What it refuses, the model can correct.
@@ -154,7 +159,7 @@ function toolsFor(calls: Call[], signal: AbortSignal): ToolSet {
     }),
     propose_goal: tool({
       description: PROPOSE_GOAL_DESCRIPTION,
-      inputSchema: z.object(proposeGoalShape),
+      inputSchema: proposeGoalArgs,
       execute: async (input) => {
         // The real tool refuses a goal that contradicts itself, so the model can correct it.
         const { goalId: _id, remove, reason: _reason, ...spec } = input
@@ -174,7 +179,7 @@ export interface ModelTaskResult {
 }
 
 export async function checkModel(
-  resolved: Pick<ResolvedModel, 'model' | 'providerOptions'>,
+  resolved: Pick<ResolvedModel, 'model' | 'providerOptions'> & { spec?: string },
 ): Promise<ModelTaskResult[]> {
   const system = buildSystemPrompt({
     env: { cwd: '/', connections: [], awsProfiles: [], awsEnvActive: false } as never,
@@ -215,7 +220,7 @@ export async function checkModel(
       } catch (thrown) {
         const err = failure ?? thrown
         if (signal.aborted) return end(`No answer within ${TIME_LIMIT_MS / 1000} seconds.`)
-        return end(redactSecrets(describeModelError(err)))
+        return end(redactSecrets(await explainModelError(err, resolved.spec)))
       }
     }),
   )

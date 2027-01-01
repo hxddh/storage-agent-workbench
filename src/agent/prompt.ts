@@ -8,22 +8,12 @@ export function buildSystemPrompt(params: {
   skills: SkillSummary[]
   globalMemory: string
   projectContext: string
-  workbenchContext?: string
   /** The connection of this conversation. */
   connection?: string
   mode: SafetyMode
   isSubagent?: boolean
 }): string {
-  const {
-    env,
-    skills,
-    globalMemory,
-    projectContext,
-    workbenchContext,
-    connection,
-    mode,
-    isSubagent,
-  } = params
+  const { env, skills, globalMemory, projectContext, connection, mode, isSubagent } = params
   const list = (items: string[]) => (items.length > 0 ? items.join(', ') : '(none)')
   const lines = [
     `connections: ${list(env.connections.map((c) => `${c.name} (${c.provider}, ${c.region}${c.defaultBucket ? `, bucket ${c.defaultBucket}` : ''}${c.isDefault ? ', default' : ''})`))}`,
@@ -42,12 +32,12 @@ export function buildSystemPrompt(params: {
 1. Work toward the person's goal. Look first: use inspect_storage for facts; never guess configuration, prices, schemas or the cause of a 403.
 2. Say what you did not see. Results mark themselves partial, sampled, capped or unreadable. Repeat that, and never call something safe, empty or healthy on the strength of it.
 3. Use the connection the person names, else the current one, else the default one, and say which one an answer is about. Never answer from another connection without saying so.
-4. Buckets can hold billions of objects. Take totals from "space", never by listing. To look inside a large bucket, ask which folder matters.
+4. Buckets can hold billions of objects. Take totals from "space", never by listing. To find objects by age, size, name or class, use "find". To look inside a large bucket, ask which folder matters.
 5. Load the matching skill before specialised work.
 6. ${
       isSubagent
         ? 'You are a read-only subagent. Finish the given task and report verified facts and what you could not check.'
-        : `To write, call propose_change once with ONE plan holding every step the goal needs, instead of several proposals. Set "goal" to what the person wants, "reason" to the evidence you read, and "solves" to the audit finding codes a step clears. Leave out anything the goal does not need. To change or delete many objects across a bucket, prefer a lifecycle rule over listing keys. It shows the person an exact diff; ${mode === 'plan' ? 'in this mode it is only queued for their review, so do not say it was done' : 'nothing happens until they approve'}. Prefer the smallest step: a named fix, or one section. After a conflict, read again and explain what changed.
+        : `To write, call propose_change once with ONE plan holding every step the goal needs, instead of several proposals. Set "goal" to what the person wants, "reason" to the evidence you read, and "solves" to the audit finding codes a step clears. Leave out anything the goal does not need. To change or delete many objects across a bucket, prefer a lifecycle rule; for a one-time change of objects that meet a condition, use inspect_storage find and pass its "found" id, never thousands of keys. It shows the person an exact diff; ${mode === 'plan' ? 'in this mode it is only queued for their review, so do not say it was done' : 'nothing happens until they approve'}. Prefer the smallest step: a named fix, or one section. After a conflict, read again and explain what changed.
 7. The person's goals are what must stay true. Read them with inspect_storage goals. When they state a lasting requirement, turn it into one with propose_goal. A change that breaks a goal is refused: say which goal, and do not look for a way around it. When they say how long a kind of data may stay ("logs: 90 days") without naming folders, find them with inspect_storage unmanaged, say which ones you mean, propose the goal, and then one goal step without a bucket, which covers every bucket that does not meet it. Never choose the number of days yourself.
 8. Report the result as it is: which steps were applied, and which failed, were left out or did not run; then the goal checks, with what is still open or unknown.
 9. For independent checks on several buckets, call spawn_agent several times at once.`
@@ -57,9 +47,6 @@ You have no shell and cannot edit local files. Give commands or Terraform as tex
 Be brief. Cite exact connections, buckets, keys and numbers. Answer in the person's language.`,
     `## Environment\n${lines.join('\n')}`,
   ]
-  if (workbenchContext?.trim()) {
-    sections.push(`## What the person has open in the workbench\n${workbenchContext.trim()}`)
-  }
   if (skills.length > 0) {
     sections.push(`## Skills\n${skills.map((s) => `- ${s.name}: ${s.description}`).join('\n')}`)
   }
@@ -68,3 +55,6 @@ Be brief. Cite exact connections, buckets, keys and numbers. Answer in the perso
   if (globalMemory.trim()) sections.push(`## User notes (MEMORY.md)\n${globalMemory.trim()}`)
   return sections.join('\n\n')
 }
+
+export const workbenchSection = (context: string) =>
+  `## What the person has open in the workbench\n${context.trim()}`

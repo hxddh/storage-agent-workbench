@@ -1,6 +1,6 @@
 /** One agent turn: stream the model, run tools, keep the transcript true to what really happened. */
 
-import { type ModelMessage, stepCountIs, streamText, type ToolSet } from 'ai'
+import { asSchema, type ModelMessage, stepCountIs, streamText, type ToolSet } from 'ai'
 import type { ChangeView } from '../change/kernel.js'
 import { listConnections } from '../drivers/registry.js'
 import { PermissionGate, type SafetyMode } from '../safety/policy.js'
@@ -14,9 +14,15 @@ import {
 } from '../state/files.js'
 import { listSkillSummaries } from '../state/skills.js'
 import { buildCoreTools } from '../tools/index.js'
+import { markLast, systemMessages } from './cache.js'
 import { type AgentActionCard, cardsFromToolResult } from './cards.js'
-import { modelMessages, sizeOf, summariseIfLong, TRIM_ABOVE, trimToolResults } from './context.js'
-import { isContextLengthError, type ResolvedModel, resolveLanguageModel } from './model.js'
+import { limitsFor, modelMessages, sizeOf, summariseIfLong, trimToolResults } from './context.js'
+import {
+  contextWindow,
+  isContextLengthError,
+  type ResolvedModel,
+  resolveLanguageModel,
+} from './model.js'
 import { buildSystemPrompt } from './prompt.js'
 
 /** Why the turn ended. Anything but `complete` means the answer is unfinished. */
@@ -125,20 +131,8 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     if (!isSubagent) appendSessionMessage(session.meta.id, message)
   }
 
-  try {
-    if (await summariseIfLong(session, resolved, signal)) {
-      onEvent?.({ type: 'notice', message: 'Earlier messages were summarised for the model.' })
-    }
-  } catch (err) {
-    if (signal?.aborted)
-      return { answer: '', inputTokens: 0, outputTokens: 0, stopReason: 'cancelled' }
-    // The turn can still work with trimmed tool results; the user should know the summary failed.
-    const why = redactSecrets(err instanceof Error ? err.message : String(err))
-    onEvent?.({ type: 'notice', message: `Earlier messages could not be summarised: ${why}` })
-  }
-
   const { globalMemory, projectContext } = loadMemory(cwd)
-  const system = buildSystemPrompt({
+  const fixed = buildSystemPrompt({
     env: {
       ...probeEnvironment(cwd),
       connections: listConnections().filter((c) => !c.builtIn),
@@ -146,11 +140,12 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     skills: listSkillSummaries(cwd),
     globalMemory,
     projectContext,
-    workbenchContext: opts.workbenchContext,
     connection: opts.connection,
     mode,
     isSubagent,
   })
+
+  const system = systemMessages(resolved.provider, fixed, opts.workbenchContext)
 
   const tools = buildCoreTools({
     cwd,
@@ -192,6 +187,24 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
         },
   })
 
+  const schemas = Object.values(tools).map(async (t) => [
+    t.description,
+    await asSchema(t.inputSchema).jsonSchema,
+  ])
+  const overhead = fixed.length + JSON.stringify(await Promise.all(schemas)).length
+  const limits = limitsFor(await contextWindow(resolved), overhead)
+  try {
+    if (await summariseIfLong(session, resolved, signal, limits.summariseAbove, !isSubagent)) {
+      onEvent?.({ type: 'notice', message: 'Earlier messages were summarised for the model.' })
+    }
+  } catch (err) {
+    if (signal?.aborted)
+      return { answer: '', inputTokens: 0, outputTokens: 0, stopReason: 'cancelled' }
+    // The turn can still work with trimmed tool results; the user should know the summary failed.
+    const why = redactSecrets(err instanceof Error ? err.message : String(err))
+    onEvent?.({ type: 'notice', message: `Earlier messages could not be summarised: ${why}` })
+  }
+
   if (session.messages.length === 0 && session.meta.title === 'New Session') {
     session.meta.title = prompt.slice(0, 60)
     if (!isSubagent) rewriteSession(session)
@@ -207,15 +220,17 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   const inputs = new Map<string, unknown>()
   const totals = { inputTokens: 0, outputTokens: 0 }
   let finishReason = ''
-  let trimAbove = TRIM_ABOVE
+  let trimAbove = limits.trimAbove
+  let outOfSteps = false
 
   const consume = async () => {
+    const left = maxSteps - steps
     const result = streamText({
       model: resolved.model,
       system,
       messages: modelMessages(session),
       tools,
-      stopWhen: stepCountIs(maxSteps - steps),
+      stopWhen: stepCountIs(left),
       abortSignal: signal,
       providerOptions: resolved.providerOptions,
       onError: () => {},
@@ -227,7 +242,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
         totals.inputTokens += step.usage.inputTokens ?? 0
         totals.outputTokens += step.usage.outputTokens ?? 0
       },
-      prepareStep: ({ messages }) => {
+      prepareStep: ({ messages, stepNumber }) => {
         const extra: ModelMessage[] = []
         if (steerQueue?.length) {
           const note: ModelMessage = {
@@ -245,10 +260,25 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
               '[System guard] You made the same tool call 3 times. Change approach, or say what you have verified so far.',
           })
         }
-        const trimmed = trimToolResults(messages, trimAbove)
-        return extra.length > 0 || trimmed !== messages
-          ? { messages: [...trimmed, ...extra] }
-          : undefined
+        // Whoever asked gets only the text, so the last step is for writing it.
+        outOfSteps = isSubagent && stepNumber >= left - 1
+        if (outOfSteps) {
+          extra.push({
+            role: 'user',
+            content:
+              '[System guard] No tool calls are left. Report now: what you verified, with exact names and numbers, and what you did not get to.',
+          })
+        }
+        const all = [...trimToolResults(messages, trimAbove), ...extra]
+        return {
+          messages: markLast(resolved.provider, all),
+          // Some compatible servers ignore "none", but cannot call a tool they were not given.
+          ...(outOfSteps
+            ? resolved.provider === 'compatible'
+              ? { activeTools: [] }
+              : { toolChoice: 'none' as const }
+            : {}),
+        }
       },
     })
     for await (const part of result.fullStream) {
@@ -304,11 +334,18 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     streamError ??= err
   }
   if (isContextLengthError(streamError) && open.messages().length === 0 && !signal?.aborted) {
-    // The limit differs by model and is only known once it is hit. Finished steps are kept.
-    trimAbove = Math.floor(sizeOf(modelMessages(session)) * 0.6)
+    // What a provider says about its limit can be wrong or missing. Finished steps are kept.
+    const size = sizeOf(modelMessages(session))
+    trimAbove = Math.floor(size * 0.6)
+    const half = Math.floor(size / 2)
+    const summarised = await summariseIfLong(session, resolved, signal, half, !isSubagent).catch(
+      () => false,
+    )
     onEvent?.({
       type: 'notice',
-      message: 'The conversation is longer than this model can read. Older results were left out.',
+      message: summarised
+        ? 'The conversation was longer than this model can read. Its earlier part was summarised.'
+        : 'The conversation is longer than this model can read. Older results were left out.',
     })
     streamError = undefined
     try {
@@ -324,8 +361,9 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   if (signal?.aborted) return { answer, ...totals, stopReason: 'cancelled' }
   if (streamError) throw streamError
 
-  const stopReason: StopReason =
-    finishReason === 'length'
+  const stopReason: StopReason = outOfSteps
+    ? 'step_limit'
+    : finishReason === 'length'
       ? 'length'
       : finishReason === 'content-filter'
         ? 'blocked'

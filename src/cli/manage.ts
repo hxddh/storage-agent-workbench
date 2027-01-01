@@ -18,13 +18,13 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import {
-  discoverOllamaModels,
   hasConfiguredModel,
   modelAccess,
   type ProviderName,
   parseModelSpec,
   resolveLanguageModel,
   verifyModelConnection,
+  WORKBENCH_MODEL_PRESETS,
 } from '../agent/model.js'
 import { checkModel } from '../agent/model-check.js'
 import { createDriverFromProfile, listConnections, PROVIDER_CATALOG } from '../drivers/registry.js'
@@ -103,6 +103,8 @@ async function askMasked(promptText: string): Promise<string> {
   })
 }
 
+const MODELS_SHOWN = 20
+
 export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
   if (!process.stdin.isTTY) {
     // Somebody who has a model only needs to know why nothing is asked here.
@@ -127,9 +129,9 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
   console.log(c.dim(`Settings and keys are stored on this computer in ${getHomeDir()}.`))
   console.log('')
   console.log('Choose your AI provider:')
-  console.log(`  ${c.cyan('1)')} Anthropic Claude   ${c.dim('(recommended — claude-sonnet-4-5)')}`)
-  console.log(`  ${c.cyan('2)')} OpenAI             ${c.dim('(gpt-4.1)')}`)
-  console.log(`  ${c.cyan('3)')} Google Gemini      ${c.dim('(gemini-2.5-pro)')}`)
+  console.log(`  ${c.cyan('1)')} Anthropic Claude   ${c.dim('(recommended)')}`)
+  console.log(`  ${c.cyan('2)')} OpenAI`)
+  console.log(`  ${c.cyan('3)')} Google Gemini`)
   console.log(`  ${c.cyan('4)')} DeepSeek / OpenRouter / Custom OpenAI-compatible`)
   console.log(
     `  ${c.cyan('5)')} Local Ollama       ${c.dim('(free, offline — auto-discovers installed models)')}`,
@@ -139,51 +141,26 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   let choice = '1'
   let baseUrl = ''
-  let modelId = ''
   let provider: ProviderName = 'anthropic'
   let needsKey = true
 
   try {
     choice = ((await rl.question('Select [1-5] (default 1): ')) || '1').trim()
-    if (choice === '2') {
-      provider = 'openai'
-      modelId = 'gpt-4.1'
-    } else if (choice === '3') {
-      provider = 'gemini'
-      modelId = 'gemini-2.5-pro'
-    } else if (choice === '4') {
+    if (choice === '2') provider = 'openai'
+    else if (choice === '3') provider = 'gemini'
+    else if (choice === '4') {
       provider = 'compatible'
       baseUrl = (
         await rl.question(
           'Base URL (e.g. https://api.deepseek.com/v1 or https://openrouter.ai/api/v1): ',
         )
       ).trim()
-      modelId = (await rl.question('Model ID (e.g. deepseek-chat, qwen/qwen3-coder): ')).trim()
     } else if (choice === '5') {
       provider = 'compatible'
       needsKey = false
       const defaultOllama = `${(process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '')}/v1`
       baseUrl =
         (await rl.question(`Ollama URL (default ${defaultOllama}): `)).trim() || defaultOllama
-      process.stdout.write(c.dim('Detecting local Ollama models... '))
-      const found = await discoverOllamaModels(baseUrl)
-      if (found.length > 0) {
-        console.log(c.green(`found ${found.length}: ${found.slice(0, 6).join(', ')}`))
-        modelId = (await rl.question(`Model name (default ${found[0]}): `)).trim() || found[0]!
-      } else {
-        console.log(c.yellow('none detected (ensure "ollama serve" is running)'))
-        modelId =
-          (await rl.question('Model name (default qwen2.5-coder:14b): ')).trim() ||
-          'qwen2.5-coder:14b'
-      }
-    } else {
-      provider = 'anthropic'
-      modelId = 'claude-sonnet-4-5'
-    }
-
-    if (choice === '1' || choice === '2' || choice === '3') {
-      const customModel = (await rl.question(`Model (Enter for ${modelId}): `)).trim()
-      if (customModel) modelId = customModel
     }
   } finally {
     rl.close()
@@ -206,20 +183,45 @@ export async function runSetupWizard(isFirstRun = false): Promise<boolean> {
   const check = await verifyModelConnection({ provider, apiKey, baseUrl: baseUrl || undefined })
   if (check.ok) {
     console.log(c.green(`✓ verified (${check.latencyMs}ms)`))
-    if (!modelId && check.models.length > 0) modelId = check.models[0]!
   } else {
     console.log(c.yellow(`! ${check.error}`))
     if (check.hint) console.log(c.dim(`  Hint: ${check.hint}`))
-    const rl2 = createInterface({ input: process.stdin, output: process.stdout })
-    try {
-      const saveAnyway = (await rl2.question('Save configuration anyway? [y/N]: ')).trim()
-      if (!/^y(es)?$/i.test(saveAnyway)) return false
-    } finally {
-      rl2.close()
-    }
   }
 
-  const spec = `${provider}/${modelId || 'claude-sonnet-4-5'}`
+  // The list of the provider first. The built-in names are for when it cannot be read.
+  const known = WORKBENCH_MODEL_PRESETS.find(
+    (p) =>
+      p.provider === provider &&
+      (provider !== 'compatible' || (baseUrl && p.baseUrl && baseUrl.startsWith(p.baseUrl))),
+  )
+  const models = check.models.length > 0 ? check.models : (known?.models ?? [])
+  const preselected = check.defaultModel ?? models[0]
+  let modelId = ''
+  const rl2 = createInterface({ input: process.stdin, output: process.stdout })
+  try {
+    if (!check.ok) {
+      const saveAnyway = (await rl2.question('Save configuration anyway? [y/N]: ')).trim()
+      if (!/^y(es)?$/i.test(saveAnyway)) return false
+    }
+    const shown = models.slice(0, MODELS_SHOWN)
+    shown.forEach((m, i) => {
+      console.log(`  ${c.cyan(`${i + 1})`)} ${m}`)
+    })
+    if (models.length > shown.length) {
+      console.log(c.dim(`  and ${models.length - shown.length} more; type the name of one`))
+    }
+    const ask = preselected ? `Model, name or number (Enter for ${preselected}): ` : 'Model name: '
+    const typed = (await rl2.question(ask)).trim()
+    modelId = shown[Number(typed) - 1] || typed || preselected || ''
+  } finally {
+    rl2.close()
+  }
+  if (!modelId) {
+    console.log(c.yellow('No model chosen. You can run "sagent setup" anytime.'))
+    return false
+  }
+
+  const spec = `${provider}/${modelId}`
   updateUserConfig({
     provider,
     model: spec,
@@ -374,6 +376,11 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
         ok(
           `${parsed.provider}/${parsed.modelId} reachable (${res.latencyMs}ms · ${res.models.length} models)`,
         )
+        if (res.models.length > 0 && !res.models.includes(parsed.modelId)) {
+          warn(
+            `${parsed.modelId} is not in the list of this provider. Choose another one with "sagent setup", such as ${res.defaultModel}.`,
+          )
+        }
         console.log(c.dim('      Trying four small tasks on demo data…'))
         const tasks = await checkModel(resolveLanguageModel(modelSpec))
         for (const t of tasks) {

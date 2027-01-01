@@ -39,7 +39,7 @@ export interface ModelPreset {
   provider: 'anthropic' | 'openai' | 'gemini' | 'compatible'
   label: string
   group: 'global' | 'china' | 'local'
-  defaultModel: string
+  /** Names for when the provider's own list cannot be read. */
   models: string[]
   baseUrl?: string
   needsKey: boolean

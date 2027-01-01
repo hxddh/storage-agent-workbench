@@ -6,7 +6,7 @@ import { generateText } from 'ai'
 import { type AgentActionCard, cardsFromToolResult } from '../agent/cards.js'
 import { runAgentTurn } from '../agent/loop.js'
 import {
-  describeModelError,
+  explainModelError,
   hasConfiguredModel,
   modelAccess,
   type ProviderName,
@@ -516,7 +516,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       // The page resends these with the context each was typed in.
       send('done', { sessionId: id, ...result, unconsumedSteers: steerQueue.splice(0).length })
     } catch (err) {
-      send('error', { message: errorResponse(new Error(describeModelError(err))).body.error })
+      const why = new Error(await explainModelError(err, spec))
+      send('error', { message: errorResponse(why).body.error })
     } finally {
       turns.delete(id)
       if (!c.res.writableEnded) c.res.end()
@@ -877,6 +878,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           const model = opts.testModel ?? resolveLanguageModel(modelSpec)
           const res = await generateText({
             model: model.model,
+            providerOptions: model.providerOptions,
             abortSignal: AbortSignal.any([AbortSignal.timeout(30_000), untilClosed(c.res)]),
             prompt: `Write one SQLite SELECT statement over the table "data". Reply with the SQL only.
 Quote column names with double quotes when they are not plain words.
@@ -886,7 +888,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
           })
           answer = res.text
         } catch (err) {
-          throw new HttpError(502, describeModelError(err))
+          throw new HttpError(502, await explainModelError(err, modelSpec))
         }
         const sql = answer.replace(/^\s*```\w*\s*|\s*```\s*$/g, '').trim()
         if (!sql) throw new HttpError(502, 'The model did not return any SQL.')

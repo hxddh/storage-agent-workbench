@@ -4,7 +4,7 @@
  * request budget for a bucket of any size. Nothing is sampled or extrapolated: a read that stops
  * early says so, and its numbers are lower bounds.
  */
-import type { CloudProvider, StorageDriver } from '../drivers/types.js'
+import type { BucketTotals, CloudProvider, StorageDriver } from '../drivers/types.js'
 import { archiveOverhead, classPricing, minimumBillableBytes } from '../storage/cost.js'
 import type {
   ClassCost,
@@ -259,6 +259,24 @@ export async function waitFor<T>(work: Promise<T>, ms: number, signal?: AbortSig
   }
 }
 
+/** What the totals of a bucket cost per month, by class. */
+export function totalsCost(
+  provider: CloudProvider,
+  totals: Pick<BucketTotals, 'classes' | 'totalBytes'>,
+): { classes: ClassCost[]; monthlyUsd?: number } {
+  const cost = new Money()
+  const classes = totals.classes
+    .map((c): ClassCost => {
+      const price = classPricing(provider, c.storageClass)?.gbMonthUsd
+      const usd = c.bytes === 0 ? 0 : price === undefined ? undefined : (c.bytes / GIB) * price
+      cost.add(usd)
+      return { ...c, ...(usd === undefined ? {} : { monthlyUsd: roundUsd(usd) }) }
+    })
+    .sort((a, b) => b.bytes - a.bytes)
+  if (classes.length === 0 && totals.totalBytes > 0) cost.add(undefined)
+  return { classes, ...cost.field }
+}
+
 /** Whole-bucket totals from the provider, or why there are none. Never throws, except on abort. */
 export async function readTotals(
   driver: StorageDriver,
@@ -270,17 +288,7 @@ export async function readTotals(
   }
   try {
     const totals = await waitFor(driver.getBucketTotals(bucket, signal), TOTALS_TIMEOUT_MS, signal)
-    const cost = new Money()
-    const classes = totals.classes
-      .map((c): ClassCost => {
-        const price = classPricing(driver.provider, c.storageClass)?.gbMonthUsd
-        const usd = c.bytes === 0 ? 0 : price === undefined ? undefined : (c.bytes / GIB) * price
-        cost.add(usd)
-        return { ...c, ...(usd === undefined ? {} : { monthlyUsd: roundUsd(usd) }) }
-      })
-      .sort((a, b) => b.bytes - a.bytes)
-    if (classes.length === 0 && totals.totalBytes > 0) cost.add(undefined)
-    return { state: 'known', totals, classes, ...cost.field }
+    return { state: 'known', totals, ...totalsCost(driver.provider, totals) }
   } catch (err) {
     if (signal?.aborted) throw err
     return { state: 'unknown', reason: messageOf(err) }

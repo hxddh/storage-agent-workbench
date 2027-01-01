@@ -5,17 +5,19 @@ import { applyChange, type ChangeView, changeView, rejectChange } from '../chang
 import { getChange } from '../change/store.js'
 import type { PermissionGate } from '../safety/policy.js'
 import { listSkillSummaries, loadSkill } from '../state/skills.js'
+import { toolArgs } from './args.js'
 import { allowLocalPath, readLocalFile } from './files.js'
-import { INSPECT_DESCRIPTION, inspectShape, inspectStorage } from './inspect.js'
+import { INSPECT_DESCRIPTION, inspectArgs, inspectStorage } from './inspect.js'
 import { toolText } from './output.js'
 import {
   changeForModel,
   PROPOSE_DESCRIPTION,
   PROPOSE_GOAL_DESCRIPTION,
   propose,
+  proposeArgs,
+  proposeGoalArgs,
   proposeGoalFrom,
-  proposeGoalShape,
-  proposeShape,
+  withFoundKeys,
 } from './propose.js'
 
 /** Long copies keep running; the model gets their progress instead of waiting for the end. */
@@ -49,7 +51,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   const tools: ToolSet = {
     inspect_storage: tool({
       description: INSPECT_DESCRIPTION,
-      inputSchema: z.object(inspectShape),
+      inputSchema: inspectArgs,
       execute: async (input, { abortSignal }) => {
         ctx.gate.assertAllowed('inspect_storage', input, ctx.cwd)
         return toolText(
@@ -59,12 +61,13 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
             signal: abortSignal ?? ctx.signal,
             askRead,
           }),
+          input.offset,
         )
       },
     }),
     read_file: tool({
       description: 'Read a local text file, or list a local directory.',
-      inputSchema: z.object({
+      inputSchema: toolArgs({
         path: z.string(),
         offset: z.number().int().min(1).optional().describe('First line, 1-based'),
         limit: z.number().int().min(1).max(1000).optional().describe('Default 250 lines'),
@@ -77,18 +80,19 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     }),
     load_skill: tool({
       description: 'Load expert instructions for a storage topic. Without a name, lists them.',
-      inputSchema: z.object({ name: z.string().optional() }),
+      inputSchema: toolArgs({ name: z.string().optional() }),
       execute: async ({ name }) => skillText(ctx.cwd, name),
     }),
   }
   if (readOnly) return tools
 
   /** Shows the proposal to the person and carries out what they decide. */
-  const decide = async (proposed: ChangeView): Promise<string> => {
+  const decide = async (proposed: ChangeView, leftOut = {}): Promise<string> => {
     ctx.onChange?.(proposed)
     const { answer, drop } = await ctx.gate.askChange(proposed)
     if (answer === 'later') {
       return toolText({
+        ...leftOut,
         ...changeForModel(proposed),
         next: 'Not applied. It waits in Changes for a person to review.',
       })
@@ -99,6 +103,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       const now = changeView(getChange(proposed.id)!)
       ctx.onChange?.(now)
       return toolText({
+        ...leftOut,
         ...changeForModel(now),
         next:
           now.status === 'rejected'
@@ -108,7 +113,11 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     }
     const current = getChange(proposed.id)!
     if (current.status !== 'pending') {
-      return toolText({ ...changeForModel(changeView(current)), next: 'Decided elsewhere.' })
+      return toolText({
+        ...leftOut,
+        ...changeForModel(changeView(current)),
+        next: 'Decided elsewhere.',
+      })
     }
     const work = applyChange(proposed.id, { confirmed: true, drop })
     let timer: NodeJS.Timeout | undefined
@@ -121,26 +130,29 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     if (!done) {
       void work.then((c) => ctx.onChange?.(changeView(c))).catch(() => {})
       return toolText({
+        ...leftOut,
         ...changeForModel(changeView(getChange(proposed.id)!)),
         next: 'Still running. Check later with inspect_storage changes.',
       })
     }
     const view = changeView(done)
     ctx.onChange?.(view)
-    return toolText(changeForModel(view))
+    return toolText({ ...leftOut, ...changeForModel(view) })
   }
 
   tools.propose_change = tool({
     description: PROPOSE_DESCRIPTION,
-    inputSchema: z.object(proposeShape),
+    inputSchema: proposeArgs,
     execute: async (input, { abortSignal }) => {
-      ctx.gate.assertAllowed('propose_change', input)
-      return decide(await propose(input, 'agent', abortSignal ?? ctx.signal, ctx.connection))
+      const signal = abortSignal ?? ctx.signal
+      const { input: exact, leftOut } = await withFoundKeys(input, signal)
+      ctx.gate.assertAllowed('propose_change', exact)
+      return decide(await propose(exact, 'agent', signal, ctx.connection), leftOut)
     },
   })
   tools.propose_goal = tool({
     description: PROPOSE_GOAL_DESCRIPTION,
-    inputSchema: z.object(proposeGoalShape),
+    inputSchema: proposeGoalArgs,
     execute: async (input) => {
       ctx.gate.assertAllowed('propose_goal', input)
       return decide(proposeGoalFrom(input, 'agent'))
@@ -150,7 +162,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   tools.spawn_agent = tool({
     description:
       'Run an independent read-only investigation in its own context, e.g. one per bucket. Call several at once to run them in parallel. It cannot propose changes.',
-    inputSchema: z.object({
+    inputSchema: toolArgs({
       role: z.string().describe('Short label, e.g. "bucket-auditor"'),
       prompt: z.string().describe('Complete task and what to report back'),
     }),

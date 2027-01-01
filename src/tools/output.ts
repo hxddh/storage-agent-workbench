@@ -19,52 +19,74 @@ function ownSize(list: unknown[]): number {
   ).length
 }
 
+/** The beginning, and the end, where a log or an error says how it went. */
+function ends(text: string, max: number): string {
+  const tail = Math.floor(max / 5)
+  return `${text.slice(0, max - tail)}… [${text.length - max} characters in between not shown] …${text.slice(-tail)}`
+}
+
 function clipStrings(node: unknown): void {
   if (!node || typeof node !== 'object') return
   for (const [k, v] of Object.entries(node)) {
     if (typeof v === 'string' && v.length > MAX_STRING) {
-      ;(node as Record<string, unknown>)[k] =
-        `${v.slice(0, MAX_STRING)}… [${v.length - MAX_STRING} more characters not shown]`
+      ;(node as Record<string, unknown>)[k] = ends(v, MAX_STRING)
     } else clipStrings(v)
   }
 }
 
-export function toolText(value: unknown): string {
+function biggestList(node: unknown) {
+  const lists: Array<{ path: string; list: unknown[] }> = []
+  arraysIn(node, '', lists)
+  return lists
+    .filter((l) => l.list.length > 1)
+    .map((l) => ({ ...l, size: ownSize(l.list) }))
+    .sort((a, b) => b.size - a.size || b.path.length - a.path.length)[0]
+}
+
+const LAST_KEPT = 3
+
+/** `offset`: leaves out that many entries of the longest list, to read on after a cut. */
+export function toolText(value: unknown, offset = 0): string {
   // Before serialising: afterwards the quotes inside a string are escaped and secrets look different.
   const plain = redactValue(JSON.parse(JSON.stringify(value ?? null)))
+  const longest = biggestList(plain)
+  if (offset > 0) longest?.list.splice(0, offset)
   let text = JSON.stringify(plain, null, 1)
   if (text.length > MAX_CHARS && plain && typeof plain === 'object') {
-    const root = { result: plain } as { result: unknown }
-    clipStrings(root)
-    const total = new Map<unknown[], { path: string; count: number }>()
+    clipStrings({ result: plain })
+    const cut = new Map<unknown[], { path: string; count: number; tail: number }>()
     for (;;) {
       text = JSON.stringify(plain, null, 1)
       if (text.length <= MAX_CHARS) break
-      const lists: Array<{ path: string; list: unknown[] }> = []
-      arraysIn(plain, '', lists)
-      const biggest = lists
-        .filter((l) => l.list.length > 1)
-        .map((l) => ({ ...l, size: ownSize(l.list) }))
-        .sort((a, b) => b.size - a.size || b.path.length - a.path.length)[0]
+      const biggest = biggestList(plain)
       if (!biggest) break
-      if (!total.has(biggest.list)) {
-        total.set(biggest.list, { path: biggest.path, count: biggest.list.length })
-      }
-      biggest.list.length = Math.floor(biggest.list.length / 2)
+      const { list, path } = biggest
+      const keep = Math.floor(list.length / 2)
+      const tail = Math.min(LAST_KEPT, keep >> 2)
+      cut.set(list, { path: path || 'list', count: cut.get(list)?.count ?? list.length, tail })
+      list.splice(keep - tail, list.length - keep)
     }
-    if (total.size > 0) {
+    if (cut.size > 0) {
       const live: Array<{ path: string; list: unknown[] }> = []
       arraysIn(plain, '', live)
       const kept = new Set(live.map((l) => l.list))
-      const notShown = [...total]
-        .filter(([list]) => kept.has(list))
-        .map(([list, t]) => `${t.path || 'list'}: showing ${list.length} of ${t.count}`)
+      const shown = [...cut].filter(([list]) => kept.has(list))
+      const at = longest && shown.find(([list]) => list === longest.list)?.[1]
+      const readOn =
+        at &&
+        `${at.path}: the last ${at.tail} entries here are the end of the list. For those before them, make the same call with "offset": ${offset + longest.list.length - at.tail}.`
       const wrapped = Array.isArray(plain) ? { items: plain } : (plain as Record<string, unknown>)
-      text = JSON.stringify({ outputCut: notShown, ...wrapped }, null, 1)
+      text = JSON.stringify(
+        {
+          outputCut: shown.map(([l, t]) => `${t.path}: showing ${l.length} of ${t.count}`),
+          ...(readOn ? { readOn } : {}),
+          ...wrapped,
+        },
+        null,
+        1,
+      )
     }
   }
-  if (text.length > MAX_CHARS * 1.2) {
-    text = `${text.slice(0, MAX_CHARS)}\n… [cut: ${text.length - MAX_CHARS} more characters. Ask for less.]`
-  }
+  if (text.length > MAX_CHARS * 1.2) text = `${ends(text, MAX_CHARS)}\n[Cut. Ask for less.]`
   return redactSecrets(text)
 }

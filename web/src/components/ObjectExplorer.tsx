@@ -788,7 +788,11 @@ export function ObjectExplorer(props: {
       },
       {
         label: zh ? '更改存储类型' : 'Change storage class',
-        disabled: keys.length === 0 || prefixes.length > 0 || busy,
+        disabled:
+          keys.length === 0 ||
+          prefixes.length > 0 ||
+          busy ||
+          getStorageClassOptions(props.provider).length < 2,
         items: getStorageClassOptions(props.provider).map((sc) => ({
           label: classLabel(sc, lang),
           title: sc,

@@ -4,7 +4,7 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { runAgentTurn } from './agent/loop.js'
-import { describeModelError } from './agent/model.js'
+import { explainModelError } from './agent/model.js'
 import { readBucket, sameJson } from './change/config.js'
 import {
   applyChange,
@@ -683,7 +683,7 @@ async function runQuestion(
       process.exitCode = 4
     }
   } catch (err) {
-    throw new Error(describeModelError(err))
+    throw new Error(await explainModelError(err, values.model ?? session.meta.model))
   } finally {
     await mcp.close()
   }

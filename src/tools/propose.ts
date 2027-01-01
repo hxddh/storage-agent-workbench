@@ -12,7 +12,10 @@ import {
   FIX_IDS,
   type PlanStep,
 } from '../change/types.js'
+import { getDriver } from '../drivers/registry.js'
+import { foundBefore, recheck } from '../engine/find.js'
 import { goalShape, parseGoal } from '../goals/input.js'
+import { toolArgs } from './args.js'
 
 export const PROPOSE_DESCRIPTION = `Propose what reaches the user's goal, as one plan the person approves once. This reads the current state and prepares exact diffs; nothing is written until then.
 goal: what will be true afterwards, in the user's words. reason: what you found that makes this necessary. steps: 1-20 changes, run in order; the run stops at the first step that fails. All steps are prepared against how things are now, so a step cannot use the result of an earlier one. solves: audit finding codes of that bucket that the step clears; they are checked again after the run. Fixes of the same bucket section are merged.
@@ -24,6 +27,7 @@ Each step has a type:
 - delete (keys, or items with versionId); undelete (keys); abort_multiparts (olderThanHours)
 - copy (keys, destBucket, destPrefix, destConnection); sync (prefix, destBucket, destPrefix, destConnection): adds and updates, never deletes
 - storage_class (keys, storageClass); tags (key, tags: the full new set); folder (prefix); create_bucket; share (key, expiresInSec, method): the link is shown to the person, not to you
+- delete, copy and storage_class also take found (the id from inspect_storage find) instead of keys: the exact objects are looked up, and those that changed since are left out and counted. Never write out keys that you can name this way
 A change that would break a goal is refused, and the refusal names the goal. Tell the person. Never work around it, and propose to change a goal only when they ask for that.
 If the target changed since you read it you get a conflict: read again and propose again.`
 
@@ -36,21 +40,20 @@ const stepShape = {
   goalId: z.string().optional(),
   fix: z.enum(FIX_IDS).optional(),
   days: z.number().int().optional(),
-  corsRule: z
-    .object({
-      allowedOrigins: z.array(z.string()),
-      allowedMethods: z.array(z.string()),
-      allowedHeaders: z.array(z.string()).optional(),
-      exposeHeaders: z.array(z.string()).optional(),
-      maxAgeSeconds: z.number().int().optional(),
-    })
-    .optional(),
+  corsRule: toolArgs({
+    allowedOrigins: z.array(z.string()),
+    allowedMethods: z.array(z.string()),
+    allowedHeaders: z.array(z.string()).optional(),
+    exposeHeaders: z.array(z.string()).optional(),
+    maxAgeSeconds: z.number().int().optional(),
+  }).optional(),
   section: z.enum(CONFIG_SECTIONS).optional(),
   value: z.unknown().optional().describe('config: the complete new value of the section'),
   baseVersion: z.string().optional(),
   key: z.string().optional(),
   keys: z.array(z.string()).optional(),
-  items: z.array(z.object({ key: z.string(), versionId: z.string().optional() })).optional(),
+  items: z.array(toolArgs({ key: z.string(), versionId: z.string().optional() })).optional(),
+  found: z.string().optional().describe('Id from inspect_storage find, instead of keys'),
   prefix: z.string().optional(),
   olderThanHours: z.number().optional(),
   destConnection: z.string().optional(),
@@ -66,11 +69,64 @@ const stepShape = {
 export const proposeShape = {
   goal: z.string().min(1),
   reason: z.string().optional(),
-  steps: z.array(z.object(stepShape)).min(1).max(100),
+  steps: z.array(toolArgs(stepShape)).min(1).max(100),
 }
 
-const proposeSchema = z.object(proposeShape)
-export type ProposeInput = z.infer<typeof proposeSchema>
+export const proposeArgs = toolArgs(proposeShape)
+export type ProposeInput = z.infer<typeof proposeArgs>
+
+const TAKES_FOUND = ['delete', 'copy', 'storage_class']
+
+/**
+ * Puts the exact keys in place of each `found` id. What changed since it was found is left out, and
+ * `leftOut` says how much. Runs before the deny rules, so that they see the keys.
+ */
+export async function withFoundKeys(
+  input: ProposeInput,
+  signal?: AbortSignal,
+): Promise<{ input: ProposeInput; leftOut: object }> {
+  const notes: string[] = []
+  const invalid = (why: string) => new ChangeError('invalid', why)
+  const steps: ProposeInput['steps'] = []
+  for (const [i, step] of input.steps.entries()) {
+    const { found: id, ...rest } = step
+    if (!id) {
+      steps.push(rest)
+      continue
+    }
+    if (!TAKES_FOUND.includes(step.type)) {
+      throw invalid(`"found" works for ${TAKES_FOUND.join(', ')}, not for ${step.type}.`)
+    }
+    if (step.keys || step.items) throw invalid('Give either "found" or keys, not both.')
+    const found = foundBefore(id)
+    if (
+      (step.bucket && step.bucket !== found.bucket) ||
+      (step.connection && getDriver(step.connection).id !== found.connection)
+    ) {
+      throw invalid(`"${id}" was found in ${found.connection}/${found.bucket}, not there.`)
+    }
+    const { keys, gone, changed, notChecked } = await recheck(
+      getDriver(found.connection),
+      found,
+      signal,
+    )
+    const parts = [
+      gone && `${gone} no longer exist`,
+      changed && `${changed} changed since they were found`,
+      notChecked && `${notChecked} could not be checked again; find them in a smaller folder`,
+    ].filter(Boolean)
+    if (keys.length === 0) {
+      throw invalid(`None of the objects can be used: ${parts.join(', ')}. Run find again.`)
+    }
+    if (parts.length > 0) {
+      notes.push(
+        `Step ${i + 1} is about ${keys.length} of ${found.objects.length} objects: ${parts.join(', ')}.`,
+      )
+    }
+    steps.push({ ...rest, connection: found.connection, bucket: found.bucket, keys })
+  }
+  return { input: { ...input, steps }, leftOut: notes.length > 0 ? { leftOut: notes } : {} }
+}
 
 function stepRequest(
   input: ProposeInput['steps'][number],
@@ -116,14 +172,15 @@ Afterwards, inspect_storage goals says which buckets do not meet it, and propose
 
 export const proposeGoalShape = {
   ...goalShape,
+  exceptions: z.array(toolArgs(goalShape.exceptions.unwrap().element.shape)).optional(),
   kind: goalShape.kind.optional(),
   goalId: z.string().optional(),
   remove: z.boolean().optional(),
   reason: z.string().optional(),
 }
-const proposeGoalSchema = z.object(proposeGoalShape)
+export const proposeGoalArgs = toolArgs(proposeGoalShape)
 
-export function proposeGoalFrom(input: z.infer<typeof proposeGoalSchema>, actor: Actor) {
+export function proposeGoalFrom(input: z.infer<typeof proposeGoalArgs>, actor: Actor) {
   const { goalId, remove, reason, ...spec } = input
   const given = Object.fromEntries(
     Object.entries(spec).filter(([, v]) => v !== undefined && v !== null),

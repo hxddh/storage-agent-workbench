@@ -440,6 +440,14 @@ const TEXT: Array<[en: string, zh: string]> = [
     'AI 服务商没有这个模型（$1），请换一个。',
   ],
   [
+    'The AI provider no longer offers the model "{}". Choose another one in Settings, or run "sagent setup". It offers: {} and {} more',
+    'AI 服务商已经不提供模型 "$1"。请在设置里另选一个，或运行 "sagent setup"。现在可用：$2，另有 $3 个',
+  ],
+  [
+    'The AI provider no longer offers the model "{}". Choose another one in Settings, or run "sagent setup". It offers: {}',
+    'AI 服务商已经不提供模型 "$1"。请在设置里另选一个，或运行 "sagent setup"。现在可用：$2',
+  ],
+  [
     "The AI provider's rate limit or quota was reached ({}). Wait, or switch models.",
     '已达到 AI 服务商的速率或额度上限（$1）。请等一会儿，或换一个模型。',
   ],
@@ -1285,6 +1293,10 @@ const TEXT: Array<[en: string, zh: string]> = [
   [
     'The conversation is longer than this model can read ({}). Start a new conversation, or pick a model with a larger context.',
     '对话太长，超过了这个模型能读的长度（$1）。请开始新对话，或换一个上下文更大的模型。',
+  ],
+  [
+    'The conversation was longer than this model can read. Its earlier part was summarised.',
+    '对话太长，这个模型读不下，已概括较早的部分。',
   ],
   [
     'The conversation is longer than this model can read. Older results were left out.',
