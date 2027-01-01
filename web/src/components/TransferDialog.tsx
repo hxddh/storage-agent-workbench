@@ -126,7 +126,7 @@ export function TransferDialog(props: {
     <Dialog
       testId="transfer-dialog"
       label={verb}
-      title={<span className="truncate">{zh ? `${verb}${what}到…` : `${verb} ${what} to…`}</span>}
+      title={<span className="truncate">{zh ? `${verb} ${what} 到…` : `${verb} ${what} to…`}</span>}
       width="max-w-lg"
       onClose={props.onClose}
       footer={

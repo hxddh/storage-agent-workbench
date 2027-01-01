@@ -26,6 +26,7 @@ import {
 import { S3StorageDriver } from '../src/drivers/s3.js'
 import type { BucketGovernance, StorageDriver } from '../src/drivers/types.js'
 import { runAudit } from '../src/engine/audit.js'
+import { previewObject } from '../src/engine/preview.js'
 import { readUserConfig, resolveStorageProfile, upsertStorageProfile } from '../src/state/files.js'
 import { storageClassesOf } from '../src/storage/classes.js'
 import { startWebServer } from '../src/web/server.js'
@@ -972,5 +973,57 @@ describe('AWS credentials on this computer', () => {
     expect((await call('POST', '/api/connections/test', typed)).body).toMatchObject({ ok: true })
     expect((await call('POST', '/api/connections', typed)).status).toBe(200)
     expect((await call('GET', '/api/buckets?conn=m')).body.buckets).toMatchObject([{ name: 'a' }])
+  })
+})
+
+describe('the start of an object', () => {
+  beforeEach(() => {
+    const real = dns.lookup
+    vi.spyOn(dns, 'lookup').mockImplementation(((host: string, options: any, done: any) =>
+      real(host === 'files.example.com' ? '127.0.0.1' : host, options, done)) as never)
+  })
+  const text = 'hello, world'
+  const on = { defaultBucket: 'b-125', ...keys }
+  const drivers = (): StorageDriver[] => [
+    s3('minio', { endpoint }),
+    new OssStorageDriver({
+      name: 'o',
+      provider: 'oss',
+      ...on,
+      region: 'cn-hangzhou',
+      endpoint: `http://files.example.com:${port}`,
+    }),
+    new CosStorageDriver({ name: 'c', provider: 'cos', ...on, region: 'ap-guangzhou', endpoint }),
+  ]
+
+  it('comes with its size and etag in one request', async () => {
+    handler = () => ({
+      status: 206,
+      body: text,
+      headers: { 'content-range': 'bytes 0-11/12', 'content-type': 'text/plain', etag: '"v1"' },
+    })
+    for (const d of drivers()) {
+      log = []
+      const start = await d.getObjectStart!('b-125', 'a.txt', 12)
+      expect(start).toMatchObject({ size: 12, etag: 'v1', contentType: 'text/plain' })
+      expect(Buffer.from(start!.bytes).toString()).toBe(text)
+      expect(log).toHaveLength(1)
+      expect(log[0]!.headers.range).toBe('bytes=0-11')
+      log = []
+      const shown = await previewObject(d, 'b-125', 'a.txt')
+      expect(shown).toMatchObject({ size: 12 })
+      expect(log.map((r) => r.method)).toEqual(['GET'])
+    }
+  })
+
+  it('of an empty object is asked for again without a range', async () => {
+    handler = (r) =>
+      r.method === 'HEAD'
+        ? { headers: { 'content-length': '0', 'content-type': 'text/plain' } }
+        : xmlError(416, 'InvalidRange')
+    for (const d of drivers()) {
+      expect(await d.getObjectStart!('b-125', 'empty.txt', 10)).toBeNull()
+      expect(await previewObject(d, 'b-125', 'empty.txt')).toMatchObject({ size: 0 })
+    }
   })
 })

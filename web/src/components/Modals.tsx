@@ -981,6 +981,20 @@ export function TransfersDrawer(props: {
     return map[status] || status
   }
 
+  const titleOf = (j: TransferJob) => {
+    if (props.lang !== 'zh') return serverText(j.title)
+    const n = `${formatCount(j.itemsTotal)} 个对象`
+    const what = {
+      upload: `上传 ${n}`,
+      copy: `拷贝 ${n}到 ${j.destination}`,
+      move: `移动 ${n}到 ${j.destination}`,
+      delete: `删除 ${n}`,
+      restore: `恢复 ${n}`,
+      'storage-class': `更改 ${n}的存储类型`,
+    }[j.kind]
+    return j.title.startsWith('Undo: ') ? `撤销：${what}` : what
+  }
+
   return (
     <section
       aria-label={t(props.lang, 'transferQueueTitle')}
@@ -1034,8 +1048,8 @@ export function TransfersDrawer(props: {
             return (
               <div key={j.id} className="border-b py-2.5 last:border-b-0" style={line}>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate" title={serverText(j.title)}>
-                    {serverText(j.title)}
+                  <span className="truncate" title={titleOf(j)}>
+                    {titleOf(j)}
                   </span>
                   <span
                     className={`shrink-0 text-[11px] ${

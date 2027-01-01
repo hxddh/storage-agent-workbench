@@ -74,3 +74,20 @@ test('looks and answers like a window of the system', async ({ page, open }) => 
   await page.keyboard.type('x')
   await expect(filter).toHaveValue('x')
 })
+
+test('the menu of the app acts on what is chosen', async ({ page, open }) => {
+  await inShell(page)
+  await open()
+  const offered = async () =>
+    ((await told(page, 'set_menu_state')).at(-1) as { menu: { enabled: string[] } }).menu.enabled
+  expect(await offered()).not.toContain('delete')
+  await row(page, 'logs').click()
+  await expect.poll(offered).toEqual(expect.arrayContaining(['delete', 'download', 'upload']))
+  await fromShell(page, 'sagent:menu', 'delete')
+  await expect(page.getByTestId('change-dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await fromShell(page, 'sagent:menu', 'new-folder')
+  await expect(page.getByLabel('新目录名')).toBeFocused()
+  // In a text field the same keys edit the text.
+  await expect.poll(offered).not.toContain('delete')
+})

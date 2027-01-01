@@ -195,7 +195,7 @@ function PreviewNotes(props: { lang: Lang; preview: ObjectPreviewResult }) {
   return (
     <div
       data-testid="preview-notes"
-      className="mb-3 space-y-0.5 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+      className="mb-3 space-y-0.5 text-amber-800 dark:text-amber-300"
     >
       {notes.map((n) => (
         <div key={n} className="break-words">

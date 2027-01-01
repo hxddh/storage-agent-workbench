@@ -328,3 +328,44 @@ describe('a goal to keep objects', () => {
     ])
   })
 })
+
+describe('a bucket in an account that blocks public access', () => {
+  const ON = {
+    blockPublicAcls: true,
+    ignorePublicAcls: true,
+    blockPublicPolicy: true,
+    restrictPublicBuckets: true,
+  }
+  const status = async (g: Partial<BucketGovernance>) => {
+    add('open', { policy: openTo('open'), ...g })
+    const goal = await setGoal({ kind: 'private' })
+    await refreshOverview()
+    return judge(goal, storedFacts([goal]))[0]?.status
+  }
+
+  it('is private when the account blocks everything', async () => {
+    expect(await status({ accountPublicAccessBlock: ON })).toBe('met')
+  })
+
+  it('is private when both together block everything', async () => {
+    const off = { ...ON, blockPublicAcls: false, ignorePublicAcls: false, blockPublicPolicy: false }
+    const own = { ...ON, restrictPublicBuckets: false }
+    expect(await status({ publicAccessBlock: own, accountPublicAccessBlock: off })).toBe('met')
+  })
+
+  it('is public when neither does', async () => {
+    expect(await status({ publicAccessBlock: null, accountPublicAccessBlock: null })).toBe('unmet')
+  })
+})
+
+it('does not propose encryption that the server cannot do', async () => {
+  add('a', { encryption: null })
+  vi.spyOn(proto, 'lacksKms', 'get').mockReturnValue(true)
+  await expect(
+    proposeChange({
+      bucket: 'a',
+      intent: { type: 'fix', fix: 'enable_encryption' },
+      actor: 'human',
+    }),
+  ).rejects.toMatchObject({ code: 'unsupported' })
+})

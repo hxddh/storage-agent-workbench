@@ -125,7 +125,7 @@ export function DeletedObjects(props: {
       </div>
 
       {delTruncated && !delError && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+        <div className="text-amber-800 dark:text-amber-300">
           {props.lang === 'zh'
             ? '对象版本太多，只扫描了一部分。进入更具体的目录后再扫描，可以看到其余内容。'
             : 'There are too many versions, so only part was scanned. Open a deeper folder to see the rest.'}
