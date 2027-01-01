@@ -510,7 +510,10 @@ describe('s3', () => {
     expect(url.host).toBe('my-bucket.s3.eu-west-1.amazonaws.com')
     expect(url.searchParams.get('X-Amz-Credential')).toContain('/eu-west-1/s3/')
     send.mockRejectedValueOnce(new Error('denied') as never)
-    expect(await aws.getPresignedUrl('my-bucket', 'k')).toContain('us-east-1')
+    expect(await aws.getPresignedUrl('other-bucket', 'k')).toContain('us-east-1')
+    // What was learned stays known.
+    expect(await aws.getPresignedUrl('my-bucket', 'k')).toContain('eu-west-1')
+    expect(send).toHaveBeenCalledTimes(2)
     aws.destroy()
   })
 
@@ -744,7 +747,8 @@ describe('cos', () => {
       profile('cos', { endpoint: undefined, region: 'ap-guangzhou' }),
     ) as any
     const hosts: string[] = []
-    d.cos.on('before-send', (opt: { url: string }) => {
+    d.cos.on('before-send', (opt: { url: string; agent?: unknown }) => {
+      opt.agent = undefined // the one for https
       const u = new URL(opt.url)
       hosts.push(u.host)
       opt.url = `${endpoint}${u.pathname}${u.search}`
