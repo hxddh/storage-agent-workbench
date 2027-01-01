@@ -38,6 +38,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { storageClassesOf } from '../../../src/storage/classes'
 import {
   apiJson,
   copyToClipboard,
@@ -126,12 +127,8 @@ function classBadge(sc?: string) {
   )
 }
 
-export function getStorageClassOptions(provider?: string): string[] {
-  if (provider === 'oss') return ['Standard', 'IA', 'Archive', 'ColdArchive']
-  if (provider === 'bos') return ['STANDARD', 'STANDARD_IA']
-  if (provider === 'cos') return ['STANDARD', 'STANDARD_IA', 'ARCHIVE', 'DEEP_ARCHIVE']
-  return ['STANDARD', 'STANDARD_IA', 'GLACIER_IR', 'DEEP_ARCHIVE']
-}
+/** What can be chosen for this provider, the same as on the server. */
+export const getStorageClassOptions = storageClassesOf
 
 // Recursively traverse dropped files and folders via FileSystemEntry API,
 // capturing all entries synchronously before any await so Chromium/Safari never invalidate DataTransferItemList.
@@ -267,7 +264,7 @@ export function ObjectExplorer(props: {
     [props.provider],
   )
   const [batchClass, setBatchClass] = useState(
-    () => getStorageClassOptions(props.provider)[1] || 'STANDARD_IA',
+    () => getStorageClassOptions(props.provider)[1] || 'STANDARD',
   )
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; entry: ObjectEntry } | null>(null)
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false)

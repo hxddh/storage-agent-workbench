@@ -10,7 +10,7 @@ description: Review bucket security (public access, policies, encryption, TLS, O
 2. `bucket_config` for the exact policy, CORS and encryption behind each finding.
 3. Fix with one `propose_change` plan that has a step for each finding, with its code in `solves`. Before you close public access, ask whether the bucket serves a website or a CDN.
 
-A public finding means the configuration allows public access. Account-level Block Public Access (AWS), the OSS equivalent and R2 public domains are not visible to you.
+A public finding means the configuration allows public access. Account-level Block Public Access (AWS) is counted when the key may read it, and the finding says so when it may not. The OSS equivalent and R2 public domains are not visible to you.
 
 ## IaC files
 Read them with `read_file`. Follow modules and variables: Block Public Access and `aws_iam_policy_document` are often in other files. You cannot run Terraform. If the result depends on variables, ask the user for the plan:

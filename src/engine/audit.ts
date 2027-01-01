@@ -13,6 +13,7 @@ import type {
   LifecycleRuleView,
   ObjectEntry,
   ObjectVersion,
+  PublicAccessBlockConfig,
   StorageDriver,
 } from '../drivers/types.js'
 import { APP_VERSION } from '../generated/assets.js'
@@ -146,18 +147,34 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
   const isAws = driver.provider === 'aws' || driver.provider === 'sandbox'
   const readable = (section: string) => !unreadable.has(section) && !unsupported.has(section)
   const bpa = gov.publicAccessBlock
+  const account = gov.accountPublicAccessBlock
   const accountNote =
-    ' Account-level Block Public Access is not visible to this audit; if it is on, it still protects the bucket.'
+    account === undefined
+      ? ' Account-level Block Public Access is not visible to this audit; if it is on, it still protects the bucket.'
+      : ''
+  /** S3 applies what is on for the bucket or for its account. */
+  const on = (flag: keyof PublicAccessBlockConfig) => Boolean(bpa?.[flag] || account?.[flag])
 
   if (isAws && readable('publicAccessBlock')) {
     // AWS returns "not configured" when all four flags are off.
-    const flags = {
-      blockPublicAcls: Boolean(bpa?.blockPublicAcls),
-      ignorePublicAcls: Boolean(bpa?.ignorePublicAcls),
-      blockPublicPolicy: Boolean(bpa?.blockPublicPolicy),
-      restrictPublicBuckets: Boolean(bpa?.restrictPublicBuckets),
+    const flags = [
+      'blockPublicAcls',
+      'ignorePublicAcls',
+      'blockPublicPolicy',
+      'restrictPublicBuckets',
+    ] as const
+    const off = flags.filter((flag) => !on(flag))
+    if (off.length === 0 && flags.some((flag) => !bpa?.[flag])) {
+      out.push({
+        severity: 'info',
+        category: 'security',
+        code: 'BPA_FROM_ACCOUNT',
+        title: 'Block Public Access of the AWS account protects this bucket',
+        detail:
+          'The bucket does not have all four protections itself, but those of the account apply to it. It could become public if they are turned off for the account.',
+        remediation: 'Nothing to do while the setting of the account stays on.',
+      })
     }
-    const off = Object.entries(flags).flatMap(([name, on]) => (on ? [] : [name]))
     if (off.length > 0) {
       out.push({
         severity: 'critical',
@@ -189,7 +206,7 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
       ? ' The OSS Block Public Access setting is not visible to this audit.'
       : ''
   if (readable('acl') && gov.acl && /public-read|authenticated-read/i.test(gov.acl)) {
-    const ignored = isAws && bpa?.ignorePublicAcls === true
+    const ignored = isAws && on('ignorePublicAcls')
     out.push(
       ignored
         ? {
@@ -230,6 +247,18 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
     for (const st of publicStatements(gov.policy)) {
       const read = (name: string) => Object.entries(st).find(([k]) => k.toLowerCase() === name)?.[1]
       const contained = isAws && bpa?.restrictPublicBuckets === true
+      if (isAws && !contained && account?.restrictPublicBuckets) {
+        out.push({
+          severity: 'info',
+          category: 'security',
+          code: 'PUBLIC_POLICY_BLOCKED',
+          title: `Policy statement ${String(read('sid') || '(no Sid)')} allows everyone, but it has no effect`,
+          detail:
+            'Block Public Access of the AWS account keeps everyone outside this account out. The statement would work again if that is turned off.',
+          remediation: 'Remove the statement if nobody outside the account needs it.',
+        })
+        continue
+      }
       out.push({
         severity: contained ? 'high' : 'critical',
         category: 'security',
@@ -246,14 +275,18 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
   }
 
   if (readable('encryption') && (!gov.encryption || gov.encryption === 'None')) {
+    // The clouds encrypt with keys of their own. A server at home needs somebody to set that up.
+    const ownServer = driver.provider === 'minio' || driver.provider === 's3-compatible'
     out.push({
-      severity: 'high',
+      severity: ownServer ? 'info' : 'high',
       category: 'security',
       code: 'NO_DEFAULT_ENCRYPTION',
       title: 'No default server-side encryption',
       detail: 'The bucket has no default encryption rule.',
-      remediation: 'Turn on default encryption with provider-managed keys or KMS.',
-      ...(driver.putBucketEncryption ? { fix: 'enable_encryption' } : {}),
+      remediation: driver.lacksKms
+        ? 'This server said that it has no keys to encrypt with. Set up a KMS for the server first.'
+        : 'Turn on default encryption with provider-managed keys or KMS.',
+      ...(driver.putBucketEncryption && !driver.lacksKms ? { fix: 'enable_encryption' } : {}),
     })
   }
 
