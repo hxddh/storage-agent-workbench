@@ -1,10 +1,9 @@
 import type { Page } from '@playwright/test'
-import { browse, expect, fail, patchJson, test } from './fixtures'
+import { browse, command, expect, fail, nav, patchJson, test, tool } from './fixtures'
 
-const view = (page: Page, name: '空间成本' | '数据湖') =>
-  page.locator('main header:visible').getByRole('button', { name })
-const openInsights = (page: Page) =>
-  page.locator('nav').getByRole('button', { name: '洞察' }).click()
+const openInsights = (page: Page) => nav(page, '洞察').click()
+/** Without a table in the folder there is no tab for it. */
+const openLakehouse = (page: Page) => command(page, '数据湖')
 
 /** Never answers, until the page gives up. */
 const hang = (page: Page, url: string) => page.route(url, () => {})
@@ -16,7 +15,7 @@ test('a small folder is read at once and shown in all four views', async ({ page
   await openInsights(page)
   expect(new URL((await read).url()).searchParams.get('budget')).toBe('20')
   await expect(page.getByTestId('bucket-totals')).toContainText('来自 Sandbox demo data')
-  for (const title of ['前缀空间热图', '对象大小分布', '存储类型与最大对象']) {
+  for (const title of ['各目录占多少', '对象大小分布', '存储类型与最大对象']) {
     await expect(page.getByRole('heading', { name: title })).toBeVisible()
   }
   await expect(page.getByTestId('folder-tile').first()).toContainText(/\d%/)
@@ -83,7 +82,7 @@ test('a full scan is called exact, and the inventory needs no LIST', async ({ pa
 test('a stopped space scan says so', async ({ page }) => {
   await hang(page, '**/api/analytics/space**')
   await openInsights(page)
-  await page.getByRole('button', { name: '停止' }).click()
+  await tool(page, '停止').click()
   await expect(page.getByText('空间扫描已停止')).toBeVisible()
   await page.unroute('**/api/analytics/space**')
   await page.locator('main').getByRole('button', { name: '重新扫描' }).last().click()
@@ -96,7 +95,7 @@ test('the lakehouse finds all three formats with one request', async ({ page }) 
     if (r.url().includes('/api/lakehouse/inspect')) calls += 1
   })
   await openInsights(page)
-  await view(page, '数据湖').click()
+  await openLakehouse(page)
   for (const table of ['orders_delta', 'metrics_iceberg', 'embeddings.lance']) {
     await expect(page.getByText(table).first()).toBeVisible()
   }
@@ -107,7 +106,7 @@ test('the lakehouse finds all three formats with one request', async ({ page }) 
 test('the lakehouse starts in the open folder and can scan the whole bucket', async ({ page }) => {
   await browse(page, 'events')
   await openInsights(page)
-  await view(page, '数据湖').click()
+  await openLakehouse(page)
   await page.getByRole('button', { name: /扫描整个存储桶/ }).click()
   await expect(page.getByText('orders_delta').first()).toBeVisible()
 })
@@ -119,7 +118,7 @@ test('a failed lakehouse scan shows the error, not "no tables"', async ({
   expectFailure(/lakehouse\/inspect/)
   await fail(page, '**/api/lakehouse/inspect**', 'Simulated lakehouse failure')
   await openInsights(page)
-  await view(page, '数据湖').click()
+  await openLakehouse(page)
   await expect(page.locator('main').getByText('Simulated lakehouse failure')).toBeVisible()
   await page.unroute('**/api/lakehouse/inspect**')
   await page.getByRole('button', { name: '重试扫描' }).click()
@@ -129,7 +128,7 @@ test('a failed lakehouse scan shows the error, not "no tables"', async ({
 test('a stopped lakehouse scan does not claim there are no tables', async ({ page }) => {
   await hang(page, '**/api/lakehouse/inspect**')
   await openInsights(page)
-  await view(page, '数据湖').click()
+  await openLakehouse(page)
   await page.getByRole('button', { name: '停止扫描' }).click()
   await expect(page.getByText('数据湖扫描已停止')).toBeVisible()
 })

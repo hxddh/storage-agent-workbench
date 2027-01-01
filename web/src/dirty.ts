@@ -33,6 +33,8 @@ export function useDirty(id: string, isDirty: boolean, drop: () => void): void {
   }, [id, isDirty])
 }
 
+export const hasDrafts = () => dirty.size > 0
+
 /** Runs `go` now, or after the person agrees to drop their unsaved edits. Else `stay` runs. */
 export function guard(go: () => void, stay?: () => void): void {
   if (dirty.size === 0) {

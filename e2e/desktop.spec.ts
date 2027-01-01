@@ -1,6 +1,6 @@
 /** The page inside the desktop app. The shell is replaced by a record of what the page tells it. */
 import type { Page } from '@playwright/test'
-import { expect, row, test } from './fixtures.js'
+import { expect, row, search, test } from './fixtures.js'
 
 const inShell = (page: Page) =>
   page.addInitScript(() => {
@@ -59,11 +59,11 @@ test('looks and answers like a window of the system', async ({ page, open }) => 
   await expect(html).not.toHaveClass(/window-inactive/)
 
   await expect(row(page, 'logs')).toBeVisible()
-  const filter = page.locator('main header:visible input[placeholder]').first()
+  const filter = search(page)
   /** Whether the menu of the browser would open. */
   const opens = (selector: 'main' | 'input') =>
     page.evaluate((s) => {
-      const at = document.querySelector(s === 'main' ? 'main' : 'main header input[placeholder]')!
+      const at = document.querySelector(s === 'main' ? 'main' : '[data-file-search]')!
       return at.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
     }, selector)
   expect(await opens('main')).toBe(false)

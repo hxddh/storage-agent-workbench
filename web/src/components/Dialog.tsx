@@ -29,10 +29,12 @@ export function Dialog(props: {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const closable = props.closable !== false
   const live = useRef({ close: props.onClose, closable })
+  const self = useRef<symbol | null>(null)
   live.current = { close: props.onClose, closable }
 
   useEffect(() => {
     const me = Symbol('dialog')
+    self.current = me
     stack.push(me)
     const active = document.activeElement as HTMLElement | null
     const before = active && active !== document.body ? active : lastFocused
@@ -83,6 +85,13 @@ export function Dialog(props: {
       }, 50)
     }
   }, [])
+
+  // The answers can come after the dialog, which opens at once.
+  useEffect(() => {
+    const at = document.activeElement
+    if (stack.at(-1) !== self.current || (at !== panelRef.current && at !== document.body)) return
+    panelRef.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus()
+  })
 
   return (
     <div

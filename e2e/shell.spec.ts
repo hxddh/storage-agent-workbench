@@ -6,9 +6,13 @@ import {
   fail,
   focusInside,
   inspector,
+  nav,
   patchJson,
   row,
+  search,
+  showSidebar,
   test,
+  tool,
 } from './fixtures'
 
 const dialog = (page: Page) => page.getByRole('dialog')
@@ -53,15 +57,15 @@ const LANGUAGES = {
     nav: ['文件', '洞察', '治理'],
     space: '精确全量',
     audit: '条建议',
-    config: '桶配置',
-    policy: '存储桶策略 (Bucket Policy JSON)',
+    config: '桶设置',
+    policy: '桶策略',
     changes: '还没有任何修改',
   },
   en: {
     nav: ['Files', 'Insights', 'Guard'],
     space: 'Exact',
     audit: 'suggestion',
-    config: 'Bucket Config',
+    config: 'Bucket settings',
     policy: 'Bucket Policy JSON',
     changes: 'No changes yet',
   },
@@ -70,19 +74,19 @@ const LANGUAGES = {
 for (const lang of ['zh', 'en'] as const) {
   test(`all main views work in ${lang}`, async ({ page, open }) => {
     const text = LANGUAGES[lang]
-    const nav = (i: number) => page.locator('nav').getByRole('button', { name: text.nav[i] })
+    const view = (i: number) => nav(page, text.nav[i]!).click()
     await open({ lang })
-    await nav(1).click()
+    await view(1)
     await expect(page.locator('main').getByText(text.space, { exact: true })).toBeVisible()
-    await nav(2).click()
+    await view(2)
     await expect(page.getByTestId('audit-count')).toContainText(text.audit)
-    await page.locator('main header:visible').getByRole('button', { name: text.config }).click()
-    await expect(page.getByLabel(text.policy)).toBeVisible()
+    await page.getByRole('tab', { name: text.config }).click()
+    await expect(page.getByLabel(text.policy, { exact: true })).toBeVisible()
     if (lang === 'en') expect(await page.locator('body').innerText()).not.toMatch(/[㐀-鿿]{2,}/)
     await page.getByTestId('open-changes').click()
     await expect(page.getByTestId('changes-modal')).toContainText(text.changes)
     await page.keyboard.press('Escape')
-    await nav(0).click()
+    await view(0)
     await browse(page, 'reports', 'storage-cost-summary.csv')
     await expect(inspector(page)).toContainText('storage-cost-summary.csv')
     if (lang === 'en') expect(await page.locator('main').innerText()).not.toMatch(/[㐀-鿿]/)
@@ -91,10 +95,12 @@ for (const lang of ['zh', 'en'] as const) {
 
 test('the language can be switched and is remembered', async ({ page, open }) => {
   await open()
-  await page.getByTitle('切换语言').click()
-  await expect(page.locator('nav').getByRole('button', { name: 'Files' })).toBeVisible()
+  await page.keyboard.press('ControlOrMeta+Comma')
+  await dialog(page).getByRole('button', { name: 'English' }).click()
+  await page.keyboard.press('Escape')
+  await expect(nav(page, 'Files')).toBeVisible()
   await page.reload()
-  await expect(page.locator('nav').getByRole('button', { name: 'Files' })).toBeVisible()
+  await expect(nav(page, 'Files')).toBeVisible()
 })
 
 test('the palette keeps the keyboard to itself', async ({ page, open }) => {
@@ -115,9 +121,9 @@ test('the palette keeps the keyboard to itself', async ({ page, open }) => {
 test('a palette command runs with the arrow keys and Enter', async ({ page, open }) => {
   await open()
   await page.keyboard.press('ControlOrMeta+k')
-  await dialog(page).getByRole('textbox').fill('视图')
+  await dialog(page).getByRole('textbox').fill('洞察')
   await page.keyboard.press('ArrowDown')
-  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowUp')
   await page.keyboard.press('Enter')
   await expect(dialog(page)).toHaveCount(0)
   await expect(page.getByText('精确全量')).toBeVisible()
@@ -155,7 +161,7 @@ test('a failed model test shows the hint', async ({ page, open }) => {
   )
   await open()
   await page.keyboard.press('ControlOrMeta+Comma')
-  await dialog(page).getByRole('button', { name: '验证连通性' }).click()
+  await dialog(page).getByRole('button', { name: '测试', exact: true }).click()
   await expect(dialog(page).getByText('HTTP 401 — Check the key')).toBeVisible()
 })
 
@@ -182,20 +188,20 @@ test('the model is picked from what the provider offers', async ({ page, open })
   await open()
   await page.keyboard.press('ControlOrMeta+Comma')
   // A saved model that is gone stays visible, with a warning, until another one is chosen.
-  const model = dialog(page).getByLabel('模型', { exact: true })
+  const model = dialog(page).getByRole('combobox', { name: '模型' })
   await expect(model).toHaveValue('claude-old')
   await expect(dialog(page).getByTestId('model-gone')).toBeVisible()
   await model.selectOption('claude-sonnet-9')
   await expect(dialog(page).getByTestId('model-gone')).toHaveCount(0)
   // Another provider: nothing is asked before its key is complete.
-  await dialog(page).getByRole('button', { name: 'OpenAI', exact: true }).click()
+  await dialog(page).getByRole('combobox', { name: '服务商' }).selectOption({ label: 'OpenAI' })
   const key = dialog(page).locator('input[type="password"]')
   await key.fill('new-key')
   await key.blur()
   await expect(model).toHaveValue('gpt-9-sol')
   expect(asked).toEqual(['anthropic', 'openai new-key'])
   await model.selectOption({ label: '输入其他名称…' })
-  await expect(dialog(page).getByPlaceholder('模型 ID')).toHaveValue('gpt-9-sol')
+  await expect(dialog(page).getByRole('combobox', { name: '模型' })).toHaveValue('gpt-9-sol')
 })
 
 test('the model form shows the real settings and asks for a key for a new address', async ({
@@ -213,8 +219,8 @@ test('the model form shows the real settings and asks for a key for a new addres
   })
   await open()
   await page.keyboard.press('ControlOrMeta+Comma')
-  await expect(dialog(page).getByPlaceholder('模型 ID')).toHaveValue('my-model')
-  const address = dialog(page).getByPlaceholder(/Base URL/)
+  await expect(dialog(page).getByRole('combobox', { name: '模型' })).toHaveValue('my-model')
+  const address = dialog(page).getByLabel('接口地址')
   await expect(address).toHaveValue('https://one.example.com/v1')
   const save = dialog(page).getByRole('button', { name: /保存/ }).last()
   await expect(save).toBeEnabled()
@@ -228,10 +234,10 @@ test('the model form shows the real settings and asks for a key for a new addres
 test('BOS is marked as experimental, and its HTTP regions as such', async ({ page, open }) => {
   await open()
   await page.keyboard.press('ControlOrMeta+n')
-  await dialog(page).getByPlaceholder('连接名称').fill('mine')
-  await dialog(page).getByRole('button', { name: /BOS/ }).click()
+  await dialog(page).getByLabel('名称', { exact: true }).fill('mine')
+  await dialog(page).getByRole('button', { name: '百度云 BOS' }).click()
   // A name that was typed stays.
-  await expect(dialog(page).getByPlaceholder('连接名称')).toHaveValue('mine')
+  await expect(dialog(page).getByLabel('名称', { exact: true })).toHaveValue('mine')
   await expect(dialog(page).getByText(/试验性支持/)).toBeVisible()
   await expect(dialog(page).getByTestId('http-only')).toHaveCount(0)
   await dialog(page).locator('input[list="region-suggestions"]').fill('fwh')
@@ -244,7 +250,7 @@ test('a reload comes back to the same folder and view', async ({ page, open }) =
   await expect(row(page, 'storage-cost-summary.csv')).toBeVisible()
   await page.reload()
   await expect(row(page, 'storage-cost-summary.csv')).toBeVisible()
-  await page.locator('nav').getByRole('button', { name: '治理' }).click()
+  await nav(page, '治理').click()
   await expect(page.getByTestId('audit-count')).toBeVisible()
   await page.reload()
   await expect(page.getByTestId('audit-count')).toBeVisible()
@@ -309,12 +315,14 @@ test('removing the open connection goes back to the default one', async ({ page,
     await route.fulfill({ response, json })
   })
   await open()
-  const line = page.locator('aside div.group').filter({ hasText: 'temp' })
-  await line.getByRole('button', { name: 'temp' }).click()
+  const line = page
+    .locator('aside section')
+    .filter({ has: page.getByTitle('temp', { exact: true }) })
+  await line.getByTitle('temp', { exact: true }).click()
   await bucket(page, 'temp-bucket').click()
   await expect(title('temp-bucket')).toBeVisible()
-  await line.hover()
-  await line.getByTitle('移除连接').click()
+  await page.getByRole('button', { name: '连接操作: temp' }).click()
+  await page.getByRole('menuitem', { name: '移除连接' }).click()
   await line.getByRole('button', { name: '移除', exact: true }).click()
   await expect(title('prod-datalake')).toBeVisible()
   await expect(bucket(page, 'temp-bucket')).toHaveCount(0)
@@ -331,24 +339,25 @@ test.describe('on a phone', () => {
       ['洞察', '精确全量'],
       ['首页', '所有桶'],
     ] as const) {
-      await page.locator('main header:visible button').first().click()
-      await page.locator('nav').getByRole('button', { name: tab }).click()
+      if (tab === '首页') await showSidebar(page)
+      await nav(page, tab).click()
       await expect(page.locator('main').getByText(text).first()).toBeVisible()
-      await expect(page.locator('nav')).toHaveCount(0)
+      await expect(page.locator('aside')).toHaveCount(0)
       expect(await overflow(page), tab).toBeLessThanOrEqual(0)
     }
   })
 
   test('search and row actions are within reach', async ({ page, open }) => {
     await open()
-    await page.getByRole('button', { name: '搜索对象' }).click()
-    await expect(page.locator('main input[placeholder*="过滤"]').last()).toBeInViewport()
-    await page.getByRole('button', { name: '更多操作' }).click()
-    await expect(page.getByRole('button', { name: '新建目录' })).toBeInViewport()
-    await page.getByRole('button', { name: '更多操作' }).click()
-    await browse(page, 'reports')
-    await row(page, 'storage-cost-summary.csv').getByRole('button', { name: '对象操作' }).click()
-    await expect(page.getByRole('menu').getByRole('menuitem', { name: '下载' })).toBeInViewport()
+    await tool(page, '搜索').click()
+    await expect(search(page)).toBeInViewport()
+    await tool(page, '更多操作').click()
+    await expect(page.getByRole('menuitem', { name: '新建目录' })).toBeInViewport()
+    await page.keyboard.press('Escape')
+    // One tap opens.
+    await row(page, 'reports').click()
+    await row(page, 'storage-cost-summary.csv').click({ button: 'right' })
+    await expect(page.getByRole('menuitem', { name: '下载' })).toBeInViewport()
   })
 })
 

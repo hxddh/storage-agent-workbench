@@ -1,8 +1,9 @@
 /** Which connection is meant: the default one, and the one the assistant is asked about. */
 import type { Page } from '@playwright/test'
-import { bucket, expect, inspector, patchJson, row, test } from './fixtures.js'
+import { browse, bucket, expect, inspector, nav, patchJson, test } from './fixtures.js'
 
-const line = (page: Page, name: string) => page.locator('aside div.group').filter({ hasText: name })
+const line = (page: Page, name: string) =>
+  page.locator('aside section').filter({ has: page.getByTitle(name, { exact: true }) })
 const start = async (page: Page) => {
   await page.addInitScript(() => localStorage.setItem('sagent.lang', 'zh'))
   await page.goto('/?token=sagent_e2e_token')
@@ -32,7 +33,7 @@ test('the first connection is the default one until the person says otherwise', 
   await expect(line(page, 'first')).toContainText('默认')
   await expect(line(page, 'second')).not.toContainText('默认')
 
-  await line(page, 'second').click({ button: 'right' })
+  await line(page, 'second').getByTitle('second').click({ button: 'right' })
   await menu(page).getByRole('menuitem', { name: '设为默认连接' }).click()
   await expect(line(page, 'second')).toContainText('默认')
   await expect(line(page, 'first')).not.toContainText('默认')
@@ -43,7 +44,7 @@ test('the first connection is the default one until the person says otherwise', 
   expect(connections.filter((c) => c.isDefault).map((c) => c.id)).toEqual(['second'])
 
   // The menu of a connection also removes it, after a second click.
-  await line(page, 'first').click({ button: 'right' })
+  await line(page, 'first').getByTitle('first').click({ button: 'right' })
   await menu(page).getByRole('menuitem', { name: '移除连接' }).click()
   await line(page, 'first').getByRole('button', { name: '移除', exact: true }).click()
   await expect(line(page, 'first')).toHaveCount(0)
@@ -80,7 +81,7 @@ test('with no bucket open, the assistant is asked about the connection that was 
   await ask()
   await expect.poll(() => sent.length).toBe(1)
   expect(sent[0]!.workbenchContext).toMatchObject({ conn: 'first', bucket: '' })
-  await line(page, 'second').getByRole('button', { name: 'second' }).click()
+  await line(page, 'second').getByTitle('second').click()
   await ask()
   await expect.poll(() => sent.length).toBe(2)
   expect(sent[1]!.workbenchContext).toMatchObject({ conn: 'second', bucket: '' })
@@ -103,8 +104,7 @@ test('an archived object says what to do instead of offering to try again', asyn
     }),
   )
   await open()
-  await row(page, 'reports').click()
-  await row(page, 'storage-cost-summary.csv').click()
+  await browse(page, 'reports', 'storage-cost-summary.csv')
   const box = inspector(page).getByTestId('inspector-error')
   await expect(box).toContainText('对象已归档')
   await expect(box).toContainText('请先在云厂商的控制台恢复')
@@ -121,7 +121,7 @@ test('one reason for many buckets is said once', async ({ page, open }) => {
     }
   })
   await open()
-  await page.locator('nav').getByRole('button', { name: '首页' }).click()
+  await nav(page, '首页').click()
   await expect(page.getByTestId('bucket-row').first()).toBeVisible()
   await expect(page.getByText(/这种存储不提供桶的容量/)).toHaveCount(1)
   await expect(page.getByTestId('size-reason')).toContainText('个桶）：这种存储不提供桶的容量')

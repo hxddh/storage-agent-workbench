@@ -114,7 +114,7 @@ test('the result of other work does not answer or replace an open question', asy
   })
   const uploading = page.waitForRequest('**/api/changes/*/content**')
   await page
-    .locator('input[type="file"]')
+    .getByTestId('upload-files')
     .setInputFiles({ name: 'slow.txt', mimeType: 'text/plain', buffer: Buffer.from('mine') })
   await uploading
   await row(page, 'storage-cost-summary.csv').click({ button: 'right' })

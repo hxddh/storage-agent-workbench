@@ -41,7 +41,7 @@ import {
 } from '../api'
 import { type UploadProgress, useChanges } from '../changes'
 import type { MenuAction } from '../desktop'
-import { guard } from '../dirty'
+import { guard, hasDrafts } from '../dirty'
 import { classLabel, formatBytes, formatCount, formatDateTime, type Lang, t } from '../i18n'
 import {
   join,
@@ -272,24 +272,26 @@ export function ObjectExplorer(props: {
     setSearch(null)
   }, [])
 
-  const load = useCallback(async (at: Place, rows = 0) => {
+  /** Whether this was the last request, so that its answer is what is shown. */
+  const load = useCallback(async (at: Place, rows = 0): Promise<boolean> => {
     const seq = ++listSeq.current
     setChecking(true)
     setLoadingMore(false)
     try {
       const next = await readAgain(at, rows)
-      if (seq !== listSeq.current) return
+      if (seq !== listSeq.current) return false
       remember(at, next)
       setPage(next)
       setError('')
     } catch (err) {
-      if (seq !== listSeq.current) return
+      if (seq !== listSeq.current) return false
       // An old list under a new error would look as if it were true.
       setPage(null)
       setError(messageOf(err))
     } finally {
       if (seq === listSeq.current) setChecking(false)
     }
+    return true
   }, [])
 
   const [shownPlace, setShownPlace] = useState(place)
@@ -323,12 +325,16 @@ export function ObjectExplorer(props: {
 
   /** Reads the same view again: what was loaded and searched stays on screen. */
   const reload = () => {
+    const nonce = props.refreshNonce
     if (search) void runSearch(filter, true)
-    void load(place, page ? size(page) : 0)
+    void load(place, page ? size(page) : 0).then((last) => last && setLoadedNonce(nonce))
   }
   const reloadRef = useRef(reload)
   reloadRef.current = reload
   const lastNonce = useRef(props.refreshNonce)
+  /** The preview reads again after the list, which knows what is gone. */
+  const [loadedNonce, setLoadedNonce] = useState(props.refreshNonce)
+  const [listedNonce, setListedNonce] = useState(props.refreshNonce)
   useEffect(() => {
     if (lastNonce.current === props.refreshNonce) return
     lastNonce.current = props.refreshNonce
@@ -413,11 +419,18 @@ export function ObjectExplorer(props: {
   )
   const chosenBytes = chosen.reduce((n, e) => n + e.size, 0)
 
-  // What cannot be seen is not selected, so no action can touch it.
+  // What cannot be seen is not selected, so no action can touch it. An edit that is not saved
+  // keeps its preview.
   useEffect(() => {
     if (!page || chosen.length === selectedKeys.length) return
-    onSelectedKeysChange(chosen.map((e) => e.key))
+    const keys = chosen.map((e) => e.key)
+    onSelectedKeysChange(keys)
+    const open = inspectedRef.current
+    if (!open || !selectedKeys.includes(open) || keys.includes(open) || hasDrafts()) return
+    setLead(null)
+    setInspected(null)
   }, [page, chosen, selectedKeys, onSelectedKeysChange])
+  useEffect(() => setListedNonce(loadedNonce), [loadedNonce])
 
   const virtual = useVirtualizer({
     count: rows.length,
@@ -898,6 +911,7 @@ export function ObjectExplorer(props: {
       return stop(() => copyUris(chosen.map((c) => c.key)))
     }
     if (e.key === 'Delete' || (IS_MAC && cmd && e.key === 'Backspace')) {
+      if (!hasKeys) return
       if (chosen.length > 0 && !e.repeat) stop(() => remove(chosen))
       return
     }
@@ -1551,7 +1565,7 @@ export function ObjectExplorer(props: {
                     }
                     onDownload={() => download(chosen.length > 0 ? chosen : [])}
                     onNotify={props.onNotify}
-                    refreshNonce={props.refreshNonce}
+                    refreshNonce={listedNonce}
                   />
                 ) : rows[at]?.isFolder ? (
                   <div className="space-y-3 p-4">

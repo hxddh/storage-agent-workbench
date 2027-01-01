@@ -10,9 +10,10 @@ import {
   focusInside,
   inspector,
   openGovernance,
-  row,
   type Server,
+  select,
   test,
+  tool,
 } from './fixtures'
 
 const BUCKET = 'prod-datalake'
@@ -43,14 +44,14 @@ async function proposeElsewhere(server: Server, args: Record<string, unknown>) {
 test.describe('a change proposed by another process', () => {
   test.beforeEach(async ({ page, server, open }) => {
     await open()
-    await expect(page.getByTestId('open-changes')).toHaveText('')
+    await expect(page.getByTestId('open-changes')).toHaveText('变更记录')
     await proposeElsewhere(server, {
       goal: 'Remove the old report',
       reason: 'It is out of date',
       steps: [{ type: 'delete', connection: 'sandbox', bucket: BUCKET, keys: [KEY] }],
     })
     // Without a reload.
-    await expect(page.getByTestId('open-changes')).toHaveText('1')
+    await expect(page.getByTestId('open-changes')).toHaveText('变更记录1 待确认')
     await page.getByTestId('open-changes').click()
     await expect(list(page).getByText('待确认 (1)')).toBeVisible()
     await expect(rows(page)).toContainText('由 MCP 客户端提议')
@@ -76,7 +77,7 @@ test.describe('a change proposed by another process', () => {
     await changeDialog(page).getByRole('button', { name: '拒绝' }).click()
     await expect(changeDialog(page)).toHaveCount(0)
     await expect(rows(page)).toContainText('已拒绝')
-    await expect(page.getByTestId('open-changes')).toHaveText('')
+    await expect(page.getByTestId('open-changes')).toHaveText('变更记录')
     expect(await api.read(BUCKET, KEY)).not.toBeNull()
   })
 
@@ -95,7 +96,7 @@ test('a waiting change can be applied from the list', async ({ page, api, open }
   await rows(page).getByRole('button', { name: '查看并决定' }).click()
   await page.getByTestId('change-confirm').click()
   await expect(changeDialog(page).getByTestId('change-receipt')).toContainText('已执行')
-  await expect(page.getByTestId('open-changes')).toHaveText('')
+  await expect(page.getByTestId('open-changes')).toHaveText('变更记录')
   expect(await api.read(BUCKET, KEY)).toBeNull()
 })
 
@@ -201,8 +202,8 @@ test('Esc closes only the dialog on top', async ({ page, api, open }) => {
 test('focus stays inside the open dialog and then returns', async ({ page, open }) => {
   await open()
   await browse(page, 'reports')
-  await row(page, 'storage-cost-summary.csv').getByRole('checkbox').check()
-  const button = page.getByRole('button', { name: '删除', exact: true })
+  await select(page, 'storage-cost-summary.csv')
+  const button = tool(page, '删除')
   await button.click()
   // The safe answer has the focus.
   await expect(changeDialog(page).getByRole('button', { name: '取消' })).toBeFocused()
@@ -216,8 +217,8 @@ test('focus stays inside the open dialog and then returns', async ({ page, open 
 
 test('a new bucket appears and opens', async ({ page, open }) => {
   await open()
-  await page.locator('aside').getByText('Sandbox (Demo)').hover()
-  await page.locator('aside').getByTitle('新建存储桶').click()
+  await page.getByRole('button', { name: /^连接操作/ }).click()
+  await page.getByRole('menuitem', { name: '新建存储桶' }).click()
   await page.getByPlaceholder('输入新桶名称').fill('e2e-new-bucket')
   await page.getByPlaceholder('输入新桶名称').press('Enter')
   await expect(bucket(page, 'e2e-new-bucket')).toBeVisible()

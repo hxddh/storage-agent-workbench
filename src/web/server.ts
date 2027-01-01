@@ -1188,10 +1188,15 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
                 throw new HttpError(400, `steps[${i}] must be an object`)
               }
               const step = raw as Record<string, unknown>
+              const intent = parseIntent(step.intent)
               return {
                 connectionId: optional(step.conn),
-                bucket: required(step, 'bucket'),
-                intent: parseIntent(step.intent),
+                // What a goal left behind is looked for in every bucket.
+                bucket:
+                  intent.type === 'goal_leftovers'
+                    ? (optional(step.bucket) ?? '')
+                    : required(step, 'bucket'),
+                intent,
                 solves: Array.isArray(step.solves) ? step.solves.map(String) : undefined,
               }
             }),
