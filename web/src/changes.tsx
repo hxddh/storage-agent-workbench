@@ -101,6 +101,7 @@ export const CHANGE_EVENT = 'sagent:change'
 export interface ChangeEventDetail {
   id?: string
   status?: ChangeStatus
+  title?: string
   kind?: ChangeView['op']['kind']
   /** The buckets it writes to. */
   places?: Array<{ conn: string; bucket: string }>

@@ -196,6 +196,8 @@ const clampSidebar = (width: number) =>
   Math.round(Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, width)))
 
 const PLACE_KEY = 'sagent.place'
+/** The desktop app has one window and comes back to it after a restart. A browser has many tabs. */
+const placeStorage = () => (IS_TAURI_RUNTIME ? localStorage : sessionStorage)
 interface Place {
   conn: string
   bucket: string
@@ -216,7 +218,7 @@ const samePlace = (a: Place | undefined, b: Place) =>
 const TABS: ActiveTab[] = ['home', 'objects', 'insights', 'governance']
 function lastPlace(): Place | null {
   try {
-    const p = JSON.parse(sessionStorage.getItem(PLACE_KEY) || 'null')
+    const p = JSON.parse(placeStorage().getItem(PLACE_KEY) || 'null')
     const ok = [p?.conn, p?.bucket, p?.prefix].every((v) => typeof v === 'string') && p.bucket
     return ok && TABS.includes(p.tab) ? p : null
   } catch {
@@ -655,7 +657,7 @@ export function App() {
     if (!activeBucket) return
     const here: Place = { conn: activeConn, bucket: activeBucket, prefix, tab: activeTab }
     try {
-      sessionStorage.setItem(PLACE_KEY, JSON.stringify(here))
+      placeStorage().setItem(PLACE_KEY, JSON.stringify(here))
     } catch {
       // Without storage the page starts at the first bucket.
     }

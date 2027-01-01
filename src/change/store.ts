@@ -75,6 +75,14 @@ export function changesSince(time: string): Change[] {
     .map(read)
 }
 
+/** How many changes this process is writing now. They end half done if it stops. */
+export function runningHere(): number {
+  const row = getDb()
+    .prepare("SELECT count(*) AS n FROM change WHERE status = 'applying' AND owner LIKE ? || ':%'")
+    .get(INSTANCE)
+  return Number(row?.n ?? 0)
+}
+
 /**
  * Atomically take a pending change. Only one caller, in any process, can win. `writes`: each write
  * replaces a whole setting, so two at once would both succeed and one of them be lost.
