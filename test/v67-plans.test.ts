@@ -346,7 +346,9 @@ describe('going back', () => {
 
   it('gives no exception to a bucket that cannot go back', async () => {
     const { done } = await made('a', 'b')
-    buckets.get('b')!.lifecycleRules.push(rule({ id: 'new', abortIncompleteMultipartDays: 2 }))
+    // The very rule that would go back. Another rule is none of its business.
+    const b = buckets.get('b')!
+    b.lifecycleRules = b.lifecycleRules.map((r) => ({ ...r, status: 'Disabled' }))
     const undo = await proposeUndo(done.id, { actor: 'human', exception: 'Test' })
     expect(undo.notes.join()).toContain('was changed again')
     await yes(undo)

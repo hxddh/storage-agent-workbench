@@ -1,4 +1,5 @@
 /** Which buckets and keys a goal is about, and the goal as one fixed sentence. */
+import { listConnections, storeOf } from '../drivers/registry.js'
 import type { GoalException, GoalRule, GoalSpec } from './types.js'
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
@@ -11,12 +12,56 @@ function matches(pattern: string, bucket: string): boolean {
   return new RegExp(`^${source}$`, 'i').test(bucket)
 }
 
+/** Read once for everything that is judged in one go. */
+let saved: { names: Set<string>; stores: Map<string, string> } | undefined
+function connectionsNow() {
+  if (!saved) {
+    saved = { names: new Set(listConnections().map((c) => c.id.toLowerCase())), stores: new Map() }
+    queueMicrotask(() => {
+      saved = undefined
+    })
+  }
+  return saved
+}
+function storeNow(connection: string): string {
+  const { stores } = connectionsNow()
+  if (!stores.has(connection)) stores.set(connection, storeOf(connection))
+  return stores.get(connection)!
+}
+
+/**
+ * The name means this connection. One that is gone means every connection to the store it had: a goal
+ * must not end because a connection got a new name. `exact`: one bucket, which is the same one
+ * through every connection to its store.
+ */
+function means(goal: GoalSpec, name: string, connection: string, exact = false): boolean {
+  if (same(name, connection)) return true
+  const store = goal.stores?.[name.toLowerCase()]
+  if (!store || (!exact && connectionsNow().names.has(name.toLowerCase()))) return false
+  return store === storeNow(connection)
+}
+
+/** Notes the store of every connection that a goal names. */
+export function withStores<T extends GoalSpec>(goal: T): T {
+  const names = [...goal.scope.connections, ...goal.exceptions.flatMap((e) => e.connection ?? [])]
+  const known = connectionsNow().names
+  const stores = Object.fromEntries(
+    names.flatMap((n) => {
+      const name = n.toLowerCase()
+      const store = known.has(name) ? storeNow(n) : goal.stores?.[name]
+      return store ? [[name, store]] : []
+    }),
+  )
+  const { stores: _old, ...rest } = goal
+  return (names.length > 0 ? { ...rest, stores } : rest) as T
+}
+
 /** Demo data is only meant when it is named. */
 export function covers(goal: GoalSpec, connection: string, bucket: string): boolean {
   const { connections, buckets } = goal.scope
   const byConnection =
     connections.length > 0
-      ? connections.some((c) => same(c, connection))
+      ? connections.some((c) => means(goal, c, connection))
       : !same(connection, 'sandbox')
   return byConnection && (buckets.length === 0 || buckets.some((p) => matches(p, bucket)))
 }
@@ -24,7 +69,9 @@ export function covers(goal: GoalSpec, connection: string, bucket: string): bool
 /** The exceptions of this bucket. One without a folder leaves out the whole bucket. */
 export function exceptionsFor(goal: GoalSpec, connection: string, bucket: string): GoalException[] {
   return goal.exceptions.filter(
-    (e) => matches(e.bucket, bucket) && (!e.connection || same(e.connection, connection)),
+    (e) =>
+      matches(e.bucket, bucket) &&
+      (!e.connection || means(goal, e.connection, connection, !e.bucket.includes('*'))),
   )
 }
 

@@ -8,10 +8,16 @@ import { EventEmitter } from 'node:events'
 import { assertGoalsKept, exceptionsAt } from '../goals/guard.js'
 import { goalInput, MAX_EXCEPTIONS, newGoal } from '../goals/input.js'
 import { affected, rereadBuckets } from '../goals/overview.js'
-import { contradiction, covers, goalText, ruleText, versionsClash } from '../goals/scope.js'
-import { getGoal, listGoals, replaceGoal, storeOf } from '../goals/store.js'
+import {
+  contradiction,
+  covers,
+  goalText,
+  ruleText,
+  versionsClash,
+  withStores,
+} from '../goals/scope.js'
+import { factsOf, getGoal, keyOf, listGoals, replaceGoal, storeOf } from '../goals/store.js'
 import type { Goal, GoalSpec, GoalStatus } from '../goals/types.js'
-import { transact } from '../state/db.js'
 import type { PutBody } from './apply.js'
 import { sameJson } from './config.js'
 import { ChangeError } from './errors.js'
@@ -20,6 +26,7 @@ import type { TransferJob } from './jobs.js'
 import {
   checkGoals,
   freezeSteps,
+  leftoverPlaces,
   reverseUnits,
   runSteps,
   runUnit,
@@ -162,7 +169,11 @@ function record(
     ...(reason ? { reason } : {}),
     notes: [...(only?.notes ?? []), ...(meta.notes ?? []).map(visible)],
     risks,
-    needsConfirm: actor !== 'human' || !only || risks.length > 0,
+    needsConfirm:
+      actor !== 'human' ||
+      !only ||
+      risks.length > 0 ||
+      (only.op.kind === 'move' && only.op.items.length > 1),
     status: 'pending',
     ...(undoOf ? { undoOf: undoOf.id } : {}),
   }
@@ -208,7 +219,7 @@ export function proposeGoal(req: {
     throw new ChangeError('conflict', 'This goal was changed in the meantime. Nothing was saved.')
   }
   if (!before && !req.spec) throw new ChangeError('invalid', 'Which goal?')
-  const after = req.spec && (before ? { ...before, ...req.spec } : newGoal(req.spec))
+  const after = req.spec && withStores(before ? { ...before, ...req.spec } : newGoal(req.spec))
   return recordGoal(before, after, req)
 }
 
@@ -256,6 +267,17 @@ function recordGoal(
     }
     notes.push('A goal changes nothing in the cloud by itself.')
   }
+  const left = before ? leftoverPlaces(before, after) : []
+  if (left.length > 0) {
+    notes.push(
+      `In ${left.length} bucket(s) a rule that was made for this goal goes on as before: ${left
+        .slice(0, NAMES_SHOWN)
+        .map((p) => p.bucket)
+        .join(
+          ', ',
+        )}${left.length > NAMES_SHOWN ? ` and ${left.length - NAMES_SHOWN} more` : ''}. The next step is to remove it.`,
+    )
+  }
   const verb = after ? (before ? 'Change goal' : 'New goal') : 'Remove goal'
   const now = new Date().toISOString()
   const reason = visible(meta.reason?.trim() ?? '').slice(0, MAX_REASON)
@@ -277,7 +299,7 @@ function recordGoal(
     bucket: '',
     title: `${verb}: ${visible(ruleText((after ?? before)!.rule))}`,
     ...(reason ? { reason } : {}),
-    op: { kind: 'goal', before, after },
+    op: { kind: 'goal', before, after, ...(left.length > 0 ? { leftovers: left.length } : {}) },
     targets: [],
     notes: notes.map(visible),
     risks,
@@ -352,32 +374,34 @@ export async function applyChange(
   const size =
     body && (body.length ?? (Buffer.isBuffer(body.data) ? body.data.length : body.maxBytes))
   const edits = proposed.op.kind === 'plan' ? proposed.op.goals : undefined
-  await assertGoalsKept(
-    proposed.op.kind === 'plan'
-      ? proposed.op.steps.filter((_s, i) => !drop.has(i))
-      : [{ ...proposed, op: proposed.op.kind === 'put' ? { ...proposed.op, size } : proposed.op }],
-    withEdits(edits),
-  )
+  const unread = new Map<number, string>()
+  if (proposed.op.kind === 'plan') {
+    const { steps, independent } = proposed.op
+    const active = steps.flatMap((step, i) => (drop.has(i) ? [] : [{ step, i }]))
+    const seen = independent ? new Map<number, string>() : undefined
+    await assertGoalsKept(
+      active.map((a) => a.step),
+      withEdits(edits),
+      seen,
+    )
+    for (const [n, why] of seen ?? []) unread.set(active[n]!.i, why)
+  } else {
+    const op = proposed.op.kind === 'put' ? { ...proposed.op, size } : proposed.op
+    await assertGoalsKept([{ ...proposed, op }])
+  }
   let change = claimChange(id, {
     mine: writtenSettings(proposed, drop),
     of: (c) => writtenSettings(c),
   })
-  if (edits) {
-    try {
-      transact(() => {
-        for (const { before, after } of edits) replaceGoal(before, after)
-      })
-    } catch (err) {
-      change = saveChange({
-        ...change,
-        status: 'conflict',
-        receipt: nothingDone(describeError(err)),
-      })
-      changeEvents.emit('change', change)
-      return change
-    }
+  if (edits?.some(({ before }) => !sameJson(getGoal(before.id), before))) {
+    change = saveChange({
+      ...change,
+      status: 'conflict',
+      receipt: nothingDone('This goal was changed in the meantime. Nothing was saved.'),
+    })
+    changeEvents.emit('change', change)
+    return change
   }
-  // The size that arrived counts towards a limit until the provider measures the bucket again.
   if (change.op.kind === 'put' && size !== undefined && body?.length !== undefined) {
     change = { ...change, op: { ...change.op, size } }
   }
@@ -403,6 +427,7 @@ export async function applyChange(
       (now) => publish({ ...change, op: { ...op, steps: now } }),
       onJob,
       op.independent,
+      unread,
     )
   }
   const run = async (onJob?: (job: TransferJob) => void): Promise<Change> => {
@@ -470,8 +495,10 @@ const nothingDone = (error: string) => ({
   error,
 })
 
-/** The goals as they are once a change has edited them. */
-/** A goal gives way only to what was really undone. Everything else is guarded again. */
+/**
+ * A goal gives way only to what was really undone. It is changed after the writes, so that a program
+ * that dies in the middle leaves no bucket out of its goals that was not undone.
+ */
 function keepGoals(change: Change, edits: GoalEdit[], ran: Unit[], receipt: ChangeReceipt): Change {
   const back = new Set(
     ran
@@ -479,6 +506,7 @@ function keepGoals(change: Change, edits: GoalEdit[], ran: Unit[], receipt: Chan
       .map((u) => JSON.stringify([u.connectionId, u.bucket])),
   )
   const missed = new Set<string>()
+  let moved = false
   const made = edits.flatMap((edit): GoalEdit[] => {
     const { before, after } = edit
     let next: Goal | null = back.size > 0 ? after : before
@@ -491,16 +519,21 @@ function keepGoals(change: Change, edits: GoalEdit[], ran: Unit[], receipt: Chan
       })
       next = exceptions.length > before.exceptions.length ? { ...after, exceptions } : before
     }
-    if (sameJson(next, after)) return [edit]
+    if (sameJson(next, before)) return []
     try {
-      replaceGoal(after, next)
+      replaceGoal(before, next)
     } catch {
-      // Somebody changed the goal since. Their version stands.
-      return [edit]
+      moved = true
+      return []
     }
-    return sameJson(next, before) ? [] : [{ before, after: next }]
+    return [{ before, after: next }]
   })
-  if (made.length === 0)
+  if (moved) {
+    addWarning(
+      receipt,
+      'Somebody changed the goal in the meantime, so it stays as it is now. What was undone may not meet it.',
+    )
+  } else if (made.length === 0)
     addWarning(receipt, 'The goal was not changed, because nothing was undone.')
   else if (missed.size > 0) {
     addWarning(
@@ -517,6 +550,7 @@ const addWarning = (receipt: ChangeReceipt, text: string) => {
   receipt.warnings = [...(receipt.warnings ?? []), text]
 }
 
+/** The goals as they are once a change has edited them. */
 const withEdits = (edits: GoalEdit[] = []) =>
   listGoals().flatMap((g) => {
     const edit = edits.find((e) => e.before.id === g.id)
@@ -550,7 +584,8 @@ async function forgetSettings(units: Unit[]) {
     (u) =>
       u.op.kind === 'config' &&
       !checked(u) &&
-      listGoals().some((g) => g.rule.kind !== 'capacity' && covers(g, u.connectionId, u.bucket)),
+      (Boolean(factsOf(keyOf(u.connectionId), u.bucket)?.settings) ||
+        listGoals().some((g) => g.rule.kind !== 'capacity' && covers(g, u.connectionId, u.bucket))),
   )
   await rereadBuckets(places.map((u) => ({ connection: u.connectionId, bucket: u.bucket }))).catch(
     () => [],
@@ -639,7 +674,7 @@ export async function proposeUndo(id: string, opts: UndoOptions): Promise<Change
         }
         edits.set(goal.id, {
           before: goal,
-          after: { ...now, exceptions: [...now.exceptions, out] },
+          after: withStores({ ...now, exceptions: [...now.exceptions, out] }),
         })
       } else if (
         // Known without reading anything: it made the bucket meet the goal, so undoing breaks it.

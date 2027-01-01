@@ -14,9 +14,8 @@ import { getDriver } from '../src/drivers/registry.js'
 import { probeCors } from '../src/engine/cors.js'
 import { searchBucketObjects } from '../src/engine/search.js'
 import { queryCloudObjectSql } from '../src/engine/sql.js'
-import { assertGoalsKept } from '../src/goals/guard.js'
 import { parseGoal } from '../src/goals/input.js'
-import { keepFacts, keyOf, placeOf, recordTotals, saveFacts } from '../src/goals/store.js'
+import { placeOf, recordTotals } from '../src/goals/store.js'
 import { PermissionGate } from '../src/safety/policy.js'
 import { redactSecrets, registerRuntimeSecret } from '../src/safety/redact.js'
 import { getDb } from '../src/state/db.js'
@@ -107,50 +106,21 @@ describe('through two connections', () => {
     expect(far.buckets.get('b')!.get('a.txt')?.toString()).toBe('only copy')
   })
 
-  const measure = (name: string, asOf: string, totalBytes = 500) => {
-    const totals = { source: 't', asOf, totalBytes, classes: [], trend: [], notes: [] }
-    recordTotals(placeOf(name), 'b', totals)
-    const provider = getDriver(name).provider
-    saveFacts({ place: keyOf(name), connection: name, bucket: 'b', provider, totals })
-  }
-  const upload = async (connectionId: string, key: string) => {
-    const intent = { type: 'put' as const, key, size: 400 }
-    const change = await proposeChange({ connectionId, bucket: 'b', intent, actor: 'human' })
-    const data = Buffer.alloc(400)
-    return applyChange(change.id, { confirmed: true, body: { data, length: 400, maxBytes: 1e6 } })
-  }
-
-  it('counts against the size that another connection measured', async () => {
+  it('warns about the size that another connection measured', async () => {
     await setGoal({ kind: 'capacity', maxBytes: 1000, connections: ['one'] })
-    measure('one', new Date(Date.now() - 60_000).toISOString())
-    expect((await upload('two', 'x')).status).toBe('applied')
-    await expect(upload('two', 'y')).rejects.toMatchObject({ code: 'goal' })
-    await expect(upload('one', 'z')).rejects.toMatchObject({ code: 'goal' })
-  })
-
-  it('takes size and time from the same measurement', async () => {
-    await setGoal({ kind: 'capacity', maxBytes: 1000, connections: ['o1'] })
-    // Two addresses of one region: the same buckets, each with a history of its own.
-    for (const [name, host] of [
-      ['o1', 'oss-cn-hangzhou'],
-      ['o2', 'oss-cn-hangzhou-internal'],
-    ] as const) {
-      const endpoint = `https://${host}.aliyuncs.com`
-      connect(name, { provider: 'oss', region: 'oss-cn-hangzhou', endpoint })
+    const totals = {
+      source: 't',
+      asOf: new Date(Date.now() - 60_000).toISOString(),
+      totalBytes: 900,
+      classes: [],
+      trend: [],
+      notes: [],
     }
-    const day = new Date().toISOString().slice(0, 10)
-    measure('o1', `${day}T00:10:00.000Z`, 100)
-    measure('o2', `${day}T00:40:00.000Z`, 950)
-    const step = (connectionId: string) => ({
-      connectionId,
-      bucket: 'b',
-      provider: 'oss' as const,
-      risks: [],
-      op: { kind: 'put', key: 'k', size: 200, destEtag: null },
-    })
-    for (const id of ['o1', 'o2']) {
-      await expect(assertGoalsKept([step(id)] as never)).rejects.toMatchObject({ code: 'goal' })
-    }
+    recordTotals(placeOf('one'), 'b', totals)
+    const intent = { type: 'put' as const, key: 'x', size: 400 }
+    const change = await proposeChange({ connectionId: 'two', bucket: 'b', intent, actor: 'human' })
+    expect(change.status).toBe('pending')
+    expect(change.notes.join()).toContain('no longer meets the goal')
   })
 
   it('fills up a replica that holds some of the objects already', async () => {
@@ -184,14 +154,6 @@ describe('through two connections', () => {
     }
     await expect(sync('b', ['old', 'new'])).rejects.toThrow(/only copy/)
     await expect(sync('b-abc-s3alias', ['old', 'new'])).rejects.toThrow(/only copy/)
-  })
-
-  it('finds a new bucket of another connection before a goal is judged', async () => {
-    await setGoal({ kind: 'capacity', maxBytes: 300, connections: ['one'], buckets: ['b*'] })
-    vi.useFakeTimers({ toFake: ['Date'] })
-    keepFacts(keyOf('one'), ['old'])
-    vi.setSystemTime(Date.now() + 120_000)
-    await expect(upload('two', 'x')).rejects.toMatchObject({ code: 'goal' })
   })
 })
 

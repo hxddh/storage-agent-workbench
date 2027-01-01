@@ -316,7 +316,7 @@ describe('what a change says', () => {
       parseIntent({ type: 'storage_class', items: [{ key: 'a' }], storageClass: 'IA' }),
     ).toThrow(/A step of type "storage_class" needs keys, storageClass$/)
     expect(() => parseIntent({ type: 'copy', keys: ['a'] })).toThrow(
-      /needs keys, destBucket and may have destConnectionId, destPrefix, storageClass$/,
+      /needs destBucket and may have keys, prefixes, destConnectionId, destPrefix, base, destKey, storageClass$/,
     )
     expect(() => parseIntent({ type: 'nonsense' })).toThrow(/Invalid change: type/)
   })

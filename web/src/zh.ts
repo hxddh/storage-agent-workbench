@@ -155,7 +155,7 @@ const TEXT: Array<[en: string, zh: string]> = [
     '至少要有一个对象，对象名不能为空。',
   ],
   [
-    '{} objects is more than one change can hold ({}). Split it, or use sync for a whole prefix.',
+    '{} objects is more than one change can hold ({}). Split it, or use a lifecycle rule for a whole folder.',
     '$1 个对象超过了一次变更的上限（$2 个）。请分几次做，或对整个前缀使用同步。',
   ],
   ['None of these objects exist.', '这些对象都不存在。'],
@@ -1334,9 +1334,108 @@ const TEXT: Array<[en: string, zh: string]> = [
     'The community edition of MinIO refuses rules that abort unfinished uploads. It aborts them itself.',
     'MinIO 社区版不接受中止未完成上传的规则，它会自行中止。',
   ],
+  ['After this, "{}" no longer meets the goal "{*}".', '这样做之后，"$1" 就超出目标“$2”了。'],
   [
-    'The size of "{}" is not known, so for the goal "{}" only what was written here counts.',
-    '"$1" 的容量未知，所以对于目标 "$2"，只计算在这里写入的数据。',
+    'The settings of "{}" could not be read, so it is not known whether a goal would be broken: {*}',
+    '读不到 "$1" 的设置，无法确认是否会违反目标：$2',
+  ],
+  ['The objects are deleted after {} day{} already.', '对象在 $1 天后就已经被删除了。'],
+  [
+    'The objects are deleted after {} day{} already under "{}".',
+    '"$3" 下的对象在 $1 天后就已经被删除了。',
+  ],
+  [
+    'Rule "{}" is about more than this goal. What else it deletes under "{}" stays longer too.',
+    '规则 "$1" 管的不只是这个目标：它在 "$2" 下删除的其他对象也会保留更久。',
+  ],
+  [
+    'Rule "{}" is about more than this goal. What else it deletes in the whole bucket stays longer too.',
+    '规则 "$1" 管的不只是这个目标：它在整个桶里删除的其他对象也会保留更久。',
+  ],
+  [
+    'In {} bucket(s) a rule that was made for this goal goes on as before: {}. The next step is to remove it.',
+    '有 $1 个桶里，当初为这个目标写的规则还在照旧执行：$2。下一步是删除它们。',
+  ],
+  ['Remove the old rules of the goal "{*}"', '删除目标“$1”留下的旧规则'],
+  ['The goal left no rules behind.', '这个目标没有留下旧规则。'],
+  ['"{}" did not change or remove a goal.', '"$1" 没有修改或删除过目标。'],
+  [
+    'Other rules of this bucket were changed since. They stay as they are now.',
+    '这个桶的其他规则后来改过，它们保持现在的样子。',
+  ],
+  [
+    'This goal was changed in the meantime. Nothing was saved.',
+    '这个目标刚刚被别处改过，没有保存。',
+  ],
+  [
+    'Somebody changed the goal in the meantime, so it stays as it is now. What was undone may not meet it.',
+    '这个目标刚刚被别处改过，所以保持现在的样子。撤销后的设置可能不符合它。',
+  ],
+
+  // Files and folders
+  ['A folder must end with "/": "{}".', '目录必须以 "/" 结尾："$1"。'],
+  [
+    '"{}" holds more than {} objects, which is too many for one change. A lifecycle rule for this folder can delete or move them at any size. For a copy, use sync.',
+    '"$1" 里超过 $2 个对象，一次处理不了。可以给这个目录设一条生命周期规则来删除或转换，多大都行；复制请用同步。',
+  ],
+  ['There is nothing in this folder.', '这个目录里没有东西。'],
+  [
+    'destKey names one object. Use destPrefix for several.',
+    'destKey 只能给一个对象命名，多个对象请用 destPrefix。',
+  ],
+  ['The name of an object cannot end with "/".', '文件名不能以 "/" 结尾。'],
+  ['"{}" does not start with "{}".', '"$1" 不以 "$2" 开头。'],
+  ['A folder cannot be moved into itself.', '不能把目录移动到它自己里面。'],
+  [
+    '{} object(s) stay where they are, because something else has that name at the destination: {}',
+    '$1 个对象留在原处，因为目标位置已有同名文件：$2',
+  ],
+  [
+    '{} archived object(s) stay where they are, because they must be restored first: {}',
+    '$1 个归档对象留在原处，需要先恢复：$2',
+  ],
+  [
+    'The source keeps versions, so the old copies stay there and are billed too.',
+    '原来的桶保留历史版本，旧的副本会留在那里，也照常计费。',
+  ],
+  [
+    'The bucket keeps versions, so the old copies stay and are billed too.',
+    '这个桶保留历史版本，旧的副本会留下来，也照常计费。',
+  ],
+  ['{} more are left out for such a reason.', '还有 $1 个因为类似原因略过。'],
+  [
+    'It has access settings (ACL) of its own, which a move would lose. {*}',
+    '它有自己的访问权限（ACL），移动会丢掉这些设置。$1',
+  ],
+  [
+    'Its tags could not be read, so a move would lose them. {*}',
+    '读不到它的标签，移动会丢掉标签。$1',
+  ],
+  [
+    'Its expiry date or website redirect cannot be copied, so a move would lose them. {*}',
+    '它的过期时间或网页跳转无法复制，移动会丢掉。$1',
+  ],
+  ['It stays where it is.', '它留在原处。'],
+  ['{*} The original was not deleted, so both are there.', '$1原文件没有删除，两份都在。'],
+  ['The copy could not be found afterwards.', '复制后找不到副本。'],
+  ['The copy does not look like the original.', '副本和原文件不一致。'],
+  [
+    'The original is encrypted with a KMS key and the copy is not.',
+    '原文件用 KMS 密钥加密，副本没有。',
+  ],
+  [
+    'It was changed while it was copied. The original was not deleted, so both are there.',
+    '复制期间它被改过。原文件没有删除，两份都在。',
+  ],
+  [
+    'It was copied, but the original could not be deleted, so both are there: {*}',
+    '已复制，但原文件删不掉，两份都在：$1',
+  ],
+  ['Nothing was moved.', '没有移动任何对象。'],
+  ['The moved objects were changed or deleted since.', '移动过去的对象后来被改过或删除了。'],
+  [
+    '{} of the moved objects were changed or deleted since and are left alone.',
+    '$1 个移动过去的对象后来被改过或删除了，不再处理。',
   ],
   ['The proxy {} does not answer.', '代理 $1 没有响应。'],
   ['The proxy {} refused {} ({}).', '代理 $1 拒绝连接 $2（$3）。'],

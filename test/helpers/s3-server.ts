@@ -95,6 +95,24 @@ export async function startS3Server(): Promise<S3Server> {
         `<ListBucketResult><IsTruncated>${page.truncated}</IsTruncated>${next}${contents.join('')}${prefixes.join('')}</ListBucketResult>`,
       )
     }
+    const from = req.headers['x-amz-copy-source']
+    if (req.method === 'PUT' && from) {
+      const [, b = '', k = ''] = /^\/?([^/]*)\/(.*)$/s.exec(decodeURIComponent(String(from)))!
+      const source = buckets.get(b)?.get(k)
+      if (!source) return fail('NoSuchKey')
+      const want = req.headers['x-amz-copy-source-if-match']
+      const clean = (s: string) => s.replaceAll('"', '')
+      if (
+        (want && clean(String(want)) !== clean(etagOf(source))) ||
+        (req.headers['if-none-match'] === '*' && objects.has(key))
+      )
+        return send(412, '<Error><Code>PreconditionFailed</Code></Error>')
+      objects.set(key, source)
+      return send(
+        200,
+        `<CopyObjectResult><ETag>${etagOf(source)}</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>`,
+      )
+    }
     if (req.method === 'PUT') {
       objects.set(key, body)
       return send(200, undefined, { etag: etagOf(body) })

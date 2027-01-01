@@ -35,6 +35,11 @@ export interface GoalSpec {
   rule: GoalRule
   scope: GoalScope
   exceptions: GoalException[]
+  /**
+   * Which store each connection name above meant, by lower-case name. Buckets stay where they are
+   * when a connection is renamed or replaced, and so do the goals about them.
+   */
+  stores?: Record<string, string>
 }
 
 export interface Goal extends GoalSpec {

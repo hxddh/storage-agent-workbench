@@ -11,8 +11,10 @@ const destination = {
   destConnectionId: z.string().min(1).optional(),
   destBucket: z.string().min(1),
   destPrefix: z.string().optional(),
-  storageClass: z.string().min(1).optional(),
 }
+const storageClass = z.string().min(1).optional()
+const selection = { keys: Keys.optional(), prefixes: Keys.optional() }
+const naming = { base: z.string().optional(), destKey: Key.optional() }
 
 const intentSchema = z.discriminatedUnion('type', [
   z.strictObject({
@@ -32,17 +34,29 @@ const intentSchema = z.discriminatedUnion('type', [
     goal: z.string().min(1),
     section: z.enum(CONFIG_SECTIONS).optional(),
   }),
+  z.strictObject({ type: z.literal('goal_leftovers'), change: z.string().min(1) }),
   z.strictObject({
     type: z.literal('delete'),
-    items: z.array(z.strictObject({ key: Key, versionId: z.string().min(1).optional() })).min(1),
+    items: z
+      .array(z.strictObject({ key: Key, versionId: z.string().min(1).optional() }))
+      .min(1)
+      .optional(),
+    prefixes: Keys.optional(),
   }),
   z.strictObject({ type: z.literal('undelete'), keys: Keys }),
   z.strictObject({
     type: z.literal('abort_multiparts'),
     olderThanHours: z.number().min(0).optional(),
   }),
-  z.strictObject({ type: z.literal('copy'), keys: Keys, ...destination }),
-  z.strictObject({ type: z.literal('sync'), prefix: z.string(), ...destination }),
+  z.strictObject({
+    type: z.literal('copy'),
+    ...selection,
+    ...destination,
+    ...naming,
+    storageClass,
+  }),
+  z.strictObject({ type: z.literal('move'), ...selection, ...destination, ...naming }),
+  z.strictObject({ type: z.literal('sync'), prefix: z.string(), ...destination, storageClass }),
   z.strictObject({ type: z.literal('storage_class'), keys: Keys, storageClass: z.string().min(1) }),
   z.strictObject({
     type: z.literal('tags'),

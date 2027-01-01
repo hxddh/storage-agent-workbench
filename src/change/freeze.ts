@@ -38,12 +38,14 @@ function describeOp(op: SingleOp): string {
         ? op.items.map((i) => `+ ${i.key}`)
         : op.kind === 'abort_multiparts'
           ? op.uploads.map((u) => `- ${u.key} (started ${u.initiated ?? 'at an unknown time'})`)
-          : op.kind === 'copy'
-            ? // Replaced objects first, so that a cut list never hides them.
-              [...op.items]
-                .sort((a, b) => Number(a.destEtag === null) - Number(b.destEtag === null))
-                .map((i) => `${i.destEtag === null ? '+' : '~'} ${i.destKey}`)
-            : op.items.map((i) => `~ ${i.key} -> ${op.storageClass}`)
+          : op.kind === 'move'
+            ? op.items.map((i) => `${i.key} -> ${i.destKey}`)
+            : op.kind === 'copy'
+              ? // Replaced objects first, so that a cut list never hides them.
+                [...op.items]
+                  .sort((a, b) => Number(a.destEtag === null) - Number(b.destEtag === null))
+                  .map((i) => `${i.destEtag === null ? '+' : '~'} ${i.destKey}`)
+              : op.items.map((i) => `~ ${i.key} -> ${op.storageClass}`)
   const shown = lines.slice(0, DIFF_LINES).map(visible)
   if (lines.length > shown.length) {
     shown.push(
@@ -57,8 +59,8 @@ function describeOp(op: SingleOp): string {
 const DEMO_DATA = `demo data of ${randomUUID()}`
 
 const targetsOf = (connectionId: string, op: SingleOp): ConnectionTarget[] =>
-  [connectionId, ...(op.kind === 'copy' ? [op.destConnectionId] : [])].map((id) =>
-    id === 'sandbox' ? { place: DEMO_DATA, account: '' } : connectionTarget(id),
+  [connectionId, ...(op.kind === 'copy' || op.kind === 'move' ? [op.destConnectionId] : [])].map(
+    (id) => (id === 'sandbox' ? { place: DEMO_DATA, account: '' } : connectionTarget(id)),
   )
 
 /** `keyRotated`: a new access key for the same place is fine. */
@@ -81,7 +83,7 @@ export function assertSameTarget(
 
 /** Why an op can never be undone automatically, or undefined if it can once it was applied. */
 export function permanent(op: SingleOp): string | undefined {
-  if (op.kind === 'config' || op.kind === 'tags') return undefined
+  if (op.kind === 'config' || op.kind === 'tags' || op.kind === 'move') return undefined
   if (op.kind === 'delete') {
     return op.versioned && op.items.some((i) => !i.versionId)
       ? undefined

@@ -44,6 +44,19 @@ export const FIX_IDS = [
 ] as const
 export type FixId = (typeof FIX_IDS)[number]
 
+export interface Transfer {
+  keys?: string[]
+  /** Folders with everything in them, each ending in "/". */
+  prefixes?: string[]
+  destConnectionId?: string
+  destBucket: string
+  destPrefix?: string
+  /** Start of the keys that the new names do not repeat, usually the folder they are in. */
+  base?: string
+  /** The complete new key of a single object, instead of a folder for it. */
+  destKey?: string
+}
+
 /** What a caller asks for. */
 export type Intent =
   | {
@@ -56,17 +69,19 @@ export type Intent =
   | { type: 'fix'; fix: FixId; corsRule?: CorsRule; days?: number }
   /** Change this bucket so that it meets a goal. Without a section: everything that is needed. */
   | { type: 'goal'; goal: string; section?: ConfigSection }
-  | { type: 'delete'; items: Array<{ key: string; versionId?: string }> }
+  /** The rules that a goal left behind when this change loosened or removed it. */
+  | { type: 'goal_leftovers'; change: string }
+  | {
+      type: 'delete'
+      items?: Array<{ key: string; versionId?: string }>
+      /** Folders with everything in them, each ending in "/". */
+      prefixes?: string[]
+    }
   | { type: 'undelete'; keys: string[] }
   | { type: 'abort_multiparts'; olderThanHours?: number }
-  | {
-      type: 'copy'
-      keys: string[]
-      destConnectionId?: string
-      destBucket: string
-      destPrefix?: string
-      storageClass?: string
-    }
+  | ({ type: 'copy'; storageClass?: string } & Transfer)
+  /** Copies each object, checks the copy and then deletes the original. Replaces nothing. */
+  | ({ type: 'move' } & Transfer)
   | {
       type: 'sync'
       prefix: string
@@ -96,6 +111,7 @@ export interface CopyItem {
   destKey: string
   size: number
   etag?: string
+  lastModified?: string
   destEtag: string | null
   /** Of the object that is replaced. */
   destModified?: string
@@ -138,6 +154,8 @@ export type ChangeOp =
       storageClass?: string
       skipped: number
     }
+  /** Nothing is at any of the new keys, and nothing is replaced there. */
+  | { kind: 'move'; items: CopyItem[]; destConnectionId: string; destBucket: string }
   | {
       kind: 'storage_class'
       items: Array<{ key: string; etag?: string; size: number }>
@@ -173,7 +191,13 @@ export type ChangeOp =
       goals?: Array<{ before: Goal; after: Goal | null }>
     }
   /** Adds, changes or removes a goal. Writes to no cloud. */
-  | { kind: 'goal'; before: Goal | null; after: Goal | null }
+  | {
+      kind: 'goal'
+      before: Goal | null
+      after: Goal | null
+      /** Buckets where a rule made for the old goal still does more than the new one asks. */
+      leftovers?: number
+    }
 
 /** An op that writes something itself. A plan only holds these. */
 export type SingleOp = Exclude<ChangeOp, { kind: 'plan' | 'goal' }>
@@ -284,6 +308,8 @@ export interface ChangeReceipt {
   problems: Array<{ key: string; reason: 'conflict' | 'error'; message: string }>
   problemsTotal: number
   deleted?: Array<{ key: string; deleteMarkerVersionId?: string }>
+  /** New keys of the objects that were moved, and what they held then. */
+  moved?: Array<{ key: string; etag?: string }>
   /** Returned to the caller once; never stored, because the link itself grants access. */
   shareUrl?: string
   /** Written, but with something the reader should know, e.g. tags that could not be read. */

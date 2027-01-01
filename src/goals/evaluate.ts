@@ -282,7 +282,12 @@ export function lifecycleProblems(
     text: { none: string; late: (n: number) => string },
   ) => {
     const { sure, maybe } = soonest(rules, prefix, (r) => r[field])
-    if (sure !== undefined && sure <= limit) return true
+    if (sure !== undefined && sure <= limit) {
+      if (sure < limit && field === 'expirationDays') {
+        out.notes.push(`The objects are deleted after ${days(sure)} already${under(prefix)}.`)
+      }
+      return true
+    }
     if (maybe && (maybe[field] ?? 0) <= limit) {
       out.unknown.push(
         `Rule "${maybe.id}" does this for only some objects${under(prefix)}, or under conditions that cannot be judged here.`,
