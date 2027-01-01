@@ -4,10 +4,9 @@
  */
 import { ChangeError } from '../change/errors.js'
 import { eachLimit } from '../change/jobs.js'
-import { changesSince } from '../change/store.js'
-import type { Change, ConfigSection, ConfigValues, PlanStep, SingleOp } from '../change/types.js'
+import type { ConfigSection, ConfigValues, PlanStep, SingleOp } from '../change/types.js'
 import { getDriver, listConnections } from '../drivers/registry.js'
-import type { BucketGovernance, BucketTotals, CloudProvider } from '../drivers/types.js'
+import type { BucketGovernance, CloudProvider } from '../drivers/types.js'
 import { growthOf, judgeAccess, judgeLifecycle, perPrefix } from './evaluate.js'
 import { listConnection } from './overview.js'
 import { covers, exceptionsFor, goalText, reachesKey } from './scope.js'
@@ -84,9 +83,13 @@ function tooYoung(items: Array<{ key: string; lastModified?: string }>, keepDays
 
 /** The bucket that an op writes to. A copy writes to its destination. */
 const writtenPlace = (s: Pick<PlanStep, 'connectionId' | 'bucket' | 'op'>) =>
-  s.op.kind === 'copy'
+  s.op.kind === 'copy' || s.op.kind === 'move'
     ? { connection: s.op.destConnectionId, bucket: s.op.destBucket }
     : { connection: s.connectionId, bucket: s.bucket }
+
+/** Where it can break a goal. A move takes something away from its source and replaces nothing. */
+const guardedPlace = (s: Pick<PlanStep, 'connectionId' | 'bucket' | 'op'>) =>
+  s.op.kind === 'move' ? { connection: s.connectionId, bucket: s.bucket } : writtenPlace(s)
 
 type Step = Pick<PlanStep, 'connectionId' | 'bucket' | 'provider' | 'op' | 'risks'>
 interface At {
@@ -120,22 +123,6 @@ async function lookForNewBuckets(goals: Goal[], places: At[]): Promise<void> {
   await eachLimit([...stale], 4, async (id) => {
     await listConnection(id).catch(() => undefined)
   })
-}
-
-/** The newest measurement of a bucket, through whichever connection it was made. */
-function measuredAt(at: At): { history: BucketTotals['trend']; since: string } {
-  // Size and time have to come from the same connection, or what lies between is not counted.
-  const measured = [at.connection, ...twinsOf(at.connection)].flatMap((id) => {
-    const history = historyOf(placeOf(id), at.bucket)
-    if (history.length === 0) return []
-    const totals = factsOf(keyOf(id), at.bucket)?.totals
-    // Of a day alone the hour is not known. Counting something twice is safer than leaving it out.
-    const day = `${history.at(-1)!.date}T00`
-    const asOf = totals && !('error' in totals) ? totals.asOf : ''
-    return [{ history, since: asOf > day ? asOf : day }]
-  })
-  if (measured.length === 0) return { history: [], since: '' }
-  return measured.reduce((a, b) => (b.since > a.since ? b : a))
 }
 
 /**
@@ -186,13 +173,10 @@ function breaks(
   exceptions: GoalException[],
   step: Step,
   gov: BucketGovernance | undefined,
-  /** What this step adds to the bucket, and what it adds together with everything not measured yet. */
-  adds: number,
-  unmeasured: () => number,
 ): string | undefined {
   const { op } = step
   const { rule } = goal
-  const at = writtenPlace(step)
+  const at = guardedPlace(step)
   if (op.kind === 'config') {
     if (!gov || !needsSettings(goal, step)) return undefined
     const judge = (value: unknown): Judged => {
@@ -210,6 +194,14 @@ function breaks(
     if (op.kind === 'delete') {
       return tooYoung(
         op.items.filter((i) => !i.marker && inScope(i.key)),
+        keep,
+      )
+    }
+    if (op.kind === 'move') {
+      // What stays under the same goal is still kept, and its time starts anew.
+      const to = exceptionsAt(goal, { connection: op.destConnectionId, bucket: op.destBucket })
+      return tooYoung(
+        op.items.filter((i) => inScope(i.key) && !(to && reachesKey(goal, to, i.destKey))),
         keep,
       )
     }
@@ -237,83 +229,50 @@ function breaks(
       keep,
     )
   }
-  if (rule.kind === 'capacity' && adds > 0) {
-    // A provider reports no size for an empty bucket. What was written here still counts.
-    const { history } = measuredAt(at)
-    const added = unmeasured()
-    if (rule.maxBytes && (history.at(-1)?.bytes ?? 0) + added > rule.maxBytes) {
-      return 'The bucket would become larger than that.'
-    }
-    if (rule.maxGrowthBytes && (growthOf(history)?.bytes ?? 0) + added > rule.maxGrowthBytes) {
-      return 'The bucket would grow by more than that.'
-    }
-  }
   return undefined
 }
 
-/** An old version of a replaced object still takes its space. */
-function addedBytes({ op, risks }: Step): number {
-  const freed = (i: { destSize?: number }) =>
-    risks.some((r) => r.code === 'overwrite') ? (i.destSize ?? 0) : 0
-  if (op.kind === 'copy') return op.items.reduce((n, i) => n + i.size - freed(i), 0)
-  if (op.kind === 'delete') {
-    // A delete that keeps the old version frees nothing.
-    return -op.items.reduce((n, i) => n + (op.versioned && !i.versionId ? 0 : (i.size ?? 0)), 0)
-  }
-  return op.kind === 'put' ? (op.size ?? 0) - freed(op) : 0
+/** What a step adds to the bucket it writes to. */
+const addedBytes = ({ op }: Step): number =>
+  op.kind === 'copy' || op.kind === 'move'
+    ? op.items.reduce((n, i) => n + i.size - (i.destSize ?? 0), 0)
+    : op.kind === 'put'
+      ? (op.size ?? 0) - (op.destSize ?? 0)
+      : 0
+
+/** A limit of size warns. It stops nobody: what is stored is measured once a day. */
+function pastLimit(goal: Goal, at: At, adds: number): boolean {
+  const { rule } = goal
+  if (rule.kind !== 'capacity' || adds <= 0) return false
+  const history = historyOf(placeOf(at.connection), at.bucket)
+  const last = history.at(-1)?.bytes
+  return (
+    (rule.maxBytes !== undefined && last !== undefined && last + adds > rule.maxBytes) ||
+    (rule.maxGrowthBytes !== undefined &&
+      (growthOf(history)?.bytes ?? 0) + adds > rule.maxGrowthBytes)
+  )
 }
 
-/** What changes made here added since the provider last measured the bucket. */
-function addedSince(at: At): number {
-  const { since } = measuredAt(at)
-  const store = storeOf(at.connection)
-  const here = (s: Step) => {
-    const to = writtenPlace(s)
-    try {
-      return to.bucket === at.bucket && storeOf(to.connection) === store
-    } catch {
-      return false
-    }
-  }
-  return changesSince(since)
-    .flatMap((c): Array<Step & Pick<Change, 'receipt'>> => {
-      if (c.op.kind === 'goal') return []
-      if (c.op.kind !== 'plan') return [{ ...c, op: c.op }]
-      return c.op.steps.filter((s) => ['applied', 'partial', 'applying'].includes(s.status ?? ''))
-    })
-    .filter(here)
-    .reduce((n, s) => {
-      const { op } = s
-      // Only the first problems are listed, so what is not among them need not have worked. A copy
-      // counts then, and a delete only when the storage confirmed it.
-      let done: SingleOp = op
-      if (op.kind === 'copy') {
-        const failed = new Set(s.receipt?.problems.map((p) => p.key))
-        done = { ...op, items: op.items.filter((i) => !failed.has(i.key)) }
-      } else if (op.kind === 'delete') {
-        // Several versions of one object have the same name here: all of them or none.
-        const left = new Map<string, number>()
-        for (const { key } of op.items) left.set(key, (left.get(key) ?? 0) + 1)
-        for (const { key } of s.receipt?.deleted ?? []) left.set(key, (left.get(key) ?? 0) - 1)
-        done = { ...op, items: op.items.filter((i) => left.get(i.key) === 0) }
-      }
-      return n + addedBytes({ ...s, op: done })
-    }, 0)
-}
-
-/** Throws when a goal would be broken. Returns what could not be checked. */
-export async function assertGoalsKept(steps: Step[], goals = listGoals()): Promise<string[]> {
+/**
+ * Throws when a goal would be broken. Returns what the person should know about the goals. With
+ * `unread`, a bucket that cannot be read is noted there by step instead of stopping all the others.
+ */
+export async function assertGoalsKept(
+  steps: Step[],
+  goals = listGoals(),
+  unread?: Map<number, string>,
+): Promise<string[]> {
   if (goals.length === 0) return []
-  await lookForNewBuckets(goals, steps.map(writtenPlace))
+  await lookForNewBuckets(goals, steps.map(guardedPlace))
   // A bucket is the same one through every connection that reaches it.
-  const asked = steps.flatMap((step) => {
-    const at = writtenPlace(step)
+  const asked = steps.flatMap((step, index) => {
+    const at = guardedPlace(step)
     const about = goals.flatMap((goal) => {
       const exceptions = exceptionsAt(goal, at)
       return exceptions ? [{ goal, exceptions }] : []
     })
     return about.length > 0
-      ? [{ step, at, id: JSON.stringify([storeOf(at.connection), at.bucket]), about }]
+      ? [{ step, index, at, id: JSON.stringify([storeOf(at.connection), at.bucket]), about }]
       : []
   })
   const places = new Map(
@@ -322,38 +281,51 @@ export async function assertGoalsKept(steps: Step[], goals = listGoals()): Promi
       .map(({ id, at }) => [id, at]),
   )
   const settings = new Map<string, BucketGovernance>()
+  const failed = new Map<string, string>()
   await eachLimit([...places], 6, async ([id, at]) => {
-    settings.set(id, await getDriver(at.connection).getBucketGovernance(at.bucket))
+    try {
+      settings.set(id, await getDriver(at.connection).getBucketGovernance(at.bucket))
+    } catch (err) {
+      const why = `The settings of "${at.bucket}" could not be read, so it is not known whether a goal would be broken: ${err instanceof Error ? err.message : String(err)}`
+      if (!unread) throw new ChangeError('unreadable', why)
+      failed.set(id, why)
+    }
   })
-  const added = new Map<string, number>()
-  const written = new Map<string, number>()
   const notes = new Set<string>()
-  for (const { step, at, id, about } of asked) {
-    const adds = addedBytes(step)
-    added.set(id, (added.get(id) ?? 0) + adds)
-    const unmeasured = () => {
-      if (!written.has(id)) written.set(id, addedSince(at))
-      return written.get(id)! + added.get(id)!
+  for (const { step, index, at, id, about } of asked) {
+    const why = failed.get(id)
+    if (why) {
+      unread!.set(index, why)
+      continue
     }
     const gov = settings.get(id)
     for (const { goal, exceptions } of about) {
-      const why = breaks(goal, exceptions, step, gov, adds, unmeasured)
-      if (goal.rule.kind === 'capacity' && adds > 0) {
-        if (measuredAt(at).history.length === 0) {
-          notes.add(
-            `The size of "${at.bucket}" is not known, so for the goal "${goalText(goal)}" only what was written here counts.`,
-          )
-        }
-      }
-      if (!why) continue
+      const broken = breaks(goal, exceptions, step, gov)
+      if (!broken) continue
       throw new ChangeError(
         'goal',
-        `This breaks the goal "${goalText(goal)}". ${why} Change the goal first, or add an exception to it.`,
+        `This breaks the goal "${goalText(goal)}". ${broken} Change the goal first, or add an exception to it.`,
       )
     }
     // The next step meets the bucket as this one leaves it.
     if (gov && step.op.kind === 'config') {
       settings.set(id, withSection(gov, step.op.section, step.op.after))
+    }
+  }
+  const added = new Map<string, number>()
+  for (const step of steps) {
+    const to = writtenPlace(step)
+    const store = storeOf(to.connection)
+    const moves = step.op.kind === 'move' && storeOf(step.connectionId) === store
+    // What only gets another name takes no more room.
+    if (moves && step.bucket === to.bucket) continue
+    const key = JSON.stringify([store, to.bucket])
+    added.set(key, (added.get(key) ?? 0) + addedBytes(step))
+    for (const goal of goals) {
+      if (goal.rule.kind !== 'capacity' || !exceptionsAt(goal, to)) continue
+      if (pastLimit(goal, to, added.get(key)!)) {
+        notes.add(`After this, "${to.bucket}" no longer meets the goal "${goalText(goal)}".`)
+      }
     }
   }
   return [...notes]

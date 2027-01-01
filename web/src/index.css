@@ -1,50 +1,66 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/*
+ * One scale for the whole app: text 11 / 13 / 15 (22 for key figures), a 4px grid, controls and rows
+ * 28px, one accent. Shadows are for what floats: menus, dialogs, messages.
+ */
+@theme {
+  --spacing: 4px;
+  --text-xs: 13px;
+  --text-xs--line-height: 18px;
+  --text-sm: 13px;
+  --text-sm--line-height: 18px;
+  --text-base: 15px;
+  --text-base--line-height: 20px;
+  --text-2xl: 22px;
+  --text-2xl--line-height: 28px;
+  --radius-sm: 4px;
+  --radius-md: 5px;
+  --radius-lg: 6px;
+  --radius-xl: 6px;
+  --radius-2xl: 10px;
+  --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+}
+
 :root {
   color-scheme: light;
-  --bg-shell: #eef1f6;
   --bg-canvas: #ffffff;
-  --bg-sidebar: #eef1f6;
+  --bg-sidebar: #f1f2f4;
   --bg-panel: #ffffff;
-  --bg-elevated: #f4f6fa;
-  --bg-hover: rgba(15, 23, 42, 0.045);
-  --bg-glass: rgba(255, 255, 255, 0.88);
-  --border-subtle: rgba(15, 23, 42, 0.07);
-  --border-strong: rgba(15, 23, 42, 0.13);
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
+  --bg-elevated: #f5f5f6;
+  --bg-field: rgba(0, 0, 0, 0.05);
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-selected: rgba(0, 0, 0, 0.075);
+  --border-subtle: rgba(0, 0, 0, 0.09);
+  --border-strong: rgba(0, 0, 0, 0.16);
+  --text-primary: #1d1d1f;
+  --text-secondary: #55565b;
+  --text-muted: #6a6b70;
   --accent: #4f46e5;
+  --accent-text: #4f46e5;
   --accent-soft: rgba(79, 70, 229, 0.09);
-  --shadow-sheet: 0 1px 2px rgba(15, 23, 42, 0.045), 0 10px 28px -12px rgba(15, 23, 42, 0.09), 0 0 0 1px rgba(15, 23, 42, 0.065);
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.03), 0 0 0 1px rgba(15, 23, 42, 0.055);
-  --shadow-float: 0 16px 40px -8px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.08);
-  --shadow-modal: 0 28px 72px -12px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(15, 23, 42, 0.08);
-  --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-float: 0 0 0 1px var(--border-subtle), 0 10px 30px rgba(0, 0, 0, 0.2);
 }
 
 html.dark {
   color-scheme: dark;
-  --bg-shell: #06070a;
-  --bg-canvas: #0e1016;
-  --bg-sidebar: #06070a;
-  --bg-panel: #131620;
-  --bg-elevated: #191d28;
-  --bg-hover: rgba(255, 255, 255, 0.05);
-  --bg-glass: rgba(19, 22, 32, 0.88);
-  --border-subtle: rgba(255, 255, 255, 0.065);
-  --border-strong: rgba(255, 255, 255, 0.125);
-  --text-primary: #f4f5f7;
-  --text-secondary: #9ca3b5;
-  --text-muted: #8891a6;
-  --accent: #818cf8;
-  --accent-soft: rgba(129, 140, 248, 0.13);
-  --shadow-sheet: 0 18px 44px -16px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.075), inset 0 1px 0 rgba(255, 255, 255, 0.065);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --shadow-float: 0 20px 48px -8px rgba(0, 0, 0, 0.74), 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --shadow-modal: 0 32px 84px -12px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --bg-canvas: #1c1c1f;
+  --bg-sidebar: #26272a;
+  --bg-panel: #2b2c30;
+  --bg-elevated: #242528;
+  --bg-field: rgba(255, 255, 255, 0.08);
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-selected: rgba(255, 255, 255, 0.11);
+  --border-subtle: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text-primary: #ececee;
+  --text-secondary: #b4b5bb;
+  --text-muted: #9b9ca3;
+  --accent: #5b57e8;
+  --accent-text: #a5a2ff;
+  --accent-soft: rgba(129, 140, 248, 0.16);
+  --shadow-float: 0 0 0 1px var(--border-strong), 0 12px 36px rgba(0, 0, 0, 0.6);
 }
 
 html,
@@ -52,14 +68,13 @@ body,
 #root {
   height: 100%;
   margin: 0;
-  background-color: var(--bg-shell);
+  background-color: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
   font-size: 13px;
-  line-height: 1.48;
-  letter-spacing: -0.008em;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
   overflow: hidden;
   overscroll-behavior: none;
 }
@@ -71,171 +86,244 @@ svg {
   -webkit-user-drag: none;
 }
 
-.font-mono-num {
-  font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.012em;
+/* What can be pressed is not text. What the person may want to copy is. */
+button,
+label,
+nav,
+.chrome {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
-/* Spatial Floating Workspace Sheet (Linear / Arc / macOS Sequoia signature) */
-.workspace-sheet {
-  background-color: var(--bg-canvas);
-  border-radius: 14px;
-  box-shadow: var(--shadow-sheet);
+.font-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
 }
 
-.surface-card {
-  background-color: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-card);
+@layer components {
+  /* A section of a page: a line above it, no box around it. */
+  .surface-card {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .surface-float,
+  .surface-modal {
+    background-color: var(--bg-panel);
+    box-shadow: var(--shadow-float);
+  }
+
+  .btn,
+  .btn-primary,
+  .btn-danger,
+  .btn-ghost.border {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 6px;
+    background-color: var(--bg-field);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 18px;
+    white-space: nowrap;
+  }
+  .btn:hover,
+  .btn-ghost.border:hover {
+    background-color: var(--bg-selected);
+  }
+  .btn-primary,
+  .btn-primary:hover {
+    background-color: var(--accent);
+    color: #ffffff;
+    font-weight: 500;
+  }
+  .btn-danger,
+  .btn-danger:hover {
+    background-color: #c8102e;
+    color: #ffffff;
+    font-weight: 500;
+  }
+  .btn-primary:hover,
+  .btn-danger:hover {
+    filter: brightness(1.08);
+  }
+  .btn:active,
+  .btn-primary:active,
+  .btn-danger:active {
+    filter: brightness(0.92);
+  }
+  .btn:disabled,
+  .btn-primary:disabled,
+  .btn-danger:disabled,
+  .btn-ghost:disabled {
+    opacity: 0.4;
+    filter: none;
+  }
+
+  .btn-ghost {
+    color: var(--text-secondary);
+  }
+  .btn-ghost:hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  /* A button that is only an icon, as in the toolbar. */
+  .icon-btn {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0 6px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+  }
+  .icon-btn:hover {
+    background-color: var(--bg-hover);
+    color: var(--text-primary);
+  }
+  .icon-btn[aria-pressed="true"],
+  .icon-btn[aria-expanded="true"] {
+    background-color: var(--bg-selected);
+    color: var(--text-primary);
+  }
+  .icon-btn:disabled {
+    opacity: 0.35;
+    background: none;
+  }
+
+  .link {
+    color: var(--accent-text);
+  }
+  .link:hover {
+    text-decoration: underline;
+  }
+
+  .field {
+    height: 28px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background-color: var(--bg-field);
+    padding: 0 8px;
+    color: var(--text-primary);
+    outline: none;
+  }
+  .field:focus,
+  .field:focus-within {
+    border-color: var(--accent);
+  }
+
+  .segmented {
+    display: flex;
+    flex-shrink: 0;
+    border-radius: 7px;
+    background-color: var(--bg-field);
+    padding: 2px;
+  }
+  .segmented button {
+    height: 24px;
+    border-radius: 5px;
+    padding: 0 12px;
+    white-space: nowrap;
+    color: var(--text-primary);
+  }
+  .segmented button[aria-current],
+  .segmented button[aria-selected="true"],
+  .segmented button[aria-pressed="true"] {
+    background-color: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    font-weight: 500;
+  }
+  html.dark .segmented button[aria-current],
+  html.dark .segmented button[aria-selected="true"],
+  html.dark .segmented button[aria-pressed="true"] {
+    background-color: rgba(255, 255, 255, 0.17);
+  }
 }
 
-.surface-glass {
-  background-color: var(--bg-glass);
-  backdrop-filter: blur(20px) saturate(170%);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
-  box-shadow: var(--shadow-float);
-}
-
-.surface-modal {
-  background-color: var(--bg-panel);
-  box-shadow: var(--shadow-modal);
-}
-
-.btn-primary {
-  background: linear-gradient(180deg, #1e2028 0%, #0f1117 100%);
+/* A row that is part of the selection: the accent while the list has the keys, grey otherwise. */
+.row-selected {
+  background-color: var(--accent);
   color: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  transition: background 140ms ease, filter 140ms ease, transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.btn-primary:hover {
-  background: linear-gradient(180deg, #2a2d38 0%, #171923 100%);
+.row-selected * {
+  color: #ffffff !important;
 }
-.btn-primary:active {
-  transform: scale(0.99);
-}
-html.dark .btn-primary {
-  background: linear-gradient(180deg, #ffffff 0%, #e6e8ee 100%);
-  color: #0b0c10;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.92);
-}
-html.dark .btn-primary:hover {
-  background: linear-gradient(180deg, #ffffff 0%, #f3f4f6 100%);
-}
-
-.btn-accent {
-  background: linear-gradient(180deg, #6366f1 0%, #4f46e5 100%);
-  color: #ffffff;
-  box-shadow: 0 1px 3px rgba(79, 70, 229, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  transition: filter 140ms ease, transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-.btn-accent:hover {
-  filter: brightness(1.06);
-}
-.btn-accent:active {
-  transform: scale(0.99);
-}
-
-.btn-ghost {
-  color: var(--text-secondary);
-  transition: background-color 140ms ease, color 140ms ease;
-}
-.btn-ghost:hover {
-  background-color: var(--bg-hover);
+/* While another window is in front nothing here has the keys. */
+html.window-inactive .row-selected {
+  background-color: var(--bg-selected);
   color: var(--text-primary);
+}
+html.window-inactive .row-selected * {
+  color: inherit !important;
+}
+.row-selected-away {
+  background-color: var(--bg-selected);
 }
 
 select {
   color-scheme: inherit;
 }
 
-.ambient-mesh {
-  background-color: var(--bg-shell);
-  background-image: radial-gradient(
-    ellipse 60% 35% at 55% -12%,
-    rgba(99, 102, 241, 0.08),
-    transparent 72%
-  );
-}
-html.dark .ambient-mesh {
-  background-image: radial-gradient(
-    ellipse 60% 35% at 55% -10%,
-    rgba(99, 102, 241, 0.12),
-    transparent 74%
-  );
-}
-
-@keyframes appReveal {
+@keyframes fadeIn {
   from {
     opacity: 0;
   }
-  to {
-    opacity: 1;
-  }
 }
 
-@keyframes modalIn {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.985);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes drawerIn {
-  from {
-    opacity: 0;
-    transform: translateX(12px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-.animate-app-reveal {
-  animation: appReveal 180ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.animate-modal {
-  animation: modalIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
+.animate-modal,
 .animate-drawer {
-  animation: drawerIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-button:focus-visible,
-a:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  animation: fadeIn 120ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-app-reveal,
   .animate-modal,
-  .animate-drawer {
+  .animate-drawer,
+  .animate-pulse {
     animation: none;
   }
 }
 
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* A mouse click leaves no ring. The keyboard does. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+[tabindex="-1"]:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+}
+select:focus-visible,
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
+/* On a Mac the system draws the bars. Elsewhere they are thin. */
+html:not(.mac) ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
 }
-
-::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+html:not(.mac) ::-webkit-scrollbar-thumb {
   border-radius: 999px;
+  background: var(--border-strong);
+}
+html:not(.mac) ::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: var(--text-muted);
+/* Waiting shorter than this needs no sign of it. */
+.appear-late {
+  animation: fadeIn 200ms 150ms backwards;
 }

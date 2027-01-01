@@ -12,7 +12,13 @@ import { promisify } from 'node:util'
 import { PutBucketVersioningCommand, S3Client } from '@aws-sdk/client-s3'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { readBucket } from '../../src/change/config.js'
-import { applyChange, proposeChange, proposeGoal, proposePlan } from '../../src/change/kernel.js'
+import {
+  applyChange,
+  proposeChange,
+  proposeGoal,
+  proposePlan,
+  proposeUndo,
+} from '../../src/change/kernel.js'
 import type { Intent } from '../../src/change/types.js'
 import { getDriver } from '../../src/drivers/registry.js'
 import type { StorageDriver } from '../../src/drivers/types.js'
@@ -183,6 +189,48 @@ describe.each(['minio', 'versitygw'] as const)('%s', (name) => {
     expect(await text('gone.txt')).toBe('x')
   })
 
+  it('moves, renames and deletes whole folders', async () => {
+    const files = {
+      'work/a b.txt': 'a',
+      'work/deep/é+1.txt': 'bb',
+      'work/deep/': '',
+      'works.txt': 'c',
+    }
+    for (const [key, body] of Object.entries(files)) {
+      await driver.putObject(other, key, Buffer.from(body))
+    }
+    const keys = async (b: string, prefix: string) =>
+      (await driver.listObjects(b, { prefix, delimiter: '' })).objects.map((o) => o.key).sort()
+
+    const renamed = await run(other, {
+      type: 'move',
+      prefixes: ['work/'],
+      base: 'work/',
+      destBucket: other,
+      destPrefix: 'done/',
+    })
+    expect(await keys(other, 'work')).toEqual(['works.txt'])
+    expect(await keys(other, 'done/')).toEqual(['done/a b.txt', 'done/deep/', 'done/deep/é+1.txt'])
+    const back = await proposeUndo(renamed.id, { actor: 'human' })
+    expect((await applyChange(back.id, { confirmed: true })).status).toBe('applied')
+    expect(await keys(other, 'done/')).toEqual([])
+    expect(await keys(other, 'work/')).toHaveLength(3)
+
+    await run(other, {
+      type: 'move',
+      prefixes: ['work/'],
+      destBucket: bucket,
+      destPrefix: 'from other/',
+    })
+    expect(await keys(other, 'work/')).toEqual([])
+    const there = await keys(bucket, 'from other/')
+    expect(there).toHaveLength(3)
+    expect(await text(there.find((k) => k.endsWith('1.txt'))!)).toBe('bb')
+    await run(bucket, { type: 'delete', items: [], prefixes: ['from other/'] })
+    expect(await keys(bucket, 'from other/')).toEqual([])
+    await run(other, { type: 'delete', items: [{ key: 'works.txt' }] })
+  })
+
   it.runIf(minio)('changes the storage class of an object', async () => {
     await run(bucket, {
       type: 'storage_class',
@@ -273,6 +321,41 @@ describe.each(['minio', 'versitygw'] as const)('%s', (name) => {
     expect(folders).toEqual([])
     expect(notRead).toHaveLength(2)
     expect(notRead[0]!.error).toMatch(/does not show its lifecycle rules/)
+  })
+
+  it.runIf(minio)('does not offer encryption again that the server has no keys for', async () => {
+    const offered = async () =>
+      (await runAudit(driver, { bucket })).buckets[0]!.findings.find(
+        (f) => f.code === 'NO_DEFAULT_ENCRYPTION',
+      )
+    expect(await offered()).toMatchObject({ severity: 'info', fix: 'enable_encryption' })
+    await expect(driver.putBucketEncryption!(bucket, { algorithm: 'AES256' })).rejects.toThrow()
+    expect(driver.lacksKms).toBe(true)
+    expect((await offered())!.fix).toBeUndefined()
+  })
+
+  it('takes uploads in parts, and deletes, rules and policies with an MD5', async () => {
+    const big = Buffer.alloc(17 * 1024 * 1024, 'part')
+    await driver.putObject(other, 'big.bin', big)
+    expect((await driver.statObject(other, 'big.bin')).size).toBe(big.length)
+    const done = await driver.deleteObjects(other, [{ key: 'big.bin' }, { key: 'not there' }])
+    expect(done.errors).toEqual([])
+    const policy = {
+      Version: '2012-10-17',
+      Statement: [
+        {
+          Effect: 'Allow',
+          Principal: { AWS: ['*'] },
+          Action: ['s3:GetObject'],
+          Resource: [`arn:aws:s3:::${other}/open/*`],
+        },
+      ],
+    }
+    await driver.putBucketPolicy!(other, policy)
+    expect((await driver.getBucketGovernance(other)).policy).toMatchObject({
+      Statement: [{ Effect: 'Allow' }],
+    })
+    await driver.putBucketPolicy!(other, null)
   })
 
   it.runIf(minio)('does not offer what MinIO refuses', async () => {

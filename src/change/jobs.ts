@@ -8,7 +8,7 @@ export type JobStatus = 'running' | 'completed' | 'partial' | 'failed' | 'cancel
 
 export interface TransferJob {
   id: string
-  kind: 'upload' | 'copy' | 'storage-class'
+  kind: 'upload' | 'copy' | 'move' | 'delete' | 'restore' | 'storage-class'
   changeId: string
   title: string
   source?: string

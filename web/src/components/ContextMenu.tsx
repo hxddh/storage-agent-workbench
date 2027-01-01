@@ -1,14 +1,18 @@
-/** The menu of a right click: arrow keys, Enter and Esc work, and it stays inside the window. */
-import type { LucideIcon } from 'lucide-react'
+/** The menu of a right click or of a button: arrow keys, Enter and Esc work, and it stays inside the window. */
+import { ChevronRight } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 export interface MenuItem {
   label: string
-  icon: LucideIcon
-  /** Deletes something. It is set apart from the others. */
-  danger?: boolean
+  /** Its shortcut. */
+  hint?: string
+  title?: string
+  /** A line above it. */
+  sep?: boolean
   disabled?: boolean
-  run: () => void
+  /** Opens beside it. */
+  items?: MenuItem[]
+  run?: () => void
 }
 
 /** Where to open it. The menu key has no pointer, so it opens at what has the focus. */
@@ -27,6 +31,7 @@ export function ContextMenu(props: {
 }) {
   const ref = useRef<HTMLDivElement | null>(null)
   const [at, setAt] = useState({ left: props.x, top: props.y })
+  const [open, setOpen] = useState<string | null>(null)
   const close = useRef(props.onClose)
   close.current = props.onClose
 
@@ -47,8 +52,22 @@ export function ContextMenu(props: {
     }
     const leave = () => close.current()
     const onKey = (e: KeyboardEvent) => {
-      const items = [...menu.querySelectorAll<HTMLButtonElement>('button:not([disabled])')]
-      const here = items.indexOf(document.activeElement as HTMLButtonElement)
+      const focused = document.activeElement as HTMLElement | null
+      const inner = focused?.closest<HTMLElement>('[data-submenu]')
+      const level = inner ?? menu
+      const items = [
+        ...level.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not([disabled])'),
+      ].filter((b) => b.closest('[data-submenu]') === (inner ?? null))
+      const here = items.indexOf(focused as HTMLButtonElement)
+      if (e.key === 'ArrowRight' && focused?.getAttribute('aria-haspopup')) {
+        setOpen(focused.textContent)
+        setTimeout(() =>
+          focused.parentElement?.querySelector<HTMLElement>('[data-submenu] button')?.focus(),
+        )
+      } else if (e.key === 'ArrowLeft' && inner) {
+        inner.parentElement?.querySelector('button')?.focus()
+        setOpen(null)
+      }
       const to = {
         ArrowDown: (here + 1) % items.length,
         ArrowUp: here <= 0 ? items.length - 1 : here - 1,
@@ -80,6 +99,53 @@ export function ContextMenu(props: {
     }
   }, [])
 
+  const entry = (item: MenuItem) => (
+    <div key={item.label} className="relative">
+      {item.sep && (
+        <div className="mx-2.5 my-[5px] border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+      )}
+      <button
+        type="button"
+        role="menuitem"
+        title={item.title}
+        disabled={item.disabled}
+        aria-haspopup={item.items ? 'menu' : undefined}
+        aria-expanded={item.items ? open === item.label : undefined}
+        onMouseEnter={(e) => {
+          e.currentTarget.focus()
+          if (!e.currentTarget.closest('[data-submenu]')) setOpen(item.items ? item.label : null)
+        }}
+        onClick={() => {
+          if (item.items) return setOpen(item.label)
+          props.onClose()
+          item.run?.()
+        }}
+        className={`flex h-6 w-full items-center justify-between gap-6 rounded-md px-2.5 text-left whitespace-nowrap outline-none focus:bg-[var(--accent)] focus:text-white disabled:opacity-40 ${
+          open === item.label ? 'bg-[var(--bg-selected)]' : ''
+        }`}
+      >
+        {item.label}
+        {item.items ? (
+          <ChevronRight className="h-3 w-3 opacity-60" />
+        ) : (
+          item.hint && <span className="opacity-60">{item.hint}</span>
+        )}
+      </button>
+      {item.items && open === item.label && (
+        <div
+          role="menu"
+          data-submenu
+          aria-label={item.label}
+          className={`surface-float absolute -top-[5px] z-10 min-w-40 rounded-lg p-[5px] ${
+            at.left + 480 > window.innerWidth ? 'right-full' : 'left-full'
+          }`}
+        >
+          {item.items.map(entry)}
+        </div>
+      )}
+    </div>
+  )
+
   return (
     <div
       ref={ref}
@@ -88,33 +154,9 @@ export function ContextMenu(props: {
       aria-label={props.label}
       style={at}
       onContextMenu={(e) => e.preventDefault()}
-      className="surface-glass fixed z-50 min-w-48 overflow-hidden rounded-xl p-1 text-xs outline-none"
+      className="surface-float fixed z-50 min-w-52 rounded-lg p-[5px] outline-none select-none"
     >
-      {props.items.map((item) => (
-        <div key={item.label}>
-          {item.danger && (
-            <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
-          )}
-          <button
-            type="button"
-            role="menuitem"
-            disabled={item.disabled}
-            onMouseEnter={(e) => e.currentTarget.focus()}
-            onClick={() => {
-              props.onClose()
-              item.run()
-            }}
-            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left outline-none disabled:opacity-45 ${
-              item.danger
-                ? 'font-medium text-rose-600 focus:bg-rose-500/10 dark:text-rose-400'
-                : 'focus:bg-[var(--bg-hover)]'
-            }`}
-          >
-            <item.icon className="h-3.5 w-3.5 shrink-0 opacity-75" />
-            {item.label}
-          </button>
-        </div>
-      ))}
+      {props.items.map(entry)}
     </div>
   )
 }

@@ -12,7 +12,7 @@ import {
   startOf,
   statementReach,
 } from './evaluate.js'
-import { exceptionsFor, overlap, prefixesOf } from './scope.js'
+import { covers, exceptionsFor, overlap, prefixesOf } from './scope.js'
 import type { GoalException, GoalSpec } from './types.js'
 
 export interface Place {
@@ -188,6 +188,117 @@ function lifecycleFor(
   return set.rules
 }
 
+const DAY_FIELDS = [
+  'expirationDays',
+  'noncurrentExpirationDays',
+  'abortIncompleteMultipartDays',
+] as const
+
+/** What the rules of a goal do, in the fields of a rule. */
+function actionsOf({ rule }: GoalSpec): Partial<Record<(typeof DAY_FIELDS)[number], number>> & {
+  moveDays?: number
+} {
+  if (rule.kind === 'retention') {
+    return { expirationDays: rule.deleteAfterDays, noncurrentExpirationDays: rule.deleteAfterDays }
+  }
+  if (rule.kind === 'cleanup') {
+    return {
+      noncurrentExpirationDays: rule.oldVersionsDays,
+      abortIncompleteMultipartDays: rule.uploadsDays,
+    }
+  }
+  return rule.kind === 'tiering' ? { moveDays: rule.afterDays } : {}
+}
+
+/**
+ * Rules that were made here for a goal as it was, and that it does not ask for any more. They go on
+ * deleting and moving objects although the goal allows them more time, or is gone.
+ */
+export function leftoverRules(
+  before: GoalSpec,
+  after: GoalSpec | null,
+  at: Pick<Place, 'connection' | 'bucket'>,
+  rules: LifecycleRuleView[],
+  others: GoalSpec[] = [],
+  made = (r: LifecycleRuleView) => r.id.startsWith('goal-'),
+): LifecycleRuleView[] {
+  const had = actionsOf(before)
+  const stay = [...(after ? [after] : []), ...others].filter(
+    (g) =>
+      covers(g, at.connection, at.bucket) &&
+      !exceptionsFor(g, at.connection, at.bucket).some((e) => !e.prefix),
+  )
+  /** The earliest that a goal still asks for. */
+  const now = (prefix: string, field: keyof ReturnType<typeof actionsOf>) =>
+    Math.min(
+      ...stay
+        .filter((g) => prefixesOf(g).includes(prefix))
+        .map((g) => actionsOf(g)[field] ?? Infinity),
+    )
+  return rules.filter((r) => {
+    const prefix = r.prefix ?? ''
+    if (!made(r) || r.status !== 'Enabled' || !fullyDescribed(r)) return false
+    if (!prefixesOf(before).includes(prefix)) return false
+    const own = { ...r, moveDays: r.transitions?.[0]?.days }
+    return ([...DAY_FIELDS, 'moveDays'] as const).some(
+      (f) => had[f] !== undefined && own[f] === had[f] && now(prefix, f) > own[f]!,
+    )
+  })
+}
+
+/**
+ * Rules of a person that do what the goal asked for, to the day. They may have been shortened for
+ * it, which nobody can tell from the rule.
+ */
+export function adjustedRules(
+  before: GoalSpec,
+  after: GoalSpec | null,
+  at: Pick<Place, 'connection' | 'bucket'>,
+  rules: LifecycleRuleView[],
+  others: GoalSpec[] = [],
+): LifecycleRuleView[] {
+  return leftoverRules(before, after, at, rules, others, (r) => !r.id.startsWith('goal-'))
+}
+
+/** The goals that are about the lifecycle of this bucket. */
+const lifecycleGoals = (at: Place, goals: GoalSpec[]) =>
+  goals
+    .filter((g) => !['private', 'capacity'].includes(g.rule.kind))
+    .filter((g) => covers(g, at.connection, at.bucket))
+    .map((goal) => ({ goal, exceptions: exceptionsFor(goal, at.connection, at.bucket) }))
+    .filter(({ exceptions }) => !exceptions.some((e) => !e.prefix))
+
+/** What the other goals lose by a change of the rules is given back to them, as rules of their own. */
+function keepOthers(
+  before: LifecycleRuleView[],
+  after: LifecycleRuleView[],
+  at: Place,
+  others: GoalSpec[],
+  versioned: boolean,
+): LifecycleRuleView[] {
+  let rules = after
+  for (const { goal, exceptions } of lifecycleGoals(at, others)) {
+    const open = (list: LifecycleRuleView[]) =>
+      lifecycleProblems(goal, exceptions, list, versioned, at.provider).problems.length
+    if (open(rules) > open(before)) rules = lifecycleFor(goal, exceptions, at, rules, versioned)
+  }
+  return rules
+}
+
+/** The rules without what a goal left behind. What it, or another goal, still needs is there. */
+export function withoutLeftovers(
+  before: GoalSpec,
+  after: GoalSpec | null,
+  at: Place,
+  rules: LifecycleRuleView[],
+  versioned: boolean,
+  others: GoalSpec[],
+): LifecycleRuleView[] {
+  const old = leftoverRules(before, after, at, rules, others)
+  const kept = rules.filter((r) => !old.includes(r))
+  return keepOthers(rules, kept, at, [...(after ? [after] : []), ...others], versioned)
+}
+
 /** The complete new value of one section. */
 export function remedy(
   goal: GoalSpec,
@@ -195,13 +306,25 @@ export function remedy(
   section: ConfigSection,
   current: ConfigValues[ConfigSection],
   versioned: boolean,
+  others: GoalSpec[] = [],
 ): { value: ConfigValues[ConfigSection]; notes: string[]; risks?: Risk[] } {
   const exceptions = exceptionsFor(goal, at.connection, at.bucket)
   if (section === 'lifecycle') {
     const cur = current as ConfigValues['lifecycle']
+    const made = lifecycleFor(goal, exceptions, at, cur.rules, versioned)
+    // A rule cannot leave out a folder, so whatever it is about is kept for as long as the folder.
+    const wider = made.filter(
+      (r) =>
+        !cur.rules.includes(r) &&
+        cur.rules.some((o) => o.id === r.id) &&
+        !prefixesOf(goal).some((p) => (r.prefix ?? '').startsWith(p)),
+    )
     return {
-      value: { ...cur, rules: lifecycleFor(goal, exceptions, at, cur.rules, versioned) },
-      notes: [],
+      value: { ...cur, rules: keepOthers(cur.rules, made, at, others, versioned) },
+      notes: wider.map(
+        (r) =>
+          `Rule "${r.id}" is about more than this goal. What else it deletes${r.prefix ? ` under "${r.prefix}"` : ' in the whole bucket'} stays longer too.`,
+      ),
     }
   }
   const notes: string[] = []

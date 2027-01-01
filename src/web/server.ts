@@ -6,7 +6,7 @@ import { generateText } from 'ai'
 import { type AgentActionCard, cardsFromToolResult } from '../agent/cards.js'
 import { runAgentTurn } from '../agent/loop.js'
 import {
-  describeModelError,
+  explainModelError,
   hasConfiguredModel,
   modelAccess,
   type ProviderName,
@@ -29,9 +29,13 @@ import {
   proposeUndo,
   rejectChange,
 } from '../change/kernel.js'
-import { externalWriteCounter, getChange, listChanges } from '../change/store.js'
+import { type Found, select } from '../change/select.js'
+import { externalWriteCounter, getChange, listChanges, runningHere } from '../change/store.js'
 import type { Change, ChangeOp } from '../change/types.js'
+import { withScheme } from '../drivers/identify.js'
+import { DOMAIN_NEEDS_BUCKET, isOssDomain } from '../drivers/oss.js'
 import {
+  ambientConnection,
   clearDriverCache,
   createDriverFromProfile,
   discoverAmbientConnections,
@@ -52,7 +56,13 @@ import { MAX_FOLDER_REQUESTS, readSpace } from '../engine/space.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { APP_VERSION } from '../generated/assets.js'
 import { goalInput, parseGoal } from '../goals/input.js'
-import { affected, overview, refreshOverview, sizesSince } from '../goals/overview.js'
+import {
+  affected,
+  noteConnections,
+  overview,
+  refreshOverview,
+  sizesSince,
+} from '../goals/overview.js'
 import { exceptionsFor, goalText } from '../goals/scope.js'
 import { dismiss, getGoal, listGoals, placeOf } from '../goals/store.js'
 import { dismissCode, findUnmanaged, unmanaged } from '../goals/unmanaged.js'
@@ -82,12 +92,14 @@ import {
   removeStorageProfile,
   type SessionData,
   type StorageProfile,
+  setAmbientByDefault,
   setDefaultStorageProfile,
   updateUserConfig,
   upsertStorageProfile,
 } from '../state/files.js'
 import { listSkillSummaries } from '../state/skills.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
+import { writeZip } from '../storage/zip.js'
 import { type ConnectedMcp, connectMcpServers } from '../tools/mcp.js'
 import {
   errorResponse,
@@ -156,6 +168,10 @@ type Handler = (c: Ctx) => unknown
 
 const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
 const optional = (v: unknown) => text(v) || undefined
+
+/** Saves under this name. Old clients read the plain form, all others the one in UTF-8. */
+const disposition = (name: string) =>
+  `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`
 
 function required(source: URLSearchParams | Record<string, unknown>, name: string): string {
   const raw = source instanceof URLSearchParams ? source.get(name) : source[name]
@@ -233,12 +249,15 @@ function profileFrom(body: Record<string, unknown>): StorageProfile {
     name,
     provider,
     region: text(body.region) || DEFAULT_REGION[provider],
-    endpoint: optional(body.endpoint),
+    endpoint: withScheme(optional(body.endpoint)),
     accessKeyId: text(body.accessKeyId),
     secretAccessKey: text(body.secretAccessKey),
     sessionToken: optional(body.sessionToken),
     defaultBucket: optional(body.defaultBucket),
     forcePathStyle: typeof body.forcePathStyle === 'boolean' ? body.forcePathStyle : undefined,
+  }
+  if (!profile.endpoint && PROVIDER_CATALOG.some((p) => p.id === provider && p.requiresEndpoint)) {
+    throw new HttpError(400, 'Enter the address of the server, for example http://127.0.0.1:9000.')
   }
   if (!profile.accessKeyId || !profile.secretAccessKey) {
     throw new HttpError(400, 'Access Key ID and Secret Access Key are required.')
@@ -248,13 +267,14 @@ function profileFrom(body: Record<string, unknown>): StorageProfile {
       if (provider === 'cos') {
         assertSafeCosEndpoint(profile.endpoint, profile.region, profile.defaultBucket)
       } else {
-        assertSafeExternalUrl(
-          profile.endpoint.includes('://') ? profile.endpoint : `https://${profile.endpoint}`,
-          'storage endpoint',
-        )
+        assertSafeExternalUrl(profile.endpoint, 'storage endpoint')
       }
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : String(err))
+    }
+    if (provider === 'oss' && !profile.defaultBucket) {
+      const host = URL.parse(profile.endpoint)?.hostname ?? ''
+      if (isOssDomain(host)) throw new HttpError(400, DOMAIN_NEEDS_BUCKET)
     }
   }
   return profile
@@ -315,6 +335,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
   const token = opts.token || randomBytes(24).toString('hex')
   registerRuntimeSecret(token)
   const tokenHash = createHash('sha256').update(token).digest()
+  noteConnections()
   let port = opts.port ?? 7420
 
   let mode: SafetyMode = opts.mode
@@ -371,6 +392,8 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     if (change.status !== 'pending' && change.status !== 'rejected') scans.clear()
   }
   changeEvents.on('change', onChange)
+  // The page says which AWS credentials it found, and uses them only after a person added them.
+  setAmbientByDefault(false)
 
   const modelState = () => {
     const parsed = parseModelSpec(modelSpec)
@@ -500,13 +523,28 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       // The page resends these with the context each was typed in.
       send('done', { sessionId: id, ...result, unconsumedSteers: steerQueue.splice(0).length })
     } catch (err) {
-      send('error', { message: errorResponse(new Error(describeModelError(err))).body.error })
+      const why = new Error(await explainModelError(err, spec))
+      send('error', { message: errorResponse(why).body.error })
     } finally {
       turns.delete(id)
       if (!c.res.writableEnded) c.res.end()
     }
     return DONE
   }
+
+  /** What was chosen for a download, for the address the browser then opens. */
+  const zips = new Map<
+    string,
+    {
+      conn?: string
+      bucket: string
+      base: string
+      name: string
+      found: Found[]
+      zh: boolean
+      until: number
+    }
+  >()
 
   const routes: Array<[method: string, path: string, handler: Handler]> = [
     // ── State and connections ───────────────────────────────────────────────────────────
@@ -524,6 +562,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           maxUploadBytes: getMaxUploadBytes(),
           sandboxMaxUploadBytes: getMaxUploadBytes('sandbox'),
           connections,
+          ambient: ambientConnection(),
           /** Data of an older version exists and is not read. Tell the person to connect again. */
           ...(legacyHome ? { legacyHome } : {}),
           providerCatalog: PROVIDER_CATALOG,
@@ -710,7 +749,6 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const bucket = required(query, 'bucket')
         const key = required(query, 'key')
         const name = (key.split('/').pop() || 'download').replace(/[\r\n]/g, '')
-        const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
         // Stored compressed under a name that does not say so, such as app.js: the browser unpacks it.
         const encodingOf = (encoding: string | undefined) => {
           const one = encoding?.trim().toLowerCase() ?? ''
@@ -725,7 +763,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           ...encodingOf(encoding),
           'content-type': type || 'application/octet-stream',
           ...(size >= 0 ? { 'content-length': String(size) } : {}),
-          'content-disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+          'content-disposition': disposition(name),
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
         })
@@ -743,6 +781,72 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         stream.on('error', () => res.destroy())
         res.on('close', () => stream.destroy())
         stream.pipe(res)
+        return DONE
+      },
+    ],
+    [
+      'POST',
+      '/api/objects/zip',
+      async (c) => {
+        const body = await c.json()
+        const conn = optional(body.conn)
+        const bucket = required(body, 'bucket')
+        const strings = (v: unknown) =>
+          Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
+        const notes: string[] = []
+        const found = await select(
+          getDriver(conn),
+          bucket,
+          { keys: strings(body.keys), prefixes: strings(body.prefixes) },
+          notes,
+          untilClosed(c.res),
+        )
+        for (const [id, z] of zips) if (z.until < Date.now()) zips.delete(id)
+        const id = randomBytes(16).toString('hex')
+        const name = text(body.name).replace(/[\r\n/]/g, '') || bucket
+        zips.set(id, {
+          conn,
+          bucket,
+          base: text(body.base),
+          name: `${name}.zip`,
+          found,
+          zh: body.lang === 'zh',
+          until: Date.now() + 10 * 60_000,
+        })
+        return { id, objects: found.length, bytes: found.reduce((n, o) => n + o.size, 0), notes }
+      },
+    ],
+    [
+      'GET',
+      '/api/objects/zip',
+      async ({ query, req, res }) => {
+        const zip = zips.get(required(query, 'id'))
+        if (!zip) throw new HttpError(404, 'This download is no longer there. Start it again.')
+        res.writeHead(200, {
+          'content-type': 'application/zip',
+          'content-disposition': disposition(zip.name),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        })
+        if (req.method === 'HEAD') {
+          res.end()
+          return DONE
+        }
+        const driver = getDriver(zip.conn)
+        await writeZip(
+          res,
+          zip.found.map((o) => ({
+            name: o.key.startsWith(zip.base) ? o.key.slice(zip.base.length) || o.key : o.key,
+            size: o.size,
+            modified: o.lastModified,
+            open: () => driver.getObjectStream(zip.bucket, o.key),
+          })),
+          zip.zh
+            ? { name: '没有下载的文件.txt', intro: '下面的对象没有下载：' }
+            : { name: 'not-downloaded.txt', intro: 'These objects were not downloaded:' },
+          untilClosed(res),
+          // Ending the connection is the only way to say that the archive is not whole.
+        ).catch(() => res.destroy())
         return DONE
       },
     ],
@@ -781,6 +885,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           const model = opts.testModel ?? resolveLanguageModel(modelSpec)
           const res = await generateText({
             model: model.model,
+            providerOptions: model.providerOptions,
             abortSignal: AbortSignal.any([AbortSignal.timeout(30_000), untilClosed(c.res)]),
             prompt: `Write one SQLite SELECT statement over the table "data". Reply with the SQL only.
 Quote column names with double quotes when they are not plain words.
@@ -790,7 +895,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
           })
           answer = res.text
         } catch (err) {
-          throw new HttpError(502, describeModelError(err))
+          throw new HttpError(502, await explainModelError(err, modelSpec))
         }
         const sql = answer.replace(/^\s*```\w*\s*|\s*```\s*$/g, '').trim()
         if (!sql) throw new HttpError(502, 'The model did not return any SQL.')
@@ -1090,10 +1195,15 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
                 throw new HttpError(400, `steps[${i}] must be an object`)
               }
               const step = raw as Record<string, unknown>
+              const intent = parseIntent(step.intent)
               return {
                 connectionId: optional(step.conn),
-                bucket: required(step, 'bucket'),
-                intent: parseIntent(step.intent),
+                // What a goal left behind is looked for in every bucket.
+                bucket:
+                  intent.type === 'goal_leftovers'
+                    ? (optional(step.bucket) ?? '')
+                    : required(step, 'bucket'),
+                intent,
                 solves: Array.isArray(step.solves) ? step.solves.map(String) : undefined,
               }
             }),
@@ -1189,6 +1299,8 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         )
       },
     ],
+    // The desktop shell asks this before it quits. Every transfer belongs to a change.
+    ['GET', '/api/running', () => ({ changes: runningHere() })],
     ['GET', '/api/transfers', () => ({ jobs: jobs.list(50) })],
     [
       'POST',
@@ -1207,10 +1319,11 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         send('transfers', { jobs: jobs.list(50) })
         const onJob = (job: TransferJob) => send('transfer', job)
         const onCleared = () => send('transfers', { jobs: jobs.list(50) })
-        const onUpdate = ({ id, status, connectionId: conn, bucket, op }: Change) =>
+        const onUpdate = ({ id, status, title, connectionId: conn, bucket, op }: Change) =>
           send('change', {
             id,
             status,
+            title,
             kind: op.kind,
             places: placesOf(conn, bucket, op),
           })
@@ -1467,6 +1580,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       for (const { abort } of turns.values()) abort.abort(new Error('Shutting down'))
       for (const settle of [...approvals.values()]) settle('dismissed')
       scans.close()
+      setAmbientByDefault(true)
       await mcp.close().catch(() => {})
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))

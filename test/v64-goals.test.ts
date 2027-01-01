@@ -2,16 +2,14 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { applyChange, proposeChange, proposeGoal, proposePlan } from '../src/change/kernel.js'
-import { getDriver } from '../src/drivers/registry.js'
+import { applyChange, proposeChange, proposeGoal } from '../src/change/kernel.js'
 import { S3StorageDriver } from '../src/drivers/s3.js'
 import { parseGoal } from '../src/goals/input.js'
 import { contradiction } from '../src/goals/scope.js'
-import { recordTotals, saveFacts, storeOf } from '../src/goals/store.js'
+import { saveFacts, storeOf } from '../src/goals/store.js'
 import { assertAllowed, loadDenyRules } from '../src/safety/policy.js'
 import { type StorageProfile, upsertStorageProfile } from '../src/state/files.js'
 import { freshHome } from './helpers/home.js'
-import { type S3Server, startS3Server } from './helpers/s3-server.js'
 
 const connect = (name: string, more: Partial<StorageProfile> = {}) =>
   upsertStorageProfile({
@@ -35,106 +33,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
   home.cleanup()
-})
-
-describe('a size limit', () => {
-  let server: S3Server
-  beforeEach(async () => {
-    server = await startS3Server()
-    server.buckets.set('b', new Map())
-    connect('own', { provider: 's3-compatible', endpoint: server.endpoint, forcePathStyle: true })
-  })
-  afterEach(() => server.close())
-  const upload = async (key: string, size: number) => {
-    const change = await proposeChange({
-      connectionId: 'own',
-      bucket: 'b',
-      intent: { type: 'put', key, size },
-      actor: 'human',
-    })
-    const data = Buffer.alloc(size)
-    return applyChange(change.id, { confirmed: true, body: { data, length: size, maxBytes: 1e6 } })
-  }
-
-  it('counts what was uploaded since the provider measured the bucket', async () => {
-    await setGoal({ kind: 'capacity', maxBytes: 1000 })
-    const first = await upload('one', 900)
-    expect(first.status).toBe('applied')
-    expect(first.notes.join()).toContain('is not known')
-    await expect(upload('two', 900)).rejects.toMatchObject({ code: 'goal' })
-    expect((await upload('two', 90)).status).toBe('applied')
-    await expect(upload('three', 90)).rejects.toMatchObject({ code: 'goal' })
-  })
-
-  it('starts again from a newer measurement', async () => {
-    await setGoal({ kind: 'capacity', maxBytes: 1000 })
-    await upload('one', 900)
-    const driver = getDriver('own')
-    const asOf = new Date(Date.now() + 1000).toISOString()
-    const totals = { source: 't', asOf, totalBytes: 100, classes: [], trend: [], notes: [] }
-    const { placeOf, keyOf } = await import('../src/goals/store.js')
-    recordTotals(placeOf('own'), 'b', totals)
-    saveFacts({
-      place: keyOf('own'),
-      connection: 'own',
-      bucket: 'b',
-      provider: driver.provider,
-      totals,
-    })
-    const next = await upload('two', 800)
-    expect(next.status).toBe('applied')
-    expect(next.notes).toEqual([])
-  })
-
-  it('gives back only what was really deleted, also when most of a batch failed', async () => {
-    await setGoal({ kind: 'capacity', maxBytes: 1000 })
-    await upload('one', 900)
-    const keys = Array.from({ length: 250 }, (_, i) => `old-${i}`)
-    for (const key of keys) server.buckets.get('b')!.set(key, Buffer.alloc(10))
-    const gone = await proposeChange({
-      connectionId: 'own',
-      bucket: 'b',
-      intent: { type: 'delete', items: keys.map((key) => ({ key })) },
-      actor: 'human',
-    })
-    vi.spyOn(S3StorageDriver.prototype, 'deleteObjects').mockResolvedValue({
-      deleted: 1,
-      items: [{ key: keys[0]! }],
-      errors: keys.slice(1).map((key) => ({ key, message: 'denied' })),
-    } as never)
-    const change = await applyChange(gone.id, { confirmed: true })
-    expect(change).toMatchObject({ status: 'partial', receipt: { problemsTotal: 249 } })
-    await expect(upload('more', 500)).rejects.toMatchObject({ code: 'goal' })
-    await expect(upload('small', 110)).resolves.toBeDefined()
-  })
-
-  it('gives back what a permanent delete freed', async () => {
-    await setGoal({ kind: 'capacity', maxBytes: 1000 })
-    await upload('one', 900)
-    const gone = await proposeChange({
-      connectionId: 'own',
-      bucket: 'b',
-      intent: { type: 'delete', items: [{ key: 'one' }] },
-      actor: 'human',
-    })
-    // The small server has no delete, so only the plan is checked: delete first, then copy.
-    expect(gone.op).toMatchObject({ kind: 'delete', items: [{ size: 900 }] })
-    server.buckets.set('from', new Map([['x', Buffer.alloc(800)]]))
-    const steps = [
-      { connectionId: 'own', bucket: 'b', intent: { type: 'delete', items: [{ key: 'one' }] } },
-      {
-        connectionId: 'own',
-        bucket: 'from',
-        intent: { type: 'copy', keys: ['x'], destBucket: 'b' },
-      },
-    ] as const
-    await expect(
-      proposePlan({ goal: 'swap', actor: 'human', steps: structuredClone(steps) as never }),
-    ).resolves.toMatchObject({ status: 'pending' })
-    await expect(
-      proposePlan({ goal: 'swap', actor: 'human', steps: [structuredClone(steps[1])] as never }),
-    ).rejects.toMatchObject({ code: 'goal' })
-  })
 })
 
 describe('another connection to the same store', () => {

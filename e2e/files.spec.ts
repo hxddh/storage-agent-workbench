@@ -2,12 +2,16 @@ import {
   browse,
   bucket,
   changeDialog,
+  chosen,
   expect,
   fail,
   inspector,
   patchJson,
   row,
+  search,
+  select,
   test,
+  tool,
 } from './fixtures'
 
 const file = (name: string, content: string) => ({
@@ -15,25 +19,19 @@ const file = (name: string, content: string) => ({
   mimeType: 'text/plain',
   buffer: Buffer.from(content),
 })
-const search = 'main header:visible input[placeholder]'
 
 test.beforeEach(({ open }) => open())
 
 test('searches the whole bucket and returns to the folder view', async ({ page }) => {
-  await page.locator(search).click()
-  await page.getByRole('button', { name: '全桶' }).click()
-  await page.locator(search).fill('.parquet')
-  await page.locator(search).press('Enter')
-  await expect(page.locator('main header:visible').getByText(/命中/)).toBeVisible()
+  await search(page).fill('.parquet')
+  await search(page).press('Enter')
+  await expect(page.getByTestId('list-count').getByText(/找到/)).toBeVisible()
   await expect(page.getByText('events/dt=2026-12-25/part-00000.parquet').first()).toBeVisible()
-  await page.locator(search).fill('')
-  await page.getByRole('button', { name: '全桶' }).click()
+  await search(page).fill('')
   await expect(row(page, 'events')).toBeVisible()
 })
 
 test('a search is dropped when the text changes, and its late answer too', async ({ page }) => {
-  await page.locator(search).click()
-  await page.getByRole('button', { name: '全桶' }).click()
   let release!: () => void
   const gate = new Promise<void>((resolve) => {
     release = resolve
@@ -42,15 +40,16 @@ test('a search is dropped when the text changes, and its late answer too', async
     await gate
     await route.continue()
   })
-  const late = page.waitForResponse('**/api/objects/search**')
-  await page.locator(search).fill('.parquet')
-  await page.locator(search).press('Enter')
-  await page.locator(search).fill('.parquetx')
+  const dropped = page.waitForEvent('requestfailed', (r) => r.url().includes('objects/search'))
+  await search(page).fill('.parquet')
+  await search(page).press('Enter')
+  await search(page).fill('.parquetx')
+  await dropped
   release()
-  await (await late).finished()
   await page.evaluate(() => new Promise(requestAnimationFrame))
-  await expect(page.locator('main header:visible').getByText(/命中/)).toHaveCount(0)
-  await expect(page.locator('main header:visible').getByText('按回车搜索')).toBeVisible()
+  await expect(page.getByTestId('list-count').getByText(/找到/)).toHaveCount(0)
+  // Until Enter it filters what is loaded.
+  await expect(page.getByText('已载入的对象里没有匹配的。')).toBeVisible()
 })
 
 test('a search that stopped says how far it got', async ({ page }) => {
@@ -59,17 +58,15 @@ test('a search that stopped says how far it got', async ({ page }) => {
     res.coverage =
       'Only part was searched: 20,000 objects in the bucket, up to the key "m/9". Later keys were not looked at. Search inside a folder to go further.'
   })
-  await page.locator(search).click()
-  await page.getByRole('button', { name: '全桶' }).click()
-  await page.locator(search).fill('.parquet')
-  await page.locator(search).press('Enter')
+  await search(page).fill('.parquet')
+  await search(page).press('Enter')
   await expect(page.getByTestId('search-coverage')).toContainText('到 "m/9" 为止')
 })
 
 test('creates a folder at once, without a question', async ({ page, api }) => {
-  await page.getByTitle('新建目录').click()
-  await page.getByPlaceholder('输入新目录名...').fill('e2e-folder')
-  await page.getByPlaceholder('输入新目录名...').press('Enter')
+  await tool(page, '新建目录').click()
+  await page.getByLabel('新目录名').fill('e2e-folder')
+  await page.getByLabel('新目录名').press('Enter')
   await expect(row(page, 'e2e-folder')).toBeVisible()
   await expect(changeDialog(page)).toHaveCount(0)
   expect((await api.changes())[0]).toMatchObject({ status: 'applied', op: { kind: 'folder' } })
@@ -77,8 +74,8 @@ test('creates a folder at once, without a question', async ({ page, api }) => {
 
 test('delete asks first, and Cancel deletes nothing', async ({ page, api }) => {
   await browse(page, 'reports')
-  await row(page, 'storage-cost-summary.csv').getByRole('checkbox').check()
-  await page.getByRole('button', { name: '删除', exact: true }).click()
+  await select(page, 'storage-cost-summary.csv')
+  await tool(page, '删除').click()
   await expect(changeDialog(page).getByTestId('risk-data_loss')).toBeVisible()
   await expect(changeDialog(page).getByTestId('change-diff')).toContainText(
     '- reports/storage-cost-summary.csv',
@@ -105,19 +102,17 @@ test('a filter takes hidden rows out of the selection, so delete leaves them alo
   api,
 }) => {
   await browse(page, 'raw-iot-tiny', 'device-00')
-  for (const name of ['msg-0000.json', 'msg-0006.json', 'msg-0012.json']) {
-    await row(page, name).getByRole('checkbox').check()
-  }
-  await expect(page.getByText('3 已选')).toBeVisible()
-  await page.locator(search).fill('0006')
-  await expect(page.getByText('1 已选')).toBeVisible()
-  await page.getByRole('button', { name: '删除', exact: true }).click()
+  await select(page, 'msg-0000.json', 'msg-0006.json', 'msg-0012.json')
+  await expect(page.getByTestId('selection-summary')).toContainText('已选 3 项')
+  await search(page).fill('0006')
+  await expect(chosen(page)).toHaveCount(1)
+  await tool(page, '删除').click()
   await expect(changeDialog(page).getByTestId('change-diff')).toHaveText(
     '- raw-iot-tiny/device-00/msg-0006.json',
   )
   await page.getByTestId('change-confirm').click()
   await expect(row(page, 'msg-0006.json')).toHaveCount(0)
-  await page.locator(search).fill('')
+  await search(page).fill('')
   await expect(row(page, 'msg-0000.json')).toBeVisible()
   await expect(row(page, 'msg-0012.json')).toBeVisible()
   expect(await api.read('prod-datalake', 'raw-iot-tiny/device-00/msg-0006.json')).toBeNull()
@@ -125,17 +120,18 @@ test('a filter takes hidden rows out of the selection, so delete leaves them alo
 
 test('storage class is shown before it runs, then reports the receipt', async ({ page, api }) => {
   await browse(page, 'reports')
-  await row(page, 'storage-cost-summary.csv').getByRole('checkbox').check()
-  await page.getByRole('button', { name: '存储类型', exact: true }).last().click()
+  await row(page, 'storage-cost-summary.csv').click({ button: 'right' })
+  await page.getByRole('menuitem', { name: '更改存储类型' }).click()
+  await page.getByTitle('STANDARD_IA').click()
   await expect(changeDialog(page)).toContainText('将 1 个对象改为 STANDARD_IA')
   await page.getByTestId('change-confirm').click()
   await expect(page.getByText(/已完成.*STANDARD_IA/)).toBeVisible()
-  await expect(row(page, 'storage-cost-summary.csv')).toContainText('STANDARD_IA')
+  await expect(row(page, 'storage-cost-summary.csv')).toContainText('低频')
   await expect.poll(async () => (await api.changes())[0]?.status).toBe('applied')
 })
 
 test('a new upload needs no question', async ({ page, api }) => {
-  await page.locator('input[type="file"]').setInputFiles(file('hello.txt', 'hello'))
+  await page.getByTestId('upload-files').setInputFiles(file('hello.txt', 'hello'))
   await expect(page.getByText('已上传 hello.txt')).toBeVisible()
   await expect(row(page, 'hello.txt')).toBeVisible()
   expect(await api.read('prod-datalake', 'hello.txt')).toBe('hello')
@@ -147,7 +143,7 @@ test('says which files of an upload failed', async ({ page, api, expectFailure }
   await page.route('**/api/changes/*/content**', (route) =>
     n++ === 0 ? route.abort() : route.continue(),
   )
-  await page.locator('input[type="file"]').setInputFiles([file('u1.txt', '1'), file('u2.txt', '2')])
+  await page.getByTestId('upload-files').setInputFiles([file('u1.txt', '1'), file('u2.txt', '2')])
   await expect(page.getByText(/已上传 1 个，1 个没有上传：u[12]\.txt/)).toBeVisible()
   const stored = await Promise.all(['u1', 'u2'].map((u) => api.read('prod-datalake', `${u}.txt`)))
   expect(stored.filter((v) => v !== null)).toHaveLength(1)
@@ -193,7 +189,7 @@ test.describe('uploading over existing objects', () => {
     await api.put('media-cdn-assets', 'b.txt', 'old b')
     await bucket(page, 'media-cdn-assets').click()
     await expect(row(page, 'a.txt')).toBeVisible()
-    await page.locator('input[type="file"]').setInputFiles(files)
+    await page.getByTestId('upload-files').setInputFiles(files)
     await expect(changeDialog(page)).toContainText('覆盖 2 个现有对象')
   })
 
@@ -235,7 +231,7 @@ test('a slow answer for one object never replaces the object opened after it', a
   release()
   await (await late).finished()
   await page.evaluate(() => new Promise(requestAnimationFrame))
-  await expect(inspector(page)).toContainText('raw-iot-tiny/device-00/msg-0012.json')
+  await expect(inspector(page)).toContainText('msg-0012.json')
   await expect(inspector(page).getByText(/"seq":\s*6\b/)).toHaveCount(0)
 })
 
@@ -256,7 +252,7 @@ test('a failed preview keeps the facts and the tags', async ({ page, expectFailu
   await fail(page, '**/api/objects/preview**', 'Simulated preview failure')
   await row(page, 'storage-cost-summary.csv').click()
   await expect(inspector(page).getByText('Simulated preview failure')).toBeVisible()
-  await inspector(page).getByRole('button', { name: '元数据', exact: true }).click()
+  await inspector(page).getByRole('tab', { name: '元数据' }).click()
   await expect(inspector(page).getByText('text/csv')).toBeVisible()
   await expect(inspector(page).getByText('Simulated preview failure')).toHaveCount(0)
 })
@@ -268,7 +264,7 @@ test('the open object shows its tags as they are after an undo', async ({ page, 
     tags: { e2e: 'new' },
   })
   await browse(page, 'reports', 'storage-cost-summary.csv')
-  await inspector(page).getByRole('button', { name: '元数据', exact: true }).click()
+  await inspector(page).getByRole('tab', { name: '元数据' }).click()
   await expect(inspector(page).getByText('e2e=new')).toBeVisible()
   const undo = await api.post<{ id: string }>(`/api/changes/${done.id}/undo`, {})
   await api.post(`/api/changes/${undo.id}/apply`, { confirm: true })
@@ -277,7 +273,7 @@ test('the open object shows its tags as they are after an undo', async ({ page, 
 
 test('running SQL again clears the old result first', async ({ page }) => {
   await browse(page, 'events', 'dt=2026-12-25', 'part-00000.parquet')
-  await inspector(page).getByRole('button', { name: 'SQL 查询' }).click()
+  await inspector(page).getByRole('tab', { name: 'SQL' }).click()
   const summary = inspector(page).getByText(/扫描 120 行/)
   await expect(summary).toBeVisible()
   let release!: () => void
@@ -298,11 +294,10 @@ test('running SQL again clears the old result first', async ({ page }) => {
 test('switching buckets clears the filter, the selection and the open object', async ({ page }) => {
   await browse(page, 'reports', 'storage-cost-summary.csv')
   await expect(inspector(page)).toBeVisible()
-  await row(page, 'storage-cost-summary.csv').getByRole('checkbox').check()
-  await page.locator(search).fill('storage')
+  await search(page).fill('storage')
   await bucket(page, 'media-cdn-assets').click()
   await expect(row(page, 'brand')).toBeVisible()
-  await expect(page.locator(search)).toHaveValue('')
-  await expect(inspector(page)).toHaveCount(0)
-  await expect(page.getByText(/已选/)).toHaveCount(0)
+  await expect(search(page)).toHaveValue('')
+  await expect(inspector(page)).not.toContainText('storage-cost-summary.csv')
+  await expect(chosen(page)).toHaveCount(0)
 })

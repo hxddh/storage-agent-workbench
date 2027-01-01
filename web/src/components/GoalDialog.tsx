@@ -279,7 +279,7 @@ export function GoalDialog(props: {
             data-testid="goal-save"
             disabled={!goal || !preview || Boolean(error) || saving}
             onClick={() => void save()}
-            className="btn-accent rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-60"
+            className="btn-primary"
           >
             {props.id ? (zh ? '保存修改' : 'Save') : zh ? '确认目标' : 'Set this goal'}
           </button>
@@ -294,10 +294,7 @@ export function GoalDialog(props: {
               type="button"
               aria-pressed={d.kind === k.id}
               onClick={() => set({ kind: k.id })}
-              className={`rounded-xl border px-3 py-1.5 font-medium ${
-                d.kind === k.id ? 'btn-primary' : 'btn-ghost'
-              }`}
-              style={edge}
+              className="btn aria-pressed:!bg-[var(--accent-soft)] aria-pressed:!text-[var(--accent-text)]"
             >
               {k[props.lang]}
             </button>
@@ -464,7 +461,7 @@ export function GoalDialog(props: {
             onClick={() =>
               set({ exceptions: [...d.exceptions, { bucket: '', prefix: '', reason: '' }] })
             }
-            className="flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+            className="flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline"
           >
             <Plus className="h-3.5 w-3.5" />
             {zh ? '添加例外' : 'Add an exception'}
@@ -474,8 +471,8 @@ export function GoalDialog(props: {
         <div
           data-testid="goal-preview"
           aria-live="polite"
-          className="space-y-1 rounded-xl border px-3.5 py-3"
-          style={{ ...edge, backgroundColor: 'var(--bg-canvas)' }}
+          className="space-y-1 border-t pt-4"
+          style={edge}
         >
           {error ? (
             <div className="break-words text-rose-700 dark:text-rose-300">{error}</div>
@@ -518,7 +515,7 @@ export function GoalDialog(props: {
                 </div>
               )}
               {count('unmet') > 0 && (
-                <div className="break-words font-mono-num text-[12px]" style={muted}>
+                <div className="break-words font-mono-num text-xs" style={muted}>
                   {zh ? '不符合：' : 'Not met: '}
                   {preview.buckets
                     .filter((b) => b.status === 'unmet')

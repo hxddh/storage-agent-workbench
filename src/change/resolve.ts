@@ -1,10 +1,10 @@
 /** Turns an Intent into a frozen ChangeOp by reading everything it touches. Writes nothing. */
-import { classifyStorageError, isNotFound } from '../drivers/errors.js'
-import type { ListPage, ObjectStat, ObjectVersion, StorageDriver } from '../drivers/types.js'
+import { classifyStorageError } from '../drivers/errors.js'
+import type { ListPage, ObjectVersion, StorageDriver } from '../drivers/types.js'
 import { lifecycleImpact } from '../engine/rule-impact.js'
 import { judgeLifecycle, publicNow } from '../goals/evaluate.js'
-import { remedy } from '../goals/remedy.js'
-import { exceptionsFor, goalText, ruleText, versionsClash } from '../goals/scope.js'
+import { remedy, withoutLeftovers } from '../goals/remedy.js'
+import { bytesText, exceptionsFor, goalText, ruleText, versionsClash } from '../goals/scope.js'
 import { getGoal, listGoals, storeOf } from '../goals/store.js'
 import { resolveStorageProfile } from '../state/files.js'
 import { needsRestore } from '../storage/cost.js'
@@ -21,6 +21,17 @@ import {
 } from './config.js'
 import { ChangeError } from './errors.js'
 import { eachLimit } from './jobs.js'
+import {
+  type Found,
+  lookUp,
+  MAX_OBJECTS,
+  PARALLEL_READS,
+  requireKeys,
+  select,
+  statOrNull,
+  versionsOf,
+} from './select.js'
+import { getChange } from './store.js'
 import type {
   ConfigSection,
   ConfigValues,
@@ -32,10 +43,9 @@ import type {
   StepImpact,
 } from './types.js'
 
+/** For what is read one by one, such as old versions. */
 export const MAX_ITEMS = 1000
-export const MAX_SYNC_OBJECTS = 20_000
 const MAX_LISTING = 200_000
-const PARALLEL_READS = 12
 
 export interface Resolved {
   title: string
@@ -60,36 +70,6 @@ export interface ResolveContext {
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
-
-export async function statOrNull(
-  driver: StorageDriver,
-  bucket: string,
-  key: string,
-): Promise<ObjectStat | null> {
-  try {
-    return await driver.statObject(bucket, key)
-  } catch (err) {
-    if (isNotFound(err)) return null
-    throw err
-  }
-}
-
-function requireKeys(keys: string[]): string[] {
-  const unique = [...new Set(keys)]
-  if (unique.length === 0 || unique.some((k) => !k)) {
-    throw new ChangeError(
-      'invalid',
-      'At least one object key is required, and keys cannot be empty.',
-    )
-  }
-  if (unique.length > MAX_ITEMS) {
-    throw new ChangeError(
-      'invalid',
-      `${unique.length} objects is more than one change can hold (${MAX_ITEMS}). Split it, or use sync for a whole prefix.`,
-    )
-  }
-  return unique
-}
 
 /** Its community edition answers these reads, but refuses the writes. */
 function minioNotes(section: ConfigSection, value: unknown): string[] {
@@ -139,27 +119,6 @@ type Same = { key: string; etag?: string; lastModified?: string }
 
 async function keepsVersions(driver: StorageDriver, bucket: string): Promise<boolean> {
   return (await driver.getVersioning(bucket)) === 'Enabled'
-}
-
-async function statAll(driver: StorageDriver, bucket: string, keys: string[]) {
-  const stats = new Map<string, ObjectStat | null>()
-  await eachLimit(keys, PARALLEL_READS, async (key) => {
-    stats.set(key, await statOrNull(driver, bucket, key))
-  })
-  return stats
-}
-
-async function presentOnly(driver: StorageDriver, bucket: string, keys: string[], notes: string[]) {
-  const stats = await statAll(driver, bucket, keys)
-  const found = keys.flatMap((k) => stats.get(k) ?? [])
-  if (found.length === 0) throw new ChangeError('not_found', 'None of these objects exist.')
-  if (found.length < keys.length) {
-    const missing = keys.filter((k) => !stats.get(k))
-    notes.push(
-      `${missing.length} key(s) do not exist and are left out: ${missing.slice(0, 5).join(', ')}`,
-    )
-  }
-  return found
 }
 
 export function configOp<S extends ConfigSection>(
@@ -263,27 +222,16 @@ function fixValue(
   }
 }
 
+/** One line for each of thousands of objects would hide the rest. */
+const MAX_NOTES = 20
 /** So soon after the first, a second marker comes from the same delete. */
 const SENT_AGAIN_MS = 60_000
 
 /** All delete markers above the newest real version, or why the key cannot be restored. */
-async function markersToRemove(
-  driver: StorageDriver,
-  bucket: string,
-  key: string,
+function markersToRemove(
+  mine: ObjectVersion[],
   own?: string,
-  signal?: AbortSignal,
-): Promise<{ markers: string[] } | { reason: string }> {
-  const mine: ObjectVersion[] = []
-  let cursor: string | undefined
-  do {
-    signal?.throwIfAborted()
-    const page = await driver.listObjectVersions(bucket, { prefix: key, cursor, maxKeys: 1000 })
-    mine.push(...page.versions.filter((v) => v.key === key))
-    // The exact key sorts before every longer one, so once those show up we have all of ours.
-    if (page.versions.some((v) => v.key !== key)) break
-    cursor = page.truncated ? page.nextCursor : undefined
-  } while (cursor)
+): { markers: string[] } | { reason: string } {
   if (!mine.some((v) => v.isLatest && v.isDeleteMarker)) return { reason: 'is not deleted' }
   const ownAt = mine.find((v) => v.versionId === own)?.lastModified
   // A delete whose answer was lost is sent again, and leaves a second marker right above its own.
@@ -344,6 +292,110 @@ export function looksIdentical(
   return Boolean(src.lastModified && dst.lastModified && dst.lastModified > src.lastModified)
 }
 
+/** What the object is called at its new place. Undefined for a folder that becomes the top level. */
+function newKey(
+  key: string,
+  to: { destPrefix?: string; base?: string; destKey?: string },
+  total: number,
+): string | undefined {
+  if (to.destKey !== undefined) {
+    if (total > 1) {
+      throw new ChangeError('invalid', 'destKey names one object. Use destPrefix for several.')
+    }
+    if (to.destKey.endsWith('/') && !key.endsWith('/')) {
+      throw new ChangeError('invalid', 'The name of an object cannot end with "/".')
+    }
+    return to.destKey
+  }
+  const { base = '' } = to
+  if (!key.startsWith(base)) {
+    throw new ChangeError('invalid', `"${key}" does not start with "${base}".`)
+  }
+  return `${asDestDir(to.destPrefix)}${key.slice(base.length)}` || undefined
+}
+
+interface Side {
+  driver: StorageDriver
+  bucket: string
+}
+
+/** A move never replaces anything: what is in the way stays, and so does what would replace it. */
+export async function moveObjects(
+  from: Side,
+  to: Side,
+  pairs: Array<{ src: Found; destKey: string }>,
+  say: { notes: string[]; title: (what: string) => string; signal?: AbortSignal },
+): Promise<Resolved> {
+  const { notes } = say
+  if (
+    from.bucket === to.bucket &&
+    storeOf(from.driver.id) === storeOf(to.driver.id) &&
+    pairs.some((p) => p.src.key === p.destKey)
+  ) {
+    throw new ChangeError('invalid', 'Source and destination are the same.')
+  }
+  const existing = await lookUp(
+    to.driver,
+    to.bucket,
+    pairs.map((p) => p.destKey),
+    say.signal,
+  )
+  assertTwoPlaces(
+    from,
+    to,
+    pairs.map((p) => [p.src, existing.get(p.destKey)]),
+  )
+  const frozen = ({ src }: (typeof pairs)[number]) =>
+    needsRestore(from.driver.provider, src.storageClass)
+  const taken = pairs.filter((p) => existing.get(p.destKey))
+  const cold = pairs.filter((p) => !existing.get(p.destKey) && frozen(p))
+  const moving = pairs.filter((p) => !existing.get(p.destKey) && !frozen(p))
+  const some = (list: typeof pairs) =>
+    list
+      .slice(0, 5)
+      .map((p) => p.src.key)
+      .join(', ')
+  if (taken.length > 0) {
+    notes.push(
+      `${taken.length} object(s) stay where they are, because something else has that name at the destination: ${some(taken)}`,
+    )
+  }
+  if (cold.length > 0) {
+    notes.push(
+      `${cold.length} archived object(s) stay where they are, because they must be restored first: ${some(cold)}`,
+    )
+  }
+  if (moving.length === 0) {
+    throw new ChangeError('conflict', notes.at(-1) ?? 'There is nothing here to move.')
+  }
+  if (from.driver.provider !== to.driver.provider) notes.push(CLASS_LOST)
+  const bytes = moving.reduce((n, p) => n + p.src.size, 0)
+  const keeps = await keepsVersions(from.driver, from.bucket)
+  if (keeps) {
+    notes.push('The source keeps versions, so the old copies stay there and are billed too.')
+  }
+  return {
+    title: say.title(
+      moving.length === 1 ? moving[0]!.src.key : `${moving.length} objects (${bytesText(bytes)})`,
+    ),
+    op: {
+      kind: 'move',
+      items: moving.map(({ src, destKey }) => ({
+        key: src.key,
+        destKey,
+        size: src.size,
+        etag: src.etag,
+        lastModified: src.lastModified,
+        destEtag: null,
+      })),
+      destConnectionId: to.driver.id,
+      destBucket: to.bucket,
+    },
+    notes,
+    keepsVersions: keeps,
+  }
+}
+
 const asDir = (prefix = '') => (prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix)
 /** Only for a destination. Dropping the slash from a source would copy other objects. */
 const asDestDir = (prefix = '') => asDir(prefix.replace(/^\/+/, ''))
@@ -367,6 +419,9 @@ export async function assertNoSuchBucket(driver: StorageDriver, bucket: string):
 }
 
 /** What the copies are stored as, where that is not simply "the same". */
+const CLASS_LOST =
+  "The copies get the destination's default storage class, because providers name them differently."
+
 function copyNotes(from: StorageDriver, to: StorageDriver, storageClass?: string): string[] {
   const own = ['aws', 'oss', 'cos'].includes(from.provider)
     ? [
@@ -375,10 +430,7 @@ function copyNotes(from: StorageDriver, to: StorageDriver, storageClass?: string
     : []
   if (storageClass) return [`The copies are stored as ${storageClass}.`, ...own]
   if (from.provider === to.provider) return own
-  return [
-    "The copies get the destination's default storage class, because providers name them differently.",
-    ...own,
-  ]
+  return [CLASS_LOST, ...own]
 }
 
 /** The person may not know that such objects cannot simply be opened again. */
@@ -441,13 +493,23 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
   switch (intent.type) {
     case 'config':
     case 'goal':
+    case 'goal_leftovers':
     case 'fix': {
       const gov = await driver.getBucketGovernance(bucket)
       const goal = intent.type === 'goal' ? getGoal(intent.goal) : null
       if (intent.type === 'goal' && (!goal || !intent.section)) {
         throw new ChangeError('not_found', `There is no goal "${intent.goal}".`)
       }
-      const section = intent.type === 'fix' ? FIX_SECTION[intent.fix] : intent.section!
+      const left = intent.type === 'goal_leftovers' ? getChange(intent.change)?.op : undefined
+      if (intent.type === 'goal_leftovers' && (left?.kind !== 'goal' || !left.before)) {
+        throw new ChangeError('not_found', `"${intent.change}" did not change or remove a goal.`)
+      }
+      const section =
+        intent.type === 'fix'
+          ? FIX_SECTION[intent.fix]
+          : intent.type === 'goal_leftovers'
+            ? 'lifecycle'
+            : intent.section!
       if (!canWriteSection(driver, section)) {
         throw new ChangeError(
           'unsupported',
@@ -482,7 +544,14 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           ? listGoals().find((g) => versionsClash(g, goal!, place))
           : undefined
         const can = keeps ? { ...goal!, rule: { kind: 'cleanup' as const, uploadsDays } } : goal!
-        const made = remedy(can, place, section, read(section), gov.versioning !== 'Disabled')
+        const made = remedy(
+          can,
+          place,
+          section,
+          read(section),
+          gov.versioning !== 'Disabled',
+          listGoals().filter((g) => g.id !== goal!.id),
+        )
         notes.push(...made.notes)
         if (keeps) {
           notes.push(`No rule for old versions is added, because of the goal "${goalText(keeps)}".`)
@@ -507,12 +576,30 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         }
         return { title: ruleText(can.rule), value: made.value }
       }
+      const tidy = () => {
+        const { before: old } = left as Extract<typeof left, { kind: 'goal' }>
+        const cur = read('lifecycle')
+        const rules = withoutLeftovers(
+          old!,
+          getGoal(old!.id),
+          { connection: driver.id, bucket, provider: driver.provider },
+          cur.rules,
+          gov.versioning !== 'Disabled',
+          listGoals().filter((g) => g.id !== old!.id),
+        )
+        return {
+          title: `Remove the old rules of the goal "${ruleText(old!.rule)}"`,
+          value: { ...cur, rules },
+        }
+      }
       const { title, value } =
-        intent.type === 'fix'
-          ? fixValue(intent, read)
-          : intent.type === 'goal'
-            ? meet()
-            : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
+        intent.type === 'goal_leftovers'
+          ? tidy()
+          : intent.type === 'fix'
+            ? fixValue(intent, read)
+            : intent.type === 'goal'
+              ? meet()
+              : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
       if (section === 'lifecycle') {
         try {
           driver.checkLifecycle?.(bucket, (value as ConfigValues['lifecycle']).rules)
@@ -549,12 +636,11 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
 
     case 'delete': {
       const versioned = await keepsVersions(driver, bucket)
+      const { items: named = [], prefixes = [] } = intent
       const asked = new Map(
-        intent.items.flatMap((i) =>
-          i.versionId ? [[`${i.versionId}\0${i.key}`, i] as const] : [],
-        ),
+        named.flatMap((i) => (i.versionId ? [[`${i.versionId}\0${i.key}`, i] as const] : [])),
       )
-      const keys = intent.items.filter((i) => !i.versionId).map((i) => i.key)
+      const keys = named.filter((i) => !i.versionId).map((i) => i.key)
       if (asked.size > MAX_ITEMS) throw new ChangeError('invalid', `At most ${MAX_ITEMS} versions.`)
       const exact = await existingVersions(driver, bucket, [...asked.values()], notes, ctx.signal)
       const items: Extract<SingleOp, { kind: 'delete' }>['items'] = exact.map((v) => ({
@@ -563,14 +649,22 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         lastModified: v.lastModified,
         ...(v.isDeleteMarker ? { marker: true as const } : {}),
       }))
-      if (keys.length > 0 || asked.size === 0) {
-        const found = await presentOnly(driver, bucket, requireKeys(keys), notes)
+      if (keys.length > 0 || prefixes.length > 0 || asked.size === 0) {
+        const found = await select(driver, bucket, { keys, prefixes }, notes, ctx.signal)
         items.push(
           ...found.map(({ key, etag, size, lastModified }) => ({ key, etag, size, lastModified })),
         )
       }
+      const bytes = items.reduce((n, i) => n + (i.size ?? 0), 0)
+      const what = `${plural(items.length, asked.size > 0 ? 'version' : 'object')}${items.length > 1 && asked.size === 0 ? ` (${bytesText(bytes)})` : ''}`
+      if (versioned && asked.size === 0 && items.length > 1) {
+        notes.push('The bucket keeps versions, so the old copies stay and are billed too.')
+      }
       return {
-        title: `Delete ${plural(items.length, asked.size > 0 ? 'version' : 'object')} ${where}`,
+        title:
+          prefixes.length === 1 && named.length === 0
+            ? `Delete folder ${prefixes[0]} with ${what} ${where}`
+            : `Delete ${what} ${where}`,
         op: { kind: 'delete', items, versioned },
         notes,
         keepsVersions: versioned,
@@ -580,12 +674,14 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
     case 'undelete': {
       const keys = requireKeys(intent.keys)
       const items: Array<{ key: string; markerVersionIds: string[] }> = []
-      await eachLimit(keys, PARALLEL_READS, async (key) => {
-        const own = ctx.ownMarkers?.get(key)
-        const found = await markersToRemove(driver, bucket, key, own, ctx.signal)
+      const versions = await versionsOf(driver, bucket, keys, ctx.signal)
+      let left = 0
+      for (const key of keys) {
+        const found = markersToRemove(versions.get(key) ?? [], ctx.ownMarkers?.get(key))
         if ('markers' in found) items.push({ key, markerVersionIds: found.markers })
-        else notes.push(`"${key}" ${found.reason}, so it is left out.`)
-      })
+        else if (left++ < MAX_NOTES) notes.push(`"${key}" ${found.reason}, so it is left out.`)
+      }
+      if (left > MAX_NOTES) notes.push(`${left - MAX_NOTES} more are left out for such a reason.`)
       if (items.length === 0) throw new ChangeError('noop', notes[0] ?? 'Nothing to restore.')
       items.sort((a, b) => a.key.localeCompare(b.key))
       return {
@@ -630,21 +726,44 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       }
     }
 
-    case 'copy': {
-      const destConnectionId = intent.destConnectionId || driver.id
-      const dest = ctx.connect(destConnectionId)
-      const found = await presentOnly(driver, bucket, requireKeys(intent.keys), notes)
-      const pairs = found.map((s) => ({
-        src: s,
-        destKey: `${asDestDir(intent.destPrefix)}${s.key}`,
-      }))
-      if (dest.id === driver.id && intent.destBucket === bucket && !asDestDir(intent.destPrefix)) {
+    case 'copy':
+    case 'move': {
+      const dest = ctx.connect(intent.destConnectionId || driver.id)
+      const into = asDestDir(intent.destPrefix)
+      if (
+        intent.type === 'move' &&
+        intent.destBucket === bucket &&
+        intent.prefixes?.some((p) => into.startsWith(p))
+      ) {
+        throw new ChangeError('invalid', 'A folder cannot be moved into itself.')
+      }
+      const found = await select(driver, bucket, intent, notes, ctx.signal)
+      const pairs = found.flatMap((src) => {
+        const destKey = newKey(src.key, intent, found.length)
+        if (!destKey && intent.type === 'move') {
+          notes.push(
+            `The empty folder "${src.key}" itself stays, because the top level has no name.`,
+          )
+        }
+        return destKey ? [{ src, destKey }] : []
+      })
+      const to = `${dest.id}/${intent.destBucket}/${intent.destKey ?? into}`
+      if (intent.type === 'move') {
+        return moveObjects({ driver, bucket }, { driver: dest, bucket: intent.destBucket }, pairs, {
+          notes,
+          title: (n) => `Move ${n} from ${bucket} to ${to}`,
+          signal: ctx.signal,
+        })
+      }
+      const same = dest.id === driver.id && intent.destBucket === bucket
+      if (same && pairs.some((p) => p.destKey === p.src.key)) {
         throw new ChangeError('invalid', 'Source and destination are the same.')
       }
-      const existing = await statAll(
+      const existing = await lookUp(
         dest,
         intent.destBucket,
         pairs.map((p) => p.destKey),
+        ctx.signal,
       )
       assertTwoPlaces(
         { driver, bucket },
@@ -661,7 +780,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         destSize: existing.get(destKey)?.size,
       }))
       return {
-        title: `Copy ${plural(items.length, 'object')} from ${bucket} to ${dest.id}/${intent.destBucket}/${asDestDir(intent.destPrefix)}`,
+        title: `Copy ${plural(items.length, 'object')} from ${bucket} to ${to}`,
         op: {
           kind: 'copy',
           items,
@@ -717,7 +836,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         if (current && looksIdentical(o, current)) {
           skipped++
           if (o.etag?.toLowerCase() !== current.etag?.toLowerCase()) assumed++
-        } else if (items.length >= MAX_SYNC_OBJECTS) {
+        } else if (items.length >= MAX_OBJECTS) {
           more = true
           break
         } else {
@@ -734,7 +853,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
       }
       if (more) {
         notes.push(
-          `PARTIAL: this copies the first ${MAX_SYNC_OBJECTS} objects that differ. Run it again afterwards for the rest.`,
+          `PARTIAL: this copies the first ${MAX_OBJECTS} objects that differ. Run it again afterwards for the rest.`,
         )
       }
       if (assumed > 0) {
@@ -771,7 +890,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
     case 'storage_class': {
       const storageClass = intent.storageClass.trim()
       if (!storageClass) throw new ChangeError('invalid', 'storageClass is required.')
-      const found = await presentOnly(driver, bucket, requireKeys(intent.keys), notes)
+      const found = await select(driver, bucket, { keys: intent.keys }, notes, ctx.signal)
       const items = found
         .filter((s) => (s.storageClass || 'STANDARD').toUpperCase() !== storageClass.toUpperCase())
         .map((s) => ({ key: s.key, etag: s.etag, size: s.size }))

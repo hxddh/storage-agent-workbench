@@ -60,7 +60,7 @@ export function TrendLine(props: { lang: Lang; points: Point[] }) {
 
   return (
     <div data-testid="trend">
-      <div className="mb-3.5 text-[12px]">
+      <div className="mb-3.5 text-xs">
         <span className="font-semibold">{zh ? '容量变化' : 'Size over time'}</span>{' '}
         <span style={{ color: 'var(--text-secondary)' }}>{summary}</span>
       </div>
@@ -124,7 +124,7 @@ export function TrendLine(props: { lang: Lang; points: Point[] }) {
           {shown && (
             <div
               data-testid="trend-tooltip"
-              className="surface-glass pointer-events-none absolute top-0 z-10 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px]"
+              className="surface-float pointer-events-none absolute top-0 z-10 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11px]"
               style={x(shown) > 50 ? { right: `${102 - x(shown)}%` } : { left: `${x(shown) + 2}%` }}
             >
               <div className="font-semibold">{formatBytes(shown.bytes)}</div>

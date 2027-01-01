@@ -1,3 +1,5 @@
+import type { LifecycleRule } from './types'
+
 export type Lang = 'zh' | 'en'
 
 const dict = {
@@ -63,9 +65,9 @@ const dict = {
     // Space Analytics
     rescan: '重新扫描',
     smallFiles: '小文件 (<128 KiB)',
-    treemapTitle: '前缀空间热图',
-    treemapSubtitle: '点击任意目录色块下钻子前缀，快速定位容量与小文件热点',
-    smallFilesTag: '小文件密集',
+    treemapTitle: '各目录占多少',
+    treemapSubtitle: '点目录看它里面。',
+    smallFilesTag: '小文件多',
     sizeDistribution: '对象大小分布',
     storageClassesAndLargest: '存储类型与最大对象',
     topLargest: '体积最大对象',
@@ -104,8 +106,8 @@ const dict = {
     inventoryPartial: '只分析了清单的一部分，数字偏低',
     safeMaintenanceSql: '引擎原生安全维护命令',
     // Governance & Ops
-    runAudit: '安全与成本体检',
-    bucketConfig: '桶配置',
+    runAudit: '体检',
+    bucketConfig: '桶设置',
     undelete: '误删恢复',
     corsProbe: 'CORS 探针',
     urlXray: 'URL 诊断',
@@ -114,33 +116,32 @@ const dict = {
     criticalSev: '严重',
     highSev: '高危',
     mediumSev: '中危',
-    zeroIssues: '未发现安全或成本风险',
+    zeroIssues: '没有发现问题',
     allPassed: '当前存储桶所有安全与成本巡检项均已通过。',
     previewSafeFix: '预览安全修复',
-    undeleteTitle: '时间旅行误删恢复',
-    undeleteSubtitle: '扫描版本控制桶中的 Delete Marker，一键移除标记找回误删文件',
+    undeleteTitle: '误删恢复',
+    undeleteSubtitle: '开了版本控制的桶里，删掉的文件还能找回来。',
     restoreSelected: '恢复选中对象',
     restoreNow: '立即恢复',
-    noDeleteMarkers: '当前路径下未发现删除标记。',
+    noDeleteMarkers: '这里没有可以找回的文件。',
     corsTitle: 'CORS 跨域预检探测 (HTTP OPTIONS)',
     runCorsTest: '执行跨域探测',
     probing: '探测中...',
     corsAllowed: '允许跨域访问',
     corsBlocked: '跨域被拦截',
     applyCorsFix: '预览并应用建议 CORS 规则',
-    xrayTitle: '离线预签名 URL 403 诊断',
+    xrayTitle: '检查临时链接',
     decodeDiagnose: '解析并诊断',
-    loadingConfig: '正在读取实时桶配置...',
-    blockPublicAccess: '阻止公共访问 (BPA)',
-    saveBpa: '保存 BPA',
-    bucketPolicyJson: '存储桶策略 (Bucket Policy JSON)',
+    loadingConfig: '正在读取桶设置…',
+    blockPublicAccess: '阻止公共访问',
+    saveBpa: '保存',
+    bucketPolicyJson: '桶策略',
     savePolicy: '保存策略',
-    corsRulesJson: '跨域规则 (CORS Rules JSON)',
-    saveCors: '保存 CORS',
+    corsRulesJson: '跨域规则',
+    saveCors: '保存规则',
     saving: '保存中...',
     // Agent & Modals
-    noModelBanner:
-      '所有浏览、预览、洞察、传输、审计与一键修复均可免费直接使用；配置模型即可启用 Agent',
+    noModelBanner: '浏览、预览、体检和修复都不需要模型。配置模型后可以直接提问。',
     connectModel: '配置模型',
     askPlaceholder: '向 Agent 提问，自动感知当前桶与路径...',
     commandHint: '命令 / 问 Agent',
@@ -158,28 +159,28 @@ const dict = {
     deny: '拒绝',
     askAiIntent: '交由 Agent 处理',
     openUriAction: '直接跳转到对象存储路径',
-    xrayUrlAction: '使用 URL 透视诊断该预签名链接',
+    xrayUrlAction: '检查这个临时链接',
     bootingEngine: '正在唤醒本地存储引擎...',
     bootRetry: '重新连接',
-    connectModalTitle: '连接云对象存储',
-    connectModalSub: '官方多云 SDK 直连 · 密钥保存在本机，仅当前用户可读',
+    connectModalTitle: '连接云存储',
+    connectModalSub: '密钥保存在本机，仅当前用户可读。',
     newConnTab: '新建连接',
     discoverTab: '自动导入本机凭证',
     noCredsFound: '未在 ~/.aws、~/.ossutilconfig、~/.cos.yaml、rclone.conf 或 ~/.mc 中发现凭证。',
     importBtn: '导入',
-    testConn: '测试连通性',
+    testConn: '测试连接',
     testingConn: '测试中...',
     saveConn: '保存连接',
-    modelModalTitle: '配置 Agent 模型',
-    verifyKey: '验证连通性',
+    modelModalTitle: 'Agent 模型',
+    verifyKey: '测试',
     verifying: '验证中...',
     saveModel: '保存模型',
     copySyncTitle: '跨云流式同步',
     copySelectedTitle: '跨云拷贝选中对象',
     startTransfer: '开始流式传输',
     applying: '应用中...',
-    transferQueueTitle: '后台传输队列',
-    clearQueue: '清空',
+    transferQueueTitle: '传输',
+    clearQueue: '清除已完成',
     noTransfers: '暂无传输任务。',
     toggleSidebar: '收起/展开侧栏',
     switchLang: '切换语言',
@@ -247,10 +248,9 @@ const dict = {
     // Space Analytics
     rescan: 'Rescan',
     smallFiles: 'Small Files (<128 KiB)',
-    treemapTitle: 'Prefix Space Treemap',
-    treemapSubtitle:
-      'Click any folder tile to drill down and pinpoint storage & small-file hotspots',
-    smallFilesTag: 'SMALL FILES',
+    treemapTitle: 'What each folder takes',
+    treemapSubtitle: 'Click a folder to look into it.',
+    smallFilesTag: 'many small files',
     sizeDistribution: 'Object Size Distribution',
     storageClassesAndLargest: 'Storage Classes & Largest Objects',
     topLargest: 'Top Largest Objects',
@@ -290,8 +290,8 @@ const dict = {
     safeMaintenanceSql: 'Engine-Native Safe Maintenance Commands',
     // Governance & Ops
     runAudit: 'Audit',
-    bucketConfig: 'Bucket Config',
-    undelete: 'Undelete',
+    bucketConfig: 'Bucket settings',
+    undelete: 'Deleted files',
     corsProbe: 'CORS Probe',
     urlXray: 'URL X-Ray',
     printPdf: 'Export PDF',
@@ -302,18 +302,18 @@ const dict = {
     zeroIssues: 'Zero issues detected',
     allPassed: 'All security and cost hygiene checks passed.',
     previewSafeFix: 'Preview Safe Fix',
-    undeleteTitle: 'Time-Travel Undelete',
-    undeleteSubtitle: 'Recovers accidentally deleted objects by removing Delete Markers',
+    undeleteTitle: 'Deleted files',
+    undeleteSubtitle: 'In a versioned bucket, what was deleted can come back.',
     restoreSelected: 'Restore Selected',
     restoreNow: 'Restore Now',
-    noDeleteMarkers: 'No Delete Markers found in this path.',
+    noDeleteMarkers: 'Nothing was deleted here.',
     corsTitle: 'Live CORS Preflight Probe (HTTP OPTIONS)',
     runCorsTest: 'Run CORS Preflight Test',
     probing: 'Probing...',
     corsAllowed: 'CORS Allowed',
     corsBlocked: 'CORS Blocked',
     applyCorsFix: 'Preview & Apply Suggested CORS Rule',
-    xrayTitle: 'Offline Presigned URL 403 X-Ray',
+    xrayTitle: 'Check a temporary link',
     decodeDiagnose: 'Decode & Diagnose',
     loadingConfig: 'Loading live bucket configuration...',
     blockPublicAccess: 'Block Public Access',
@@ -324,8 +324,7 @@ const dict = {
     saveCors: 'Save CORS',
     saving: 'Saving...',
     // Agent & Modals
-    noModelBanner:
-      'All browsing, preview, Insights, transfers, audit & 1-click fixes work without AI; add a model to unlock Agent.',
+    noModelBanner: 'Browsing, previews, checks and fixes need no model. Add one to ask questions.',
     connectModel: 'Set Model',
     askPlaceholder: 'Ask Agent (aware of active bucket & prefix)...',
     commandHint: 'Command / Ask Agent',
@@ -343,11 +342,11 @@ const dict = {
     deny: 'Deny',
     askAiIntent: 'Ask Agent',
     openUriAction: 'Jump to object storage path',
-    xrayUrlAction: 'Diagnose presigned URL in X-Ray',
+    xrayUrlAction: 'Check this temporary link',
     bootingEngine: 'Waking local storage engine...',
     bootRetry: 'Reconnect',
     connectModalTitle: 'Connect Cloud Object Storage',
-    connectModalSub: 'Official SDK connections · keys stay on this computer, readable only by you',
+    connectModalSub: 'Keys stay on this computer, readable only by you.',
     newConnTab: 'New Connection',
     discoverTab: 'Auto-Import Local Creds',
     noCredsFound:
@@ -356,16 +355,16 @@ const dict = {
     testConn: 'Test Connection',
     testingConn: 'Testing...',
     saveConn: 'Save Connection',
-    modelModalTitle: 'Configure Agent Model',
-    verifyKey: 'Verify Key',
+    modelModalTitle: 'Agent model',
+    verifyKey: 'Test',
     verifying: 'Verifying...',
     saveModel: 'Save Model',
     copySyncTitle: 'Cross-Cloud Streaming Prefix Sync',
     copySelectedTitle: 'Copy Selected Objects',
     startTransfer: 'Start Transfer',
     applying: 'Applying...',
-    transferQueueTitle: 'Background Transfer Queue',
-    clearQueue: 'Clear',
+    transferQueueTitle: 'Transfers',
+    clearQueue: 'Clear finished',
     noTransfers: 'No transfers yet.',
     toggleSidebar: 'Toggle Sidebar',
     switchLang: 'Switch Language',
@@ -391,6 +390,40 @@ export function formatBytes(bytes: number): string {
   return `${v >= 100 || i === 0 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[i]}`
 }
 
+/** "2026-12-01 08:00" in the time of this computer: the same width in every row, in both languages. */
+export function formatDateTime(iso?: string | number): string {
+  const d = new Date(iso ?? Number.NaN)
+  if (!Number.isFinite(d.getTime())) return '—'
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/** A count with separators, the same in both languages. */
+export const formatCount = (n: number) => n.toLocaleString('en-US')
+
+const CLASS_ZH: Record<string, string> = {
+  STANDARD: '标准',
+  STANDARD_IA: '低频',
+  IA: '低频',
+  ONEZONE_IA: '单区低频',
+  MAZ_STANDARD: '多 AZ 标准',
+  MAZ_STANDARD_IA: '多 AZ 低频',
+  INTELLIGENT_TIERING: '智能分层',
+  GLACIER: '归档',
+  GLACIER_IR: '归档（即时读取）',
+  ARCHIVE: '归档',
+  COLD: '冷存储',
+  COLDARCHIVE: '冷归档',
+  DEEPCOLDARCHIVE: '深度冷归档',
+  DEEP_ARCHIVE: '深度归档',
+}
+/** What people call a storage class. The exact name of the cloud is its tooltip. */
+export function classLabel(sc: string | undefined, lang: Lang): string {
+  if (!sc) return ''
+  const zh = CLASS_ZH[sc.toUpperCase()]
+  return lang === 'zh' && zh ? zh : sc
+}
+
 export function formatTimeAgo(iso?: string, lang: Lang = 'zh'): string {
   if (!iso) return '—'
   const ms = Date.now() - Date.parse(iso)
@@ -409,4 +442,37 @@ export function formatTimeAgo(iso?: string, lang: Lang = 'zh'): string {
     return lang === 'zh' ? `${d} 天前` : `${d}d ago`
   }
   return iso.slice(0, 10)
+}
+
+/** A lifecycle rule in one sentence. */
+export function lifecycleText(r: LifecycleRule, lang: Lang): string {
+  const zh = lang === 'zh'
+  const parts = (r.transitions ?? []).map((x) => {
+    const to = classLabel(x.storageClass, lang)
+    const days = x.days
+    if (days === undefined) return zh ? `到指定日期转为${to}` : `moves to ${to} on a set date`
+    return zh ? `${days} 天后转为${to}` : `moves to ${to} after ${days} days`
+  })
+  if (r.expirationDays !== undefined)
+    parts.push(zh ? `${r.expirationDays} 天后删除` : `is deleted after ${r.expirationDays} days`)
+  if (r.noncurrentExpirationDays !== undefined)
+    parts.push(
+      zh
+        ? `旧版本 ${r.noncurrentExpirationDays} 天后删除`
+        : `old versions go after ${r.noncurrentExpirationDays} days`,
+    )
+  if (r.abortIncompleteMultipartDays !== undefined)
+    parts.push(
+      zh
+        ? `没传完的上传 ${r.abortIncompleteMultipartDays} 天后清理`
+        : `unfinished uploads go after ${r.abortIncompleteMultipartDays} days`,
+    )
+  const scope = r.prefix || (zh ? '整个桶' : 'The whole bucket')
+  const what = parts.join(zh ? '，' : ', ') || (zh ? '其他操作，见云控制台' : 'see the console')
+  const only = r.minObjectSizeBytes
+    ? zh
+      ? `（只管大于 ${formatBytes(r.minObjectSizeBytes)} 的对象）`
+      : ` (only objects over ${formatBytes(r.minObjectSizeBytes)})`
+    : ''
+  return zh ? `${scope}：${what}${only}` : `${scope}: ${what}${only}`
 }

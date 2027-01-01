@@ -95,14 +95,17 @@ export interface SearchObjectsResponse {
   objects: ObjectEntry[]
 }
 
-export function searchObjects(params: {
-  conn: string
-  bucket: string
-  prefix?: string
-  q: string
-  maxScan?: number
-}) {
-  return apiJson<SearchObjectsResponse>(`/api/objects/search${qs(params)}`)
+export function searchObjects(
+  params: {
+    conn: string
+    bucket: string
+    prefix?: string
+    q: string
+    maxScan?: number
+  },
+  signal?: AbortSignal,
+) {
+  return apiJson<SearchObjectsResponse>(`/api/objects/search${qs(params)}`, { signal })
 }
 
 export interface SqlQueryResponse {
@@ -174,6 +177,33 @@ export async function triggerSafeDownload(
   } catch (err) {
     opts?.onError?.(messageOf(err))
     return false
+  }
+}
+
+/** Several objects and whole folders as one .zip, made while it is sent. */
+export async function downloadZip(
+  what: {
+    conn: string
+    bucket: string
+    keys: string[]
+    prefixes: string[]
+    /** The folder they are in, which the names in the archive do not repeat. */
+    base: string
+    name: string
+    lang: string
+  },
+  onError: (msg: string) => void,
+): Promise<{ objects: number; bytes: number } | null> {
+  try {
+    const made = await post<{ id: string; objects: number; bytes: number }>(
+      '/api/objects/zip',
+      what,
+    )
+    const url = `/api/objects/zip${qs({ id: made.id })}`
+    return (await triggerSafeDownload(url, { filename: `${what.name}.zip`, onError })) ? made : null
+  } catch (err) {
+    onError(messageOf(err))
+    return null
   }
 }
 

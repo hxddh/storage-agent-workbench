@@ -1,13 +1,10 @@
-/** Folders that keep filling up without any rule, and one step from there to a goal. */
-import { CalendarClock, Search, Sparkles } from 'lucide-react'
 import { serverText } from '../api'
 import { formatTimeAgo, type Lang } from '../i18n'
 import type { GoalInput, Unmanaged, UnmanagedFolder } from '../types'
 
 const muted = { color: 'var(--text-muted)' }
 const edge = { borderColor: 'var(--border-subtle)' }
-const ghost =
-  'btn-ghost flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium disabled:opacity-50'
+const ghost = 'btn'
 const NAMES = 6
 const ROWS = 100
 /** Older than this, the newest date says that nothing is added any more. */
@@ -85,11 +82,11 @@ export function UnmanagedSection(props: {
 
   return (
     <section data-testid="unmanaged">
-      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[14px] font-semibold tracking-tight">
+      <div className="mb-1 flex min-h-7 flex-wrap items-center justify-between gap-2">
+        <h2 className="text-base font-semibold ">
           {zh ? '没有规则管的数据' : 'Data without a rule'}
           {looked && !data.running && (
-            <span className="ml-2 font-mono-num text-[12px] font-normal" style={muted}>
+            <span className="ml-2 font-mono-num text-xs font-normal" style={muted}>
               {zh
                 ? `${formatTimeAgo(data.readAt!, lang)}查找`
                 : `looked ${formatTimeAgo(data.readAt!, lang)}`}
@@ -110,7 +107,6 @@ export function UnmanagedSection(props: {
               className={ghost}
               style={edge}
             >
-              <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
               {zh ? '让 Agent 一起处理' : 'Let the Agent handle them'}
             </button>
           )}
@@ -122,7 +118,6 @@ export function UnmanagedSection(props: {
             className={ghost}
             style={edge}
           >
-            <Search className="h-3.5 w-3.5" />
             {data.running
               ? zh
                 ? `已查 ${data.done}/${data.total} 个桶`
@@ -138,17 +133,14 @@ export function UnmanagedSection(props: {
         </div>
       </div>
       {!looked && !data.running && (
-        <div
-          className="surface-card rounded-2xl px-4 py-4 text-[13px] leading-relaxed"
-          style={{ color: 'var(--text-secondary)' }}
-        >
+        <div className="surface-card py-3" style={{ color: 'var(--text-secondary)' }}>
           {zh
             ? '找出按日期不断新增、却没有生命周期规则的目录，例如日志。只列目录名，每个桶最多 60 次请求，桶再大也一样。'
             : 'Finds folders that grow by date, such as logs, without a lifecycle rule. It lists names of folders only, with at most 60 requests for a bucket of any size.'}
         </div>
       )}
       {groups.length > 0 && (
-        <ul className="surface-card rounded-2xl px-4">
+        <ul className="surface-card">
           {groups.slice(0, ROWS).map((g, i) => {
             const buckets = g.folders.map((f) => f.bucket)
             const more = buckets.length - NAMES
@@ -173,7 +165,7 @@ export function UnmanagedSection(props: {
                     {spanOf(g, zh)}
                     {zh ? '，没有清理规则。' : '. No rule cleans it up.'}
                   </div>
-                  <div className="break-all text-[12px]" style={muted}>
+                  <div className="break-all text-xs" style={muted}>
                     {[
                       props.many && g.connection,
                       buckets.slice(0, NAMES).join(zh ? '、' : ', ') +
@@ -183,7 +175,7 @@ export function UnmanagedSection(props: {
                       .join(' · ')}
                   </div>
                   {g.mixed && (
-                    <div className="text-[12px] text-amber-700 dark:text-amber-300">
+                    <div className="text-xs text-amber-700 dark:text-amber-300">
                       {zh
                         ? '里面还有名称不带日期的内容，规则会一起处理。'
                         : 'It also holds names without a date. A rule reaches them too.'}
@@ -204,7 +196,6 @@ export function UnmanagedSection(props: {
                     className={ghost}
                     style={edge}
                   >
-                    <CalendarClock className="h-3.5 w-3.5" />
                     {zh ? '设定保留多久' : 'Set how long to keep'}
                   </button>
                   <button
@@ -222,7 +213,7 @@ export function UnmanagedSection(props: {
         </ul>
       )}
       {looked && !data.running && groups.length === 0 && (
-        <div className="surface-card rounded-2xl px-4 py-3 text-[13px]" style={muted}>
+        <div className="surface-card py-3" style={muted}>
           {zh
             ? whole
               ? '没有找到按日期积累、又没有规则的目录。'
@@ -232,7 +223,7 @@ export function UnmanagedSection(props: {
               : 'In what was looked at, no folder that grows by date is without a rule.'}
         </div>
       )}
-      <div className="mt-2 space-y-0.5 text-[12px]" style={muted}>
+      <div className="mt-2 space-y-0.5 text-xs" style={muted}>
         {groups.length > ROWS && (
           <div>
             {zh

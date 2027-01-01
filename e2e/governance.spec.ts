@@ -3,6 +3,7 @@ import {
   browse,
   bucket,
   changeDialog,
+  command,
   expect,
   fail,
   openGovernance,
@@ -11,8 +12,8 @@ import {
 } from './fixtures'
 
 const BUCKET = 'prod-datalake'
-const policy = (page: Page) => page.getByLabel('存储桶策略 (Bucket Policy JSON)')
-const cors = (page: Page) => page.getByLabel('跨域规则 (CORS Rules JSON)')
+const policy = (page: Page) => page.getByLabel('桶策略', { exact: true })
+const cors = (page: Page) => page.getByLabel('跨域规则', { exact: true })
 const savePolicy = (page: Page) => page.getByRole('button', { name: '保存策略' })
 const DRAFT = '{"Version":"2012-10-17","Statement":[]}'
 
@@ -165,7 +166,7 @@ test('unsaved settings keep the version they started from after a refresh', asyn
 
 test('restores a deleted object', async ({ page, api }) => {
   expect(await api.read(BUCKET, 'finance/2026-Q4-tax-export.json')).toBeNull()
-  await openGovernance(page, 'tools')
+  await openGovernance(page, 'undelete')
   const line = page.getByRole('row').filter({ hasText: 'finance/2026-Q4-tax-export.json' })
   await line.getByRole('button', { name: '立即恢复' }).click()
   await expect(page.getByText('已完成: 恢复 1 个已删除对象')).toBeVisible()
@@ -179,7 +180,7 @@ test('a failed scan and a failed restore of deleted objects are shown', async ({
 }) => {
   expectFailure(/api\/deleted|^500 POST .*api\/changes$/)
   await fail(page, '**/api/deleted**', 'Simulated scan failure')
-  await openGovernance(page, 'tools')
+  await openGovernance(page, 'undelete')
   await expect(page.getByText('Simulated scan failure')).toBeVisible()
   await page.unroute('**/api/deleted**')
   await page.getByRole('button', { name: '重试扫描' }).click()
@@ -190,10 +191,10 @@ test('a failed scan and a failed restore of deleted objects are shown', async ({
 })
 
 test('explains why a presigned URL fails', async ({ page }) => {
-  await openGovernance(page, 'tools')
-  await page.getByRole('button', { name: 'URL 诊断' }).click()
+  await command(page, '临时链接')
   await page
-    .locator('main textarea')
+    .getByTestId('link-check')
+    .getByRole('textbox')
     .fill(
       'https://prod-datalake.s3.us-east-1.amazonaws.com/reports/demo.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIA1234567890EXAMPLE%2F20200101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20200101T000000Z&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef',
     )
@@ -204,8 +205,7 @@ test('explains why a presigned URL fails', async ({ page }) => {
 })
 
 test('a blocked CORS request can be fixed from the probe', async ({ page }) => {
-  await openGovernance(page, 'tools')
-  await page.getByRole('button', { name: 'CORS 探针' }).click()
+  await command(page, '跨域')
   await page.getByPlaceholder('https://your-frontend.com').fill('https://new.example.com')
   await page.getByRole('button', { name: '执行跨域探测' }).click()
   await page.getByRole('button', { name: '预览并应用建议 CORS 规则' }).click()
@@ -218,8 +218,7 @@ test('a blocked CORS request can be fixed from the probe', async ({ page }) => {
 })
 
 test('no fix is offered for the CORS rules of another bucket', async ({ page }) => {
-  await openGovernance(page, 'tools')
-  await page.getByRole('button', { name: 'CORS 探针' }).click()
+  await command(page, '跨域')
   await page.getByPlaceholder('https://your-frontend.com').fill('https://new.example.com')
   await page.route('**/api/cors-probe', (route) =>
     route.fulfill({
@@ -236,7 +235,7 @@ test('no fix is offered for the CORS rules of another bucket', async ({ page }) 
 
 test('the scan for deleted objects names its folder and can cover the bucket', async ({ page }) => {
   await browse(page, 'reports')
-  await openGovernance(page, 'tools')
+  await openGovernance(page, 'undelete')
   await expect(page.getByTestId('undelete-scope')).toContainText('prod-datalake/reports/')
   const gone = page.getByRole('row').filter({ hasText: 'finance/2026-Q4-tax-export.json' })
   await expect(gone).toHaveCount(0)

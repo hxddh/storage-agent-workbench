@@ -10,7 +10,7 @@ description: Inspect Delta Lake, Apache Iceberg, Lance (multimodal AI datasets),
 You have no shell. Every command below is something **the user can run themselves**; say so when you show one, and never claim to have run it.
 
 ## Step 1 — Inspect in the cloud
-Use `inspect_storage(operation="lakehouse", target="bucket/prefix", profile=...)`. It reads only table metadata:
+Use `inspect_storage(operation="lakehouse", connection=..., bucket=..., prefix="path/to/table/")`. It reads only table metadata:
 - **Delta Lake** (`_delta_log/`): newest checkpoint plus every later JSON commit.
 - **Apache Iceberg** (`metadata/`): the current `*.metadata.json` and the totals in its current snapshot. It does **not** read Avro manifests, so it has no per-file details.
 - **Lance** (`_versions/`): the latest manifest, with fragments, deleted rows, vector and blob columns, and index coverage.

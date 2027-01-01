@@ -144,7 +144,17 @@ export function judgeAccess(
     )
     return out
   }
-  const block = readable('publicAccessBlock') ? s.publicAccessBlock : undefined
+  const own = readable('publicAccessBlock') ? s.publicAccessBlock : undefined
+  // S3 applies what is on for the bucket or for its account.
+  const account = s.accountPublicAccessBlock
+  const block = account
+    ? {
+        blockPublicAcls: Boolean(own?.blockPublicAcls || account.blockPublicAcls),
+        ignorePublicAcls: Boolean(own?.ignorePublicAcls || account.ignorePublicAcls),
+        blockPublicPolicy: Boolean(own?.blockPublicPolicy || account.blockPublicPolicy),
+        restrictPublicBuckets: Boolean(own?.restrictPublicBuckets || account.restrictPublicBuckets),
+      }
+    : own
   if (isAws(f.provider) && allBlocked(block)) return out
   const seen: AccessSettings = {
     acl: readable('acl') ? s.acl : undefined,
@@ -282,7 +292,12 @@ export function lifecycleProblems(
     text: { none: string; late: (n: number) => string },
   ) => {
     const { sure, maybe } = soonest(rules, prefix, (r) => r[field])
-    if (sure !== undefined && sure <= limit) return true
+    if (sure !== undefined && sure <= limit) {
+      if (sure < limit && field === 'expirationDays') {
+        out.notes.push(`The objects are deleted after ${days(sure)} already${under(prefix)}.`)
+      }
+      return true
+    }
     if (maybe && (maybe[field] ?? 0) <= limit) {
       out.unknown.push(
         `Rule "${maybe.id}" does this for only some objects${under(prefix)}, or under conditions that cannot be judged here.`,

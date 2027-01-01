@@ -190,20 +190,51 @@ export const test = base.extend<Fixtures>({
         if (!localStorage.getItem('sagent.lang')) localStorage.setItem('sagent.lang', l)
       }, lang)
       await page.goto(`/?token=${TOKEN}`)
-      const files = page.locator('nav').getByRole('button', { name: /^(文件|Files)/ })
       await expect(page.locator('main header:visible')).toBeVisible()
-      // On a phone the list of views is folded away.
-      if (!(await files.isVisible()))
-        await page.locator('main header:visible button').first().click()
-      await files.click()
+      await showSidebar(page)
+      await bucket(page, 'prod-datalake').click()
       await expect(row(page, 'events')).toBeVisible()
     })
   },
 })
 
+/** On a phone the buckets are folded away. */
+export async function showSidebar(page: Page) {
+  if (!(await page.locator('aside').isVisible()))
+    await page
+      .locator('main header:visible')
+      .getByTitle(/^(收起\/展开侧栏|Toggle sidebar)/i)
+      .click()
+}
+
+/** The first page, or a page of the open bucket. */
+export const nav = (page: Page, name: string | RegExp) =>
+  (name === '首页' ? page.locator('aside nav') : page.locator('main header:visible nav')).getByRole(
+    'button',
+    { name },
+  )
+
 /** A line of the file list. */
 export const row = (page: Page, name: string) =>
-  page.locator('main div.group.grid').filter({ has: page.getByText(name, { exact: true }) })
+  page.locator('main [data-row]').filter({ has: page.getByText(name, { exact: true }) })
+export const search = (page: Page) => page.locator('main [data-file-search]:visible')
+export const chosen = (page: Page) => page.locator('main [data-row][aria-selected="true"]')
+
+/** The button over the list, not the one in the preview. */
+export const tool = (page: Page, name: string) =>
+  page.locator('main header:visible').getByRole('button', { name, exact: true })
+
+/** Chooses these files and nothing else. */
+export async function select(page: Page, first: string, ...more: string[]) {
+  await row(page, first).click()
+  for (const name of more) await row(page, name).click({ modifiers: ['ControlOrMeta'] })
+}
+
+export async function command(page: Page, text: string) {
+  await page.keyboard.press('ControlOrMeta+k')
+  await page.getByRole('dialog').getByRole('textbox').fill(text)
+  await page.keyboard.press('Enter')
+}
 
 export const inspector = (page: Page) => page.locator('[data-inspector-panel="true"]')
 export const changeDialog = (page: Page) => page.getByTestId('change-dialog')
@@ -211,15 +242,24 @@ export const discardDialog = (page: Page) => page.getByTestId('discard-dialog')
 export const bucket = (page: Page, name: string) =>
   page.locator('aside').getByRole('button', { name, exact: true })
 
-/** Opens one folder after the other from the current one, then an object. */
+/** Opens one folder after the other from the current one, then chooses an object. */
 export async function browse(page: Page, ...names: string[]) {
-  for (const name of names) await row(page, name).click()
+  for (const name of names) {
+    if (/\.\w+$/.test(name)) await row(page, name).click()
+    else await row(page, name).dblclick()
+  }
 }
 
-export async function openGovernance(page: Page, tab: 'audit' | 'config' | 'tools' = 'audit') {
-  await page.locator('nav').getByRole('button', { name: '治理' }).click()
-  const name = { audit: '安全与成本体检', config: '桶配置', tools: '诊断工具' }[tab]
-  await page.locator('main header:visible').getByRole('button', { name }).click()
+export const guardTab = (page: Page, tab: 'audit' | 'config' | 'undelete') =>
+  page
+    .locator('main')
+    .getByRole('tab', { name: { audit: '体检', config: '桶设置', undelete: '误删恢复' }[tab] })
+
+export async function openGovernance(page: Page, tab: 'audit' | 'config' | 'undelete' = 'audit') {
+  const tabs = nav(page, '治理')
+  if (await tabs.isVisible()) await tabs.click()
+  else await page.keyboard.press('ControlOrMeta+4')
+  await guardTab(page, tab).click()
 }
 
 /** Replaces the JSON answer of a GET route, starting from the real one. */

@@ -1,4 +1,6 @@
 /** Which buckets and keys a goal is about, and the goal as one fixed sentence. */
+import { listConnections, storeOf } from '../drivers/registry.js'
+import { factsOf, keyOf } from './store.js'
 import type { GoalException, GoalRule, GoalSpec } from './types.js'
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
@@ -11,12 +13,91 @@ function matches(pattern: string, bucket: string): boolean {
   return new RegExp(`^${source}$`, 'i').test(bucket)
 }
 
+/** Read once for everything that is judged in one go. */
+let saved:
+  | { names: Set<string>; stores: Map<string, string>; accounts: Map<string, string> }
+  | undefined
+function connectionsNow() {
+  if (!saved) {
+    saved = {
+      names: new Set(listConnections().map((c) => c.id.toLowerCase())),
+      stores: new Map(),
+      accounts: new Map(),
+    }
+    queueMicrotask(() => {
+      saved = undefined
+    })
+  }
+  return saved
+}
+function storeNow(connection: string): string {
+  const { stores } = connectionsNow()
+  if (!stores.has(connection)) stores.set(connection, storeOf(connection))
+  return stores.get(connection)!
+}
+
+function accountNow(connection: string): string {
+  const { accounts } = connectionsNow()
+  if (!accounts.has(connection)) accounts.set(connection, keyOf(connection))
+  return accounts.get(connection)!
+}
+
+/**
+ * The name means this connection. A goal must not end because a connection got a new name or new
+ * keys, so one that is gone means its account, and the buckets it showed through any other
+ * connection. It never means the other accounts at the same cloud. `exact`: one bucket, which is the
+ * same one through every connection to its store. Without a bucket: some bucket can be meant.
+ */
+function means(
+  goal: GoalSpec,
+  name: string,
+  connection: string,
+  bucket?: string,
+  exact = false,
+): boolean {
+  if (same(name, connection)) return true
+  const gone = name.toLowerCase()
+  const store = goal.stores?.[gone]
+  if (!store || (!exact && connectionsNow().names.has(gone))) return false
+  if (store !== storeNow(connection)) return false
+  if (exact || bucket === undefined) return true
+  const account = goal.accounts?.[gone]
+  if (!account) return false
+  return account === accountNow(connection) || factsOf(account, bucket) !== undefined
+}
+
+/** Whether the connection can show buckets that the goal is about. */
+export const asksOf = (goal: GoalSpec, connection: string): boolean =>
+  goal.scope.connections.length === 0 ||
+  goal.scope.connections.some((c) => means(goal, c, connection))
+
+/** Notes the store of every connection that a goal names. */
+export function withStores<T extends GoalSpec>(goal: T): T {
+  const names = [...goal.scope.connections, ...goal.exceptions.flatMap((e) => e.connection ?? [])]
+  const known = connectionsNow().names
+  const note = (now: (name: string) => string, old: Record<string, string> = {}) =>
+    Object.fromEntries(
+      names.flatMap((n) => {
+        const name = n.toLowerCase()
+        const value = known.has(name) ? now(n) : old[name]
+        return value ? [[name, value]] : []
+      }),
+    )
+  const { stores: _stores, accounts: _accounts, ...rest } = goal
+  if (names.length === 0) return rest as T
+  return {
+    ...rest,
+    stores: note(storeNow, goal.stores),
+    accounts: note(accountNow, goal.accounts),
+  } as T
+}
+
 /** Demo data is only meant when it is named. */
 export function covers(goal: GoalSpec, connection: string, bucket: string): boolean {
   const { connections, buckets } = goal.scope
   const byConnection =
     connections.length > 0
-      ? connections.some((c) => same(c, connection))
+      ? connections.some((c) => means(goal, c, connection, bucket))
       : !same(connection, 'sandbox')
   return byConnection && (buckets.length === 0 || buckets.some((p) => matches(p, bucket)))
 }
@@ -24,7 +105,9 @@ export function covers(goal: GoalSpec, connection: string, bucket: string): bool
 /** The exceptions of this bucket. One without a folder leaves out the whole bucket. */
 export function exceptionsFor(goal: GoalSpec, connection: string, bucket: string): GoalException[] {
   return goal.exceptions.filter(
-    (e) => matches(e.bucket, bucket) && (!e.connection || same(e.connection, connection)),
+    (e) =>
+      matches(e.bucket, bucket) &&
+      (!e.connection || means(goal, e.connection, connection, bucket, !e.bucket.includes('*'))),
   )
 }
 

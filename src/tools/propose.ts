@@ -12,7 +12,10 @@ import {
   FIX_IDS,
   type PlanStep,
 } from '../change/types.js'
+import { getDriver } from '../drivers/registry.js'
+import { foundBefore, recheck } from '../engine/find.js'
 import { goalShape, parseGoal } from '../goals/input.js'
+import { toolArgs } from './args.js'
 
 export const PROPOSE_DESCRIPTION = `Propose what reaches the user's goal, as one plan the person approves once. This reads the current state and prepares exact diffs; nothing is written until then.
 goal: what will be true afterwards, in the user's words. reason: what you found that makes this necessary. steps: 1-20 changes, run in order; the run stops at the first step that fails. All steps are prepared against how things are now, so a step cannot use the result of an earlier one. solves: audit finding codes of that bucket that the step clears; they are checked again after the run. Fixes of the same bucket section are merged.
@@ -21,13 +24,19 @@ Each step has a type:
 - fix (fix, optional days, corsRule): enable_bpa, remove_public_policy, enable_encryption, add_abort_multipart_rule, add_noncurrent_expiration_rule, add_cors_rule
 - config (section, value, baseVersion): replace one whole section. Read it first with bucket_config and pass versions[section] as baseVersion.
   policy: policy JSON or null | cors: rule[] | lifecycle: {rules:[{id,status,prefix,transitions,expirationDays,...}]}, always the complete list | publicAccessBlock: 4 booleans or null | encryption: {algorithm,kmsKeyId} or null | referer: {allowEmpty,referers} or null | acl: private, public-read, public-read-write or authenticated-read
-- delete (keys, or items with versionId); undelete (keys); abort_multiparts (olderThanHours)
-- copy (keys, destBucket, destPrefix, destConnection); sync (prefix, destBucket, destPrefix, destConnection): adds and updates, never deletes
+- delete (keys, or items with versionId, and/or prefixes); undelete (keys); abort_multiparts (olderThanHours)
+- copy and move (keys and/or prefixes, destBucket, destPrefix, destConnection). move checks each copy before it deletes the original and replaces nothing. base: start of the old keys that the new ones leave out. destKey instead of destPrefix: the new name of one object. To rename the folder a/old/: move, prefixes [a/old/], base a/old/, destPrefix a/new/
+- prefixes: whole folders, each ending in "/", at most 20,000 objects in one change. For more, propose a lifecycle rule
+- sync (prefix, destBucket, destPrefix, destConnection): adds and updates, never deletes
 - storage_class (keys, storageClass); tags (key, tags: the full new set); folder (prefix); create_bucket; share (key, expiresInSec, method): the link is shown to the person, not to you
+- delete, copy, move and storage_class also take found (the id from inspect_storage find) instead of keys: the exact objects are looked up, and those that changed since are left out and counted. Never write out keys that you can name this way
 A change that would break a goal is refused, and the refusal names the goal. Tell the person. Never work around it, and propose to change a goal only when they ask for that.
 If the target changed since you read it you get a conflict: read again and propose again.`
 
-const TYPES = INTENT_TYPES.filter((t) => t !== 'put') as [string, ...string[]]
+const TYPES = INTENT_TYPES.filter((t) => t !== 'put' && t !== 'goal_leftovers') as [
+  string,
+  ...string[],
+]
 
 const stepShape = {
   type: z.enum(TYPES),
@@ -36,26 +45,28 @@ const stepShape = {
   goalId: z.string().optional(),
   fix: z.enum(FIX_IDS).optional(),
   days: z.number().int().optional(),
-  corsRule: z
-    .object({
-      allowedOrigins: z.array(z.string()),
-      allowedMethods: z.array(z.string()),
-      allowedHeaders: z.array(z.string()).optional(),
-      exposeHeaders: z.array(z.string()).optional(),
-      maxAgeSeconds: z.number().int().optional(),
-    })
-    .optional(),
+  corsRule: toolArgs({
+    allowedOrigins: z.array(z.string()),
+    allowedMethods: z.array(z.string()),
+    allowedHeaders: z.array(z.string()).optional(),
+    exposeHeaders: z.array(z.string()).optional(),
+    maxAgeSeconds: z.number().int().optional(),
+  }).optional(),
   section: z.enum(CONFIG_SECTIONS).optional(),
   value: z.unknown().optional().describe('config: the complete new value of the section'),
   baseVersion: z.string().optional(),
   key: z.string().optional(),
   keys: z.array(z.string()).optional(),
-  items: z.array(z.object({ key: z.string(), versionId: z.string().optional() })).optional(),
+  items: z.array(toolArgs({ key: z.string(), versionId: z.string().optional() })).optional(),
+  found: z.string().optional().describe('Id from inspect_storage find, instead of keys'),
   prefix: z.string().optional(),
+  prefixes: z.array(z.string()).optional().describe('Folders with everything in them'),
   olderThanHours: z.number().optional(),
   destConnection: z.string().optional(),
   destBucket: z.string().optional(),
   destPrefix: z.string().optional(),
+  destKey: z.string().optional(),
+  base: z.string().optional(),
   storageClass: z.string().optional(),
   tags: z.record(z.string(), z.string()).optional(),
   expiresInSec: z.number().int().optional(),
@@ -66,11 +77,67 @@ const stepShape = {
 export const proposeShape = {
   goal: z.string().min(1),
   reason: z.string().optional(),
-  steps: z.array(z.object(stepShape)).min(1).max(100),
+  steps: z.array(toolArgs(stepShape)).min(1).max(100),
 }
 
-const proposeSchema = z.object(proposeShape)
-export type ProposeInput = z.infer<typeof proposeSchema>
+export const proposeArgs = toolArgs(proposeShape)
+export type ProposeInput = z.infer<typeof proposeArgs>
+
+const TAKES_FOUND = ['delete', 'copy', 'move', 'storage_class']
+
+/**
+ * Puts the exact keys in place of each `found` id. What changed since it was found is left out, and
+ * `leftOut` says how much.
+ */
+async function withFoundKeys(
+  input: ProposeInput,
+  signal?: AbortSignal,
+): Promise<{ input: ProposeInput; leftOut: object }> {
+  const notes: string[] = []
+  const invalid = (why: string) => new ChangeError('invalid', why)
+  const steps: ProposeInput['steps'] = []
+  for (const [i, step] of input.steps.entries()) {
+    const { found: id, ...rest } = step
+    if (!id) {
+      steps.push(rest)
+      continue
+    }
+    if (!TAKES_FOUND.includes(step.type)) {
+      throw invalid(`"found" works for ${TAKES_FOUND.join(', ')}, not for ${step.type}.`)
+    }
+    if (step.keys || step.items) throw invalid('Give either "found" or keys, not both.')
+    const found = foundBefore(id)
+    if (
+      (step.bucket && step.bucket !== found.bucket) ||
+      (step.connection && getDriver(step.connection).id !== found.connection)
+    ) {
+      throw invalid(`"${id}" was found in ${found.connection}/${found.bucket}, not there.`)
+    }
+    const { keys, gone, changed, notChecked } = await recheck(
+      getDriver(found.connection),
+      found,
+      signal,
+    )
+    const parts = [
+      gone && `${gone} no longer exist`,
+      changed && `${changed} changed since they were found`,
+      notChecked && `${notChecked} could not be checked again; find them in a smaller folder`,
+    ].filter(Boolean)
+    if (keys.length === 0) {
+      throw invalid(`None of the objects can be used: ${parts.join(', ')}. Run find again.`)
+    }
+    if (parts.length > 0) {
+      notes.push(
+        `Step ${i + 1} is about ${keys.length} of ${found.objects.length} objects: ${parts.join(', ')}.`,
+      )
+    }
+    steps.push({ ...rest, connection: found.connection, bucket: found.bucket, keys })
+  }
+  return {
+    input: { ...input, steps },
+    leftOut: notes.length > 0 ? { leftOut: notes } : {},
+  }
+}
 
 function stepRequest(
   input: ProposeInput['steps'][number],
@@ -97,16 +164,64 @@ function stepRequest(
   return { connectionId: connection || undefined, bucket: '', intent: parseIntent(raw), solves }
 }
 
+/** What the steps really do, in the words of a proposal: every bucket and every key, old and new. */
+function exactSteps(asked: ProposeInput['steps'], frozen: PlanStep[]): object[] {
+  return frozen.flatMap(({ connectionId, bucket, op }) => {
+    const place = { connection: connectionId, bucket }
+    // A goal step that named no bucket is about this one.
+    const wide = asked.filter((s) => !s.bucket?.trim()).map((s) => ({ ...s, ...place }))
+    if (!('items' in op)) return [...wide, { type: op.kind, ...place, ...op }]
+    const to =
+      op.kind === 'copy' || op.kind === 'move'
+        ? {
+            destConnection: op.destConnectionId,
+            destBucket: op.destBucket,
+            destKeys: op.items.map((i) => i.destKey),
+          }
+        : {}
+    const keys = op.items.map((i) => i.key)
+    const syncs = op.kind === 'copy' && asked.some((s) => s.type === 'sync')
+    const copies = op.kind !== 'copy' || asked.some((s) => s.type === 'copy')
+    return [
+      ...wide,
+      ...(syncs ? [{ type: 'sync', ...place, ...to, keys }] : []),
+      ...(copies ? [{ type: op.kind, ...place, ...to, keys }] : []),
+    ]
+  })
+}
+
+/** `allow` throws when the person's deny rules forbid these steps. */
 export async function propose(
   input: ProposeInput,
   actor: Actor,
-  signal?: AbortSignal,
-  /** The connection of steps that name none. */
-  current?: string,
-): Promise<ChangeView> {
-  const { goal, reason } = input
-  const steps = input.steps.map((s) => stepRequest(s, current))
-  return changeView(await proposePlan({ goal, reason, steps, actor, signal }))
+  {
+    signal,
+    current,
+    allow,
+  }: {
+    signal?: AbortSignal
+    /** The connection of steps that name none. */
+    current?: string
+    allow: (input: { steps: object[] }) => void
+  },
+): Promise<{ change: ChangeView; leftOut: object }> {
+  // First as it was sent, so that a forbidden place is not even read.
+  allow({
+    steps: input.steps.map((s) =>
+      s.found || (s.type === 'goal' && !s.bucket?.trim())
+        ? s
+        : { ...s, connection: s.connection || current },
+    ),
+  })
+  const { input: exact, leftOut } = await withFoundKeys(input, signal)
+  allow(exact)
+  const { goal, reason } = exact
+  const steps = exact.steps.map((s) => stepRequest(s, current))
+  const check = (frozen: PlanStep[]) => allow({ steps: exactSteps(exact.steps, frozen) })
+  return {
+    change: changeView(await proposePlan({ goal, reason, steps, actor, signal, check })),
+    leftOut,
+  }
 }
 
 export const PROPOSE_GOAL_DESCRIPTION = `Turn what the person requires into a goal that is checked from then on, or change (goalId) or remove (goalId, remove) one. They confirm the exact sentence; it changes nothing in the cloud. Only when they state a lasting requirement, never on your own idea.
@@ -116,14 +231,15 @@ Afterwards, inspect_storage goals says which buckets do not meet it, and propose
 
 export const proposeGoalShape = {
   ...goalShape,
+  exceptions: z.array(toolArgs(goalShape.exceptions.unwrap().element.shape)).optional(),
   kind: goalShape.kind.optional(),
   goalId: z.string().optional(),
   remove: z.boolean().optional(),
   reason: z.string().optional(),
 }
-const proposeGoalSchema = z.object(proposeGoalShape)
+export const proposeGoalArgs = toolArgs(proposeGoalShape)
 
-export function proposeGoalFrom(input: z.infer<typeof proposeGoalSchema>, actor: Actor) {
+export function proposeGoalFrom(input: z.infer<typeof proposeGoalArgs>, actor: Actor) {
   const { goalId, remove, reason, ...spec } = input
   const given = Object.fromEntries(
     Object.entries(spec).filter(([, v]) => v !== undefined && v !== null),

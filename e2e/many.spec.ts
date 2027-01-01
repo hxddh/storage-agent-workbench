@@ -1,9 +1,9 @@
 /** One goal in many buckets: read once, decided once, and taken back one by one. */
 import type { Page } from '@playwright/test'
-import { type Api, changeDialog, expect, test } from './fixtures.js'
+import { type Api, changeDialog, expect, nav, test } from './fixtures.js'
 
 const NEW = Array.from({ length: 12 }, (_, i) => `team-${String(i + 1).padStart(2, '0')}`)
-const home = (page: Page) => page.locator('nav').getByRole('button', { name: '首页' }).click()
+const home = (page: Page) => nav(page, '首页').click()
 const steps = (page: Page) => changeDialog(page).getByTestId('plan-step')
 const confirm = (page: Page) => changeDialog(page).getByTestId('change-confirm')
 
@@ -106,6 +106,6 @@ test('the size of a bucket leads to what it is made of', async ({ page, open }) 
   await row.getByTitle('看容量由什么组成').first().click()
   await expect(page.getByTestId('bucket-totals')).toBeVisible()
   await expect(page.locator('aside [aria-current="true"]')).toHaveText('prod-datalake')
-  await page.locator('nav').getByRole('button', { name: '治理' }).click()
+  await nav(page, '治理').click()
   await expect(page.getByTestId('governance-bucket')).toHaveText('prod-datalake')
 })

@@ -3,9 +3,12 @@ import {
   browse,
   bucket,
   changeDialog,
+  command,
   discardDialog,
   expect,
+  guardTab,
   inspector,
+  nav,
   openGovernance,
   row,
   test,
@@ -117,18 +120,16 @@ test.describe('leaving an unsaved edit', () => {
 
   test('another view keeps the edit, so nothing is asked', async ({ page }) => {
     await edit(page, '{"draft":1}')
-    await page.keyboard.press('ControlOrMeta+k')
-    await page.getByRole('dialog').getByRole('textbox').fill('数据湖')
-    await page.keyboard.press('Enter')
+    await command(page, '数据湖')
     await expect(page.getByRole('button', { name: /扫描整个存储桶/ })).toBeVisible()
     await expect(discardDialog(page)).toHaveCount(0)
-    await page.locator('nav').getByRole('button', { name: '文件' }).click()
+    await nav(page, '文件').click()
     await expect(editor(page)).toHaveValue('{"draft":1}')
   })
 })
 
 test.describe('unsaved bucket settings', () => {
-  const policy = (page: Page) => page.getByLabel('存储桶策略 (Bucket Policy JSON)')
+  const policy = (page: Page) => page.getByLabel('桶策略', { exact: true })
   const DRAFT = '{"Version":"2012-10-17","Statement":[]}'
 
   test.beforeEach(async ({ page }) => {
@@ -137,13 +138,10 @@ test.describe('unsaved bucket settings', () => {
   })
 
   test('stay while other pages are looked at, and are gone once discarded', async ({ page }) => {
-    const config = page.locator('main header:visible').getByRole('button', { name: '桶配置' })
-    await page
-      .locator('main header:visible')
-      .getByRole('button', { name: '安全与成本体检' })
-      .click()
-    await page.locator('nav').getByRole('button', { name: '文件' }).click()
-    await page.locator('nav').getByRole('button', { name: '治理' }).click()
+    const config = guardTab(page, 'config')
+    await guardTab(page, 'audit').click()
+    await nav(page, '文件').click()
+    await nav(page, '治理').click()
     await config.click()
     await expect(policy(page)).toHaveValue(DRAFT)
     await bucket(page, 'media-cdn-assets').click()
@@ -162,9 +160,7 @@ test.describe('unsaved bucket settings', () => {
   })
 
   test('are kept by a palette command for a tool in the same view', async ({ page }) => {
-    await page.keyboard.press('ControlOrMeta+k')
-    await page.getByRole('dialog').getByRole('textbox').fill('CORS')
-    await page.keyboard.press('Enter')
+    await command(page, 'CORS')
     await expect(discardDialog(page)).toHaveCount(0)
     await expect(page.getByRole('button', { name: '执行跨域探测' })).toBeVisible()
   })

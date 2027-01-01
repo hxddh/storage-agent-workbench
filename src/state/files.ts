@@ -21,7 +21,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ModelMessage } from 'ai'
 import { readProjectMarkdown, redactSecrets, registerRuntimeSecret } from '../safety/redact.js'
-import { readAmbientAwsProfile } from './ambient.js'
+import { readAmbientAwsProfile, readReferredKeys } from './ambient.js'
 import { getDb, getHomeDir, transact } from './db.js'
 
 export { getHomeDir } from './db.js'
@@ -281,6 +281,11 @@ export interface StorageProfile {
   accessKeyId: string
   secretAccessKey: string
   sessionToken?: string
+  /**
+   * `aws-env` or `aws:<profile>`: AWS credentials of this computer. Nothing of them is saved, so they
+   * can be renewed there. The keys above are empty then.
+   */
+  credentialsFrom?: string
   forcePathStyle?: boolean
   defaultBucket?: string
 }
@@ -297,6 +302,8 @@ export interface UserConfig {
   autoUpdateCheck?: boolean
   /** Optional custom per-upload streaming ceiling in bytes (overridden by SAGENT_MAX_UPLOAD_BYTES). */
   maxUploadBytes?: number
+  /** When which server said that it has no keys to encrypt with. */
+  serversWithoutKms?: Record<string, number>
 }
 
 function registerConfigSecrets(cfg: UserConfig): void {
@@ -408,15 +415,48 @@ export function removeStorageProfile(name: string): boolean {
 
 export class NoConnectionError extends Error {}
 
+let ambientByDefault = true
+/**
+ * Whether AWS credentials of this computer are used when nothing is saved and nothing is named. The
+ * commands do that like every AWS tool. The workbench only offers them.
+ */
+export function setAmbientByDefault(on: boolean): void {
+  ambientByDefault = on
+}
+
+/**
+ * Gives a connection that refers to credentials its keys, read each time they are used. A copy of the
+ * result has no keys, and needs this again.
+ */
+export function withKeys(profile: StorageProfile): StorageProfile {
+  const ref = profile.credentialsFrom
+  if (!ref) return profile
+  const read = (name: 'accessKeyId' | 'secretAccessKey' | 'sessionToken') => ({
+    get: () => readReferredKeys(ref)[name],
+    enumerable: false,
+  })
+  return Object.defineProperties(
+    { ...profile },
+    {
+      accessKeyId: read('accessKeyId'),
+      secretAccessKey: read('secretAccessKey'),
+      sessionToken: read('sessionToken'),
+    },
+  )
+}
+
 /** Named connection, else the default one, else ambient AWS credentials. */
 export function resolveStorageProfile(name?: string): StorageProfile {
   const cfg = readUserConfig()
   const profiles = cfg.storageProfiles || []
   const wanted = name || cfg.defaultStorageProfile
   const saved = wanted && profiles.find((p) => p.name.toLowerCase() === wanted.toLowerCase())
-  if (saved) return saved
-  if (!name && profiles[0]) return profiles[0]
-  const ambient = readAmbientAwsProfile(name)
+  if (saved) return withKeys(saved)
+  if (!name && profiles[0]) return withKeys(profiles[0])
+  // The workbench uses keys of this computer only when they are named as such, never for a name that
+  // is merely not saved any more.
+  const allowed = ambientByDefault || name?.startsWith('aws:')
+  const ambient = allowed ? readAmbientAwsProfile(name) : null
   if (ambient) return ambient
   throw new NoConnectionError(
     name
@@ -498,4 +538,18 @@ export function getMaxUploadBytes(connectionId?: string): number {
     positive(process.env.SAGENT_MAX_UPLOAD_BYTES) ?? readUserConfig().maxUploadBytes ?? 512 * MIB
   if (connectionId !== 'sandbox') return general
   return Math.min(general, positive(process.env.SAGENT_SANDBOX_MAX_UPLOAD_BYTES) ?? 64 * MIB)
+}
+
+const KMS_KNOWN_MS = 86_400_000
+/**
+ * What a server said about its keys for encryption, kept because it only says so when asked to. For a
+ * day, because somebody may set up a key service.
+ */
+export const serverLacksKms = (address: string): boolean =>
+  Date.now() - (readUserConfig().serversWithoutKms?.[address] ?? 0) < KMS_KNOWN_MS
+
+export function rememberKms(address: string, lacks: boolean): void {
+  const { [address]: known, ...rest } = readUserConfig().serversWithoutKms ?? {}
+  if (!lacks && known === undefined) return
+  writeSettings({ serversWithoutKms: lacks ? { ...rest, [address]: Date.now() } : rest })
 }

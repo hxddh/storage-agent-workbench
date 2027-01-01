@@ -37,6 +37,8 @@ export interface DiscoveredInventoryRef {
   manifestKey: string
   format?: string
   source: 'bucket-config' | 'prefix-probe'
+  /** It is only about objects below this. */
+  sourcePrefix?: string
 }
 
 /** The same numbers as a folder read. `stopped`: some rows or files were not read. */
@@ -109,6 +111,10 @@ function createBoundedLineGuard(maxTotalBytes: number, maxLineBytes: number): Tr
   })
 }
 
+/** OSS can write the time as 05-51-30, which is no date to anybody else. */
+const asDate = (value: unknown) =>
+  value ? String(value).replace(/T(\d\d)-(\d\d)-(\d\d)/, 'T$1:$2:$3') : undefined
+
 /**
  * Discovers offline inventory `manifest.json` files via:
  * 1. Native bucket inventory configuration (`driver.listBucketInventories`, e.g. AWS S3)
@@ -130,12 +136,14 @@ export async function discoverBucketInventories(
   }
   const found: DiscoveredInventoryRef[] = []
   const seen = new Set<string>()
+  const onlyBelow = new Map<string, string>()
 
   const pushRef = (ref: DiscoveredInventoryRef) => {
     const id = `${ref.bucket}\0${ref.manifestKey}`
     if (seen.has(id)) return
     seen.add(id)
-    found.push(ref)
+    const sourcePrefix = onlyBelow.get(ref.id)
+    found.push(sourcePrefix ? { ...ref, sourcePrefix } : ref)
   }
 
   const probePrefixForManifests = async (
@@ -258,6 +266,7 @@ export async function discoverBucketInventories(
     })
     for (const cfg of configs.slice(0, 4)) {
       if (cfg.enabled === false) continue
+      if (cfg.sourcePrefix) onlyBelow.set(cfg.id, cfg.sourcePrefix)
       const normDestPrefix = cfg.destinationPrefix
         ? cfg.destinationPrefix.endsWith('/')
           ? cfg.destinationPrefix
@@ -463,7 +472,11 @@ export interface AnalyzeInventoryOptions {
   maxRows?: number
   maxFiles?: number
   signal?: AbortSignal
+  /** Called for every current object that counts. */
+  onObject?: (o: InventoryObject) => void
 }
+
+export type InventoryObject = Pick<ObjectEntry, 'key' | 'size' | 'storageClass' | 'lastModified'>
 
 /**
  * Streams an offline S3/OSS/COS Inventory manifest (`manifest.json`) or direct
@@ -571,6 +584,7 @@ export async function analyzeBucketInventory(
     // An empty "folder/" is a marker. Reading the folder does not count it either.
     if (rec.size === 0 && rec.key.endsWith('/')) return
     usage.addObject(rec.key, rec.size, rec.storageClass, rec.lastModified)
+    opts?.onObject?.(rec)
   }
 
   const filesToProcess = files.slice(0, maxFiles)
@@ -644,8 +658,7 @@ export async function analyzeBucketInventory(
             key: String(cell(row, cm.keyIdx) ?? ''),
             size: isDeleteMarker ? 0 : parseSizeField(cell(row, cm.sizeIdx), rowsProcessed + 1),
             storageClass: scVal ? String(scVal) : undefined,
-            lastModified:
-              lmVal instanceof Date ? lmVal.toISOString() : lmVal ? String(lmVal) : undefined,
+            lastModified: lmVal instanceof Date ? lmVal.toISOString() : asDate(lmVal),
             isLatest: parseBoolField(cell(row, cm.isLatestIdx), true),
             isDeleteMarker,
           })
@@ -752,7 +765,7 @@ export async function analyzeBucketInventory(
             key: safeDecodeInventoryKey(fields[cm.keyIdx] || ''),
             size: isDeleteMarker ? 0 : parseSizeField(fields[cm.sizeIdx], rowsProcessed + 1),
             storageClass: scVal || undefined,
-            lastModified: lmVal || undefined,
+            lastModified: asDate(lmVal),
             isLatest,
             isDeleteMarker,
           })

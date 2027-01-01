@@ -5,17 +5,21 @@ import {
   browse,
   bucket,
   changeDialog,
+  chosen,
+  command,
   discardDialog,
   expect,
+  guardTab,
   inspector,
+  nav,
   openGovernance,
   patchJson,
   row,
+  search,
   test,
+  tool,
 } from './fixtures.js'
 
-const nav = (page: Page, name: string | RegExp) => page.locator('nav').getByRole('button', { name })
-const chosen = (page: Page) => page.locator('main input[type="checkbox"]:checked')
 const menu = (page: Page) => page.getByRole('menu')
 const BUCKET = 'prod-datalake'
 
@@ -34,19 +38,19 @@ const many = (page: Page) =>
 test('a view comes back as it was left, without reading again', async ({ page, open }) => {
   await many(page)
   await open()
-  const filter = page.locator('main header:visible input[placeholder]').first()
+  const filter = search(page)
   await filter.fill('f-')
   await row(page, 'f-000.txt').evaluate((line) => {
     const el = line.closest('.overflow-y-auto')!
     el.setAttribute('data-e2e-list', '')
-    el.scrollTop = 3000
+    el.scrollTop = 2000
   })
   await expect(row(page, 'f-070.txt')).toBeVisible()
 
   await openGovernance(page, 'audit')
   await expect(page.getByTestId('audit-at')).toBeVisible()
-  await page.locator('main header:visible').getByRole('button', { name: '桶配置' }).click()
-  await expect(page.getByLabel('存储桶策略 (Bucket Policy JSON)')).toBeVisible()
+  await guardTab(page, 'config').click()
+  await expect(page.getByLabel('桶策略', { exact: true })).toBeVisible()
   await nav(page, '洞察').click()
   await expect(page.getByTestId('read-at')).toBeVisible()
 
@@ -57,13 +61,13 @@ test('a view comes back as it was left, without reading again', async ({ page, o
   await nav(page, '文件').click()
   await expect(filter).toHaveValue('f-')
   await expect(row(page, 'f-070.txt')).toBeVisible()
-  expect(await page.locator('[data-e2e-list]').evaluate((el) => el.scrollTop)).toBe(3000)
+  expect(await page.locator('[data-e2e-list]').evaluate((el) => el.scrollTop)).toBe(2000)
   await nav(page, '治理').click()
-  await expect(page.getByLabel('存储桶策略 (Bucket Policy JSON)')).toBeVisible()
+  await expect(page.getByLabel('桶策略', { exact: true })).toBeVisible()
   await nav(page, '洞察').click()
   await expect(page.getByTestId('read-at')).toBeVisible()
   expect(asked).toEqual([])
-  await page.locator('main header:visible').getByRole('button', { name: '重新扫描' }).click()
+  await tool(page, '重新扫描').click()
   await expect.poll(() => asked.length).toBeGreaterThan(0)
 })
 
@@ -117,25 +121,33 @@ test('Back asks before it drops an edit, and stays when the answer is no', async
   await expect(row(page, 'events')).toBeVisible()
 })
 
-test('files are chosen and deleted as in a file manager', async ({ page, open }) => {
+test('files are chosen as in a file manager', async ({ page, open, expectFailure }) => {
+  // These files are only in the list.
+  expectFailure(/objects\/(stat|preview)/)
   await many(page)
   await open()
-  await row(page, 'f-001.txt').click({ modifiers: ['ControlOrMeta'] })
-  await expect(inspector(page)).toHaveCount(0)
+  await row(page, 'f-001.txt').click()
+  await expect(chosen(page)).toHaveCount(1)
   await row(page, 'f-004.txt').click({ modifiers: ['Shift'] })
   await expect(chosen(page)).toHaveCount(4)
   await row(page, 'f-002.txt').click({ modifiers: ['ControlOrMeta'] })
   await expect(chosen(page)).toHaveCount(3)
-  // The focus is in a checkbox now, which is not a text field.
-  await row(page, 'f-006.txt').getByRole('checkbox').click()
   await page.keyboard.press('ControlOrMeta+a')
-  await expect(page.locator('main').getByText('180 ', { exact: false }).first()).toBeVisible()
+  await expect(page.getByTestId('list-count')).toContainText('已选 186')
   await page.keyboard.press('Escape')
   await expect(chosen(page)).toHaveCount(0)
-  await row(page, 'f-001.txt').click({ modifiers: ['ControlOrMeta'] })
+  await row(page, 'f-001.txt').click()
   await page.keyboard.press('Shift+ArrowDown')
   await page.keyboard.press('Shift+ArrowDown')
   await expect(chosen(page)).toHaveCount(3)
+  // Without Shift the choice moves, and the preview with it.
+  await page.keyboard.press('ArrowDown')
+  await expect(chosen(page)).toHaveCount(1)
+  await expect(inspector(page)).toContainText('f-004.txt')
+  await page.keyboard.press('End')
+  await expect(chosen(page)).toContainText('f-179.txt')
+  await page.keyboard.type('f-05')
+  await expect(chosen(page)).toContainText('f-050.txt')
   expect(await page.evaluate(() => String(getSelection()))).toBe('')
 })
 
@@ -159,7 +171,7 @@ test('menus open on folders, files and buckets, and take the arrow keys', async 
 }) => {
   await open()
   await row(page, 'events').click({ button: 'right' })
-  await expect(menu(page).getByRole('menuitem').first()).toHaveText('打开')
+  await expect(menu(page).getByRole('menuitem').first()).toHaveText(/^打开/)
   await page.keyboard.press('ArrowDown')
   await expect(menu(page).getByRole('menuitem').first()).toBeFocused()
   await page.keyboard.press('ArrowUp')
@@ -176,7 +188,7 @@ test('menus open on folders, files and buckets, and take the arrow keys', async 
   await bucket(page, 'media-cdn-assets').click({ button: 'right' })
   await menu(page).getByRole('menuitem', { name: '打开治理' }).click()
   await expect(page.getByTestId('audit-at')).toBeVisible()
-  await expect(page.locator('main header:visible').getByText('安全与成本体检')).toBeVisible()
+  await expect(guardTab(page, 'audit')).toHaveAttribute('aria-selected', 'true')
 })
 
 test.describe('the look', () => {
@@ -189,14 +201,14 @@ test.describe('the look', () => {
     expect(await isDark(page)).toBe(false)
     await page.emulateMedia({ colorScheme: 'dark' })
     await expect.poll(() => isDark(page)).toBe(true)
-    await page.getByTitle('切换深浅主题').click()
+    await page.keyboard.press('ControlOrMeta+Comma')
+    await page.getByRole('dialog').getByRole('button', { name: '浅色' }).click()
+    await page.keyboard.press('Escape')
     await expect.poll(() => isDark(page)).toBe(false)
     await page.reload()
     await expect(page.locator('main header:visible')).toBeVisible()
     expect(await isDark(page)).toBe(false)
-    await page.keyboard.press('ControlOrMeta+k')
-    await page.getByRole('dialog').getByRole('textbox').fill('跟随系统')
-    await page.keyboard.press('Enter')
+    await command(page, '跟随系统')
     await expect.poll(() => isDark(page)).toBe(true)
   })
 
@@ -207,8 +219,8 @@ test.describe('the look', () => {
     await openGovernance(page, 'audit')
     await expect(page.getByTestId('fix-all')).toBeVisible()
     await expect(main).toHaveCount(1)
-    await page.locator('main header:visible').getByRole('button', { name: '桶配置' }).click()
-    await expect(page.getByLabel('存储桶策略 (Bucket Policy JSON)')).toBeVisible()
+    await guardTab(page, 'config').click()
+    await expect(page.getByLabel('桶策略', { exact: true })).toBeVisible()
     await expect(main).toHaveCount(0)
     await nav(page, '首页').click()
     await expect(page.locator('main').getByRole('heading', { name: '目标' })).toBeVisible()
@@ -227,14 +239,18 @@ test('shortcuts are written for this system', async ({ page, open, browserName }
       platform,
     )
     await open()
-    await expect(page.locator('aside kbd').first()).toHaveText(key)
+    await expect(page.getByLabel('命令 / 问 Agent')).toHaveAttribute(
+      'title',
+      `命令 / 问 Agent (${key})`,
+    )
   }
 })
 
 test('the sidebar can be made wider, and stays so', async ({ page, open }) => {
   await open()
-  const width = async () => Math.round((await page.locator('aside').boundingBox())!.width)
-  expect(await width()).toBe(248)
+  const width = async () =>
+    Math.round((await page.locator('div:has(> aside)').boundingBox())!.width)
+  expect(await width()).toBe(220)
   const handle = page.getByRole('separator', { name: '侧边栏宽度' })
   const box = (await handle.boundingBox())!
   await page.mouse.move(box.x + 3, 300)
@@ -246,7 +262,7 @@ test('the sidebar can be made wider, and stays so', async ({ page, open }) => {
   await expect(page.locator('main header:visible')).toBeVisible()
   expect(await width()).toBe(360)
   await handle.dblclick()
-  expect(await width()).toBe(248)
+  expect(await width()).toBe(220)
 })
 
 test('an object that is gone is said once, in the language of the app', async ({
@@ -336,14 +352,12 @@ test('nothing of the old account stays when a connection is replaced', async ({
 test('checking all buckets keeps the settings that are being edited', async ({ page, open }) => {
   await open()
   await openGovernance(page, 'config')
-  const policy = page.getByLabel('存储桶策略 (Bucket Policy JSON)')
+  const policy = page.getByLabel('桶策略', { exact: true })
   await policy.fill('{"my":"draft"}')
-  const tab = (name: string) =>
-    page.locator('main header:visible').getByRole('button', { name }).click()
-  await tab('安全与成本体检')
+  await guardTab(page, 'audit').click()
   await page.getByRole('checkbox', { name: '所有桶' }).check()
   await expect(page.getByTestId('audit-at')).toBeVisible()
-  await tab('桶配置')
+  await guardTab(page, 'config').click()
   await expect(policy).toHaveValue('{"my":"draft"}')
 })
 
@@ -353,11 +367,12 @@ test('Delete is about the files only when the list has the keys', async ({ page,
     for (const c of b.connections) c.builtIn = false
   })
   await open()
-  await row(page, 'z.txt').getByRole('checkbox').check()
+  await row(page, 'z.txt').click()
   await nav(page, '文件').focus()
   await page.keyboard.press('Delete')
   await expect(changeDialog(page)).toHaveCount(0)
-  await page.locator('aside button[title="连接体检"]').first().dispatchEvent('click')
+  await page.getByRole('button', { name: /^连接操作/ }).click()
+  await page.getByRole('menuitem', { name: '连接体检' }).click()
   await expect(page.getByRole('dialog')).toHaveCount(1)
   await page.keyboard.press('Delete')
   await expect(changeDialog(page)).toHaveCount(0)

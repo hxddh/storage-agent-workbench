@@ -12,7 +12,7 @@ import {
   type SchemaElement,
 } from 'hyparquet'
 import { compressors } from 'hyparquet-compressors'
-import type { ObjectStat, StorageDriver } from '../drivers/types.js'
+import type { ContentInfo, StorageDriver } from '../drivers/types.js'
 
 /** A number whose exact digits do not fit a JS number. */
 export class ExactNumber {
@@ -34,7 +34,9 @@ export interface ObjectRef {
   driver: StorageDriver
   bucket: string
   key: string
-  stat: ObjectStat
+  stat: ContentInfo
+  /** The first bytes, when they are already there. */
+  start?: Uint8Array
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -64,7 +66,10 @@ export function openObjectBytes(
     for (let pos = 0; pos < limit; ) {
       opts.signal?.throwIfAborted()
       const end = Math.min(limit, pos + chunkBytes)
-      const chunk = await driver.getObjectRange(bucket, key, pos, end - 1)
+      const chunk =
+        pos === 0 && ref.start && ref.start.byteLength >= end
+          ? ref.start.subarray(0, end)
+          : await driver.getObjectRange(bucket, key, pos, end - 1)
       state.requests++
       if (chunk.byteLength > 0) yield chunk
       if (chunk.byteLength < end - pos) {

@@ -2,7 +2,7 @@
  * Object previews: Parquet, CSV, TSV and JSONL as tables, text and JSON as their exact source text,
  * images inline, anything else as hex. Reads are bounded and every cut is reported.
  */
-import type { ObjectStat, StorageDriver } from '../drivers/types.js'
+import type { ContentInfo, StorageDriver } from '../drivers/types.js'
 import {
   assertUnchanged,
   type Cell,
@@ -145,7 +145,7 @@ function hexDump(bytes: Uint8Array): string {
 
 function describeText(
   bytes: Uint8Array,
-  stat: ObjectStat,
+  stat: ContentInfo,
   read: { truncated: boolean; gzip: boolean },
 ): EditableText {
   const hasBom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
@@ -229,19 +229,29 @@ export async function previewObject(
 ): Promise<ObjectPreviewResult> {
   const maxRows = clampFiniteInt(opts?.maxRows, 100, 1, 10_000)
   const maxBytes = clampFiniteInt(opts?.maxBytes, 256 * 1024, 16 * 1024, MAX_TEXT_BYTES)
-  const stat = await driver.statObject(bucket, key)
-  const ref: ObjectRef = { driver, bucket, key, stat }
   const lower = key.toLowerCase()
+  const imageExt = /\.(png|jpe?g|gif|webp|svg|ico)$/.exec(lower)?.[1]
+  const first = imageExt ? MAX_IMAGE_BYTES : lower.endsWith('.gz') ? MAX_GZIP_FETCH_BYTES : maxBytes
+  // One request instead of two, and the content surely belongs to the etag.
+  const start = lower.endsWith('.parquet')
+    ? undefined
+    : await driver.getObjectStart?.(bucket, key, first)
+  const stat = start ?? (await driver.statObject(bucket, key))
+  const ref: ObjectRef = { driver, bucket, key, stat, start: start?.bytes }
   const base = { key, size: stat.size }
 
   if (lower.endsWith('.parquet') || stat.contentType?.includes('parquet')) {
     return previewParquet(ref, maxRows)
   }
 
-  const imageExt = /\.(png|jpe?g|gif|webp|svg|ico)$/.exec(lower)?.[1]
   if (imageExt || stat.contentType?.startsWith('image/')) {
     const cap = Math.min(stat.size, MAX_IMAGE_BYTES)
-    const bytes = cap > 0 ? await driver.getObjectRange(bucket, key, 0, cap - 1) : new Uint8Array(0)
+    const bytes =
+      start && start.bytes.byteLength >= cap
+        ? start.bytes
+        : cap > 0
+          ? await driver.getObjectRange(bucket, key, 0, cap - 1)
+          : new Uint8Array(0)
     const contentType = stat.contentType || IMAGE_TYPES[imageExt ?? 'jpg']!
     const truncated = bytes.byteLength < stat.size
     return {

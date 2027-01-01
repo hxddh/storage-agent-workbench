@@ -9,6 +9,19 @@
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
-    "core:window:allow-toggle-maximize"
+    "core:window:allow-toggle-maximize",
+    "allow-get-boot-error",
+    "allow-retry-sidecar",
+    "allow-set-window-theme",
+    "allow-is-window-fullscreen",
+    "allow-reveal-in-finder",
+    "allow-set-language",
+    "allow-set-menu-state",
+    "allow-set-progress",
+    "allow-set-badge",
+    "allow-notify",
+    "allow-zoom-page",
+    "allow-quit-asked",
+    "allow-quit-now"
   ]
 }

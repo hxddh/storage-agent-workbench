@@ -2,7 +2,7 @@
 import { AlertTriangle, Check, CheckCircle2, CircleHelp, Copy, XCircle } from 'lucide-react'
 import { useId, useState } from 'react'
 import { copyToClipboard, serverText } from '../api'
-import { formatBytes, type Lang } from '../i18n'
+import { formatBytes, formatCount, type Lang } from '../i18n'
 import type { ChangeStatus, ChangeView, PlanStep, RiskCode } from '../types'
 
 const SECTION_ZH: Record<string, string> = {
@@ -19,35 +19,35 @@ const STATUS: Record<ChangeStatus, { zh: string; en: string; cls: string }> = {
   pending: {
     zh: '待确认',
     en: 'Waiting',
-    cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
+    cls: 'text-amber-700 dark:text-amber-300',
   },
   applying: {
     zh: '执行中',
     en: 'Running',
-    cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
+    cls: 'text-[var(--accent-text)]',
   },
   applied: {
     zh: '已执行',
     en: 'Applied',
-    cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+    cls: 'text-emerald-700 dark:text-emerald-300',
   },
   partial: {
     zh: '部分完成',
     en: 'Partly done',
-    cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
+    cls: 'text-amber-700 dark:text-amber-300',
   },
   conflict: {
     zh: '有冲突，未执行',
     en: 'Conflict',
-    cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300',
+    cls: 'text-rose-700 dark:text-rose-300',
   },
-  failed: { zh: '失败', en: 'Failed', cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300' },
-  rejected: { zh: '已拒绝', en: 'Rejected', cls: 'bg-slate-500/12' },
-  expired: { zh: '已过期', en: 'Expired', cls: 'bg-slate-500/12' },
+  failed: { zh: '失败', en: 'Failed', cls: 'text-rose-700 dark:text-rose-300' },
+  rejected: { zh: '已拒绝', en: 'Rejected', cls: 'text-[var(--text-muted)]' },
+  expired: { zh: '已过期', en: 'Expired', cls: 'text-[var(--text-muted)]' },
   interrupted: {
     zh: '中断，结果未知',
     en: 'Interrupted',
-    cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300',
+    cls: 'text-rose-700 dark:text-rose-300',
   },
 }
 
@@ -70,6 +70,18 @@ export const ACTOR = {
   mcp: { zh: '由 MCP 客户端提议', en: 'proposed by an MCP client' },
 }
 
+/** The server writes the folder and the size into the title. */
+function deleteTitle(title: string, n: number): string {
+  const size = / \(([\d.]+ [KMGTP]?i?B)\)/.exec(title)?.[1]
+  const folder = /Delete folder (.+?) with /.exec(title)?.[1]
+  const what = `${formatCount(n)} 个对象${size ? `（${size}）` : ''}`
+  return folder ? `删除目录 ${folder}，共 ${what}` : `删除 ${what}`
+}
+function moveTitle(c: ChangeView | PlanStep): string {
+  const [, what, to] = /^(?:Undo: )?Move (.+?) from .+? to (.+)$/.exec(c.title) ?? []
+  return `移动 ${what && !/^[\d,]+ object/.test(what) ? what : `${formatCount(c.itemsTotal ?? 0)} 个对象`} 到 ${to ?? ''}`
+}
+
 export function changeTitle(lang: Lang, c: ChangeView | PlanStep): string {
   if (lang !== 'zh') return c.title
   if (c.op.kind === 'goal') return serverText(c.title)
@@ -77,10 +89,11 @@ export function changeTitle(lang: Lang, c: ChangeView | PlanStep): string {
   const n = c.itemsTotal ?? 0
   const title = {
     config: `修改${SECTION_ZH[op.section ?? ''] ?? '桶配置'}`,
-    delete: `删除 ${n} 个对象`,
+    delete: deleteTitle(c.title, n),
     undelete: `恢复 ${n} 个已删除对象`,
     abort_multiparts: `清理 ${n} 个未完成的分片上传`,
     copy: `拷贝 ${n} 个对象到 ${op.destConnectionId}/${op.destBucket}`,
+    move: moveTitle(c),
     storage_class: `将 ${n} 个对象改为 ${op.storageClass}`,
     tags: `修改标签：${op.key}`,
     folder: `新建目录 ${op.prefix}`,
@@ -100,9 +113,7 @@ export const placeText = (c: ChangeView) =>
 export function ChangeBadge(props: { lang: Lang; status: ChangeStatus }) {
   const s = STATUS[props.status]
   return (
-    <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${s.cls}`}>
-      {props.lang === 'zh' ? s.zh : s.en}
-    </span>
+    <span className={`shrink-0 text-[11px] ${s.cls}`}>{props.lang === 'zh' ? s.zh : s.en}</span>
   )
 }
 
@@ -111,8 +122,7 @@ function DiffView(props: { diff: string }) {
   return (
     <pre
       data-testid="change-diff"
-      className="max-h-64 overflow-auto rounded-xl border p-3.5 font-mono-num text-[12px] leading-relaxed"
-      style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+      className="max-h-64 overflow-auto rounded-md bg-[var(--bg-field)] px-3 py-2 font-code text-[11px] leading-relaxed"
     >
       {props.diff.split('\n').map((line, i) => (
         <div
@@ -143,7 +153,7 @@ function CopyButton(props: { lang: Lang; text: string; label: string }) {
           if (ok) setTimeout(() => setDone(false), 1500)
         })
       }
-      className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+      className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
     >
       {done ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
       {done ? (props.lang === 'zh' ? '已复制' : 'Copied') : props.label}
@@ -163,10 +173,7 @@ function Diff(props: { lang: Lang; diff: string; hcl?: string }) {
           <div className="mt-2 flex justify-end">
             <CopyButton lang={props.lang} text={props.hcl} label={zh ? '复制 HCL' : 'Copy HCL'} />
           </div>
-          <pre
-            className="mt-1 max-h-56 overflow-auto rounded-xl border p-3.5 font-mono-num text-[12px] leading-relaxed"
-            style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
-          >
+          <pre className="mt-1 max-h-56 overflow-auto rounded-md bg-[var(--bg-field)] px-3 py-2 font-code text-[11px] leading-relaxed">
             {props.hcl}
           </pre>
         </details>
@@ -177,10 +184,7 @@ function Diff(props: { lang: Lang; diff: string; hcl?: string }) {
 
 const Notes = (props: { notes: string[] }) =>
   props.notes.map((note, i) => (
-    <div
-      key={i}
-      className="rounded-xl border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-amber-800 dark:text-amber-300"
-    >
+    <div key={i} className="break-words text-amber-800 dark:text-amber-300">
       {serverText(note)}
     </div>
   ))
@@ -436,6 +440,11 @@ function PlanSteps(props: {
   const many = new Set(steps.map((s) => `${s.connectionId} / ${s.bucket}`)).size > 1
   const connections = new Set(steps.map((s) => s.connectionId)).size > 1
   const noFolderId = useId()
+  const left = inPlan.map((i) => steps[i]!)
+  const removal = left.some(
+    (s) =>
+      s.risks.length > 0 && (s.impact?.removes || s.impact?.uncounted || s.impact?.oldVersions),
+  )
 
   const toggle = (which: number[]) => {
     const out = which.every(isOut)
@@ -470,9 +479,7 @@ function PlanSteps(props: {
           : text
     return (
       shown && (
-        <span
-          className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${s.undoneBy ? STATUS.rejected.cls : cls}`}
-        >
+        <span className={`shrink-0 text-[11px] ${s.undoneBy ? STATUS.rejected.cls : cls}`}>
           {shown}
         </span>
       )
@@ -487,7 +494,7 @@ function PlanSteps(props: {
         type="button"
         onClick={() => props.onUndo!([i])}
         aria-label={zh ? `撤销 ${s.bucket}` : `Undo ${s.bucket}`}
-        className="shrink-0 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+        className="shrink-0 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
       >
         {zh ? '撤销' : 'Undo'}
       </button>
@@ -510,11 +517,8 @@ function PlanSteps(props: {
 
   return (
     <>
-      {(risky.length > 0 || open > 0) && (
-        <div
-          data-testid="plan-risks"
-          className="flex gap-2 rounded-xl border border-rose-500/30 bg-rose-500/8 px-3 py-2.5 text-rose-700 dark:text-rose-300"
-        >
+      {((groups.length > 1 && risky.length > 0) || open > 0 || (waiting && removal)) && (
+        <div data-testid="plan-risks" className="flex gap-2 text-rose-700 dark:text-rose-300">
           <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
           <div className="min-w-0 space-y-1">
             {open > 0 && (
@@ -524,13 +528,13 @@ function PlanSteps(props: {
                   : `${open} bucket${open === 1 ? ' is' : 's are'} public now${shut > 0 ? `, ${shut} only lack protection` : ''}`}
               </div>
             )}
-            {waiting && <Removal lang={lang} steps={inPlan.map((i) => steps[i]!)} />}
-            {risky.length > 0 && (
+            {waiting && <Removal lang={lang} steps={left} />}
+            {groups.length > 1 && risky.length > 0 && (
               <div className="font-semibold">
                 {zh ? `${riskyCount} 步有高风险` : `High-risk steps: ${riskyCount}`}
               </div>
             )}
-            {[...dangers.values()].map((d) => (
+            {(groups.length > 1 ? [...dangers.values()] : []).map((d) => (
               <div key={d.steps[0]} className="break-words">
                 {zh ? `第 ${ranges(d.steps)} 步` : `Step ${ranges(d.steps)}`} · {d.title}:{' '}
                 {d.codes.map((code) => RISK[code]?.[lang] ?? code).join(zh ? '，' : ', ')}
@@ -540,11 +544,7 @@ function PlanSteps(props: {
         </div>
       )}
       {waiting && empty.length > 0 && empty.length < steps.length && (
-        <div
-          data-testid="plan-no-folder"
-          className="flex items-start gap-2 rounded-xl border px-3 py-2.5"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
+        <div data-testid="plan-no-folder" className="flex items-start gap-2">
           {onDrop && (
             <input
               id={noFolderId}
@@ -561,7 +561,7 @@ function PlanSteps(props: {
           </label>
         </div>
       )}
-      <ol className="space-y-1.5">
+      <ol>
         {groups.map((g) => {
           const all = g.steps.map((i) => steps[i]!)
           const s = all[0]!
@@ -580,10 +580,8 @@ function PlanSteps(props: {
             <li
               key={g.steps[0]}
               data-testid="plan-step"
-              className={`rounded-xl border px-3 py-2.5 ${out || (single && s.status === 'dropped') ? 'opacity-50' : ''} ${
-                danger && !out ? 'border-rose-500/40' : ''
-              }`}
-              style={danger && !out ? undefined : { borderColor: 'var(--border-subtle)' }}
+              className={`border-t py-2.5 first:border-t-0 ${out || (single && s.status === 'dropped') ? 'opacity-50' : ''}`}
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
               <div className="flex items-start gap-2">
                 {box(g.steps, zh ? `执行第 ${at} 步` : `Run step ${at}`)}
@@ -743,9 +741,9 @@ function Progress(props: { lang: Lang; change: ChangeView }) {
         {zh ? `已处理 ${ended}/${run.length}` : `${ended} of ${run.length} done`}
         {failed > 0 && (zh ? `，${failed} 个没有成功` : `, ${failed} did not work`)}
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+      <div className="h-1 overflow-hidden rounded-full bg-[var(--bg-field)]">
         <div
-          className="h-full rounded-full bg-indigo-500 transition-[width]"
+          className="h-full rounded-full bg-[var(--accent)] transition-[width]"
           style={{ width: `${run.length > 0 ? (ended / run.length) * 100 : 0}%` }}
         />
       </div>
@@ -854,7 +852,16 @@ function stepCount(lang: Lang, c: ChangeView): string {
 /** The one button that says yes: for a plan it names how many steps will run. */
 export function applyLabel(lang: Lang, c: ChangeView, dropped: number[]): string {
   const zh = lang === 'zh'
-  if (c.op.kind !== 'plan') return zh ? '确认执行' : 'Apply'
+  if (c.op.kind !== 'plan') {
+    const n = formatCount(c.itemsTotal ?? 0)
+    const s = c.itemsTotal === 1 ? '' : 's'
+    // The button says what happens, so that it can be understood without the text above it.
+    if (c.op.kind === 'delete') return zh ? `删除 ${n} 个对象` : `Delete ${n} object${s}`
+    if (c.op.kind === 'move') return zh ? `移动 ${n} 个对象` : `Move ${n} object${s}`
+    if (c.op.kind === 'copy') return zh ? `拷贝 ${n} 个对象` : `Copy ${n} object${s}`
+    if (c.op.kind === 'put') return zh ? '覆盖' : 'Overwrite'
+    return zh ? '执行' : 'Apply'
+  }
   const n = (c.op.steps?.length ?? 0) - dropped.length
   return zh ? `执行 ${n} 步` : `Run ${n} step${n === 1 ? '' : 's'}`
 }
@@ -882,7 +889,7 @@ export function ChangeBody(props: {
           .join('\n')
       : c.diff
   return (
-    <div className="space-y-3 text-xs">
+    <div className="space-y-3">
       <Purpose lang={lang} change={c} />
       {plan && c.status === 'applying' && <Progress lang={lang} change={c} />}
       {c.status === 'pending' &&
@@ -891,7 +898,7 @@ export function ChangeBody(props: {
           <div
             key={i}
             data-testid={`risk-${risk.code}`}
-            className="flex gap-2 rounded-xl border border-rose-500/30 bg-rose-500/8 px-3 py-2.5 text-rose-700 dark:text-rose-300"
+            className="flex gap-2 text-rose-700 dark:text-rose-300"
           >
             <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
             <div className="min-w-0 break-words">
@@ -909,12 +916,7 @@ export function ChangeBody(props: {
         </div>
       )}
       {r && c.status !== 'pending' && (
-        <div
-          data-testid="change-receipt"
-          className={`space-y-1.5 rounded-xl border px-3 py-2.5 ${
-            bad ? 'border-rose-500/30 bg-rose-500/8' : 'border-emerald-500/30 bg-emerald-500/8'
-          }`}
-        >
+        <div data-testid="change-receipt" className="space-y-1.5">
           <div className="flex items-center gap-1.5 font-semibold">
             {bad ? (
               <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
@@ -931,15 +933,12 @@ export function ChangeBody(props: {
       {!plan && <Checks lang={lang} change={c} />}
       <Sizes lang={lang} change={c} />
       {r?.shareUrl && (
-        <div
-          className="flex items-center gap-2 rounded-xl border px-3 py-2"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
+        <div className="field items-center gap-2">
           <input
             readOnly
             value={r.shareUrl}
             aria-label={zh ? '分享链接' : 'Share link'}
-            className="min-w-0 flex-1 truncate bg-transparent font-mono-num text-[11px] outline-none"
+            className="min-w-0 flex-1 truncate bg-transparent font-code text-[11px] outline-none"
           />
           <CopyButton lang={lang} text={r.shareUrl} label={zh ? '复制' : 'Copy'} />
         </div>

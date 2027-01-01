@@ -305,7 +305,10 @@ describe('the connection that is meant', () => {
       connectionId: 'sandbox',
     })
     const step = { type: 'folder', bucket: 'prod-datalake', prefix: 'new/' }
-    const change = await propose({ goal: 'g', steps: [step] }, 'agent', undefined, 'sandbox')
+    const { change } = await propose({ goal: 'g', steps: [step] }, 'agent', {
+      current: 'sandbox',
+      allow: () => {},
+    })
     expect(change.connectionId).toBe('sandbox')
   })
 })
@@ -316,7 +319,7 @@ describe('what a change says', () => {
       parseIntent({ type: 'storage_class', items: [{ key: 'a' }], storageClass: 'IA' }),
     ).toThrow(/A step of type "storage_class" needs keys, storageClass$/)
     expect(() => parseIntent({ type: 'copy', keys: ['a'] })).toThrow(
-      /needs keys, destBucket and may have destConnectionId, destPrefix, storageClass$/,
+      /needs destBucket and may have keys, prefixes, destConnectionId, destPrefix, base, destKey, storageClass$/,
     )
     expect(() => parseIntent({ type: 'nonsense' })).toThrow(/Invalid change: type/)
   })

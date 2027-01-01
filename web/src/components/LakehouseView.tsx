@@ -1,22 +1,10 @@
-import {
-  AlertTriangle,
-  Check,
-  CheckCircle2,
-  CircleHelp,
-  Copy,
-  Database,
-  GitCommitHorizontal,
-  Layers,
-  RefreshCw,
-  Square,
-  Table2,
-} from 'lucide-react'
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { AlertTriangle, Check, CheckCircle2, CircleHelp, Copy, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, copyToClipboard, messageOf, qs, serverText } from '../api'
-import { formatBytes, type Lang, t } from '../i18n'
+import { formatBytes, formatCount, formatDateTime, type Lang, t } from '../i18n'
 import { uriSchemeOf } from '../platform'
 import type { LakehouseTableReport } from '../types'
-import { BrandMark } from './BrandMark'
+import { useShell } from './Shell'
 
 interface ApiCost {
   listCalls: number
@@ -36,7 +24,7 @@ interface LakehouseApiResponse {
 /** "12 active files (3 GB)", with unknown parts named as unknown. */
 function fileTotals(tbl: LakehouseTableReport, lang: Lang): string {
   if (tbl.activeDataFiles === undefined) return t(lang, 'filesUnknown')
-  const count = `${tbl.activeDataFiles.toLocaleString()} ${lang === 'zh' ? '个活跃文件' : 'active file(s)'}`
+  const count = `${formatCount(tbl.activeDataFiles)} ${lang === 'zh' ? '个活跃文件' : 'active file(s)'}`
   const size = tbl.activeBytes === undefined ? t(lang, 'sizeUnknown') : formatBytes(tbl.activeBytes)
   return `${count} (${size})`
 }
@@ -48,9 +36,6 @@ export function LakehouseView(props: {
   bucket: string
   prefix: string
   refreshNonce?: number
-  embedded?: boolean
-  headerLeading?: ReactNode
-  headerTrailing?: ReactNode
   onCountChange?: (count: number) => void
   onScanWholeBucket?: () => void
   onAskCopilot?: (prompt: string) => void
@@ -77,6 +62,7 @@ export function LakehouseView(props: {
 
   const uriScheme = uriSchemeOf(props.provider)
   const zh = props.lang === 'zh'
+  const { canAsk } = useShell()
 
   const load = useCallback(
     async (force = false) => {
@@ -152,66 +138,13 @@ export function LakehouseView(props: {
   }
 
   return (
-    <div className={props.embedded ? 'space-y-4' : 'flex h-full flex-col overflow-hidden'}>
-      {/* Standalone Header (omitted when embedded inside unified Insights view) */}
-      {!props.embedded && (
-        <header
-          data-tauri-drag-region="deep"
-          className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:gap-3 sm:px-5"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            {props.headerLeading}
-            <h2 className="truncate text-[13px] font-semibold tracking-[-0.015em]">
-              {t(props.lang, 'lakehouse')} · {props.bucket}
-            </h2>
-            <span
-              className="hidden truncate text-[12px] md:inline"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              Delta Lake · Apache Iceberg · Lance
-            </span>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1.5">
-            {loading ? (
-              <button
-                type="button"
-                onClick={stopScan}
-                className="btn-ghost flex items-center gap-1.5 rounded-xl border border-rose-500/30 px-3 py-1.5 text-[12px] font-medium text-rose-600 dark:text-rose-400"
-              >
-                <Square className="h-3 w-3 fill-current" />
-                {zh ? '停止' : 'Stop'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void load(true)}
-                className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium"
-                style={{ borderColor: 'var(--border-subtle)' }}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                {t(props.lang, 'scanBucket')}
-              </button>
-            )}
-            {props.headerTrailing}
-          </div>
-        </header>
-      )}
-
+    <div>
       {/* Body */}
-      <div className={props.embedded ? 'space-y-4' : 'flex-1 overflow-y-auto px-6 py-5 space-y-4'}>
+      <div className="space-y-4">
         {/* Compact API Cost & Discovery Telemetry Strip */}
         {meta?.apiCost && !loading && (
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-[12px]"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              backgroundColor: 'var(--bg-elevated)',
-              color: 'var(--text-secondary)',
-            }}
-          >
-            <div className="flex flex-wrap items-center gap-2 font-mono-num">
+          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
                 Delta · Iceberg · Lance
               </span>
@@ -233,7 +166,7 @@ export function LakehouseView(props: {
                   <span className="opacity-40">·</span>
                   <span>
                     {zh ? '读取于 ' : 'read '}
-                    {new Date(meta.readAt).toLocaleString()}
+                    {formatDateTime(meta.readAt)}
                   </span>
                 </>
               )}
@@ -254,21 +187,15 @@ export function LakehouseView(props: {
             style={{ color: 'var(--text-muted)' }}
           >
             <div className="flex items-center gap-2.5">
-              <RefreshCw className="h-4 w-4 animate-spin text-indigo-500" />
+              <RefreshCw className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
               <span>{t(props.lang, 'scanningLakehouse')}</span>
             </div>
-            <button
-              type="button"
-              onClick={stopScan}
-              className="btn-ghost flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px]"
-              style={{ borderColor: 'var(--border-subtle)' }}
-            >
-              <Square className="h-2.5 w-2.5 fill-current" />
+            <button type="button" onClick={stopScan} className="btn">
               {zh ? '停止扫描' : 'Stop scan'}
             </button>
           </div>
         ) : error ? (
-          <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl border-rose-500/25 px-6 py-12 text-center">
+          <div className="flex flex-col items-center justify-center gap-3 px-6 py-12 text-center">
             <AlertTriangle className="h-6 w-6 text-rose-500" />
             <div className="text-[13px] font-semibold text-rose-700 dark:text-rose-300">
               {zh ? '数据湖扫描失败' : 'Lakehouse inspection failed'}
@@ -276,24 +203,12 @@ export function LakehouseView(props: {
             <div className="max-w-md text-xs" style={{ color: 'var(--text-secondary)' }}>
               {error}
             </div>
-            <button
-              type="button"
-              onClick={() => void load(true)}
-              className="btn-ghost flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium"
-              style={{ borderColor: 'var(--border-subtle)' }}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
+            <button type="button" onClick={() => void load(true)} className="btn">
               {zh ? '重试扫描' : 'Retry scan'}
             </button>
           </div>
         ) : stopped && tables.length === 0 ? (
-          <div className="surface-card flex flex-col items-center justify-center gap-3 rounded-2xl px-6 py-14 text-center">
-            <div
-              className="flex h-11 w-11 items-center justify-center rounded-xl"
-              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-            >
-              <Square className="h-4 w-4" />
-            </div>
+          <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
             <div className="text-[13px] font-semibold">
               {zh ? '数据湖扫描已停止' : 'Lakehouse scan stopped'}
             </div>
@@ -302,23 +217,12 @@ export function LakehouseView(props: {
                 ? '本次 Delta / Iceberg / Lance 发现已中止，不代表桶内没有数据湖表。'
                 : 'Discovery was stopped before completion; tables may still exist in this prefix.'}
             </div>
-            <button
-              type="button"
-              onClick={() => void load(true)}
-              className="btn-primary flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
+            <button type="button" onClick={() => void load(true)} className="btn-primary">
               {zh ? '重新扫描' : 'Rescan'}
             </button>
           </div>
         ) : tables.length === 0 ? (
-          <div className="surface-card flex flex-col items-center justify-center gap-2.5 rounded-2xl py-16 text-center">
-            <div
-              className="flex h-11 w-11 items-center justify-center rounded-xl"
-              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-            >
-              <Table2 className="h-5 w-5" />
-            </div>
+          <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
             <div className="text-[13px] font-semibold">
               {meta?.scanTruncated
                 ? zh
@@ -332,11 +236,7 @@ export function LakehouseView(props: {
               {t(props.lang, meta?.scanTruncated ? 'noLakehousePartial' : 'noLakehouseHint')}
             </div>
             {props.prefix && props.onScanWholeBucket && (
-              <button
-                type="button"
-                onClick={props.onScanWholeBucket}
-                className="btn-primary mt-1 rounded-xl px-3.5 py-1.5 text-xs font-medium"
-              >
+              <button type="button" onClick={props.onScanWholeBucket} className="btn-primary">
                 {zh ? '扫描整个存储桶 →' : 'Scan entire bucket →'}
               </button>
             )}
@@ -344,26 +244,15 @@ export function LakehouseView(props: {
         ) : (
           <div className="space-y-4">
             {tables.map((tbl) => (
-              <div
-                key={`${tbl.format}-${tbl.tablePath}`}
-                className="surface-card rounded-2xl p-5 space-y-4"
-              >
+              <div key={`${tbl.format}-${tbl.tablePath}`} className="surface-card space-y-4 pt-4">
                 {/* Table Header */}
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`rounded-md px-2 py-0.5 font-mono-num text-[11px] font-semibold uppercase ${
-                          tbl.format === 'lance'
-                            ? 'bg-violet-500/14 text-violet-700 dark:text-violet-300'
-                            : tbl.format === 'delta'
-                              ? 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
-                              : 'bg-cyan-500/12 text-cyan-700 dark:text-cyan-300'
-                        }`}
-                      >
+                      <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                         {tbl.formatVersion || tbl.format}
                       </span>
-                      <h3 className="text-[14px] font-semibold tracking-tight">{tbl.tableName}</h3>
+                      <h3 className="text-base font-semibold ">{tbl.tableName}</h3>
                       {tbl.healthStatus === 'healthy' ? (
                         <span className="flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                           <CheckCircle2 className="h-3 w-3" /> {t(props.lang, 'healthy')}
@@ -386,7 +275,7 @@ export function LakehouseView(props: {
                       )}
                     </div>
                     <div
-                      className="mt-1.5 break-all font-mono-num text-[12px]"
+                      className="mt-1.5 break-all text-xs"
                       style={{ color: 'var(--text-muted)' }}
                     >
                       {uriScheme}://{tbl.bucket}/{tbl.tablePath} · {fileTotals(tbl, props.lang)}
@@ -395,7 +284,7 @@ export function LakehouseView(props: {
                         : ''}
                     </div>
                   </div>
-                  {props.onAskCopilot && (
+                  {canAsk && (
                     <button
                       type="button"
                       onClick={() => {
@@ -418,22 +307,20 @@ export function LakehouseView(props: {
                             : `Diagnose ${tbl.formatVersion || tbl.format} table ${tbl.tableName} (${uri}): ${incomplete}${fileTotals(tbl, props.lang)}, small files: ${known(tbl.smallFilesUnder32MiB)}${lanceDetail}. Provide a safe compaction and maintenance plan.`,
                         )
                       }}
-                      className="btn-ghost flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium"
-                      style={{ borderColor: 'var(--border-subtle)' }}
+                      className="btn"
                     >
-                      <BrandMark className="h-3.5 w-3.5" />
                       {t(props.lang, 'askAi')}
                     </button>
                   )}
                 </div>
 
                 {!tbl.metadataComplete && (
-                  <div className="space-y-1.5 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3.5 py-2.5 text-[12px] text-amber-900 dark:text-amber-200">
+                  <div className="space-y-1.5 text-amber-800 dark:text-amber-300">
                     <div className="font-semibold">{t(props.lang, 'metadataIncomplete')}</div>
                     {tbl.incompleteReasons.slice(0, 5).map((r, i) => (
                       <div key={i} className="break-all">
                         {t(props.lang, `why_${r.code}`)}
-                        <span className="font-mono-num opacity-75"> · {serverText(r.detail)}</span>
+                        <span className="opacity-75"> · {serverText(r.detail)}</span>
                       </div>
                     ))}
                   </div>
@@ -442,22 +329,16 @@ export function LakehouseView(props: {
                 {/* Native Lance AI-Dataset Metrics Strip */}
                 {tbl.format === 'lance' && tbl.lanceStats && (
                   <div className="space-y-3">
-                    <div
-                      className="grid grid-cols-2 gap-2.5 rounded-xl border p-3 sm:grid-cols-4"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        backgroundColor: 'var(--bg-canvas)',
-                      }}
-                    >
+                    <div className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4">
                       <div>
                         <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           {zh ? '活跃行 / 软删除' : 'Live / Deleted Rows'}
                         </div>
-                        <div className="mt-0.5 font-mono-num text-[13px] font-semibold">
-                          {tbl.lanceStats.logicalRows.toLocaleString()}
+                        <div className="mt-0.5 text-[13px] font-semibold">
+                          {formatCount(tbl.lanceStats.logicalRows)}
                         </div>
                         <div
-                          className={`font-mono-num text-[11px] ${
+                          className={`text-[11px] ${
                             tbl.lanceStats.deletionRatioPct >= 10
                               ? 'font-medium text-amber-600 dark:text-amber-400'
                               : ''
@@ -468,7 +349,7 @@ export function LakehouseView(props: {
                               : { color: 'var(--text-muted)' }
                           }
                         >
-                          {tbl.lanceStats.deletedRows.toLocaleString()} {zh ? '已删' : 'del'} (
+                          {formatCount(tbl.lanceStats.deletedRows)} {zh ? '已删' : 'del'} (
                           {tbl.lanceStats.deletionRatioPct}%)
                         </div>
                       </div>
@@ -477,13 +358,10 @@ export function LakehouseView(props: {
                         <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           {zh ? '分片 (Fragments)' : 'Fragments'}
                         </div>
-                        <div className="mt-0.5 font-mono-num text-[13px] font-semibold">
-                          {tbl.lanceStats.fragmentCount.toLocaleString()}
+                        <div className="mt-0.5 text-[13px] font-semibold">
+                          {formatCount(tbl.lanceStats.fragmentCount)}
                         </div>
-                        <div
-                          className="font-mono-num text-[11px]"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
+                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           {tbl.lanceStats.smallFragmentsUnder32MiB} {zh ? '个小分片' : 'small'} · v
                           {tbl.lanceStats.version} ({tbl.lanceStats.namingScheme.toUpperCase()})
                         </div>
@@ -493,7 +371,7 @@ export function LakehouseView(props: {
                         <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           {zh ? '向量 / 多模态列' : 'Vector & Blob Cols'}
                         </div>
-                        <div className="mt-0.5 truncate font-mono-num text-[12px] font-semibold text-violet-700 dark:text-violet-300">
+                        <div className="mt-0.5 truncate text-xs font-semibold text-[var(--accent-text)]">
                           {tbl.lanceStats.vectorColumns.length > 0
                             ? tbl.lanceStats.vectorColumns[0]
                             : zh
@@ -501,7 +379,7 @@ export function LakehouseView(props: {
                               : 'None'}
                         </div>
                         <div
-                          className="truncate font-mono-num text-[11px]"
+                          className="truncate text-[11px]"
                           style={{ color: 'var(--text-muted)' }}
                         >
                           {tbl.lanceStats.blobColumns.length > 0
@@ -515,7 +393,7 @@ export function LakehouseView(props: {
                           {zh ? '索引覆盖率' : 'Index Coverage'}
                         </div>
                         <div
-                          className={`mt-0.5 font-mono-num text-[13px] font-semibold ${
+                          className={`mt-0.5 text-[13px] font-semibold ${
                             (tbl.lanceStats.unindexedFragments ?? 0) > 0
                               ? 'text-amber-600 dark:text-amber-400'
                               : ''
@@ -531,10 +409,7 @@ export function LakehouseView(props: {
                                     : 'indices'
                               }`}
                         </div>
-                        <div
-                          className="font-mono-num text-[11px]"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
+                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           {!tbl.lanceStats.indices
                             ? zh
                               ? '索引列表未能读取'
@@ -557,17 +432,16 @@ export function LakehouseView(props: {
                     </div>
 
                     {tbl.lanceStats.indices && tbl.lanceStats.indices.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 font-mono-num text-[11px]">
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
                         {tbl.lanceStats.indices.map((idx) => (
                           <span
                             key={idx.name}
                             className={`inline-flex max-w-full flex-wrap items-center gap-1.5 break-all rounded-lg border px-2.5 py-1 ${
                               idx.unindexedFragments !== 0
                                 ? 'border-amber-500/35 bg-amber-500/[0.08] text-amber-800 dark:text-amber-200'
-                                : 'border-violet-500/25 bg-violet-500/[0.07] text-violet-800 dark:text-violet-200'
+                                : 'border-[var(--accent)] bg-[var(--accent)]/[0.07] text-[var(--accent-text)]'
                             }`}
                           >
-                            <Layers className="h-3 w-3 shrink-0" />
                             <span className="font-semibold">{idx.name}</span>
                             <span className="opacity-75">{idx.indexType}</span>
                             <span className="opacity-65">
@@ -588,10 +462,7 @@ export function LakehouseView(props: {
                 {tbl.recommendations.length > 0 && (
                   <div className="space-y-1.5">
                     {tbl.recommendations.map((rec, i) => (
-                      <div
-                        key={i}
-                        className="rounded-xl border border-amber-500/25 bg-amber-500/[0.08] px-3.5 py-2 text-[12px] text-amber-900 dark:text-amber-200"
-                      >
+                      <div key={i} className="text-amber-800 dark:text-amber-300">
                         {rec}
                       </div>
                     ))}
@@ -601,18 +472,11 @@ export function LakehouseView(props: {
                 {/* Schema + Snapshots */}
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                   <div>
-                    <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold">
-                      <Database className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold">
                       {zh ? '字段结构' : 'Schema'} ({tbl.schema.length})
                     </div>
-                    <div
-                      className="max-h-64 overflow-auto rounded-xl border"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        backgroundColor: 'var(--bg-canvas)',
-                      }}
-                    >
-                      <table className="w-full text-left font-mono-num text-[12px]">
+                    <div className="max-h-64 overflow-auto">
+                      <table className="w-full text-left text-xs">
                         <tbody>
                           {tbl.schema.map((col) => (
                             <tr
@@ -620,14 +484,12 @@ export function LakehouseView(props: {
                               className="border-b last:border-b-0"
                               style={{ borderColor: 'var(--border-subtle)' }}
                             >
-                              <td className="px-3 py-2 font-semibold text-indigo-700 dark:text-indigo-300">
+                              <td className="px-2 py-1 font-semibold text-[var(--accent-text)]">
                                 {col.name}
                               </td>
-                              <td className="px-3 py-2 text-violet-700 dark:text-violet-300">
-                                {col.type}
-                              </td>
+                              <td className="px-2 py-1 text-[var(--accent-text)]">{col.type}</td>
                               <td
-                                className="px-3 py-2 text-right text-[11px]"
+                                className="px-2 py-1 text-right text-[11px]"
                                 style={{ color: 'var(--text-muted)' }}
                               >
                                 {col.nullable ? 'nullable' : 'NOT NULL'}
@@ -640,20 +502,12 @@ export function LakehouseView(props: {
                   </div>
 
                   <div>
-                    <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold">
-                      <GitCommitHorizontal className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold">
                       {zh ? '提交快照' : 'Snapshots'} ({tbl.snapshots.length})
                     </div>
                     <div className="max-h-64 space-y-2 overflow-auto">
                       {tbl.snapshots.map((snap) => (
-                        <div
-                          key={snap.id}
-                          className="rounded-xl border px-3 py-2 font-mono-num text-[11px]"
-                          style={{
-                            borderColor: 'var(--border-subtle)',
-                            backgroundColor: 'var(--bg-canvas)',
-                          }}
-                        >
+                        <div key={snap.id} className="text-[11px]">
                           <div className="flex justify-between gap-2">
                             <span className="font-semibold text-emerald-700 dark:text-emerald-400">
                               {snap.id} · {snap.operation}
@@ -674,20 +528,16 @@ export function LakehouseView(props: {
                 {/* Safe Maintenance Commands */}
                 {tbl.safeSqlCommands.length > 0 && (
                   <div>
-                    <div className="mb-2 text-[12px] font-semibold">
+                    <div className="mb-2 text-xs font-semibold">
                       {t(props.lang, 'safeMaintenanceSql')}
                     </div>
                     <div className="space-y-1.5">
                       {tbl.safeSqlCommands.map((sql) => (
                         <div
                           key={sql}
-                          className="flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2 font-mono-num text-[12px]"
-                          style={{
-                            borderColor: 'var(--border-subtle)',
-                            backgroundColor: 'var(--bg-canvas)',
-                          }}
+                          className="flex items-center justify-between gap-2 rounded-md bg-[var(--bg-field)] px-2.5 py-1"
                         >
-                          <code className="truncate">{sql}</code>
+                          <code className="font-code truncate">{sql}</code>
                           <button
                             type="button"
                             onClick={() => {
@@ -704,7 +554,7 @@ export function LakehouseView(props: {
                                 }
                               })
                             }}
-                            className="btn-ghost shrink-0 rounded-md p-1.5"
+                            className="icon-btn"
                           >
                             {copiedSql === sql ? (
                               <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />

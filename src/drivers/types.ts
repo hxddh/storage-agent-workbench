@@ -39,6 +39,12 @@ export interface ListPage {
   truncated: boolean
 }
 
+/** What is needed to read the content. */
+export type ContentInfo = Pick<ObjectStat, 'size' | 'etag' | 'contentType' | 'contentEncoding'>
+export interface ObjectStart extends ContentInfo {
+  bytes: Uint8Array
+}
+
 export interface ObjectStat {
   key: string
   size: number
@@ -138,7 +144,8 @@ export type GovernanceSection =
 export interface BucketGovernance {
   bucket: string
   provider: CloudProvider
-  region: string
+  /** Absent when the store does not tell. */
+  region?: string
   versioning: 'Enabled' | 'Suspended' | 'Disabled' | 'Unknown'
   encryption: string
   encryptionKmsKeyId?: string
@@ -148,6 +155,11 @@ export interface BucketGovernance {
   /** The ACL also has grants that this name does not say, for example to another account. */
   aclHasMore?: boolean
   publicAccessBlock?: PublicAccessBlockConfig | null
+  /**
+   * The same setting for the whole AWS account, which counts as well. Null when the account has
+   * none, absent when it could not be read.
+   */
+  accountPublicAccessBlock?: PublicAccessBlockConfig | null
   referer?: RefererConfig | null
   policy?: Record<string, unknown> | null
   lifecycleRules: LifecycleRuleView[]
@@ -263,6 +275,11 @@ export interface StorageDriver {
     start: number,
     endInclusive: number,
   ): Promise<Uint8Array>
+  /**
+   * The first `length` bytes and what they belong to, in one request. Null when that cannot be told,
+   * as for an empty object, which has no first byte.
+   */
+  getObjectStart?(bucket: string, key: string, length: number): Promise<ObjectStart | null>
   /** `etag` is that of the content in the stream. */
   getObjectStream(bucket: string, key: string): Promise<ObjectBody>
   putObject(
@@ -315,6 +332,8 @@ export interface StorageDriver {
   ): Promise<void>
   /** Throws when the store cannot hold these rules, before anything is proposed. */
   checkLifecycle?(bucket: string, rules: LifecycleRuleView[]): void
+  /** This server said before that it has no keys to encrypt with. */
+  readonly lacksKms?: boolean
   /** `null` removes the default-encryption configuration. */
   putBucketEncryption?(bucket: string, cfg: EncryptionConfig | null): Promise<void>
   /** A standard ACL. It replaces every grant there is. */
@@ -356,6 +375,8 @@ export interface BucketInventoryConfig {
   id: string
   destinationBucket: string
   destinationPrefix: string
+  /** It is only about objects below this. */
+  sourcePrefix?: string
   format?: string
   enabled?: boolean
 }
@@ -369,6 +390,8 @@ export interface DiscoveredConnection {
   accessKeyId: string
   secretAccessKey: string
   sessionToken?: string
+  /** Set for AWS credentials: then the import refers to them, and copies no key. */
+  credentialsFrom?: string
   forcePathStyle?: boolean
   defaultBucket?: string
   detail: string

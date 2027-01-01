@@ -17,11 +17,14 @@ import {
   isWebPage,
   notAStore,
   requireEtag,
+  storageErrorStatus,
 } from './errors.js'
+import { limitedAgents } from './limits.js'
 import { tencentBucketTotals, tencentTotals } from './monitoring.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
+  chunksOf,
   clamp,
   cleanEtag,
   copyRanges,
@@ -35,6 +38,7 @@ import {
   runMultipart,
   sectionReader,
   sortVersions,
+  startOf,
   toFiniteNumber,
 } from './shared.js'
 import type {
@@ -51,6 +55,7 @@ import type {
   MultipartUploadPage,
   ObjectBody,
   ObjectEntry,
+  ObjectStart,
   ObjectStat,
   ObjectVersion,
   ObjectVersionPage,
@@ -59,8 +64,9 @@ import type {
   WritePrecondition,
 } from './types.js'
 
-/** The largest body one PUT Object or PUT Object - Copy request takes. */
-const MAX_SINGLE_BYTES = 5 * 1024 ** 3
+const UPLOAD_PART_BYTES = 8 * 1024 * 1024
+/** The largest object one PUT Object - Copy request takes. */
+const MAX_COPY_BYTES = 5 * 1024 ** 3
 
 const REGIONAL_HOST =
   /^(?:(?:cos|cos-internal|cos-dualstack)\.[a-z0-9.-]+\.(?:myqcloud\.com|tencentcos\.cn)|(?:cn-south|cn-south-2|cn-north|cn-east|cn-southwest|sg)\.myqcloud\.com)(?::\d+)?$/i
@@ -173,8 +179,12 @@ export class CosStorageDriver implements StorageDriver {
       // Otherwise the SDK strips a leading slash and acts on a different object.
       UseRawKey: true,
     })
+    const agents = limitedAgents()
     // The SDK signs header text as UTF-8; Node would send it as latin1, or refuse to.
-    cos.on('before-send' as never, (request: { headers?: Record<string, unknown> }) => {
+    cos.on('before-send' as never, (request: Record<string, any>) => {
+      if (!/^https:/i.test(request.url)) request.agent = agents.httpAgent
+      // The agent uses the proxy of the environment by itself.
+      else Object.assign(request, { agent: agents.httpsAgent, proxy: null })
       // A copy, because a retry starts from the original object again.
       request.headers = Object.fromEntries(
         Object.entries(request.headers ?? {}).map(([k, v]) => [
@@ -354,6 +364,16 @@ export class CosStorageDriver implements StorageDriver {
     return new Uint8Array(buf)
   }
 
+  async getObjectStart(bucket: string, key: string, length: number): Promise<ObjectStart | null> {
+    const res = await this.cos
+      .getObject({ ...(await this.at(bucket)), Key: key, Range: `bytes=0-${length - 1}` })
+      .catch((err: unknown) => {
+        if (storageErrorStatus(err) === 416) return null
+        throw err
+      })
+    return res && startOf(res.headers ?? {}, res.Body)
+  }
+
   async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {
     const object = { ...(await this.at(bucket)), Key: key }
     const { headers } = await this.cos.headObject(object)
@@ -382,22 +402,58 @@ export class CosStorageDriver implements StorageDriver {
   ): Promise<{ etag?: string }> {
     opts?.signal?.throwIfAborted()
     const size = body instanceof Readable ? opts?.contentLength : body.byteLength
-    if (size !== undefined && size > MAX_SINGLE_BYTES) {
-      throw new Error('Uploading objects larger than 5 GB to COS is not supported.')
+    const partSize = Math.max(UPLOAD_PART_BYTES, Math.ceil((size || 0) / 10_000))
+    const chunks = chunksOf(body instanceof Readable ? bodyStream(body, opts) : body, partSize)
+    const object = { ...(await this.at(bucket)), Key: key }
+    const Headers = { ...objectHeaders('x-cos-', opts), ...createOnly(opts) }
+    const sent = (method: 'putObject' | 'multipartUpload', part: Buffer, extra: object) =>
+      untilAborted<{ ETag: string }>(
+        this.cos[method]({
+          ...object,
+          ...extra,
+          // Only a streamed body can be aborted; a buffer is what lets the SDK retry.
+          Body: opts?.signal && part.length > 0 ? bodyStream(part, opts) : part,
+          ContentLength: part.length,
+          SkipTask: true, // the SDK's upload queue runs three uploads at a time and cannot report an abort
+        }),
+        opts?.signal,
+      )
+
+    // One request takes 5 GB at most, and a lost one starts again from the beginning.
+    const first = (await chunks.next()).value || Buffer.alloc(0)
+    const second = (await chunks.next()).value
+    opts?.signal?.throwIfAborted()
+    if (!second) {
+      const res = await sent('putObject', first, {
+        Headers,
+        onProgress: (p: { loaded: number; total?: number }) =>
+          opts?.onProgress?.(p.loaded, p.total),
+      })
+      return { etag: cleanEtag(requireEtag(res.ETag)) }
     }
-    // Only a streamed body can be aborted; a buffer is what lets the SDK retry.
-    const streamed = body instanceof Readable || (opts?.signal && body.byteLength > 0)
-    const upload = this.cos.putObject({
-      ...(await this.at(bucket)),
-      Key: key,
-      Body: streamed ? bodyStream(body, opts) : Buffer.from(body as Uint8Array),
-      ContentLength: size,
-      Headers: { ...objectHeaders('x-cos-', opts), ...createOnly(opts) },
-      SkipTask: true, // the SDK's upload queue runs three uploads at a time and cannot report an abort
-      onProgress: (p: { loaded: number; total?: number }) => opts?.onProgress?.(p.loaded, p.total),
+    const { UploadId } = await this.cos.multipartInit({ ...object, Headers })
+    let loaded = 0
+    return runMultipart({
+      parts: (async function* () {
+        yield first
+        yield second
+        yield* chunks
+      })(),
+      concurrency: 4,
+      signal: opts?.signal,
+      upload: async (part, PartNumber) => {
+        const res = await sent('multipartUpload', part, { UploadId, PartNumber })
+        loaded += part.length
+        opts?.onProgress?.(loaded, size)
+        return { PartNumber, ETag: requireEtag(res.ETag) }
+      },
+      complete: async (Parts) => {
+        const done = { ...object, UploadId, Parts, Headers: createOnly(opts) }
+        const res = await this.cos.multipartComplete(done)
+        return { etag: cleanEtag(res.ETag) }
+      },
+      abort: () => this.cos.multipartAbort({ ...object, UploadId }),
     })
-    const res = await untilAborted<{ ETag: string }>(upload, opts?.signal)
-    return { etag: cleanEtag(requireEtag(res.ETag)) }
   }
 
   async copyObject(
@@ -427,7 +483,7 @@ export class CosStorageDriver implements StorageDriver {
       CopySourceIfMatch: `"${opts?.sourceIfMatch ?? attributes.etag}"`,
     }
 
-    if (attributes.size <= MAX_SINGLE_BYTES) {
+    if (attributes.size <= MAX_COPY_BYTES) {
       // Copying an object onto itself requires "Replaced". `headers` repeats every attribute.
       const res = await this.cos.putObjectCopy({
         ...dest,
@@ -456,7 +512,12 @@ export class CosStorageDriver implements StorageDriver {
         return { PartNumber, ETag: res.ETag }
       },
       complete: async (Parts) => {
-        const res = await this.cos.multipartComplete({ ...dest, UploadId, Parts })
+        const res = await this.cos.multipartComplete({
+          ...dest,
+          UploadId,
+          Parts,
+          Headers: createOnly(opts),
+        })
         return { etag: cleanEtag(res.ETag) }
       },
       abort: () => this.cos.multipartAbort({ ...dest, UploadId }),

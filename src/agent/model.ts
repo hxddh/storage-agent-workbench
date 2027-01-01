@@ -17,72 +17,29 @@ export interface ResolvedModel {
   providerOptions?: Record<string, Record<string, any>>
 }
 
-export interface ProviderPreset {
-  id: ProviderName
-  label: string
-  defaultModel: string
-  envVar: string
-  needsKey: boolean
-  defaultBaseUrl?: string
-  hint: string
-}
-
-export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
-  {
-    id: 'anthropic',
-    label: 'Anthropic Claude',
-    defaultModel: 'claude-sonnet-4-5',
-    envVar: 'ANTHROPIC_API_KEY',
-    needsKey: true,
-    hint: 'Recommended for complex S3/IAM & lakehouse debugging',
-  },
-  {
-    id: 'openai',
-    label: 'OpenAI',
-    defaultModel: 'gpt-4.1',
-    envVar: 'OPENAI_API_KEY',
-    needsKey: true,
-    hint: 'GPT-4.1 / o3 / Codex models',
-  },
-  {
-    id: 'gemini',
-    label: 'Google Gemini',
-    defaultModel: 'gemini-2.5-pro',
-    envVar: 'GEMINI_API_KEY',
-    needsKey: true,
-    hint: 'Gemini 2.5 Pro / Flash',
-  },
-  {
-    id: 'compatible',
-    label: 'DeepSeek / OpenRouter / Ollama / Custom OpenAI-compatible',
-    defaultModel: 'qwen2.5-coder:14b',
-    envVar: 'SAGENT_API_KEY',
-    needsKey: false,
-    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
-    hint: 'Works with local Ollama (free, offline) or any OpenAI-compatible endpoint',
-  },
-]
-
 export interface WorkbenchModelPreset {
   id: string
   provider: ProviderName
   label: string
   group: 'global' | 'china' | 'local'
-  defaultModel: string
+  /** Names for when the provider's own list cannot be read. Empty: the person types one. */
   models: string[]
   baseUrl?: string
   needsKey: boolean
   hint: string
 }
 
+/**
+ * Models come and go, so what a provider offers is read from it (`verifyModelConnection`). The names
+ * here only stand in while that list cannot be read.
+ */
 export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
   {
     id: 'deepseek',
     provider: 'compatible',
     label: 'DeepSeek',
     group: 'china',
-    defaultModel: 'deepseek-chat',
-    models: ['deepseek-chat', 'deepseek-reasoner'],
+    models: ['deepseek-flash', 'deepseek-v4-pro'],
     baseUrl: 'https://api.deepseek.com/v1',
     needsKey: true,
     hint: '高性价比主力推理，填入 DeepSeek API Key 即用',
@@ -92,8 +49,7 @@ export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
     provider: 'compatible',
     label: '通义千问 Qwen (阿里云百炼)',
     group: 'china',
-    defaultModel: 'qwen-plus',
-    models: ['qwen-plus', 'qwen-max', 'qwen3-coder-plus'],
+    models: ['qwen3.7-plus', 'qwen4-max', 'qwen3.8-flash'],
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     needsKey: true,
     hint: '阿里云 DashScope 兼容接口',
@@ -103,8 +59,7 @@ export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
     provider: 'compatible',
     label: '智谱 GLM',
     group: 'china',
-    defaultModel: 'glm-4-plus',
-    models: ['glm-4-plus', 'glm-4-air'],
+    models: [],
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
     needsKey: true,
     hint: '智谱开放平台 API Key',
@@ -114,8 +69,7 @@ export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
     provider: 'compatible',
     label: '硅基流动 SiliconFlow',
     group: 'china',
-    defaultModel: 'deepseek-ai/DeepSeek-V3',
-    models: ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-Coder-32B-Instruct'],
+    models: ['deepseek-ai/DeepSeek-V4-Flash'],
     baseUrl: 'https://api.siliconflow.cn/v1',
     needsKey: true,
     hint: '国内高速聚合 DeepSeek / Qwen 模型',
@@ -125,8 +79,7 @@ export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
     provider: 'anthropic',
     label: 'Anthropic Claude',
     group: 'global',
-    defaultModel: 'claude-sonnet-4-5',
-    models: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'],
+    models: ['claude-sonnet-5-6', 'claude-opus-5-6', 'claude-haiku-5-5'],
     needsKey: true,
     hint: 'Top-tier IAM / S3 / Lakehouse reasoning',
   },
@@ -135,28 +88,25 @@ export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
     provider: 'openai',
     label: 'OpenAI',
     group: 'global',
-    defaultModel: 'gpt-4.1',
-    models: ['gpt-4.1', 'gpt-4.1-mini', 'o3'],
+    models: ['gpt-6.2-sol', 'gpt-6-luna'],
     needsKey: true,
-    hint: 'GPT-4.1 / o3 models',
+    hint: 'GPT models',
   },
   {
     id: 'gemini',
     provider: 'gemini',
     label: 'Google Gemini',
     group: 'global',
-    defaultModel: 'gemini-2.5-pro',
-    models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    models: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
     needsKey: true,
-    hint: 'Gemini 2.5 Pro / Flash',
+    hint: 'Gemini Pro / Flash',
   },
   {
     id: 'openrouter',
     provider: 'compatible',
     label: 'OpenRouter',
     group: 'global',
-    defaultModel: 'anthropic/claude-sonnet-4-5',
-    models: ['anthropic/claude-sonnet-4-5', 'openai/gpt-4.1', 'deepseek/deepseek-chat'],
+    models: [],
     baseUrl: 'https://openrouter.ai/api/v1',
     needsKey: true,
     hint: 'Single key for all global models',
@@ -166,7 +116,6 @@ export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
     provider: 'compatible',
     label: '本地 Ollama (免 Key)',
     group: 'local',
-    defaultModel: 'qwen2.5-coder:14b',
     models: ['qwen2.5-coder:14b', 'deepseek-r1:14b', 'llama3.3'],
     baseUrl: 'http://127.0.0.1:11434/v1',
     needsKey: false,
@@ -177,7 +126,6 @@ export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
     provider: 'compatible',
     label: '自定义 OpenAI 兼容网关',
     group: 'local',
-    defaultModel: 'gpt-4.1',
     models: [],
     baseUrl: 'https://your-gateway/v1',
     needsKey: true,
@@ -185,11 +133,13 @@ export const WORKBENCH_MODEL_PRESETS: readonly WorkbenchModelPreset[] = [
   },
 ]
 
+const builtIn = (id: string) => WORKBENCH_MODEL_PRESETS.find((p) => p.id === id)!.models[0]!
+
 const DEFAULT_MODELS: Record<ProviderName, string> = {
-  anthropic: 'claude-sonnet-4-5',
-  openai: 'gpt-4.1',
-  gemini: 'gemini-2.5-pro',
-  compatible: 'qwen2.5-coder:14b',
+  anthropic: builtIn('anthropic'),
+  openai: builtIn('openai'),
+  gemini: builtIn('gemini'),
+  compatible: builtIn('ollama'),
 }
 
 const localOllamaUrl = () =>
@@ -285,6 +235,28 @@ export function hasConfiguredModel(rawSpec?: string): boolean {
   return Boolean(modelAccess(parsed.provider).apiKey)
 }
 
+/** How each generation of Claude is told to think. The wrong form is refused with a 400. */
+function claudeOptions(modelId: string): ResolvedModel['providerOptions'] {
+  const id = modelId.toLowerCase()
+  if (/claude-(?:3-7|(?:sonnet|opus)-4(?:-[0-5])?(?:-\d{6,}|$))/.test(id)) {
+    return { anthropic: { thinking: { type: 'enabled', budgetTokens: 4096 } } }
+  }
+  if (!/claude-(?:\w+-4-[6-9]|[a-z]+-[5-9])/.test(id)) return undefined
+  return {
+    anthropic: {
+      thinking: {
+        type: 'adaptive',
+        display: 'summarized',
+        // These tie a thinking block to what came before it, and that changes when old results are
+        // cut or summarised.
+        ...(/-5-[1-9](?!\d)/.test(id)
+          ? { blockBinding: { prefixMismatchBehavior: 'drop_block' } }
+          : {}),
+      },
+    },
+  }
+}
+
 export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
   const parsed = parseModelSpec(rawSpec)
   if (!parsed) {
@@ -307,9 +279,7 @@ export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
       modelId,
       spec,
       model: anthropic(modelId),
-      providerOptions: /claude-(3-7|sonnet-4|opus-4)/i.test(modelId)
-        ? { anthropic: { thinking: { type: 'enabled', budgetTokens: 4096 } } }
-        : undefined,
+      providerOptions: claudeOptions(modelId),
     }
   }
 
@@ -323,6 +293,9 @@ export function resolveLanguageModel(rawSpec?: string): ResolvedModel {
       modelId,
       spec,
       model: openai(modelId),
+      // The whole conversation is sent each time. Items kept at OpenAI can expire or be switched off,
+      // and then a saved session could not be continued.
+      providerOptions: { openai: { store: false } },
     }
   }
 
@@ -359,6 +332,8 @@ export interface ModelVerifyResult {
   ok: boolean
   latencyMs: number
   models: string[]
+  /** The one of `models` to start with. */
+  defaultModel?: string
   error?: string
   hint?: string
 }
@@ -398,6 +373,103 @@ function validateModelEndpointUrl(rawUrl: string): string | null {
   return null
 }
 
+/** What can be in a model list besides models that hold a conversation. */
+const NOT_CHAT =
+  /embed|rerank|tts|whisper|image|audio|realtime|transcri|moderation|speech|dall-e|sora|veo|-live/i
+
+/** The families to start with, the best first. Of a family, the newest version is taken. */
+const FAMILIES = [
+  /(?:^|\/)claude-sonnet-[\d.-]+$/i,
+  /(?:^|\/)gpt-[\d.]+-sol$/i,
+  /(?:^|\/)gemini-[\d.]+-flash$/i,
+  /(?:^|\/)deepseek-(?:v[\d.]+-)?flash$/i,
+  /(?:^|\/)qwen[\d.]+-plus$/i,
+  /(?:^|\/)glm-[\d.]+$/i,
+  /(?:^|\/)gpt-[\d.]+$/i,
+]
+
+/** "claude-sonnet-4-5-20250929" is 4.5. */
+const versionOf = (id: string) =>
+  (id.replace(/-\d{6,}/g, '').match(/\d+/g) ?? []).slice(0, 3).map(Number)
+
+/** The model to preselect from what a provider offers. */
+export function pickModel(models: string[]): string | undefined {
+  for (const family of FAMILIES) {
+    const [newest] = models
+      .filter((id) => family.test(id))
+      .sort((a, b) => {
+        const [va, vb] = [versionOf(a), versionOf(b)]
+        const at = [0, 1, 2].find((i) => (va[i] ?? 0) !== (vb[i] ?? 0))
+        return at === undefined ? a.length - b.length : (vb[at] ?? 0) - (va[at] ?? 0)
+      })
+    if (newest) return newest
+  }
+  return models[0]
+}
+
+/** One entry of a model list. Providers and gateways name the context window differently. */
+type ListedModel = { id?: string; name?: string } & Record<string, unknown>
+const WINDOW_FIELDS = [
+  'max_input_tokens',
+  'context_window',
+  'context_length',
+  'max_model_len',
+  'inputTokenLimit',
+]
+/** Tokens a model can read, as its provider says, by provider, address and model. */
+const windows = new Map<string, number>()
+const windowKey = (provider: ProviderName, baseUrl: string, id: string) =>
+  `${provider} ${baseUrl} ${id}`
+
+function offered(
+  provider: ProviderName,
+  baseUrl: string,
+  list: ListedModel[] | undefined,
+  wanted = /./,
+): Pick<ModelVerifyResult, 'models' | 'defaultModel'> {
+  const models: string[] = []
+  for (const m of Array.isArray(list) ? list : []) {
+    const id = String(m?.id || m?.name || '').replace(/^models\//, '')
+    if (!id || !wanted.test(id) || NOT_CHAT.test(id)) continue
+    models.push(id)
+    const window = WINDOW_FIELDS.map((f) => Number(m[f])).find((n) => n > 0)
+    if (window) windows.set(windowKey(provider, baseUrl, id), window)
+  }
+  return { models, defaultModel: pickModel(models) }
+}
+
+/** For lists that do not say it. A name that is not here is not guessed at. */
+const KNOWN_WINDOWS: Array<[name: RegExp, tokens: number]> = [
+  [/claude-(?:3|(?:sonnet|opus|haiku)-4(?:[-.][0-5])?(?:-\d{6,}|$))/i, 200_000],
+  [/claude-/i, 1_000_000],
+  [/gpt-6/i, 1_000_000],
+  [/gpt-5/i, 272_000],
+  [/gpt-4\.1/i, 1_000_000],
+  [/gpt-4o|(?:^|\/)o\d/i, 128_000],
+  [/gemini-/i, 1_000_000],
+  [/deepseek-(?:flash|v[4-9])/i, 1_000_000],
+]
+const OLLAMA_WINDOW = 32_000
+const asked = new Set<string>()
+
+/** How many tokens the model can read, or undefined when nobody says so. */
+export async function contextWindow(
+  resolved: Pick<ResolvedModel, 'provider' | 'modelId'>,
+): Promise<number | undefined> {
+  const { provider, modelId } = resolved
+  const { baseUrl, apiKey } = modelAccess(provider)
+  const key = windowKey(provider, baseUrl, modelId)
+  // Ollama cuts what is too long without an error, at a size set on that computer.
+  if (baseUrl.includes(':11434')) return OLLAMA_WINDOW
+  const known = () => windows.get(key) ?? KNOWN_WINDOWS.find(([name]) => name.test(modelId))?.[1]
+  // Only gateways and local servers have names that say nothing. They are asked once.
+  if (known() === undefined && provider === 'compatible' && !asked.has(key)) {
+    asked.add(key)
+    await verifyModelConnection({ provider, apiKey, baseUrl })
+  }
+  return known()
+}
+
 /** Live connectivity & credential verification before saving user config. */
 export async function verifyModelConnection(opts: {
   provider: ProviderName
@@ -433,15 +505,23 @@ export async function verifyModelConnection(opts: {
         }
       }
       const base = rawBase || 'https://api.anthropic.com/v1'
-      const res = await fetch(`${base}/models`, {
-        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-        signal: AbortSignal.timeout(8000),
-      })
+      const page = (after = '') =>
+        fetch(`${base}/models${after}`, {
+          headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+          signal: AbortSignal.timeout(8000),
+        })
+      const res = await page()
       const latencyMs = Date.now() - started
       if (res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> }
-        const models = (data.data || []).map((m) => m.id || '').filter(Boolean)
-        return { ok: true, latencyMs, models: models.slice(0, 20) }
+        type Page = { data?: ListedModel[]; has_more?: boolean; last_id?: string }
+        const first = (await res.json().catch(() => ({}))) as Page
+        const list = first.data ?? []
+        // The first page holds the 20 newest. All others fit in a second one.
+        if (first.has_more && first.last_id) {
+          const more = await page(`?limit=1000&after_id=${encodeURIComponent(first.last_id)}`)
+          if (more.ok) list.push(...(((await more.json()) as Page).data ?? []))
+        }
+        return { ok: true, latencyMs, ...offered('anthropic', rawBase, list) }
       }
       return {
         ok: false,
@@ -472,12 +552,12 @@ export async function verifyModelConnection(opts: {
       })
       const latencyMs = Date.now() - started
       if (res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> }
-        const models = (data.data || [])
-          .map((m) => m.id || '')
-          .filter((id) => /^(gpt-|o1|o3|o4|codex)/i.test(id))
-          .slice(0, 20)
-        return { ok: true, latencyMs, models }
+        const { data } = (await res.json().catch(() => ({}))) as { data?: ListedModel[] }
+        return {
+          ok: true,
+          latencyMs,
+          ...offered('openai', rawBase, data, /^(gpt-|o\d|codex)/i),
+        }
       }
       return {
         ok: false,
@@ -499,17 +579,13 @@ export async function verifyModelConnection(opts: {
         }
       }
       const base = rawBase || 'https://generativelanguage.googleapis.com/v1beta'
-      const res = await fetch(`${base}/models?key=${encodeURIComponent(key)}`, {
+      const res = await fetch(`${base}/models?pageSize=1000&key=${encodeURIComponent(key)}`, {
         signal: AbortSignal.timeout(8000),
       })
       const latencyMs = Date.now() - started
       if (res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { models?: Array<{ name?: string }> }
-        const models = (data.models || [])
-          .map((m) => (m.name || '').replace(/^models\//, ''))
-          .filter((id) => /^gemini-/i.test(id))
-          .slice(0, 20)
-        return { ok: true, latencyMs, models }
+        const { models } = (await res.json().catch(() => ({}))) as { models?: ListedModel[] }
+        return { ok: true, latencyMs, ...offered('gemini', rawBase, models, /^gemini-/i) }
       }
       return {
         ok: false,
@@ -531,16 +607,13 @@ export async function verifyModelConnection(opts: {
     })
     const latencyMs = Date.now() - started
     if (res.ok) {
-      const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> }
-      const models = (data.data || []).map((m) => m.id || '').filter(Boolean)
-      return {
-        ok: true,
-        latencyMs,
-        models: (models.length ? models : ollamaModels).slice(0, 25),
-      }
+      const { data } = (await res.json().catch(() => ({}))) as { data?: ListedModel[] }
+      const list = offered('compatible', base, data)
+      if (list.models.length > 0) return { ok: true, latencyMs, ...list }
+      return { ok: true, latencyMs, models: ollamaModels, defaultModel: ollamaModels[0] }
     }
     if (ollamaModels.length > 0) {
-      return { ok: true, latencyMs, models: ollamaModels }
+      return { ok: true, latencyMs, models: ollamaModels, defaultModel: ollamaModels[0] }
     }
     return {
       ok: false,
@@ -569,8 +642,16 @@ export async function verifyModelConnection(opts: {
 export function isContextLengthError(err: unknown): boolean {
   if (RetryError.isInstance(err)) return isContextLengthError(err.lastError)
   if (!APICallError.isInstance(err) || ![400, 413, 422].includes(err.statusCode ?? 0)) return false
+  const words = `${err.message} ${err.responseBody ?? ''}`
+  // The limit of an answer is another one: a shorter conversation does not help.
+  if (
+    /max_(?:output_|completion_)?tokens|output tokens/i.test(words) &&
+    !/context|prompt/i.test(words)
+  ) {
+    return false
+  }
   return /context.{0,20}(?:length|window|limit|size)|(?:prompt|input|request).{0,40}too (?:long|large)|too many (?:input )?tokens|maximum.{0,40}tokens|exceeds?.{0,40}tokens/i.test(
-    `${err.message} ${err.responseBody ?? ''}`,
+    words,
   )
 }
 
@@ -599,4 +680,31 @@ export function describeModelError(err: unknown): string {
     return 'Ollama is not reachable at port 11434. Start it with "ollama serve".'
   }
   return `The AI provider returned an error: ${detail}`
+}
+
+const isMissingModel = (err: unknown): boolean => {
+  if (RetryError.isInstance(err)) return isMissingModel(err.lastError)
+  if (!APICallError.isInstance(err)) return false
+  if (err.statusCode === 404) return true
+  return (
+    [400, 403, 410, 422].includes(err.statusCode ?? 0) &&
+    /model.{0,80}(?:not exist|not found|no longer|deprecated|retired|decommissioned)/i.test(
+      `${err.message} ${err.responseBody ?? ''}`,
+    )
+  )
+}
+const NAMES_SHOWN = 12
+
+/** As `describeModelError`. When the model is gone, it also says what the provider has now. */
+export async function explainModelError(err: unknown, modelSpec?: string): Promise<string> {
+  const parsed = isMissingModel(err) && parseModelSpec(modelSpec)
+  if (!parsed) return describeModelError(err)
+  const { provider, modelId } = parsed
+  const { models } = await verifyModelConnection({ provider, ...modelAccess(provider) })
+  // The list cannot be read, or the model is in it: something else is wrong.
+  if (models.length === 0 || models.includes(modelId)) return describeModelError(err)
+  const more = models.length - NAMES_SHOWN
+  const best = pickModel(models)!
+  const names = [best, ...models.filter((m) => m !== best)].slice(0, NAMES_SHOWN).join(', ')
+  return `The AI provider no longer offers the model "${modelId}". Choose another one in Settings, or run "sagent setup". It offers: ${names}${more > 0 ? ` and ${more} more` : ''}`
 }

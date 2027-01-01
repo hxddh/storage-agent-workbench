@@ -2,7 +2,7 @@
  * The one path for every write from the UI: propose, let the person decide when it carries a risk,
  * apply, and show what really happened. Views call `useChanges()`; nothing else sends a write.
  */
-import { AlertTriangle, History, RefreshCw, RotateCcw } from 'lucide-react'
+import { AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react'
 import {
   createContext,
   type ReactNode,
@@ -43,7 +43,7 @@ import {
 } from './components/ChangeBody'
 import { Dialog } from './components/Dialog'
 import { holdPage } from './dirty'
-import type { Lang } from './i18n'
+import { formatDateTime, type Lang } from './i18n'
 import type { ChangeStatus, ChangeView, GoalInput } from './types'
 
 /** Shown before they run even without a risk: one click changes a whole bucket or many objects. */
@@ -77,15 +77,42 @@ export interface ChangeApi {
     id: string,
     buckets: Array<{ conn: string; bucket: string }>,
   ) => Promise<ChangeView | null>
-  /** Uploads one after the other; asks once for all files that would be overwritten. */
+  /** Uploads a few at a time; asks once for all files that would be overwritten. */
   upload: (
     files: UploadRequest[],
-    onProgress?: (index: number, loaded: number, total: number) => void,
+    onProgress?: (p: UploadProgress) => void,
   ) => Promise<Array<ChangeView | null>>
   /** Shows a stored change: to decide on it, or to see how it went. */
   open: (id: string) => void
   /** `steps`: only these of a plan. `dialog`: the one it was asked in. */
   undo: (id: string, steps?: number[], dialog?: number) => Promise<void>
+  /** Takes back the last thing that was done in this window. False if there is nothing. */
+  undoLast: () => boolean
+}
+
+export interface UploadProgress {
+  /** It is still being looked up which of them exist already. */
+  checking: boolean
+  done: number
+  total: number
+  bytes: number
+  totalBytes: number
+}
+
+/** More at once would not be faster: a browser opens six connections, and the page needs some. */
+const PARALLEL_UPLOADS = 4
+/** Runs `work` for each item, a few at a time, and keeps the order of the answers. */
+async function each<T, R>(items: T[], work: (item: T, i: number) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  const run = async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await work(items[i]!, i)
+    }
+  }
+  await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, run))
+  return out
 }
 
 const ChangesContext = createContext<ChangeApi | null>(null)
@@ -101,6 +128,7 @@ export const CHANGE_EVENT = 'sagent:change'
 export interface ChangeEventDetail {
   id?: string
   status?: ChangeStatus
+  title?: string
   kind?: ChangeView['op']['kind']
   /** The buckets it writes to. */
   places?: Array<{ conn: string; bucket: string }>
@@ -115,7 +143,9 @@ type Notify = (
 /** One dialog: a question somebody waits for, a stored change to decide on, or a result. */
 interface Entry {
   key: number
+  /** Empty while the server still looks up what it is about: `waiting` says what that is. */
   changes: ChangeView[]
+  waiting?: string
   /** Set while run(), plan() or upload() waits. Gets the dropped steps, or null for "no". */
   answer?: (dropped: number[] | null) => void
   dropped: number[]
@@ -141,6 +171,11 @@ export function useChangeFlow(
   const [choice, setChoice] = useState<UndoChoice | null>(null)
   /** Changes this window started in the background, to report when they end. */
   const background = useRef(new Set<string>())
+  /**
+   * What the keyboard takes back, the last one at the end. Null is a change it cannot take back,
+   * so that it never reaches past that one to an older change without a word.
+   */
+  const done = useRef<Array<string | null>>([])
   const latest = useRef({ lang, notify })
   latest.current = { lang, notify }
 
@@ -164,10 +199,21 @@ export function useChangeFlow(
     }
 
     /** After "yes" the dialog stays, busy, until its caller shows the result in it or removes it. */
-    const ask = (changes: ChangeView[]) =>
+    const ask = (changes: ChangeView[], waiting?: number) =>
       new Promise<{ key: number; dropped: number[] } | null>((resolve) => {
-        const key = push(changes, (dropped) => resolve(dropped && { key, dropped }))
+        const open = waiting !== undefined && live.current.some((e) => e.key === waiting)
+        const key = open ? waiting : push(changes)
+        patch(key, {
+          changes,
+          waiting: undefined,
+          answer: (dropped) => resolve(dropped && { key, dropped }),
+        })
       })
+
+    const remember = (c: ChangeView) => {
+      if (c.title.startsWith('Undo: ') || done.current.includes(c.id)) return
+      done.current.push(c.undoable ? c.id : null)
+    }
 
     /** Tells how a change went. `key` is its own dialog; the others are never touched. */
     const tell = (c: ChangeView, key?: number) => {
@@ -191,6 +237,7 @@ export function useChangeFlow(
         return
       }
       const ok = c.status === 'applied'
+      if (ok) remember(c)
       const plain =
         ok && !plan && c.receipt?.verified !== 'mismatch' && !c.receipt?.warnings?.length
       if (plain) {
@@ -249,12 +296,13 @@ export function useChangeFlow(
       }
     }
 
-    const decide = async (change: ChangeView, quiet?: boolean) => {
+    const decide = async (change: ChangeView, quiet?: boolean, waiting?: number) => {
       if (change.status !== 'pending') {
-        if (!(quiet && change.status === 'applied')) tell(change)
+        if (!(quiet && change.status === 'applied')) tell(change, waiting)
+        else if (waiting !== undefined) remove(waiting)
         return change
       }
-      const yes = await ask([change])
+      const yes = await ask([change], waiting)
       if (!yes) {
         // Nobody else is waiting for it, so do not leave it in the queue.
         void rejectChange(change.id).catch(() => {})
@@ -268,10 +316,29 @@ export function useChangeFlow(
       quiet?: boolean,
       /** Buckets that were left out are worth a reason each. */
       sayWhy?: boolean,
+      /** Opens the dialog at once: what it is about can take a while to count. */
+      title?: string,
     ) => {
+      let waiting: number | undefined
       try {
-        return await decide(await work(), quiet)
+        let gone = false
+        if (title) {
+          waiting = push([], () => {
+            gone = true
+          })
+          patch(waiting, { waiting: title })
+        }
+        const change = await work()
+        if (gone) {
+          void rejectChange(change.id).catch(() => {})
+          return null
+        }
+        return await decide(change, quiet, waiting)
       } catch (err) {
+        if (waiting !== undefined) {
+          if (!live.current.some((e) => e.key === waiting)) return null
+          remove(waiting)
+        }
         if (err instanceof ApiError && err.code === 'noop' && !sayWhy) {
           latest.current.notify(say('没有需要修改的内容', 'Nothing to change'))
         } else error(err)
@@ -284,8 +351,19 @@ export function useChangeFlow(
         latest.current.notify(`${key}: ${messageOf(err)}`, 'err')
         return null
       }
-      const changes: Array<ChangeView | null> = []
-      for (const f of files) {
+      const totalBytes = files.reduce((n, f) => n + f.body.size, 0)
+      let count = 0
+      const loaded = files.map(() => 0)
+      const report = (checking: boolean) =>
+        onProgress?.({
+          checking,
+          done: count,
+          total: files.length,
+          bytes: loaded.reduce((a, b) => a + b, 0),
+          totalBytes,
+        })
+      report(true)
+      const changes = await each(files, async (f) => {
         const { conn, bucket, key, baseEtag, body } = f
         const intent = {
           type: 'put' as const,
@@ -294,8 +372,13 @@ export function useChangeFlow(
           contentType: f.contentType || undefined,
           baseEtag,
         }
-        changes.push(await proposeChange({ conn, bucket, intent }).catch((err) => failed(key, err)))
-      }
+        const change = await proposeChange({ conn, bucket, intent }).catch((err) =>
+          failed(key, err),
+        )
+        count += 1
+        report(true)
+        return change
+      })
       const risky = changes.filter((c): c is ChangeView => Boolean(c?.needsConfirm))
       if (risky.length > 0) {
         const yes = await ask(risky)
@@ -306,31 +389,41 @@ export function useChangeFlow(
         // The page behind it shows the progress.
         remove(yes.key)
       }
-      const results: Array<ChangeView | null> = []
-      for (const [i, c] of changes.entries()) {
+      count = 0
+      let written = 0
+      report(false)
+      const results = await each(changes, async (c, i) => {
         const f = files[i]!
-        if (!c) {
-          results.push(null)
-          continue
-        }
-        onProgress?.(i, 0, f.body.size)
         try {
-          const done = await putChangeContent(c.id, f.body, {
+          if (!c) return null
+          const sent = await putChangeContent(c.id, f.body, {
             confirm: c.needsConfirm,
-            onProgress: (loaded, total) => onProgress?.(i, loaded, total),
+            onProgress: (bytes) => {
+              loaded[i] = Math.min(bytes, f.body.size)
+              report(false)
+            },
           })
-          if (done.status !== 'applied') {
+          if (sent.status !== 'applied') {
             // One result fits in the dialog. Several would queue up behind each other.
-            if (files.length === 1) tell(done)
-            else failed(f.key, new Error(done.receipt?.error || done.status))
-          } else if (done.receipt?.warnings?.length) {
-            latest.current.notify(`${f.key}: ${serverText(done.receipt.warnings[0]!)}`, 'err')
+            if (files.length === 1) tell(sent)
+            else failed(f.key, new Error(sent.receipt?.error || sent.status))
+          } else {
+            written += 1
+            if (files.length === 1) remember(sent)
+            if (sent.receipt?.warnings?.length) {
+              latest.current.notify(`${f.key}: ${serverText(sent.receipt.warnings[0]!)}`, 'err')
+            }
           }
-          results.push(done)
+          return sent
         } catch (err) {
-          results.push(failed(f.key, err))
+          return failed(f.key, err)
+        } finally {
+          count += 1
+          loaded[i] = f.body.size
+          report(false)
         }
-      }
+      })
+      if (files.length > 1 && written > 0) done.current.push(null)
       return results
     }
 
@@ -379,6 +472,7 @@ export function useChangeFlow(
         let change = await proposeUndo(id, opts)
         setChoice(null)
         if (key !== undefined) close(key)
+        done.current = done.current.filter((d) => d !== id)
         // Like the original change, undoing it is shown before it runs.
         if (
           !change.needsConfirm &&
@@ -386,7 +480,10 @@ export function useChangeFlow(
         ) {
           change = await applyChange(change.id, false)
         }
-        void decide(change)
+        void decide(change).then((c) => {
+          // It was not taken back after all.
+          if (!c) done.current.push(id)
+        })
         return true
       } catch (err) {
         error(err)
@@ -394,15 +491,55 @@ export function useChangeFlow(
       }
     }
 
+    const run: ChangeApi['run'] = (req, opts) => {
+      const { intent } = req
+      const title =
+        intent.type === 'delete'
+          ? say('删除', 'Delete')
+          : intent.type === 'sync' || intent.type === 'copy'
+            ? say('拷贝', 'Copy')
+            : intent.type === 'move' && !intent.destKey
+              ? say('移动', 'Move')
+              : undefined
+      return proposed(
+        () => proposeChange(req, !SHOW_FIRST.has(intent.type)),
+        opts?.quiet,
+        false,
+        title,
+      )
+    }
+
     const api: ChangeApi = {
-      run: (req, opts) =>
-        proposed(() => proposeChange(req, !SHOW_FIRST.has(req.intent.type)), opts?.quiet),
+      run,
       plan: (req) => proposed(() => proposePlan(req)),
-      goal: (goal, id, from) => proposed(() => saveGoal(goal, id, from)),
+      goal: async (goal, id, from) => {
+        const saved = await proposed(() => saveGoal(goal, id, from))
+        // A looser goal changes nothing in the buckets. Its old delete rules would go on.
+        if (saved?.status === 'applied' && saved.op.leftovers) {
+          void api.plan({
+            goal: say('移除这个目标留下的旧规则', 'Remove the old rules of this goal'),
+            steps: [{ conn: '', bucket: '', intent: { type: 'goal_leftovers', change: saved.id } }],
+          })
+        }
+        return saved
+      },
       meetGoal: (id, buckets) => proposed(() => nextFix(id, buckets), false, true),
       upload: (files, onProgress) => holdPage(() => upload(files, onProgress)),
       open,
       undo,
+      undoLast: () => {
+        const id = done.current.pop()
+        if (id) void undo(id)
+        else if (id === null) {
+          latest.current.notify(
+            say(
+              '上一步修改不能用快捷键撤销，可以到变更记录里查看',
+              'The last change cannot be undone from the keyboard. See the change history.',
+            ),
+          )
+        }
+        return id !== undefined
+      },
     }
 
     /** "Yes" in a dialog. */
@@ -415,7 +552,10 @@ export function useChangeFlow(
         (done) => {
           // It was opened to see what happens, so the result stays on screen.
           if (done.status === 'applying') tell(done, entry.key)
-          else patch(entry.key, { changes: [done], busy: false })
+          else {
+            if (done.status === 'applied') remember(done)
+            patch(entry.key, { changes: [done], busy: false })
+          }
         },
         (err) => {
           error(err)
@@ -464,10 +604,27 @@ export function useChangeFlow(
     : shown.some((c) => c.risks.length > 0)
   const places = new Set((steps ?? []).map((s) => `${s.connectionId} / ${s.bucket}`)).size
 
-  const btn = 'btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium'
-  const edge = { borderColor: 'var(--border-subtle)' }
   const dialog =
-    entry && first ? (
+    entry?.waiting && !first ? (
+      <Dialog
+        key={entry.key}
+        testId="change-dialog"
+        label={entry.waiting}
+        title={entry.waiting}
+        width="max-w-2xl"
+        onClose={() => flow.close(entry.key)}
+        footer={
+          <button type="button" onClick={() => flow.close(entry.key)} className="btn">
+            {zh ? '取消' : 'Cancel'}
+          </button>
+        }
+      >
+        <div className="flex h-24 items-center gap-2 px-5" style={{ color: 'var(--text-muted)' }}>
+          <RefreshCw className="h-4 w-4 animate-spin" />
+          {zh ? '正在核对对象数量和大小…' : 'Counting the objects and their size…'}
+        </div>
+      </Dialog>
+    ) : entry && first ? (
       <Dialog
         key={entry.key}
         testId="change-dialog"
@@ -505,8 +662,7 @@ export function useChangeFlow(
                     (err) => notify(messageOf(err), 'err'),
                   )
                 }
-                className={`${btn} mr-auto text-rose-600 dark:text-rose-400`}
-                style={edge}
+                className="btn mr-auto"
               >
                 {zh ? '拒绝' : 'Reject'}
               </button>
@@ -516,8 +672,7 @@ export function useChangeFlow(
               data-autofocus
               disabled={busy}
               onClick={() => flow.close(entry.key)}
-              className={btn}
-              style={edge}
+              className="btn"
             >
               {pending ? (zh ? '取消' : 'Cancel') : zh ? '关闭' : 'Close'}
             </button>
@@ -525,8 +680,7 @@ export function useChangeFlow(
               <button
                 type="button"
                 onClick={() => void api.undo(first.id, undefined, entry.key)}
-                className={`${btn} flex items-center gap-1.5`}
-                style={edge}
+                className="btn"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 {steps
@@ -544,9 +698,7 @@ export function useChangeFlow(
                 data-testid="change-confirm"
                 disabled={busy || entry.dropped.length === steps?.length}
                 onClick={() => flow.confirm(entry)}
-                className={`rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-60 ${
-                  danger ? 'bg-rose-600 text-white hover:bg-rose-500' : 'btn-accent'
-                }`}
+                className={danger ? 'btn-danger' : 'btn-primary'}
               >
                 {busy ? (zh ? '执行中…' : 'Applying…') : applyLabel(lang, first, entry.dropped)}
               </button>
@@ -658,21 +810,10 @@ function UndoDialog(props: UndoChoice & { lang: Lang; onClose: () => void }) {
       onClose={props.onClose}
       footer={
         <>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={props.onClose}
-            className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
+          <button type="button" disabled={busy} onClick={props.onClose} className="btn">
             {zh ? '取消' : 'Cancel'}
           </button>
-          <button
-            type="submit"
-            form="undo-form"
-            disabled={!ready}
-            className="btn-accent rounded-lg px-4 py-1.5 text-xs font-medium disabled:opacity-60"
-          >
+          <button type="submit" form="undo-form" disabled={!ready} className="btn-primary">
             {busy ? (zh ? '正在准备…' : 'Preparing…') : zh ? '查看撤销内容' : 'Show what goes back'}
           </button>
         </>
@@ -758,11 +899,11 @@ export function ChangesModal(props: { lang: Lang; onClose: () => void; notify: N
     <div
       key={c.id}
       data-testid="change-row"
-      className="flex items-center justify-between gap-3 rounded-xl border p-3 text-xs"
-      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+      className="flex items-center justify-between gap-3 border-b px-1 py-2"
+      style={{ borderColor: 'var(--border-subtle)' }}
     >
       <button type="button" onClick={() => changes.open(c.id)} className="min-w-0 flex-1 text-left">
-        <div className="flex items-center gap-2 font-semibold">
+        <div className="flex items-center gap-2">
           <span className="truncate">{changeTitle(props.lang, c)}</span>
           <ChangeBadge lang={props.lang} status={c.status} />
         </div>
@@ -770,26 +911,17 @@ export function ChangesModal(props: { lang: Lang; onClose: () => void; notify: N
           className="mt-0.5 truncate font-mono-num text-[11px]"
           style={{ color: 'var(--text-muted)' }}
         >
-          {[new Date(c.createdAt).toLocaleString(), placeText(c)].filter(Boolean).join(' · ')} ·{' '}
+          {[formatDateTime(c.createdAt), placeText(c)].filter(Boolean).join(' · ')} ·{' '}
           {ACTOR[c.actor][props.lang]}
           {c.undoneBy ? (zh ? ' · 已撤销' : ' · undone') : ''}
         </div>
       </button>
       {c.status === 'pending' ? (
-        <button
-          type="button"
-          onClick={() => changes.open(c.id)}
-          className="btn-primary shrink-0 rounded-lg px-3 py-1.5 font-medium"
-        >
+        <button type="button" onClick={() => changes.open(c.id)} className="btn-primary">
           {zh ? '查看并决定' : 'Review'}
         </button>
       ) : c.undoable ? (
-        <button
-          type="button"
-          onClick={() => void changes.undo(c.id)}
-          className="btn-ghost flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 font-medium"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
+        <button type="button" onClick={() => void changes.undo(c.id)} className="btn">
           <RotateCcw className="h-3.5 w-3.5" />
           {zh ? '撤销' : 'Undo'}
         </button>
@@ -797,7 +929,7 @@ export function ChangesModal(props: { lang: Lang; onClose: () => void; notify: N
     </div>
   )
   const heading = (text: string) => (
-    <div className="pt-1 text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+    <div className="pt-3 pb-1 text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>
       {text}
     </div>
   )
@@ -806,12 +938,7 @@ export function ChangesModal(props: { lang: Lang; onClose: () => void; notify: N
     <Dialog
       testId="changes-modal"
       label={zh ? '变更记录' : 'Changes'}
-      title={
-        <>
-          <History className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-          {zh ? '变更记录' : 'Changes'}
-        </>
-      }
+      title={zh ? '变更记录' : 'Changes'}
       subtitle={
         zh
           ? '你、Agent、MCP 和命令行做过或提议的所有修改'
@@ -820,7 +947,7 @@ export function ChangesModal(props: { lang: Lang; onClose: () => void; notify: N
       width="max-w-2xl"
       onClose={props.onClose}
     >
-      <div className="flex-1 space-y-2 overflow-y-auto p-5">
+      <div className="flex-1 overflow-y-auto px-5 py-3">
         {error ? (
           <div className="flex flex-col items-center gap-3 py-10 text-xs text-rose-600 dark:text-rose-400">
             {error}

@@ -1,8 +1,8 @@
 /** The first page: goals, all buckets, and fixing what does not meet a goal. */
 import type { Page } from '@playwright/test'
-import { changeDialog, expect, openGovernance, patchJson, test } from './fixtures.js'
+import { changeDialog, expect, nav, openGovernance, patchJson, test } from './fixtures.js'
 
-const home = (page: Page) => page.locator('nav').getByRole('button', { name: '首页' }).click()
+const home = (page: Page) => nav(page, '首页').click()
 const goal = (page: Page) => page.getByTestId('goal')
 const form = (page: Page) => page.getByTestId('goal-dialog')
 
@@ -23,7 +23,7 @@ test('starts with all buckets, their size and what they are', async ({ page, ope
   await expect(page.getByTestId('bucket-row').first()).toBeVisible()
   const rows = await page.getByTestId('bucket-row').count()
   await expect(page.getByTestId('buckets-total')).toContainText(`${rows} 个桶，合计`)
-  await expect(page.getByText('现在显示的是演示数据')).toBeVisible()
+  await expect(page.getByText('现在是演示数据')).toBeVisible()
   // Looking at the page is one round of reading, not one after the other.
   await expect(page.getByTestId('overview-progress')).toContainText('刚刚读取')
   let requests = 0
@@ -35,7 +35,7 @@ test('starts with all buckets, their size and what they are', async ({ page, ope
   // Sorting by name, then into a bucket.
   await page.getByRole('columnheader', { name: '桶' }).getByRole('button').click()
   await page.getByTestId('bucket-row').filter({ hasText: 'prod-datalake' }).click()
-  await expect(page.locator('main div.group.grid').first()).toBeVisible()
+  await expect(page.locator('main [data-row]').first()).toBeVisible()
 })
 
 test('a goal is set, met with one plan, and then kept', async ({ page, open, api }) => {
@@ -80,6 +80,14 @@ test('a goal is set, met with one plan, and then kept', async ({ page, open, api
   await expect(plan.getByTestId('risk-goal')).toBeVisible()
   await plan.getByTestId('change-confirm').click()
   await expect(goal(page)).toHaveCount(0)
+
+  // Its rule would go on deleting, so that is the next question.
+  await expect(plan).toContainText('移除这个目标留下的旧规则')
+  await expect(plan.getByTestId('change-diff')).toContainText('goal-uploads-3d')
+  await plan.getByTestId('change-confirm').click()
+  await expect
+    .poll(async () => JSON.stringify((await api.config('prod-datalake')).lifecycleRules))
+    .not.toContain('goal-')
 })
 
 test('an exception needs a reason and takes the bucket out', async ({ page, open }) => {
@@ -188,8 +196,8 @@ test('the connection check lists each read and what was answered', async ({ page
     }),
   )
   await open()
-  await page.locator('aside').getByText('bos', { exact: true }).hover()
-  await page.getByRole('button', { name: '连接体检' }).click()
+  await page.getByRole('button', { name: '连接操作: bos' }).click()
+  await page.getByRole('menuitem', { name: '连接体检' }).click()
   await expect(page.getByText('1 项读不到')).toBeVisible()
   await expect(page.getByTestId('checkup-items')).toContainText('AccessDenied: no BCM')
 })

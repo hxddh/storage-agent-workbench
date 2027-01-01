@@ -7,20 +7,24 @@ import {
   connectionsInUse,
   failuresOf,
   judge,
+  once,
   refreshOverview,
   rereadBuckets,
   storedFacts,
 } from '../goals/overview.js'
-import { sectionsToChange } from '../goals/remedy.js'
-import { covers, ruleText } from '../goals/scope.js'
-import { getGoal, storeOf } from '../goals/store.js'
+import { leftoverRules, sectionsToChange } from '../goals/remedy.js'
+import { asksOf, covers, ruleText } from '../goals/scope.js'
+import { getGoal, listGoals, storeOf } from '../goals/store.js'
+import type { Goal } from '../goals/types.js'
 import { executeOp, type Outcome } from './apply.js'
-import { sectionFrom, sectionVersion } from './config.js'
+import { sameJson, sectionFrom, sectionVersion } from './config.js'
 import { ChangeError } from './errors.js'
 import { assertSameTarget, freeze, permanent } from './freeze.js'
 import type { TransferJob } from './jobs.js'
 import { eachLimit } from './jobs.js'
-import { configOp, describeError, type Resolved, resolveIntent } from './resolve.js'
+import { configOp, describeError, moveObjects, type Resolved, resolveIntent } from './resolve.js'
+import { lookUp } from './select.js'
+import { getChange } from './store.js'
 import { groupsOf, rangesText } from './summary.js'
 import type {
   Change,
@@ -63,21 +67,39 @@ export function unitsOf(change: Change): Unit[] {
   return op.kind === 'plan' ? op.steps : [{ ...change, op }]
 }
 
+/** Buckets where a rule made for the old goal still does more than the new one asks, as last read. */
+export function leftoverPlaces(before: Goal, after: Goal | null, find = leftoverRules) {
+  const others = listGoals().filter((g) => g.id !== before.id)
+  return once(storedFacts([before]), () => false).filter((f) => {
+    if (!covers(before, f.connection, f.bucket)) return false
+    const s = f.settings
+    return s && !('error' in s) && find(before, after, f, s.lifecycleRules, others).length > 0
+  })
+}
+
 /** A goal without a bucket is about every bucket that does not meet it. */
-async function everyBucket(requests: StepRequest[], notes: string[]): Promise<StepRequest[]> {
-  const open = requests.filter((r) => r.intent.type === 'goal' && !r.bucket.trim())
-  if (open.length === 0) return requests
+async function everyBucket(asked: StepRequest[], notes: string[]): Promise<StepRequest[]> {
+  const isOpen = (r: StepRequest) =>
+    ['goal', 'goal_leftovers'].includes(r.intent.type) && !r.bucket.trim()
+  if (!asked.some(isOpen)) return asked
   await refreshOverview()
+  const requests = asked.flatMap((req) => {
+    if (req.intent.type !== 'goal_leftovers' || req.bucket.trim()) return [req]
+    const op = getChange(req.intent.change)?.op
+    if (op?.kind !== 'goal' || !op.before) return [req]
+    const places = leftoverPlaces(op.before, getGoal(op.before.id))
+    if (places.length === 0) notes.push('The goal left no rules behind.')
+    return places.map((p) => ({ ...req, connectionId: p.connection, bucket: p.bucket }))
+  })
   const out = requests.flatMap((req) => {
-    if (!open.includes(req) || req.intent.type !== 'goal') return [req]
+    if (!isOpen(req) || req.intent.type !== 'goal') return [req]
     const goal = getGoal(req.intent.goal)
     if (!goal) throw new ChangeError('not_found', `There is no goal "${req.intent.goal}".`)
     const only = req.connectionId && getDriver(req.connectionId).id
     // A connection that is named is asked itself: another one can reach the same buckets.
     const places = judge(goal, storedFacts([goal], only || undefined))
-    const scope = goal.scope.connections.map((c) => c.toLowerCase())
-    const unread = failuresOf(only ? [only] : connectionsInUse([goal])).filter(
-      (f) => scope.length === 0 || scope.includes(f.connection.toLowerCase()),
+    const unread = failuresOf(only ? [only] : connectionsInUse([goal])).filter((f) =>
+      asksOf(goal, f.connection),
     )
     for (const f of unread) {
       notes.push(`"${f.connection}" could not be read, so buckets may be missing: ${f.error}`)
@@ -154,7 +176,8 @@ export async function freezeSteps(
   signal?: AbortSignal,
 ): Promise<{ steps: PlanStep[]; notes: string[]; independent: boolean }> {
   if (asked.length === 0) throw new ChangeError('invalid', 'A plan needs at least one step.')
-  const independent = asked.every((r) => r.intent.type === 'goal')
+  // Each of them is right by itself, whatever becomes of the others.
+  const independent = asked.every((r) => ['goal', 'goal_leftovers', 'fix'].includes(r.intent.type))
   const max = independent ? MAX_GOAL_BUCKETS : MAX_STEPS
   if (asked.length > max) {
     throw new ChangeError(
@@ -438,6 +461,8 @@ export async function runSteps(
   publish: (steps: PlanStep[]) => void,
   onJob: (job: TransferJob) => void,
   independent = false,
+  /** Steps that must not run, and why. */
+  unread = new Map<number, string>(),
 ): Promise<Outcome> {
   let now = steps
   const set = (i: number, patch: Partial<PlanStep>) => {
@@ -450,7 +475,10 @@ export async function runSteps(
   const runStep = async (i: number, n: number) => {
     if (stopped) return set(i, { status: 'skipped' })
     set(i, { status: 'applying' })
-    const { status, receipt, cancelled } = await runUnit(changeId, now[i]!, { onJob })
+    const no = unread.get(i)
+    const { status, receipt, cancelled } = no
+      ? failedReceipt(new ChangeError('unreadable', no))
+      : await runUnit(changeId, now[i]!, { onJob })
     set(i, { status: status as PlanStep['status'], receipt })
     // A copy with warnings lost something, such as tags, and a later step may delete the original.
     const unproven =
@@ -514,7 +542,34 @@ export function unitBlocker({
   if (op.kind === 'delete' && !receipt?.deleted?.some((d) => d.deleteMarkerVersionId)) {
     return 'The delete markers are not known. Look under deleted objects to restore them.'
   }
+  if (op.kind === 'move' && !receipt?.moved?.length) return 'Nothing was moved.'
   return undefined
+}
+
+type Lifecycle = ConfigValues['lifecycle']
+
+/**
+ * The rules as they are now, with only those put back that this change wrote. Undefined when one of
+ * them was changed since, or when the rules cannot be told apart.
+ */
+export function rulesBack(
+  before: Lifecycle,
+  written: Lifecycle,
+  now: Lifecycle,
+): Lifecycle | undefined {
+  const byId = ({ rules }: Lifecycle) => {
+    const map = new Map(rules.map((r) => [r.id, r]))
+    return map.size === rules.length && !map.has('') ? map : undefined
+  }
+  const [b, w, n] = [byId(before), byId(written), byId(now)]
+  if (!b || !w || !n || before.transitionMinSize !== written.transitionMinSize) return undefined
+  const mine = [...new Set([...b.keys(), ...w.keys()])].filter(
+    (id) => !sameJson(b.get(id), w.get(id)),
+  )
+  if (mine.some((id) => !sameJson(w.get(id), n.get(id)))) return undefined
+  const rules = now.rules.flatMap((r) => (mine.includes(r.id) ? (b.get(r.id) ?? []) : [r]))
+  const gone = mine.flatMap((id) => (n.has(id) ? [] : (b.get(id) ?? [])))
+  return { ...now, rules: [...rules, ...gone] }
 }
 
 /** Prepares the reverse of one applied unit. Refused if someone has changed the target since. */
@@ -527,7 +582,12 @@ async function reverse(unit: Unit): Promise<PlanStep> {
   if (op.kind === 'config') {
     const gov = await driver.getBucketGovernance(bucket)
     const now = sectionFrom(gov, op.section)
-    if (sectionVersion(op.section, now) !== receipt!.observedVersion) {
+    const changed = sectionVersion(op.section, now) !== receipt!.observedVersion
+    const merged =
+      changed && op.section === 'lifecycle'
+        ? rulesBack(op.before as Lifecycle, receipt!.observed as Lifecycle, now as Lifecycle)
+        : undefined
+    if (changed && !merged) {
       throw new ChangeError(
         'conflict',
         `The ${op.section} of "${bucket}" was changed again after this. Undoing would discard that, so edit it by hand.`,
@@ -535,11 +595,40 @@ async function reverse(unit: Unit): Promise<PlanStep> {
     }
     const resolved: Resolved = {
       title,
-      op: configOp(op.section, now, op.before as ConfigValues[typeof op.section]),
-      notes: [],
+      op: configOp(op.section, now, (merged ?? op.before) as ConfigValues[typeof op.section]),
+      notes: merged
+        ? ['Other rules of this bucket were changed since. They stay as they are now.']
+        : [],
       keepsVersions: gov.versioning === 'Enabled',
     }
     return freeze(resolved, { driver, bucket })
+  }
+  if (op.kind === 'move') {
+    const to = getDriver(op.destConnectionId)
+    const moved = new Map(receipt!.moved!.map((m) => [m.key, m.etag]))
+    const notes: string[] = []
+    const there = await lookUp(to, op.destBucket, [...moved.keys()])
+    const pairs = op.items.flatMap((i) => {
+      const src = there.get(i.destKey)
+      return src && moved.has(i.destKey) && src.etag === moved.get(i.destKey)
+        ? [{ src, destKey: i.key }]
+        : []
+    })
+    if (pairs.length === 0) {
+      throw new ChangeError('conflict', 'The moved objects were changed or deleted since.')
+    }
+    if (pairs.length < moved.size) {
+      notes.push(
+        `${moved.size - pairs.length} of the moved objects were changed or deleted since and are left alone.`,
+      )
+    }
+    const back = await moveObjects(
+      { driver: to, bucket: op.destBucket },
+      { driver, bucket },
+      pairs,
+      { notes, title: () => title },
+    )
+    return freeze(back, { driver: to, bucket: op.destBucket })
   }
   const markers = (receipt?.deleted ?? []).flatMap((d) =>
     d.deleteMarkerVersionId ? [[d.key, d.deleteMarkerVersionId] as const] : [],
@@ -586,9 +675,9 @@ export async function reverseUnits(
     try {
       found.push({ i, step: { ...(await reverse(unit)), reverses: i } })
     } catch (err) {
-      if (!(err instanceof ChangeError)) throw err
+      // One bucket that is gone or cannot be read must not hold all the others.
       refused ??= err
-      notes.push(`Not undone: ${unit.title}. ${err.message}`)
+      notes.push(`Not undone: ${unit.title}. ${describeError(err)}`)
     }
   })
   if (found.length === 0) throw refused ?? nothingLeft(notes)

@@ -2,14 +2,24 @@
 import { createHash } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
 import { classifyStorageError, isNotFound } from '../drivers/errors.js'
-import type { ObjectStat, StorageDriver, WritePrecondition } from '../drivers/types.js'
+import type {
+  ObjectStat,
+  ObjectVersion,
+  StorageDriver,
+  WritePrecondition,
+} from '../drivers/types.js'
 import { matchesWritten, sectionFrom, sectionVersion, writeSection } from './config.js'
 import { ChangeError } from './errors.js'
 import { eachLimit, jobs, type TransferJob } from './jobs.js'
-import { assertNoSuchBucket, describeError, statOrNull } from './resolve.js'
+import { assertNoSuchBucket, describeError } from './resolve.js'
+import { statOrNull, versionsOf } from './select.js'
 import type { ChangeReceipt, ChangeStatus, CopyItem, SingleOp } from './types.js'
 
 const PARALLEL_WRITES = 6
+/** What the store does by itself, without the bytes passing through here. */
+const PARALLEL_REQUESTS = 16
+/** From so many objects on, a delete takes long enough to show progress and a way to stop it. */
+const LONG = 200
 const MAX_REPORTED_PROBLEMS = 200
 const VERIFY_DELAYS_MS = [0, 300, 1000, 2500]
 
@@ -113,14 +123,15 @@ async function checkDestination(
 /**
  * Runs one object write. A lost answer, or a retry the SDK made after one, looks like a failure or a
  * conflict although the object was stored, so look before saying so. `ours` proves it is our write.
+ * Returns the ETag of what was written.
  */
 async function writeObject(
   at: { driver: StorageDriver; bucket: string; key: string; before: ObjectStat | null },
   write: () => Promise<unknown>,
   ours: (now: ObjectStat) => boolean,
-): Promise<void> {
+): Promise<string | undefined> {
   try {
-    await write()
+    return ((await write()) as { etag?: string } | undefined)?.etag
   } catch (err) {
     const kind = classifyStorageError(err)
     if (err instanceof ChangeError || kind === 'forbidden' || kind === 'not_found') throw err
@@ -128,7 +139,7 @@ async function writeObject(
     if (now === undefined) {
       throw new Error(`${describeError(err)} It is unknown whether it was written.`)
     }
-    if (now && ours(now)) return
+    if (now && ours(now)) return now.etag
     const same =
       now?.etag === at.before?.etag &&
       now?.lastModified === at.before?.lastModified &&
@@ -234,9 +245,26 @@ async function latestMarker(
   return page?.versions.find((v) => v.key === key && v.isLatest && v.isDeleteMarker)?.versionId
 }
 
+/** A running job, for work that takes time. */
+interface Watch {
+  job: TransferJob
+  signal: AbortSignal
+}
+const BATCH = 1000
+
+/** What a person stopped says so, unless everything was done already. */
+function stopped(out: Outcome, tally: Tally, signal?: AbortSignal): Outcome {
+  if (!signal?.aborted) return out
+  if (out.status !== 'applied') {
+    out.receipt.error = `Cancelled: ${tally.done} of ${tally.total} were written.`
+  }
+  return { ...out, cancelled: true }
+}
+
 async function applyDelete(
   op: Extract<SingleOp, { kind: 'delete' }>,
   { driver, bucket }: ApplyContext,
+  watch?: Watch,
 ): Promise<Outcome> {
   // The person confirmed a delete that can be undone. Without versions it would be permanent.
   if (
@@ -250,8 +278,24 @@ async function applyDelete(
     )
   }
   const tally = new Tally(op.items.length)
-  const ready: typeof op.items = []
-  await eachLimit(op.items, 12, async (item) => {
+  const deleted: NonNullable<ChangeReceipt['deleted']> = []
+  // Each batch is checked right before it goes, so that the last one is not judged by old facts.
+  for (let i = 0; i < op.items.length && !watch?.signal.aborted; i += BATCH) {
+    await deleteBatch(op.items.slice(i, i + BATCH), op, { driver, bucket }, tally, deleted)
+    if (watch) jobs.progress(watch.job, { itemsDone: tally.done })
+  }
+  return stopped(tally.outcome({ deleted }), tally, watch?.signal)
+}
+
+async function deleteBatch(
+  items: Extract<SingleOp, { kind: 'delete' }>['items'],
+  op: Extract<SingleOp, { kind: 'delete' }>,
+  { driver, bucket }: Pick<ApplyContext, 'driver' | 'bucket'>,
+  tally: Tally,
+  deleted: NonNullable<ChangeReceipt['deleted']>,
+): Promise<void> {
+  const ready: typeof items = []
+  await eachLimit(items, PARALLEL_REQUESTS, async (item) => {
     // An explicit version never changes, so only current objects need the check.
     if (item.versionId) return void ready.push(item)
     try {
@@ -263,7 +307,6 @@ async function applyDelete(
       tally.problem(item.key, 'error', describeError(err))
     }
   })
-  const deleted: NonNullable<ChangeReceipt['deleted']> = []
   if (ready.length > 0) {
     const requested = ready.map((i) => ({
       key: i.key,
@@ -271,7 +314,7 @@ async function applyDelete(
       ...(!i.versionId && i.etag ? { ifMatch: i.etag } : {}),
     }))
     const res = await driver.deleteObjects(bucket, requested)
-    tally.done = res.deleted
+    tally.done += res.deleted
     for (const i of res.items) {
       // Without versioning Enabled the marker replaces the last version, so nothing can be restored.
       const marker = i.deleteMarkerVersionId === 'null' ? undefined : i.deleteMarkerVersionId
@@ -297,48 +340,52 @@ async function applyDelete(
       tally.problem(e.key, /precondition/i.test(e.message) ? 'conflict' : 'error', e.message)
     }
   }
-  return tally.outcome({ deleted })
 }
 
 async function applyUndelete(
   op: Extract<SingleOp, { kind: 'undelete' }>,
   { driver, bucket }: ApplyContext,
+  watch?: Watch,
 ): Promise<Outcome> {
   const tally = new Tally(op.items.length)
-  await eachLimit(op.items, PARALLEL_WRITES, (item) =>
-    guard(tally, item.key, async () => {
-      // Deleting a version is permanent, so prove again that each one is a delete marker.
-      const markers = new Set<string>()
-      let latest: string | undefined
-      let cursor: string | undefined
-      do {
-        const page = await driver.listObjectVersions(bucket, { prefix: item.key, cursor })
-        for (const v of page.versions) {
-          if (v.key !== item.key) continue
-          if (v.isDeleteMarker) markers.add(v.versionId)
-          if (v.isLatest) latest = v.versionId
-        }
-        cursor =
-          page.truncated && !page.versions.some((v) => v.key !== item.key)
-            ? page.nextCursor
-            : undefined
-      } while (cursor)
-      if (
-        !item.markerVersionIds.every((id) => markers.has(id)) ||
-        !item.markerVersionIds.includes(latest ?? '')
-      )
-        throw new ChangeError('conflict', CHANGED)
-      const res = await driver.deleteObjects(
-        bucket,
-        item.markerVersionIds.map((versionId) => ({ key: item.key, versionId })),
-      )
-      if (res.errors[0]) throw new Error(res.errors[0].message)
-      if (!(await statOrNull(driver, bucket, item.key))) {
-        throw new Error('The delete markers were removed, but the object is still not visible.')
-      }
-    }),
+  for (let at = 0; at < op.items.length && !watch?.signal.aborted; at += BATCH) {
+    const batch = op.items.slice(at, at + BATCH)
+    const versions = await versionsOf(
+      driver,
+      bucket,
+      batch.map((i) => i.key),
+    )
+    await eachLimit(batch, PARALLEL_REQUESTS, (item) =>
+      guard(tally, item.key, () =>
+        undeleteOne(item, versions.get(item.key) ?? [], { driver, bucket }),
+      ),
+    )
+    if (watch) jobs.progress(watch.job, { itemsDone: tally.done })
+  }
+  return stopped(tally.outcome(), tally, watch?.signal)
+}
+
+/** Deleting a version is permanent, so each one is proved again to be a delete marker. */
+async function undeleteOne(
+  item: { key: string; markerVersionIds: string[] },
+  versions: ObjectVersion[],
+  { driver, bucket }: Pick<ApplyContext, 'driver' | 'bucket'>,
+): Promise<void> {
+  const markers = new Set(versions.flatMap((v) => (v.isDeleteMarker ? [v.versionId] : [])))
+  const latest = versions.find((v) => v.isLatest)?.versionId
+  if (
+    !item.markerVersionIds.every((id) => markers.has(id)) ||
+    !item.markerVersionIds.includes(latest ?? '')
   )
-  return tally.outcome()
+    throw new ChangeError('conflict', CHANGED)
+  const res = await driver.deleteObjects(
+    bucket,
+    item.markerVersionIds.map((versionId) => ({ key: item.key, versionId })),
+  )
+  if (res.errors[0]) throw new Error(res.errors[0].message)
+  if (!(await statOrNull(driver, bucket, item.key))) {
+    throw new Error('The delete markers were removed, but the object is still not visible.')
+  }
 }
 
 function limitBody(
@@ -504,7 +551,9 @@ async function copyOne(
   { driver, bucket, connect }: ApplyContext,
   tally: Tally,
   signal: AbortSignal,
-): Promise<void> {
+  /** Of the original, when it is to be kept. */
+  acl?: string,
+): Promise<string | undefined> {
   const dest = connect(op.destConnectionId)
   const source = await statOrNull(driver, bucket, item.key)
   if (!source || (item.etag && source.etag !== item.etag)) {
@@ -530,9 +579,11 @@ async function copyOne(
         ...condition,
         sourceIfMatch: source.etag,
         storageClass,
+        ...(acl ? { acl } : {}),
       })
-    await writeObject(at, copy, ours)
-    return warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
+    const written = await writeObject(at, copy, ours)
+    await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
+    return written
   }
   if (source.tagsUnreadable) tally.warn(`${item.key}: tags could not be read and were not copied.`)
   if (Object.keys(source.native ?? {}).some((k) => /^(expires|websiteredirect)/i.test(k))) {
@@ -564,12 +615,98 @@ async function copyOne(
         tags: source.tags,
         storageClass,
       })
-    await writeObject(at, put, ours)
+    const written = await writeObject(at, put, ours)
     await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
+    return written
   } finally {
     signal.removeEventListener('abort', stop)
     stream.destroy()
   }
+}
+
+/**
+ * Copies, looks at the copy, and only then deletes the original. Whatever goes wrong before that
+ * leaves the original where it was, and each object is either moved or not.
+ */
+async function moveOne(
+  item: CopyItem,
+  op: Extract<SingleOp, { kind: 'move' }>,
+  ctx: ApplyContext,
+  tally: Tally,
+  signal: AbortSignal,
+  moved: NonNullable<ChangeReceipt['moved']>,
+): Promise<void> {
+  const { driver, bucket } = ctx
+  const dest = ctx.connect(op.destConnectionId)
+  const sameBucket = dest.id === driver.id && op.destBucket === bucket
+  const source = await statOrNull(driver, bucket, item.key)
+  if (!source || source.etag !== item.etag) throw new ChangeError('conflict', SOURCE_CHANGED)
+  const acl = await driver.getObjectAcl(bucket, item.key).catch(() => undefined)
+  const kept = 'It stays where it is.'
+  if (acl === 'custom' || (acl && !sameBucket)) {
+    throw new ChangeError(
+      'unsupported',
+      `It has access settings (ACL) of its own, which a move would lose. ${kept}`,
+    )
+  }
+  if (acl === undefined) {
+    tally.warn(
+      'The access settings (ACL) of some objects could not be read. If they had their own, those are now reset.',
+    )
+  }
+  const other = dest.id !== driver.id
+  const lost = Object.keys(source.native ?? {}).some((k) => /^(expires|websiteredirect)/i.test(k))
+  if (other && (source.tagsUnreadable || lost)) {
+    throw new ChangeError(
+      'unsupported',
+      source.tagsUnreadable
+        ? `Its tags could not be read, so a move would lose them. ${kept}`
+        : `Its expiry date or website redirect cannot be copied, so a move would lose them. ${kept}`,
+    )
+  }
+  const own = new Tally(1)
+  const written = await copyOne(
+    item,
+    { ...op, kind: 'copy', skipped: 0 },
+    ctx,
+    own,
+    signal,
+    sameBucket ? (acl ?? undefined) : undefined,
+  )
+  const copy = await statOrNull(dest, op.destBucket, item.destKey)
+  const kms = (o: ObjectStat) => (o.native as { SSEKMSKeyId?: string } | undefined)?.SSEKMSKeyId
+  // Only then are both ETags sums of the content.
+  const plain = (o: ObjectStat) => o.native && !kms(o) && isMd5(o.etag)
+  const why = !copy
+    ? 'The copy could not be found afterwards.'
+    : copy.size !== source.size ||
+        (plain(copy) && plain(source) && copy.etag !== source.etag) ||
+        (written && copy.etag && copy.etag !== written)
+      ? 'The copy does not look like the original.'
+      : kms(source) && !kms(copy)
+        ? 'The original is encrypted with a KMS key and the copy is not.'
+        : undefined
+  if (why) throw new Error(`${why} The original was not deleted, so both are there.`)
+  const now = await statOrNull(driver, bucket, item.key)
+  if (now && now.etag !== source.etag) {
+    throw new ChangeError(
+      'conflict',
+      'It was changed while it was copied. The original was not deleted, so both are there.',
+    )
+  }
+  if (now) {
+    const res = await driver.deleteObjects(bucket, [
+      { key: item.key, ...(source.etag ? { ifMatch: source.etag } : {}) },
+    ])
+    const left = res.errors[0]
+    // A lost answer looks like a failure, so look.
+    if (left && (await statOrNull(driver, bucket, item.key)) !== null) {
+      throw new Error(
+        `It was copied, but the original could not be deleted, so both are there: ${left.message}`,
+      )
+    }
+  }
+  moved.push({ key: item.destKey, etag: copy!.etag })
 }
 
 async function applyBatch<T extends { key: string; size: number }>(
@@ -577,9 +714,10 @@ async function applyBatch<T extends { key: string; size: number }>(
   job: TransferJob,
   signal: AbortSignal,
   one: (item: T, tally: Tally) => Promise<void>,
+  parallel = PARALLEL_WRITES,
 ): Promise<Outcome> {
   const tally = new Tally(items.length)
-  await eachLimit(items, PARALLEL_WRITES, async (item) => {
+  await eachLimit(items, parallel, async (item) => {
     if (signal.aborted) return
     const before = tally.done
     await guard(tally, item.key, () => one(item, tally))
@@ -587,12 +725,7 @@ async function applyBatch<T extends { key: string; size: number }>(
       jobs.progress(job, { itemsDone: tally.done, bytesDone: job.bytesDone + item.size })
     }
   })
-  const out = tally.outcome()
-  if (!signal.aborted) return out
-  if (out.status !== 'applied') {
-    out.receipt.error = `Cancelled: ${tally.done} of ${tally.total} were written.`
-  }
-  return { ...out, cancelled: true }
+  return stopped(tally.outcome(), tally, signal)
 }
 
 /** Runs `work` as a visible job whose final state always matches the receipt. */
@@ -658,7 +791,7 @@ export async function executeOp(
     kind,
     changeId: change.id,
     title: change.title,
-    source: kind === 'copy' ? `${driver.id}/${bucket}` : undefined,
+    source: kind === 'copy' || kind === 'move' ? `${driver.id}/${bucket}` : undefined,
     destination,
     itemsTotal: items.length,
     itemsDone: 0,
@@ -670,9 +803,16 @@ export async function executeOp(
     case 'config':
       return applyConfig(op, ctx)
     case 'delete':
-      return applyDelete(op, ctx)
-    case 'undelete':
-      return applyUndelete(op, ctx)
+    case 'undelete': {
+      const run = (watch?: Watch) =>
+        op.kind === 'delete' ? applyDelete(op, ctx, watch) : applyUndelete(op, ctx, watch)
+      if (op.items.length < LONG) return run()
+      const kind = op.kind === 'delete' ? 'delete' : 'restore'
+      const init = job(kind, `${driver.id}/${bucket}`, [])
+      return asJob(ctx, { ...init, itemsTotal: op.items.length }, (j, signal) =>
+        run({ job: j, signal }),
+      )
+    }
     case 'abort_multiparts': {
       const tally = new Tally(op.uploads.length)
       await eachLimit(op.uploads, PARALLEL_WRITES, (u) =>
@@ -693,8 +833,25 @@ export async function executeOp(
     case 'copy': {
       const init = job('copy', `${op.destConnectionId}/${op.destBucket}`, op.items)
       return asJob(ctx, { ...init, skipped: op.skipped }, (j, signal) =>
-        applyBatch(op.items, j, signal, (item, tally) => copyOne(item, op, ctx, tally, signal)),
+        applyBatch(op.items, j, signal, async (item, tally) => {
+          await copyOne(item, op, ctx, tally, signal)
+        }),
       )
+    }
+    case 'move': {
+      const init = job('move', `${op.destConnectionId}/${op.destBucket}`, op.items)
+      const moved: NonNullable<ChangeReceipt['moved']> = []
+      return asJob(ctx, init, async (j, signal) => {
+        const out = await applyBatch(
+          // The marker of a folder goes last, so that a folder is there as long as something is in it.
+          [...op.items].sort((a, b) => Number(a.key.endsWith('/')) - Number(b.key.endsWith('/'))),
+          j,
+          signal,
+          (item, tally) => moveOne(item, op, ctx, tally, signal, moved),
+          op.destConnectionId === driver.id ? PARALLEL_REQUESTS : PARALLEL_WRITES,
+        )
+        return { ...out, receipt: { ...out.receipt, moved } }
+      })
     }
     case 'storage_class':
       return asJob(ctx, job('storage-class', `${driver.id}/${bucket}`, op.items), (j, signal) =>
@@ -780,6 +937,8 @@ export async function executeOp(
       }))
   }
 }
+
+const isMd5 = (etag?: string) => Boolean(etag && /^[0-9a-f]{32}$/i.test(etag))
 
 const sorted = (tags: Record<string, string>) =>
   Object.entries(tags).sort(([a], [b]) => (a < b ? -1 : 1))

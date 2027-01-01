@@ -1,7 +1,9 @@
 /** Modal shell: backdrop, title, focus trap, focus return, and Esc for the topmost dialog only. */
+
 import { X } from 'lucide-react'
 import { type ReactNode, useEffect, useRef } from 'react'
 import { serverText } from '../api'
+import { isComposing } from '../platform'
 
 const stack: symbol[] = []
 /** A button that is disabled while it works loses the focus before its dialog opens. */
@@ -29,10 +31,12 @@ export function Dialog(props: {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const closable = props.closable !== false
   const live = useRef({ close: props.onClose, closable })
+  const self = useRef<symbol | null>(null)
   live.current = { close: props.onClose, closable }
 
   useEffect(() => {
     const me = Symbol('dialog')
+    self.current = me
     stack.push(me)
     const active = document.activeElement as HTMLElement | null
     const before = active && active !== document.body ? active : lastFocused
@@ -44,7 +48,7 @@ export function Dialog(props: {
     const onKey = (e: KeyboardEvent) => {
       if (stack.at(-1) !== me) return
       if (e.key === 'Escape') {
-        if (e.isComposing) return
+        if (isComposing(e)) return
         e.preventDefault()
         e.stopPropagation()
         if (live.current.closable) live.current.close()
@@ -84,10 +88,20 @@ export function Dialog(props: {
     }
   }, [])
 
+  // The answers can come after the dialog, which opens at once.
+  useEffect(() => {
+    const at = document.activeElement
+    if (stack.at(-1) !== self.current || (at !== panelRef.current && at !== document.body)) return
+    panelRef.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus()
+  })
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 dark:bg-black/45"
-      onClick={closable ? props.onClose : undefined}
+      onClick={(e) => {
+        // The second click of a double click was meant for what the dialog came up over.
+        if (closable && e.detail < 2) props.onClose()
+      }}
     >
       <div
         ref={panelRef}
@@ -105,9 +119,7 @@ export function Dialog(props: {
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="min-w-0">
-            <div className="flex items-center gap-2 text-[14px] font-semibold tracking-tight">
-              {props.title}
-            </div>
+            <div className="flex items-center gap-2 text-base font-semibold ">{props.title}</div>
             {props.subtitle && (
               <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                 {props.subtitle}

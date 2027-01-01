@@ -28,6 +28,65 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['expired', '已过期'],
   ['interrupted', '已中断'],
 
+  [
+    'This connection has no server address. Enter it in the connection settings.',
+    '这个连接没有填服务器地址。请在连接设置里填写。',
+  ],
+  [
+    'Enter the address of the server, for example http://127.0.0.1:9000.',
+    '请填写服务器地址，例如 http://127.0.0.1:9000。',
+  ],
+  ['{} does not answer.', '$1 没有响应。'],
+  ['{} sent and took nothing for {} seconds.', '$1 已有 $2 秒没有收发任何数据。'],
+  [
+    '{} serves only the bucket "{}". Connect without an address, or with the domain of the other bucket, to use others.',
+    '$1 只对应存储桶 "$2"。要用别的桶，请新建一个不填地址的连接，或填那个桶自己的域名。',
+  ],
+  [
+    'This address is no address of OSS itself, so it must be a domain that is bound to one bucket. Enter the name of that bucket as the default bucket.',
+    '这不是 OSS 自己的地址，所以应当是绑定到某个桶的自定义域名。请把那个桶的名称填为默认存储桶。',
+  ],
+  [
+    'Alibaba Cloud does not let this account read or write objects in mainland China over the public address of OSS. This is so for accounts that started to use OSS after 20 March 2025. Bind a domain of your own to the bucket in the OSS console. Then enter that domain as the address of the connection, and the bucket as its default bucket. A domain that begins with "oss" is taken for an address of OSS itself.',
+    '阿里云不允许这个账号通过 OSS 的公网默认域名读写中国内地的对象，2025 年 3 月 20 日之后开通 OSS 的账号都是这样。请在 OSS 控制台给这个桶绑定你自己的域名，然后把该域名填为连接地址，把这个桶填为默认存储桶。以“oss”开头的域名会被当作 OSS 自己的地址。',
+  ],
+  [
+    'This connection uses the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY of the environment, and they are not set now.',
+    '这个连接使用环境变量 AWS_ACCESS_KEY_ID 和 AWS_SECRET_ACCESS_KEY，但它们现在没有设置。',
+  ],
+  [
+    'The AWS profile "{}" on this computer gives no credentials now. If it signs in with SSO, run "aws sso login --profile {}".',
+    '本机的 AWS 配置 "$1" 现在拿不到凭证。如果它用 SSO 登录，请运行 "aws sso login --profile $2"。',
+  ],
+  [
+    'Block Public Access of the AWS account protects this bucket',
+    'AWS 账号级的公共访问阻止保护着这个桶',
+  ],
+  [
+    'The bucket does not have all four protections itself, but those of the account apply to it. It could become public if they are turned off for the account.',
+    '桶本身没有把四项保护全部打开，但账号级的设置对它同样生效。如果账号级设置被关闭，这个桶就可能变成公开。',
+  ],
+  [
+    'Nothing to do while the setting of the account stays on.',
+    '只要账号级设置保持开启，就不需要处理。',
+  ],
+  [
+    'Policy statement {} allows everyone, but it has no effect',
+    '策略语句 $1 允许所有人访问，但目前不生效',
+  ],
+  [
+    'Block Public Access of the AWS account keeps everyone outside this account out. The statement would work again if that is turned off.',
+    'AWS 账号级的公共访问阻止把账号以外的人都挡住了。如果它被关闭，这条语句会重新生效。',
+  ],
+  [
+    'Remove the statement if nobody outside the account needs it.',
+    '如果账号以外没有人需要它，请删除这条语句。',
+  ],
+  [
+    'This server said that it has no keys to encrypt with. Set up a KMS for the server first.',
+    '这台服务器表示没有可用的加密密钥。请先为服务器配置 KMS。',
+  ],
+
   // Parts of a plan, and what a lifecycle rule would do. Before the sentences they contain.
   ['Left out for "{}": {*}', '"$1" 有一步已略过：$2'],
   ['Step {}, {}: {*}', '第 $1 步（$2）：$3'],
@@ -70,6 +129,11 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['{} per 1,000 objects, an unverified estimate', '每 1,000 个对象 $1（估算，未核实）'],
   ['{} per 1,000 objects', '每 1,000 个对象 $1'],
   ['the total is not known', '总费用未知'],
+  ['This download is no longer there. Start it again.', '这个下载已经失效，请重新开始。'],
+  [
+    'This server has no key service (KMS), so it cannot encrypt by default.',
+    '这台服务器没有密钥服务（KMS），不能默认加密。',
+  ],
   ['its request fee is not known here', '这里不知道它的请求费'],
   ['every object is billed for at least {} days', '每个对象至少按 $1 天计费'],
   ['objects under {} KiB are billed as that size', '不足 $1 KiB 的对象按这个大小计费'],
@@ -155,7 +219,7 @@ const TEXT: Array<[en: string, zh: string]> = [
     '至少要有一个对象，对象名不能为空。',
   ],
   [
-    '{} objects is more than one change can hold ({}). Split it, or use sync for a whole prefix.',
+    '{} objects is more than one change can hold ({}). Split it, or use a lifecycle rule for a whole folder.',
     '$1 个对象超过了一次变更的上限（$2 个）。请分几次做，或对整个前缀使用同步。',
   ],
   ['None of these objects exist.', '这些对象都不存在。'],
@@ -379,6 +443,14 @@ const TEXT: Array<[en: string, zh: string]> = [
   [
     'The AI provider does not have this model ({}). Pick another one.',
     'AI 服务商没有这个模型（$1），请换一个。',
+  ],
+  [
+    'The AI provider no longer offers the model "{}". Choose another one in Settings, or run "sagent setup". It offers: {} and {} more',
+    'AI 服务商已经不提供模型 "$1"。请在设置里另选一个，或运行 "sagent setup"。现在可用：$2，另有 $3 个',
+  ],
+  [
+    'The AI provider no longer offers the model "{}". Choose another one in Settings, or run "sagent setup". It offers: {}',
+    'AI 服务商已经不提供模型 "$1"。请在设置里另选一个，或运行 "sagent setup"。现在可用：$2',
   ],
   [
     "The AI provider's rate limit or quota was reached ({}). Wait, or switch models.",
@@ -1228,6 +1300,10 @@ const TEXT: Array<[en: string, zh: string]> = [
     '对话太长，超过了这个模型能读的长度（$1）。请开始新对话，或换一个上下文更大的模型。',
   ],
   [
+    'The conversation was longer than this model can read. Its earlier part was summarised.',
+    '对话太长，这个模型读不下，已概括较早的部分。',
+  ],
+  [
     'The conversation is longer than this model can read. Older results were left out.',
     '对话太长，这个模型读不下，已略去较早的结果。',
   ],
@@ -1334,9 +1410,117 @@ const TEXT: Array<[en: string, zh: string]> = [
     'The community edition of MinIO refuses rules that abort unfinished uploads. It aborts them itself.',
     'MinIO 社区版不接受中止未完成上传的规则，它会自行中止。',
   ],
+  ['After this, "{}" no longer meets the goal "{*}".', '这样做之后，"$1" 就超出目标“$2”了。'],
   [
-    'The size of "{}" is not known, so for the goal "{}" only what was written here counts.',
-    '"$1" 的容量未知，所以对于目标 "$2"，只计算在这里写入的数据。',
+    'The settings of "{}" could not be read, so it is not known whether a goal would be broken: {*}',
+    '读不到 "$1" 的设置，无法确认是否会违反目标：$2',
+  ],
+  ['The objects are deleted after {} day{} already.', '对象在 $1 天后就已经被删除了。'],
+  [
+    'The objects are deleted after {} day{} already under "{}".',
+    '"$3" 下的对象在 $1 天后就已经被删除了。',
+  ],
+  [
+    'Rule "{}" is about more than this goal. What else it deletes under "{}" stays longer too.',
+    '规则 "$1" 管的不只是这个目标：它在 "$2" 下删除的其他对象也会保留更久。',
+  ],
+  [
+    'Rule "{}" is about more than this goal. What else it deletes in the whole bucket stays longer too.',
+    '规则 "$1" 管的不只是这个目标：它在整个桶里删除的其他对象也会保留更久。',
+  ],
+  [
+    'In {} bucket(s) a rule that was made for this goal goes on as before: {}. The next step is to remove it.',
+    '有 $1 个桶里，当初为这个目标写的规则还在照旧执行：$2。下一步是删除它们。',
+  ],
+  [
+    'In {} bucket(s) a rule of your own does exactly what this goal asked for. It may have been changed for it and stays as it is, so look at it: {}.',
+    '有 $1 个桶里，你自己的一条规则正好和这个目标的要求一样。它可能是为这个目标改过的，现在保持不变，请看一下：$2。',
+  ],
+  [
+    'The empty folder "{*}" itself stays, because the top level has no name.',
+    '空文件夹“$1”本身留在原处，因为最上层没有名字。',
+  ],
+  ['There is nothing here to move.', '这里没有可以移动的内容。'],
+  ['Remove the old rules of the goal "{*}"', '删除目标“$1”留下的旧规则'],
+  ['The goal left no rules behind.', '这个目标没有留下旧规则。'],
+  ['"{}" did not change or remove a goal.', '"$1" 没有修改或删除过目标。'],
+  [
+    'Other rules of this bucket were changed since. They stay as they are now.',
+    '这个桶的其他规则后来改过，它们保持现在的样子。',
+  ],
+  [
+    'This goal was changed in the meantime. Nothing was saved.',
+    '这个目标刚刚被别处改过，没有保存。',
+  ],
+  [
+    'Somebody changed the goal in the meantime, so it stays as it is now. What was undone may not meet it.',
+    '这个目标刚刚被别处改过，所以保持现在的样子。撤销后的设置可能不符合它。',
+  ],
+
+  // Files and folders
+  ['A folder must end with "/": "{}".', '目录必须以 "/" 结尾："$1"。'],
+  [
+    '"{}" holds more than {} objects, which is too many for one change. A lifecycle rule for this folder can delete or move them at any size. For a copy, use sync.',
+    '"$1" 里超过 $2 个对象，一次处理不了。可以给这个目录设一条生命周期规则来删除或转换，多大都行；复制请用同步。',
+  ],
+  ['There is nothing in this folder.', '这个目录里没有东西。'],
+  [
+    'destKey names one object. Use destPrefix for several.',
+    'destKey 只能给一个对象命名，多个对象请用 destPrefix。',
+  ],
+  ['The name of an object cannot end with "/".', '文件名不能以 "/" 结尾。'],
+  ['"{}" does not start with "{}".', '"$1" 不以 "$2" 开头。'],
+  ['A folder cannot be moved into itself.', '不能把目录移动到它自己里面。'],
+  [
+    '{} object(s) stay where they are, because something else has that name at the destination: {}',
+    '$1 个对象留在原处，因为目标位置已有同名文件：$2',
+  ],
+  [
+    '{} archived object(s) stay where they are, because they must be restored first: {}',
+    '$1 个归档对象留在原处，需要先恢复：$2',
+  ],
+  [
+    'The source keeps versions, so the old copies stay there and are billed too.',
+    '原来的桶保留历史版本，旧的副本会留在那里，也照常计费。',
+  ],
+  [
+    'The bucket keeps versions, so the old copies stay and are billed too.',
+    '这个桶保留历史版本，旧的副本会留下来，也照常计费。',
+  ],
+  ['{} more are left out for such a reason.', '还有 $1 个因为类似原因略过。'],
+  [
+    'It has access settings (ACL) of its own, which a move would lose. {*}',
+    '它有自己的访问权限（ACL），移动会丢掉这些设置。$1',
+  ],
+  [
+    'Its tags could not be read, so a move would lose them. {*}',
+    '读不到它的标签，移动会丢掉标签。$1',
+  ],
+  [
+    'Its expiry date or website redirect cannot be copied, so a move would lose them. {*}',
+    '它的过期时间或网页跳转无法复制，移动会丢掉。$1',
+  ],
+  ['It stays where it is.', '它留在原处。'],
+  ['{*} The original was not deleted, so both are there.', '$1原文件没有删除，两份都在。'],
+  ['The copy could not be found afterwards.', '复制后找不到副本。'],
+  ['The copy does not look like the original.', '副本和原文件不一致。'],
+  [
+    'The original is encrypted with a KMS key and the copy is not.',
+    '原文件用 KMS 密钥加密，副本没有。',
+  ],
+  [
+    'It was changed while it was copied. The original was not deleted, so both are there.',
+    '复制期间它被改过。原文件没有删除，两份都在。',
+  ],
+  [
+    'It was copied, but the original could not be deleted, so both are there: {*}',
+    '已复制，但原文件删不掉，两份都在：$1',
+  ],
+  ['Nothing was moved.', '没有移动任何对象。'],
+  ['The moved objects were changed or deleted since.', '移动过去的对象后来被改过或删除了。'],
+  [
+    '{} of the moved objects were changed or deleted since and are left alone.',
+    '$1 个移动过去的对象后来被改过或删除了，不再处理。',
   ],
   ['The proxy {} does not answer.', '代理 $1 没有响应。'],
   ['The proxy {} refused {} ({}).', '代理 $1 拒绝连接 $2（$3）。'],

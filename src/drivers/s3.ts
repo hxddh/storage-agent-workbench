@@ -2,6 +2,7 @@
  * Official AWS SDK v3 StorageDriver covering AWS S3, Cloudflare R2, MinIO, Ceph RGW, Baidu BOS,
  * and S3-compatible stores. Zero hand-rolled XML regexes — full native SDK reliability.
  */
+import { createHash } from 'node:crypto'
 import { Readable } from 'node:stream'
 import {
   AbortMultipartUploadCommand,
@@ -58,7 +59,8 @@ import {
 import { Upload } from '@aws-sdk/lib-storage'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { assertSafeExternalUrl } from '../safety/url.js'
-import type { StorageProfile } from '../state/files.js'
+import { rememberKms, type StorageProfile, serverLacksKms } from '../state/files.js'
+import { AwsAccount } from './account.js'
 import { BosSettings, serializeBosLifecycleRule } from './bos.js'
 import {
   classifyStorageError,
@@ -71,6 +73,7 @@ import {
   storageErrorCode,
   storageErrorStatus,
 } from './errors.js'
+import { limitedAgents } from './limits.js'
 import {
   bosBatch,
   bosBucketTotals,
@@ -78,7 +81,6 @@ import {
   bosTotals,
   cloudWatchBucketTotals,
 } from './monitoring.js'
-import { proxyAgent } from './proxy.js'
 import {
   assertRuleMatchesRaw,
   bodyStream,
@@ -91,8 +93,10 @@ import {
   encodeTags,
   fromWire,
   isFolderMarker,
+  providerWords,
   runMultipart,
   sectionReader,
+  sizeOfRange,
   sortVersions,
 } from './shared.js'
 import type {
@@ -113,6 +117,7 @@ import type {
   MultipartUploadPage,
   ObjectBody,
   ObjectEntry,
+  ObjectStart,
   ObjectStat,
   ObjectVersion,
   ObjectVersionPage,
@@ -352,6 +357,39 @@ const checkAnswer =
     return result
   }
 
+/** AWS names the region of a bucket in every answer about it, also in a refusal. */
+const regionIn = (err: unknown): string | undefined =>
+  (err as { $response?: { headers?: Record<string, string> } })?.$response?.headers?.[
+    'x-amz-bucket-region'
+  ]
+
+/**
+ * The SDK sends a CRC32 where S3 wants a checksum of the body. Other stores document Content-MD5
+ * there, and some refuse the request without it.
+ */
+const contentMd5: Middleware = (next) => (args) => {
+  const { headers, body } = args.request as { headers: Record<string, string>; body?: unknown }
+  const names = Object.keys(headers).filter((h) => /^x-amz-(checksum-|sdk-checksum-)/i.test(h))
+  if (names.length > 0 && (typeof body === 'string' || body instanceof Uint8Array)) {
+    for (const name of names) delete headers[name]
+    headers['content-md5'] = createHash('md5').update(body).digest('base64')
+  }
+  return next(args)
+}
+
+/** Keys that a program renews on this computer are read again every minute. */
+function credentialsOf(profile: StorageProfile): S3ClientConfig['credentials'] {
+  const now = () => ({
+    accessKeyId: profile.accessKeyId,
+    secretAccessKey: profile.secretAccessKey,
+    sessionToken: profile.sessionToken,
+  })
+  // The SDK asks again five minutes before the end.
+  return profile.credentialsFrom
+    ? async () => ({ ...now(), expiration: new Date(Date.now() + 6 * 60_000) })
+    : now()
+}
+
 export class S3StorageDriver implements StorageDriver {
   readonly id: string
   readonly provider: CloudProvider
@@ -363,9 +401,19 @@ export class S3StorageDriver implements StorageDriver {
   readonly getManyTotals?: StorageDriver['getManyTotals']
   readonly checkLifecycle?: StorageDriver['checkLifecycle']
   private readonly bos?: BosSettings
+  private readonly account?: AwsAccount
+  /** The one of the region of this connection: for what is about no bucket, or about a new one. */
   private readonly client: S3Client
+  private readonly clientIn: (region: string) => S3Client
+  private readonly clients = new Map<string, S3Client>()
   private readonly presignIn: (region: string) => S3Client
   private readonly presignClients = new Map<string, S3Client>()
+  /** AWS itself, and with no address of its own: then each bucket is used in its own region. */
+  private readonly cloud: boolean
+  private readonly manyRegions: boolean
+  /** Where buckets are, as far as that was told. */
+  private readonly regions = new Map<string, string>()
+  private readonly asking = new Map<string, Promise<string | undefined>>()
 
   constructor(profile: StorageProfile) {
     this.id = profile.name
@@ -377,20 +425,20 @@ export class S3StorageDriver implements StorageDriver {
       profile.endpoint?.trim() || (isBos ? bosEndpoint(this.region.trim()) : undefined)
     const host = this.endpoint?.replace(/^https?:\/\//i, '').split(/[/:]/)[0] ?? ''
     // Only the real clouds have monitoring: an AWS profile can also point at something else.
-    if (profile.provider === 'aws' && (!host || /\.amazonaws\.com(\.cn)?$/i.test(host))) {
-      this.getBucketTotals = async (bucket, signal) => {
-        const head = await this.client.send(new HeadBucketCommand({ Bucket: bucket }), {
-          abortSignal: signal,
-        })
-        return cloudWatchBucketTotals(profile, head.BucketRegion || this.region, bucket, { signal })
-      }
+    this.cloud = profile.provider === 'aws' && (!host || /\.amazonaws\.com(\.cn)?$/i.test(host))
+    this.manyRegions = this.cloud && !host
+    const officialBos = isBos && /\.bcebos\.com$/i.test(host)
+    if (this.cloud) {
+      this.account = new AwsAccount(profile, this.region)
+      this.getBucketTotals = async (bucket, signal) =>
+        cloudWatchBucketTotals(profile, (await this.regionOf(bucket))!, bucket, { signal })
     } else if (isBos) {
       Object.assign(this, BOS_UNSUPPORTED_WRITES)
       this.bos = new BosSettings(profile, this.endpoint!)
       this.checkLifecycle = (bucket, rules) => {
         for (const rule of rules) serializeBosLifecycleRule(rule, bucket)
       }
-      if (/\.bcebos\.com$/i.test(host)) {
+      if (officialBos) {
         this.getBucketTotals = async (bucket, signal) => {
           // Cloud Monitor wants the account id, which is what BOS gives as the owner. A key may be
           // allowed to list buckets but not to read their ACL.
@@ -455,8 +503,10 @@ export class S3StorageDriver implements StorageDriver {
     }
     this.defaultBucket = profile.defaultBucket?.trim() || undefined
 
+    // BOS takes the name of a bucket made since 2024-06 only in the host, whatever was saved. The SDK
+    // still puts a name with dots in the path over HTTPS, where no certificate would match it.
     const forcePathStyle =
-      profile.forcePathStyle ??
+      (officialBos ? false : profile.forcePathStyle) ??
       (profile.provider === 'r2' ||
         profile.provider === 'minio' ||
         isBos ||
@@ -470,12 +520,9 @@ export class S3StorageDriver implements StorageDriver {
       region: this.region,
       endpoint: this.endpoint,
       forcePathStyle,
-      followRegionRedirects: profile.provider === 'aws' && !this.endpoint,
-      credentials: {
-        accessKeyId: profile.accessKeyId,
-        secretAccessKey: profile.secretAccessKey,
-        sessionToken: profile.sessionToken,
-      },
+      credentials: credentialsOf(profile),
+      // The SDK's own limit, which an environment variable can turn on, would also end a server-side copy.
+      requestHandler: { ...limitedAgents(), socketTimeout: 0 },
       maxAttempts: 3,
       // AWS_ENDPOINT_URL and ~/.aws/config must not send a saved connection to another store.
       ignoreConfiguredEndpointUrls: true,
@@ -487,46 +534,110 @@ export class S3StorageDriver implements StorageDriver {
             responseChecksumValidation: 'WHEN_REQUIRED',
           }),
     }
-    const httpsAgent = proxyAgent()
-    if (httpsAgent) config.requestHandler = { httpsAgent }
-    this.client = new S3Client(config)
-    this.client.middlewareStack.add(checkAnswer(profile.provider === 'bos'), {
-      step: 'deserialize',
-      name: 'checkAnswer',
-      priority: 'low',
-    })
-    this.client.middlewareStack.add(
-      (next) => async (args) => {
-        try {
-          return await next(args)
-        } catch (err) {
-          throw explainError(err)
-        }
-      },
-      { step: 'initialize', name: 'explainError', priority: 'high' },
-    )
+    this.clientIn = (region) => {
+      const client = new S3Client({ ...config, region })
+      client.middlewareStack.add(checkAnswer(isBos), {
+        step: 'deserialize',
+        name: 'checkAnswer',
+        priority: 'low',
+      })
+      client.middlewareStack.add(
+        (next) => async (args) => {
+          try {
+            return await next(args)
+          } catch (err) {
+            throw explainError(err)
+          }
+        },
+        { step: 'initialize', name: 'explainError', priority: 'high' },
+      )
+      if (!this.cloud) {
+        client.middlewareStack.add(contentMd5 as never, {
+          step: 'build',
+          name: 'contentMd5',
+          priority: 'low',
+        })
+      }
+      return client
+    }
+    this.client = this.clientFor(this.region)
     // By default a presigned PUT is signed with the checksum of an empty body, which no upload matches.
     this.presignIn = (region) =>
       new S3Client({ ...config, region, requestChecksumCalculation: 'WHEN_REQUIRED' })
   }
 
   destroy(): void {
-    this.client.destroy()
+    for (const client of this.clients.values()) client.destroy()
     for (const client of this.presignClients.values()) client.destroy()
   }
 
-  /** A signature names the region and nothing follows a redirect for it, so AWS is asked first. */
-  private async presignClientFor(bucket: string): Promise<S3Client> {
-    let region = this.region
-    if (this.provider === 'aws' && !this.endpoint) {
-      const head = await this.client
-        .send(new HeadBucketCommand({ Bucket: bucket }))
-        .catch(() => undefined)
-      region = head?.BucketRegion || region
+  /** Without an address the SDK would send the keys of another store to AWS. */
+  private assertAddress(): void {
+    if (!this.endpoint && /^(r2|minio|s3-compatible)$/.test(this.provider)) {
+      throw new Error('This connection has no server address. Enter it in the connection settings.')
     }
+  }
+
+  private clientFor(region: string): S3Client {
+    const client = this.clients.get(region) ?? this.clientIn(region)
+    this.clients.set(region, client)
+    return client
+  }
+
+  /** Where a bucket is. Undefined when the store has more regions and does not tell. */
+  private async regionOf(bucket: string): Promise<string | undefined> {
+    const known = this.regions.get(bucket)
+    if (known || (!this.cloud && !this.bos)) return known ?? this.region
+    let asked = this.asking.get(bucket)
+    if (!asked) {
+      asked = (
+        this.bos
+          ? this.bos.getLocation(bucket).catch(() => undefined)
+          : this.client
+              .send(new HeadBucketCommand({ Bucket: bucket }))
+              .then((head) => head.BucketRegion, regionIn)
+      ).finally(() => this.asking.delete(bucket))
+      this.asking.set(bucket, asked)
+    }
+    const region = await asked
+    if (region) this.regions.set(bucket, region)
+    return region ?? (this.cloud ? this.region : undefined)
+  }
+
+  /**
+   * Sends a request about a bucket to the region of the bucket. The SDK can follow the redirects of
+   * AWS too, but moves the whole client for that, and with it everything else that uses it.
+   */
+  private readonly send = (async (
+    cmd: GetObjectCommand,
+    options?: { abortSignal?: AbortSignal },
+  ) => {
+    this.assertAddress()
+    const bucket = cmd.input.Bucket
+    if (!this.manyRegions || !bucket) return this.client.send(cmd, options)
+    const region = (await this.regionOf(bucket))!
+    try {
+      return await this.clientFor(region).send(cmd, options)
+    } catch (err) {
+      // A bucket can be deleted and made again elsewhere.
+      const real = regionIn(err)
+      if (!real || real === region) throw err
+      this.regions.set(bucket, real)
+      return this.clientFor(real).send(cmd, options)
+    }
+  }) as S3Client['send']
+
+  /** A signature names the region and nothing follows a redirect for it. */
+  private async presignClientFor(bucket: string): Promise<S3Client> {
+    this.assertAddress()
+    const region = this.manyRegions ? (await this.regionOf(bucket))! : this.region
     const client = this.presignClients.get(region) ?? this.presignIn(region)
     this.presignClients.set(region, client)
     return client
+  }
+
+  get lacksKms(): boolean {
+    return !this.cloud && this.endpoint !== undefined && serverLacksKms(this.endpoint)
   }
 
   /** Not an S3 feature here, as opposed to a read that failed. */
@@ -560,7 +671,7 @@ export class S3StorageDriver implements StorageDriver {
         : undefined
     try {
       if (this.defaultBucket) {
-        await this.client.send(new HeadBucketCommand({ Bucket: this.defaultBucket }))
+        await this.send(new HeadBucketCommand({ Bucket: this.defaultBucket }))
         // Any web server can answer HEAD with 200. Not being allowed to list is fine here.
         await this.listObjects(this.defaultBucket, { maxKeys: 1 }).catch((err) => {
           if (isNotAStore(err)) throw err
@@ -570,7 +681,7 @@ export class S3StorageDriver implements StorageDriver {
           hint,
           latencyMs: Date.now() - start,
           checkedBucket: this.defaultBucket,
-          buckets: [{ name: this.defaultBucket, region: this.region }],
+          buckets: [{ name: this.defaultBucket, region: await this.regionOf(this.defaultBucket) }],
         }
       }
       const buckets = await this.listBuckets()
@@ -594,7 +705,7 @@ export class S3StorageDriver implements StorageDriver {
 
   async listBuckets(): Promise<BucketInfo[]> {
     if (this.defaultBucket) {
-      return [{ name: this.defaultBucket, region: this.region }]
+      return [{ name: this.defaultBucket, region: await this.regionOf(this.defaultBucket) }]
     }
     const buckets: BucketInfo[] = []
     let token: string | undefined
@@ -618,21 +729,28 @@ export class S3StorageDriver implements StorageDriver {
           { step: 'build', name: 'r2Pages' },
         )
       }
-      const res = await this.client.send(cmd)
+      const res = await this.send(cmd)
       for (const b of res.Buckets || []) {
         if (!b.Name) continue
+        if (b.BucketRegion) this.regions.set(b.Name, b.BucketRegion)
         buckets.push({
           name: b.Name,
-          region: b.BucketRegion || this.region,
+          region: b.BucketRegion || (this.bos ? undefined : this.region),
           creationDate: b.CreationDate?.toISOString(),
         })
       }
       token = this.provider === 'aws' ? res.ContinuationToken : r2Next
     } while (token)
+    if (this.bos && buckets.some((b) => !b.region)) {
+      const told = await this.bos.getLocations().catch(() => new Map<string, string>())
+      for (const [name, region] of told) this.regions.set(name, region)
+      for (const b of buckets) b.region ??= told.get(b.name)
+    }
     return buckets
   }
 
   async createBucket(name: string): Promise<void> {
+    this.assertAddress()
     await this.client.send(
       new CreateBucketCommand({
         Bucket: name,
@@ -641,6 +759,7 @@ export class S3StorageDriver implements StorageDriver {
           : {}),
       }),
     )
+    this.regions.set(name, this.region)
   }
 
   async listObjects(
@@ -649,7 +768,7 @@ export class S3StorageDriver implements StorageDriver {
   ): Promise<ListPage> {
     const prefix = opts?.prefix ?? ''
     const delimiter = opts?.delimiter === undefined ? '/' : opts.delimiter || undefined
-    const res = await this.client.send(
+    const res = await this.send(
       new ListObjectsV2Command({
         Bucket: bucket,
         Prefix: prefix || undefined,
@@ -701,7 +820,7 @@ export class S3StorageDriver implements StorageDriver {
   /** Throws on failure, except where the store has no object tags at all. */
   private async readTags(bucket: string, key: string): Promise<Record<string, string>> {
     try {
-      const res = await this.client.send(new GetObjectTaggingCommand({ Bucket: bucket, Key: key }))
+      const res = await this.send(new GetObjectTaggingCommand({ Bucket: bucket, Key: key }))
       return Object.fromEntries((res.TagSet || []).map((t) => [t.Key || '', t.Value ?? '']))
     } catch (err) {
       if (storageErrorCode(err) === 'NoSuchTagSet' || this.isUnsupported(err)) return {}
@@ -711,7 +830,7 @@ export class S3StorageDriver implements StorageDriver {
 
   async statObject(bucket: string, key: string): Promise<ObjectStat> {
     const [head, tags] = await Promise.all([
-      this.client.send(new HeadObjectCommand({ Bucket: bucket, Key: key })),
+      this.send(new HeadObjectCommand({ Bucket: bucket, Key: key })),
       this.readTags(bucket, key).catch(() => null),
     ])
     return {
@@ -739,7 +858,7 @@ export class S3StorageDriver implements StorageDriver {
     start: number,
     endInclusive: number,
   ): Promise<Uint8Array> {
-    const res = await this.client.send(
+    const res = await this.send(
       new GetObjectCommand({
         Bucket: bucket,
         Key: key,
@@ -750,8 +869,32 @@ export class S3StorageDriver implements StorageDriver {
     return bodyToUint8Array(res.Body)
   }
 
+  async getObjectStart(bucket: string, key: string, length: number): Promise<ObjectStart | null> {
+    const res = await this.send(
+      new GetObjectCommand({ Bucket: bucket, Key: key, Range: `bytes=0-${length - 1}` }),
+    ).catch((err: unknown) => {
+      if (storageErrorStatus(err) === 416) return null
+      throw err
+    })
+    if (!res) return null
+    assertObject(res)
+    const size = sizeOfRange(res.ContentRange)
+    // A server that ignores Range sends everything. Nobody knows how much that is.
+    if (size === undefined || !res.ETag) {
+      ;(res.Body as { destroy?: () => void } | undefined)?.destroy?.()
+      return null
+    }
+    return {
+      bytes: await bodyToUint8Array(res.Body),
+      size,
+      etag: cleanEtag(res.ETag),
+      contentType: res.ContentType,
+      contentEncoding: res.ContentEncoding,
+    }
+  }
+
   async getObjectStream(bucket: string, key: string): Promise<ObjectBody> {
-    const res = await this.client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+    const res = await this.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
     assertObject(res)
     return {
       stream: toReadable(res.Body),
@@ -782,7 +925,7 @@ export class S3StorageDriver implements StorageDriver {
       ),
     }
     if (!(body instanceof Readable) && body.byteLength <= UPLOAD_PART_BYTES) {
-      const res = await this.client.send(new PutObjectCommand({ ...params, Body: body }), {
+      const res = await this.send(new PutObjectCommand({ ...params, Body: body }), {
         abortSignal: signal,
       })
       opts?.onProgress?.(body.byteLength, body.byteLength)
@@ -792,11 +935,16 @@ export class S3StorageDriver implements StorageDriver {
     // Upload's own abort returns before the parts are cleaned up. Failing its requests instead makes
     // done() wait until the multipart upload has been aborted.
     const client = {
-      config: this.client.config,
+      config: this.clientFor((this.manyRegions && (await this.regionOf(bucket))) || this.region)
+        .config,
       send: (cmd: never) =>
-        this.client.send(
+        this.send(
           cmd,
-          (cmd as unknown) instanceof AbortMultipartUploadCommand ? {} : { abortSignal: signal },
+          // Ending the start of an upload would lose its id, and with it the way to remove its parts.
+          (cmd as unknown) instanceof AbortMultipartUploadCommand ||
+            (cmd as unknown) instanceof CreateMultipartUploadCommand
+            ? {}
+            : { abortSignal: signal },
         ),
     } as unknown as S3Client
     const upload = new Upload({
@@ -822,9 +970,7 @@ export class S3StorageDriver implements StorageDriver {
     destKey: string,
     opts?: CopyObjectOptions,
   ): Promise<{ etag?: string }> {
-    const head = await this.client.send(
-      new HeadObjectCommand({ Bucket: sourceBucket, Key: sourceKey }),
-    )
+    const head = await this.send(new HeadObjectCommand({ Bucket: sourceBucket, Key: sourceKey }))
     const size = head.ContentLength ?? 0
     const { Expires, ...unchanged } = nativeFields(head)
     const target = {
@@ -854,7 +1000,7 @@ export class S3StorageDriver implements StorageDriver {
     }
     if (size <= MAX_COPY_BYTES) {
       const replace = opts?.metadata !== undefined || opts?.contentType !== undefined
-      const res = await this.client.send(
+      const res = await this.send(
         new CopyObjectCommand({
           ...target,
           ...source,
@@ -867,7 +1013,7 @@ export class S3StorageDriver implements StorageDriver {
     }
 
     const tags = await this.readTags(sourceBucket, sourceKey)
-    const { UploadId } = await this.client.send(
+    const { UploadId } = await this.send(
       new CreateMultipartUploadCommand({
         ...target,
         ...attributes,
@@ -879,7 +1025,7 @@ export class S3StorageDriver implements StorageDriver {
       parts: copyRanges(size),
       concurrency: 4,
       upload: async (range, PartNumber) => {
-        const res = await this.client.send(
+        const res = await this.send(
           new UploadPartCopyCommand({
             ...upload,
             ...source,
@@ -890,7 +1036,7 @@ export class S3StorageDriver implements StorageDriver {
         return { PartNumber, ETag: res.CopyPartResult?.ETag }
       },
       complete: async (Parts) => {
-        const res = await this.client.send(
+        const res = await this.send(
           new CompleteMultipartUploadCommand({
             ...upload,
             MultipartUpload: { Parts },
@@ -899,13 +1045,13 @@ export class S3StorageDriver implements StorageDriver {
         )
         return { etag: cleanEtag(res.ETag) }
       },
-      abort: () => this.client.send(new AbortMultipartUploadCommand(upload)),
+      abort: () => this.send(new AbortMultipartUploadCommand(upload)),
     })
   }
 
   async deleteObjects(bucket: string, items: DeleteObjectItem[]): Promise<DeleteObjectsResult> {
     return deleteInBatches(items, async (batch) => {
-      const res = await this.client.send(
+      const res = await this.send(
         new DeleteObjectsCommand({
           Bucket: bucket,
           Delete: {
@@ -943,7 +1089,7 @@ export class S3StorageDriver implements StorageDriver {
     opts?: { prefix?: string; cursor?: string; maxKeys?: number },
   ): Promise<ObjectVersionPage> {
     const from = decodeMarkers(opts?.cursor)
-    const res = await this.client.send(
+    const res = await this.send(
       new ListObjectVersionsCommand({
         Bucket: bucket,
         Prefix: opts?.prefix || undefined,
@@ -990,7 +1136,7 @@ export class S3StorageDriver implements StorageDriver {
     opts?: { cursor?: string; maxUploads?: number },
   ): Promise<MultipartUploadPage> {
     const from = decodeMarkers(opts?.cursor)
-    const res = await this.client.send(
+    const res = await this.send(
       new ListMultipartUploadsCommand({
         Bucket: bucket,
         KeyMarker: from.key,
@@ -1011,14 +1157,14 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void> {
-    await this.client.send(
+    await this.send(
       new AbortMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: uploadId }),
     )
   }
 
   async getObjectAcl(bucket: string, key: string): Promise<string | null> {
     try {
-      const res = await this.client.send(new GetObjectAclCommand({ Bucket: bucket, Key: key }))
+      const res = await this.send(new GetObjectAclCommand({ Bucket: bucket, Key: key }))
       const grants = res.Grants ?? []
       // MinIO has no object ACLs and answers with one grant to nobody in particular.
       const other = (g: Grant) => !g.Grantee?.URI && (g.Grantee?.ID || '') !== (res.Owner?.ID || '')
@@ -1034,7 +1180,7 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async setObjectTags(bucket: string, key: string, tags: Record<string, string>): Promise<void> {
-    await this.client.send(
+    await this.send(
       new PutObjectTaggingCommand({
         Bucket: bucket,
         Key: key,
@@ -1047,7 +1193,7 @@ export class S3StorageDriver implements StorageDriver {
 
   async getVersioning(bucket: string): Promise<BucketGovernance['versioning']> {
     try {
-      const res = await this.client.send(new GetBucketVersioningCommand({ Bucket: bucket }))
+      const res = await this.send(new GetBucketVersioningCommand({ Bucket: bucket }))
       return res.Status === 'Enabled' || res.Status === 'Suspended' ? res.Status : 'Disabled'
     } catch (err) {
       return this.isUnsupported(err) ? 'Disabled' : 'Unknown'
@@ -1060,87 +1206,92 @@ export class S3StorageDriver implements StorageDriver {
       (err) => this.isUnsupported(err),
     )
     const Bucket = bucket
-    const [bpa, policy, enc, ver, own, lc, cors, log, acl, mpu] = await Promise.all([
-      read(
-        'publicAccessBlock',
-        () => this.client.send(new GetPublicAccessBlockCommand({ Bucket })),
-        /^NoSuchPublicAccessBlockConfiguration$/,
-      ),
-      read(
-        'policy',
-        async () => {
-          const res = await this.client.send(new GetBucketPolicyCommand({ Bucket }))
-          return res.Policy ? (JSON.parse(res.Policy) as Record<string, unknown>) : null
-        },
-        /^NoSuchBucketPolicy$/,
-      ),
-      read(
-        'encryption',
-        () => this.client.send(new GetBucketEncryptionCommand({ Bucket })),
-        /^ServerSideEncryptionConfigurationNotFoundError$/,
-      ),
-      read('versioning', () => this.client.send(new GetBucketVersioningCommand({ Bucket }))),
-      read(
-        'ownership',
-        () => this.client.send(new GetBucketOwnershipControlsCommand({ Bucket })),
-        /^OwnershipControlsNotFoundError$/,
-      ),
-      read(
-        'lifecycle',
-        async () => {
-          let refused: unknown
-          if (this.bos) {
-            try {
-              return { rules: await this.bos.getLifecycle(bucket), minSize: undefined }
-            } catch (err) {
-              if (classifyStorageError(err) !== 'forbidden') throw err
-              // BOS has been seen to refuse this and still answer the same question over S3.
-              refused = err
+    const [bpa, policy, enc, ver, own, lc, cors, log, acl, mpu, region, account] =
+      await Promise.all([
+        read(
+          'publicAccessBlock',
+          () => this.send(new GetPublicAccessBlockCommand({ Bucket })),
+          /^NoSuchPublicAccessBlockConfiguration$/,
+        ),
+        read(
+          'policy',
+          async () => {
+            const res = await this.send(new GetBucketPolicyCommand({ Bucket }))
+            return res.Policy ? (JSON.parse(res.Policy) as Record<string, unknown>) : null
+          },
+          /^NoSuchBucketPolicy$/,
+        ),
+        read(
+          'encryption',
+          () => this.send(new GetBucketEncryptionCommand({ Bucket })),
+          /^ServerSideEncryptionConfigurationNotFoundError$/,
+        ),
+        read('versioning', () => this.send(new GetBucketVersioningCommand({ Bucket }))),
+        read(
+          'ownership',
+          () => this.send(new GetBucketOwnershipControlsCommand({ Bucket })),
+          /^OwnershipControlsNotFoundError$/,
+        ),
+        read(
+          'lifecycle',
+          async () => {
+            let refused: unknown
+            if (this.bos) {
+              try {
+                return { rules: await this.bos.getLifecycle(bucket), minSize: undefined }
+              } catch (err) {
+                if (classifyStorageError(err) !== 'forbidden') throw err
+                // BOS has been seen to refuse this and still answer the same question over S3.
+                refused = err
+              }
             }
-          }
-          const res = await this.client
-            .send(new GetBucketLifecycleConfigurationCommand({ Bucket }))
-            .catch((err) => {
+            const res = await this.send(
+              new GetBucketLifecycleConfigurationCommand({ Bucket }),
+            ).catch((err) => {
               const none = /^No(Such)?LifecycleConfiguration$/.test(storageErrorCode(err))
               throw refused && !none ? refused : err
             })
-          return {
-            rules: (res.Rules || []).map(parseS3LifecycleRule),
-            minSize: res.TransitionDefaultMinimumObjectSize,
-          }
-        },
-        /^(NoSuchLifecycleConfiguration|NoLifecycleConfiguration)$/,
-      ),
-      read(
-        'cors',
-        async (): Promise<CorsRule[]> => {
-          if (this.bos) return this.bos.getCors(bucket)
-          const res = await this.client.send(new GetBucketCorsCommand({ Bucket }))
-          return (res.CORSRules || []).map((c) => ({
-            id: c.ID,
-            allowedOrigins: c.AllowedOrigins || [],
-            allowedMethods: c.AllowedMethods || [],
-            allowedHeaders: c.AllowedHeaders,
-            exposeHeaders: c.ExposeHeaders,
-            maxAgeSeconds: c.MaxAgeSeconds,
-          }))
-        },
-        /^No(Such)?CORSConfiguration$/,
-      ),
-      read('logging', () => this.client.send(new GetBucketLoggingCommand({ Bucket }))),
-      read('acl', async () => {
-        const [res, own] = await Promise.all([
-          this.client.send(new GetBucketAclCommand({ Bucket })),
-          this.bos?.getAcl(bucket),
-        ])
-        const grants = res.Grants ?? []
-        const acl = describeAcl(grants, res.Owner)
-        // Public in one of the two answers is public.
-        if (own && !/public/.test(acl)) return own
-        return { acl, hasMore: hasOtherGrants(grants, res.Owner) || Boolean(own?.hasMore) }
-      }),
-      read('multiparts', () => this.listMultipartUploads(bucket, { maxUploads: 200 })),
-    ])
+            return {
+              rules: (res.Rules || []).map(parseS3LifecycleRule),
+              minSize: res.TransitionDefaultMinimumObjectSize,
+            }
+          },
+          /^(NoSuchLifecycleConfiguration|NoLifecycleConfiguration)$/,
+        ),
+        read(
+          'cors',
+          async (): Promise<CorsRule[]> => {
+            if (this.bos) return this.bos.getCors(bucket)
+            const res = await this.send(new GetBucketCorsCommand({ Bucket }))
+            return (res.CORSRules || []).map((c) => ({
+              id: c.ID,
+              allowedOrigins: c.AllowedOrigins || [],
+              allowedMethods: c.AllowedMethods || [],
+              allowedHeaders: c.AllowedHeaders,
+              exposeHeaders: c.ExposeHeaders,
+              maxAgeSeconds: c.MaxAgeSeconds,
+            }))
+          },
+          /^No(Such)?CORSConfiguration$/,
+        ),
+        read('logging', () => this.send(new GetBucketLoggingCommand({ Bucket }))),
+        read('acl', async () => {
+          const [res, own] = await Promise.all([
+            this.send(new GetBucketAclCommand({ Bucket })),
+            this.bos?.getAcl(bucket),
+          ])
+          const grants = res.Grants ?? []
+          const acl = describeAcl(grants, res.Owner)
+          // Public in one of the two answers is public.
+          if (own && !/public/.test(acl)) return own
+          return { acl, hasMore: hasOtherGrants(grants, res.Owner) || Boolean(own?.hasMore) }
+        }),
+        read('multiparts', () => this.listMultipartUploads(bucket, { maxUploads: 200 })),
+        this.regionOf(bucket),
+        this.account?.publicAccessBlock((id) =>
+          this.send(new HeadBucketCommand({ Bucket, ExpectedBucketOwner: id })),
+        ),
+      ])
 
     const encRule = enc?.ServerSideEncryptionConfiguration?.Rules?.[0]
     const encDefault = encRule?.ApplyServerSideEncryptionByDefault
@@ -1149,7 +1300,7 @@ export class S3StorageDriver implements StorageDriver {
     return {
       bucket,
       provider: this.provider,
-      region: this.region,
+      region,
       // A store without versioning keeps no old versions, so "Disabled" is right for it.
       versioning: unreadable.has('versioning')
         ? 'Unknown'
@@ -1175,6 +1326,7 @@ export class S3StorageDriver implements StorageDriver {
             restrictPublicBuckets: Boolean(pab.RestrictPublicBuckets),
           }
         : null,
+      accountPublicAccessBlock: account,
       policy,
       lifecycleRules: lc?.rules ?? [],
       lifecycleTransitionMinSize: lc?.minSize,
@@ -1191,10 +1343,10 @@ export class S3StorageDriver implements StorageDriver {
     cfg: PublicAccessBlockConfig | null,
   ): Promise<void> {
     if (!cfg) {
-      await this.client.send(new DeletePublicAccessBlockCommand({ Bucket: bucket }))
+      await this.send(new DeletePublicAccessBlockCommand({ Bucket: bucket }))
       return
     }
-    await this.client.send(
+    await this.send(
       new PutPublicAccessBlockCommand({
         Bucket: bucket,
         PublicAccessBlockConfiguration: {
@@ -1208,26 +1360,24 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async putBucketAcl(bucket: string, acl: string): Promise<void> {
-    await this.client.send(new PutBucketAclCommand({ Bucket: bucket, ACL: acl as BucketCannedACL }))
+    await this.send(new PutBucketAclCommand({ Bucket: bucket, ACL: acl as BucketCannedACL }))
   }
 
   async putBucketPolicy(bucket: string, policy: Record<string, unknown> | null): Promise<void> {
     if (!policy) {
-      await this.client.send(new DeleteBucketPolicyCommand({ Bucket: bucket }))
+      await this.send(new DeleteBucketPolicyCommand({ Bucket: bucket }))
       return
     }
-    await this.client.send(
-      new PutBucketPolicyCommand({ Bucket: bucket, Policy: JSON.stringify(policy) }),
-    )
+    await this.send(new PutBucketPolicyCommand({ Bucket: bucket, Policy: JSON.stringify(policy) }))
   }
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
     if (this.bos) return this.bos.putCors(bucket, rules)
     if (rules.length === 0) {
-      await this.client.send(new DeleteBucketCorsCommand({ Bucket: bucket }))
+      await this.send(new DeleteBucketCorsCommand({ Bucket: bucket }))
       return
     }
-    await this.client.send(
+    await this.send(
       new PutBucketCorsCommand({
         Bucket: bucket,
         CORSConfiguration: {
@@ -1251,12 +1401,12 @@ export class S3StorageDriver implements StorageDriver {
   ): Promise<void> {
     if (this.bos) return this.bos.putLifecycle(bucket, rules)
     if (rules.length === 0) {
-      await this.client.send(new DeleteBucketLifecycleCommand({ Bucket: bucket }))
+      await this.send(new DeleteBucketLifecycleCommand({ Bucket: bucket }))
       return
     }
     const Rules = rules.map((r) => serializeS3LifecycleRule(r) as never)
     await this.assertLifecycleUnderstood(bucket)
-    await this.client.send(
+    await this.send(
       new PutBucketLifecycleConfigurationCommand({
         Bucket: bucket,
         LifecycleConfiguration: {
@@ -1285,7 +1435,7 @@ export class S3StorageDriver implements StorageDriver {
       { step: 'deserialize', name: 'keepXml', priority: 'low' },
     )
     try {
-      await this.client.send(cmd)
+      await this.send(cmd)
     } catch (err) {
       if (storageErrorCode(err) === 'NoSuchLifecycleConfiguration') return
       throw err
@@ -1301,17 +1451,17 @@ export class S3StorageDriver implements StorageDriver {
 
   async putBucketEncryption(bucket: string, cfg: EncryptionConfig | null): Promise<void> {
     if (!cfg) {
-      await this.client.send(new DeleteBucketEncryptionCommand({ Bucket: bucket }))
+      await this.send(new DeleteBucketEncryptionCommand({ Bucket: bucket }))
       return
     }
     // The write replaces the whole rule, so keep the bucket's SSE-C block, which `cfg` cannot express.
-    const current = await this.client
-      .send(new GetBucketEncryptionCommand({ Bucket: bucket }))
-      .catch((err) => {
+    const current = await this.send(new GetBucketEncryptionCommand({ Bucket: bucket })).catch(
+      (err) => {
         if (storageErrorCode(err) === 'ServerSideEncryptionConfigurationNotFoundError') return null
         throw err
-      })
-    await this.client.send(
+      },
+    )
+    const write = this.send(
       new PutBucketEncryptionCommand({
         Bucket: bucket,
         ServerSideEncryptionConfiguration: {
@@ -1329,13 +1479,21 @@ export class S3StorageDriver implements StorageDriver {
         },
       }),
     )
+    if (this.cloud) return void (await write)
+    await write.catch((err) => {
+      if (/KMS.*not configured|KMSNotConfigured/i.test(providerWords(err))) {
+        rememberKms(this.endpoint!, true)
+      }
+      throw err
+    })
+    rememberKms(this.endpoint!, false)
   }
 
   async listBucketInventories(bucket: string): Promise<BucketInventoryConfig[]> {
     const out: BucketInventoryConfig[] = []
     let token: string | undefined
     do {
-      const res = await this.client.send(
+      const res = await this.send(
         new ListBucketInventoryConfigurationsCommand({ Bucket: bucket, ContinuationToken: token }),
       )
       for (const cfg of res.InventoryConfigurationList || []) {
@@ -1345,6 +1503,7 @@ export class S3StorageDriver implements StorageDriver {
           id: cfg.Id || 'inventory',
           destinationBucket: (dest?.Bucket || '').replace(/^arn:aws[^:]*:s3:::/i, '') || bucket,
           destinationPrefix: prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix,
+          sourcePrefix: cfg.Filter?.Prefix || undefined,
           format: dest?.Format,
           enabled: cfg.IsEnabled !== false,
         })

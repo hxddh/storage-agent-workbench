@@ -61,7 +61,7 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
       return (
         <code
           key={idx}
-          className="break-all rounded-md px-1.5 py-0.5 font-mono-num text-[11px] text-indigo-700 dark:text-indigo-300"
+          className="break-all rounded-md px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--accent-text)]"
           style={{ backgroundColor: 'var(--bg-elevated)' }}
         >
           {part.slice(1, -1)}
@@ -83,7 +83,7 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
           href={lm[2]}
           target="_blank"
           rel="noreferrer"
-          className="break-all text-indigo-600 underline decoration-indigo-500/35 hover:decoration-indigo-500 dark:text-indigo-400"
+          className="break-all text-[var(--accent-text)] underline decoration-indigo-500/35 hover:decoration-indigo-500"
         >
           {lm[1]}
         </a>
@@ -97,7 +97,7 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
           <button
             type="button"
             onClick={() => onJumpUri(cleaned)}
-            className="break-all font-mono-num text-[12px] text-indigo-600 underline decoration-indigo-500/35 hover:decoration-indigo-500 dark:text-indigo-400"
+            className="break-all font-mono-num text-xs text-[var(--accent-text)] underline decoration-indigo-500/35 hover:decoration-indigo-500"
           >
             {cleaned}
           </button>
@@ -236,12 +236,12 @@ export function MarkdownView(props: {
         if (b.kind === 'heading') {
           const cls =
             b.level === 1
-              ? 'text-[14px] font-bold tracking-tight pt-1'
+              ? 'text-base font-bold pt-1'
               : b.level === 2
-                ? 'text-[13px] font-semibold tracking-tight pt-1'
+                ? 'text-[13px] font-semibold pt-1'
                 : b.level === 3
                   ? 'text-[13px] font-semibold'
-                  : 'text-[12px] font-semibold opacity-90'
+                  : 'text-xs font-semibold opacity-90'
           return (
             <div key={idx} className={cls}>
               {renderInline(b.text, props.onJumpUri)}
@@ -302,7 +302,7 @@ export function MarkdownView(props: {
           return (
             <blockquote
               key={idx}
-              className="border-l-2 border-indigo-500/50 pl-3 italic"
+              className="border-l-2 border-[var(--accent)] pl-3 italic"
               style={{ color: 'var(--text-secondary)' }}
             >
               {renderInline(b.text, props.onJumpUri)}

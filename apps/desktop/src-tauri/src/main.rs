@@ -3,15 +3,20 @@
 mod bounds;
 mod downloads;
 mod engine;
+mod menu;
+mod quit;
 mod routing;
 
 use bounds::{
-  clamp_bounds_to_monitors, load_state, save_state_atomic, update_persisted_theme, MonitorWorkArea,
-  WindowState,
+  clamp_bounds_to_monitors, load_state, save_state_atomic, update_state, MonitorWorkArea, WindowState,
 };
 use downloads::DownloadTracker;
 use engine::{push_tail, random_hex, sha256_hex, RestartBudget};
-use routing::{is_allowed_external_url, is_audit_report_url, is_local_app_url, probe_health};
+use menu::{is_about_selection, page_id, AppMenu, Lang, MenuState};
+use quit::Quit;
+use routing::{
+  is_allowed_external_url, is_audit_report_url, is_local_app_url, probe_health, running_changes,
+};
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -20,12 +25,12 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
-  menu::{Menu, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID},
-  webview::{DownloadEvent, NewWindowResponse},
-  window::Color,
+  webview::{DownloadEvent, NewWindowResponse, PageLoadEvent},
+  window::{Color, ProgressBarState, ProgressBarStatus},
   LogicalPosition, LogicalSize, Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder,
   WindowEvent,
 };
+use tauri_plugin_notification::NotificationExt;
 
 const PREFERRED_PORT: u16 = 17420;
 const DOCS_URL: &str = "https://github.com/hxddh/storage-agent-workbench#readme";
@@ -37,12 +42,21 @@ const LIGHT_BG: Color = Color(238, 241, 246, 255);
 struct AppState {
   sidecar: Mutex<Option<Child>>,
   sidecar_port: Arc<AtomicU16>,
+  /// What the running engine asks of its callers.
+  token: Mutex<String>,
   boot_error: Mutex<Option<String>>,
   /// True while an engine is being started; cleared once it is running or has failed.
   starting: AtomicBool,
   /// Address of the bundled boot page, to return to when the engine cannot be recovered.
   boot_url: Mutex<Option<tauri::Url>>,
   downloads: Arc<Mutex<DownloadTracker>>,
+  menu: AppMenu,
+  /// The page shows progress of something that runs, or has edits that are not saved.
+  page_busy: AtomicBool,
+  /// Quit was chosen and is being looked into.
+  quitting: AtomicBool,
+  /// The page has put the question of `request_quit` on the screen.
+  quit_asked: AtomicBool,
 }
 
 #[tauri::command]
@@ -77,17 +91,110 @@ fn set_window_theme(app: tauri::AppHandle, dark: bool, follow: bool) {
     apply_window_theme(&win, chosen);
   }
   if let Some(path) = window_state_path() {
-    update_persisted_theme(&path, chosen);
+    update_state(&path, |s| s.dark = chosen);
   }
 }
 
 #[tauri::command]
-fn print_window(app: tauri::AppHandle) -> Result<(), String> {
-  if let Some(win) = focused_or_main_window(&app) {
-    win.print().map_err(|e| e.to_string())
-  } else {
-    Err("No active window".to_string())
+fn set_language(app: tauri::AppHandle, state: tauri::State<'_, AppState>, lang: String) {
+  let lang = Lang::parse(&lang);
+  if lang == state.menu.lang() {
+    return;
   }
+  let _ = state.menu.show(&app, lang);
+  if let Some(path) = window_state_path() {
+    update_state(&path, |s| s.lang = Some(lang.code().to_string()));
+  }
+}
+
+#[tauri::command]
+fn set_menu_state(state: tauri::State<'_, AppState>, menu: MenuState) {
+  state.menu.apply(Some(menu));
+}
+
+/// The bar on the Dock or taskbar icon, from 0 to 1. `None` takes it away. `held`: something would
+/// be lost by quitting, such as edits that are not saved.
+#[tauri::command]
+fn set_progress(
+  app: tauri::AppHandle,
+  state: tauri::State<'_, AppState>,
+  fraction: Option<f64>,
+  held: bool,
+) {
+  state.page_busy.store(held || fraction.is_some(), Ordering::SeqCst);
+  if let Some(win) = app.get_webview_window("main") {
+    let _ = win.set_progress_bar(ProgressBarState {
+      status: Some(match fraction {
+        Some(_) => ProgressBarStatus::Normal,
+        None => ProgressBarStatus::None,
+      }),
+      progress: fraction.map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u64),
+    });
+  }
+}
+
+#[tauri::command]
+fn set_badge(app: tauri::AppHandle, count: Option<i64>) {
+  if let Some(win) = app.get_webview_window("main") {
+    let _ = win.set_badge_count(count.filter(|n| *n > 0));
+  }
+}
+
+/// Nobody needs to be told about what they are looking at. macOS asks for permission by itself when
+/// the first notification comes.
+#[tauri::command]
+fn notify(app: tauri::AppHandle, title: String, body: String) {
+  let seen = app
+    .get_webview_window("main")
+    .is_some_and(|w| w.is_focused().unwrap_or(false));
+  if !seen {
+    let _ = app.notification().builder().title(title).body(body).show();
+  }
+}
+
+const ZOOMS: [f64; 6] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5];
+
+/// One step larger or smaller than `now`; 0 is the normal size.
+fn next_zoom(now: f64, step: i32) -> f64 {
+  match step {
+    0 => 1.0,
+    1.. => ZOOMS.into_iter().find(|z| *z > now + 0.01).unwrap_or(ZOOMS[5]),
+    _ => ZOOMS.into_iter().rev().find(|z| *z < now - 0.01).unwrap_or(ZOOMS[0]),
+  }
+}
+
+fn saved_zoom() -> f64 {
+  window_state_path()
+    .and_then(|p| load_state(&p))
+    .and_then(|s| s.zoom)
+    .filter(|z| (ZOOMS[0]..=ZOOMS[5]).contains(z))
+    .unwrap_or(1.0)
+}
+
+/// Returns the zoom that is now in effect. Without a step it only tells.
+#[tauri::command]
+fn zoom_page(app: tauri::AppHandle, step: Option<i32>) -> f64 {
+  let now = saved_zoom();
+  let Some(step) = step else {
+    return now;
+  };
+  let next = next_zoom(now, step);
+  if let (Some(win), Some(path)) = (app.get_webview_window("main"), window_state_path()) {
+    let _ = win.set_zoom(next);
+    update_state(&path, |s| s.zoom = Some(next));
+    send_to_page(&win, "sagent:zoom", next);
+  }
+  next
+}
+
+#[tauri::command]
+fn quit_asked(state: tauri::State<'_, AppState>) {
+  state.quit_asked.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn quit_now(app: tauri::AppHandle) {
+  app.exit(0);
 }
 
 #[tauri::command]
@@ -131,6 +238,100 @@ fn reveal_in_finder(
       .map_err(|e| e.to_string())?;
   }
   Ok(())
+}
+
+/// A window event in the page, with `detail` as its JSON.
+fn send_to_page(win: &tauri::WebviewWindow, name: &str, detail: impl serde::Serialize) {
+  if let Ok(detail) = serde_json::to_string(&detail) {
+    let _ = win.eval(format!(
+      "window.dispatchEvent(new CustomEvent('{name}', {{ detail: {detail} }}));"
+    ));
+  }
+}
+
+fn bring_to_front(win: &tauri::WebviewWindow) {
+  let _ = win.unminimize();
+  let _ = win.show();
+  let _ = win.set_focus();
+}
+
+fn on_menu_click(app: &tauri::AppHandle, id: &str) {
+  match id {
+    "print" => {
+      if let Some(win) = focused_or_main_window(app) {
+        let _ = win.print();
+      }
+    }
+    "help-docs" => open_external_url(DOCS_URL),
+    "help-issues" => open_external_url(ISSUES_URL),
+    "zoom-in" => drop(zoom_page(app.clone(), Some(1))),
+    "zoom-out" => drop(zoom_page(app.clone(), Some(-1))),
+    "zoom-reset" => drop(zoom_page(app.clone(), Some(0))),
+    "quit" => request_quit(app),
+    _ => {
+      let Some(win) = focused_or_main_window(app) else {
+        return;
+      };
+      if win.label() != "main" && is_about_selection(id) {
+        if id == "select-all" {
+          let _ = win.eval("document.execCommand('selectAll')");
+        }
+        return;
+      }
+      if let Some(main) = app.get_webview_window("main") {
+        bring_to_front(&main);
+        send_to_page(&main, "sagent:menu", page_id(id));
+      }
+    }
+  }
+}
+
+/// Quits, but asks first while something is being written. Quitting from the Dock menu and logging
+/// out do not come here: tao has no hook for `applicationShouldTerminate`.
+fn request_quit(app: &tauri::AppHandle) {
+  let state = app.state::<AppState>();
+  if state.quitting.swap(true, Ordering::SeqCst) {
+    return;
+  }
+  let app = app.clone();
+  std::thread::spawn(move || {
+    let state = app.state::<AppState>();
+    let engine_up = !state.starting.load(Ordering::SeqCst)
+      && state
+        .sidecar
+        .lock()
+        .ok()
+        .and_then(|mut child| child.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
+        .unwrap_or(false);
+    let token = state.token.lock().map(|t| t.clone()).unwrap_or_default();
+    let running = engine_up
+      .then(|| running_changes(state.sidecar_port.load(Ordering::SeqCst), &token))
+      .flatten();
+    let ask = quit::decide(engine_up, running, state.page_busy.load(Ordering::SeqCst)) == Quit::Ask;
+    if !(ask && ask_in_page(&app)) {
+      app.exit(0);
+    }
+    state.quitting.store(false, Ordering::SeqCst);
+  });
+}
+
+/// Returns false when the page does not react, which would leave no way to quit.
+fn ask_in_page(app: &tauri::AppHandle) -> bool {
+  let state = app.state::<AppState>();
+  let Some(win) = app.get_webview_window("main") else {
+    return false;
+  };
+  state.quit_asked.store(false, Ordering::SeqCst);
+  bring_to_front(&win);
+  send_to_page(&win, "sagent:quit", ());
+  let asked_at = Instant::now();
+  while asked_at.elapsed() < Duration::from_secs(5) {
+    if state.quit_asked.load(Ordering::SeqCst) {
+      return true;
+    }
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  false
 }
 
 fn open_external_url(url: &str) {
@@ -235,13 +436,15 @@ fn save_window_bounds(win: &tauri::WebviewWindow) {
   let Some(path) = window_state_path() else {
     return;
   };
-  let existing_dark = load_state(&path).and_then(|s| s.dark);
+  let kept = load_state(&path).unwrap_or_default();
   let next = WindowState {
     logical_width: Some(size.width.round()),
     logical_height: Some(size.height.round()),
     logical_x: Some(pos.x.round()),
     logical_y: Some(pos.y.round()),
-    dark: existing_dark,
+    dark: kept.dark,
+    lang: kept.lang,
+    zoom: kept.zoom,
     ..Default::default()
   };
   let _ = save_state_atomic(&path, &next);
@@ -308,149 +511,6 @@ fn resolve_sidecar_path(handle: &tauri::AppHandle) -> PathBuf {
   PathBuf::from(candidates[0])
 }
 
-fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
-  let connect = MenuItemBuilder::with_id("sagent-connect", "Connect Cloud Storage...")
-    .accelerator("CmdOrCtrl+N")
-    .build(app)?;
-  let palette = MenuItemBuilder::with_id("sagent-palette", "Command && AI...")
-    .accelerator("CmdOrCtrl+K")
-    .build(app)?;
-  let settings = MenuItemBuilder::with_id("sagent-settings", "Settings...")
-    .accelerator("CmdOrCtrl+,")
-    .build(app)?;
-  let print_item = MenuItemBuilder::with_id("sagent-print", "Print...")
-    .accelerator("CmdOrCtrl+P")
-    .build(app)?;
-  let refresh = MenuItemBuilder::with_id("sagent-refresh", "Refresh View")
-    .accelerator("CmdOrCtrl+R")
-    .build(app)?;
-  let tab_home = MenuItemBuilder::with_id("sagent-tab-home", "Home")
-    .accelerator("CmdOrCtrl+1")
-    .build(app)?;
-  let tab_objects = MenuItemBuilder::with_id("sagent-tab-objects", "Objects")
-    .accelerator("CmdOrCtrl+2")
-    .build(app)?;
-  let tab_insights = MenuItemBuilder::with_id("sagent-tab-insights", "Insights")
-    .accelerator("CmdOrCtrl+3")
-    .build(app)?;
-  let tab_governance = MenuItemBuilder::with_id("sagent-tab-governance", "Governance")
-    .accelerator("CmdOrCtrl+4")
-    .build(app)?;
-  let sidebar = MenuItemBuilder::with_id("sagent-sidebar", "Toggle Sidebar")
-    .accelerator("CmdOrCtrl+B")
-    .build(app)?;
-  let agent_panel = MenuItemBuilder::with_id("sagent-agent", "Toggle Agent")
-    .accelerator("CmdOrCtrl+L")
-    .build(app)?;
-  let docs = MenuItemBuilder::with_id("sagent-help-docs", "Storage Agent Documentation")
-    .build(app)?;
-  let issues = MenuItemBuilder::with_id("sagent-help-issues", "Report an Issue").build(app)?;
-
-  let file_builder = SubmenuBuilder::new(app, "File")
-    .item(&connect)
-    .item(&palette)
-    .separator()
-    .item(&print_item)
-    .separator()
-    .item(&PredefinedMenuItem::close_window(app, None)?);
-
-  #[cfg(not(target_os = "macos"))]
-  let file_menu = file_builder
-    .separator()
-    .item(&settings)
-    .separator()
-    .item(&PredefinedMenuItem::quit(app, None)?)
-    .build()?;
-
-  #[cfg(target_os = "macos")]
-  let file_menu = file_builder.build()?;
-
-  let edit_menu = SubmenuBuilder::new(app, "Edit")
-    .item(&PredefinedMenuItem::undo(app, None)?)
-    .item(&PredefinedMenuItem::redo(app, None)?)
-    .separator()
-    .item(&PredefinedMenuItem::cut(app, None)?)
-    .item(&PredefinedMenuItem::copy(app, None)?)
-    .item(&PredefinedMenuItem::paste(app, None)?)
-    .item(&PredefinedMenuItem::select_all(app, None)?)
-    .build()?;
-
-  let view_builder = SubmenuBuilder::new(app, "View")
-    .item(&tab_home)
-    .item(&tab_objects)
-    .item(&tab_insights)
-    .item(&tab_governance)
-    .separator()
-    .item(&sidebar)
-    .item(&agent_panel)
-    .separator()
-    .item(&refresh);
-
-  #[cfg(target_os = "macos")]
-  let view_menu = view_builder
-    .separator()
-    .item(&PredefinedMenuItem::fullscreen(app, None)?)
-    .build()?;
-
-  #[cfg(not(target_os = "macos"))]
-  let view_menu = view_builder.build()?;
-
-  let window_menu = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window")
-    .item(&PredefinedMenuItem::minimize(app, None)?)
-    .item(&PredefinedMenuItem::maximize(app, None)?)
-    .separator()
-    .item(&PredefinedMenuItem::close_window(app, None)?)
-    .build()?;
-
-  let help_menu = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help")
-    .item(&docs)
-    .item(&issues)
-    .build()?;
-
-  #[cfg(target_os = "macos")]
-  {
-    let app_menu = SubmenuBuilder::new(app, "Storage Agent")
-      .item(&PredefinedMenuItem::about(app, None, None)?)
-      .separator()
-      .item(&settings)
-      .separator()
-      .item(&PredefinedMenuItem::services(app, None)?)
-      .separator()
-      .item(&PredefinedMenuItem::hide(app, None)?)
-      .item(&PredefinedMenuItem::hide_others(app, None)?)
-      .item(&PredefinedMenuItem::show_all(app, None)?)
-      .separator()
-      .item(&PredefinedMenuItem::quit(app, None)?)
-      .build()?;
-
-    Menu::with_items(
-      app,
-      &[
-        &app_menu,
-        &file_menu,
-        &edit_menu,
-        &view_menu,
-        &window_menu,
-        &help_menu,
-      ],
-    )
-  }
-
-  #[cfg(not(target_os = "macos"))]
-  {
-    Menu::with_items(
-      app,
-      &[&file_menu, &edit_menu, &view_menu, &window_menu, &help_menu],
-    )
-  }
-}
-
-fn setup_native_menu(app: &tauri::App) {
-  if let Ok(menu) = build_native_menu(app) {
-    let _ = app.set_menu(menu);
-  }
-}
-
 fn report_boot_error(handle: &tauri::AppHandle, msg: &str) {
   if let Ok(mut guard) = handle.state::<AppState>().boot_error.lock() {
     *guard = Some(msg.to_string());
@@ -504,6 +564,9 @@ fn start_engine(handle: &tauri::AppHandle) -> Result<RunningEngine, String> {
   let nonce = random_hex()?;
   let instance = sha256_hex(&nonce);
   let sidecar = resolve_sidecar_path(handle);
+  if let Ok(mut kept) = handle.state::<AppState>().token.lock() {
+    kept.clone_from(&token);
+  }
 
   let mut proc = Command::new(&sidecar)
     .args(["--port", &port.to_string(), "--no-open"])
@@ -712,8 +775,9 @@ fn open_managed_audit_report(app_handle: tauri::AppHandle, url: tauri::Url) {
       let _ = existing.set_focus();
       return;
     }
+    let lang = app_handle.state::<AppState>().menu.lang();
     let _ = WebviewWindowBuilder::new(&app_handle, "audit-report", WebviewUrl::External(url))
-      .title("Security Audit Report — Storage Agent")
+      .title(lang.pick("安全审计报告 — Storage Agent", "Security Audit Report — Storage Agent"))
       .inner_size(1040.0, 820.0)
       .min_inner_size(720.0, 520.0)
       .center()
@@ -740,6 +804,22 @@ fn create_main_window(
   let dl_ref = Arc::clone(&downloads);
 
   WebviewWindowBuilder::from_config(app, &cfg)?
+    // Hidden in the title bar, but Mission Control and the Window menu show it.
+    .on_document_title_changed(|win, title| {
+      if !title.is_empty() {
+        let _ = win.set_title(&title);
+      }
+    })
+    .on_page_load(|win, load| {
+      // The new page has not said anything yet.
+      if load.event() == PageLoadEvent::Started {
+        let app = win.app_handle();
+        let state = app.state::<AppState>();
+        state.menu.apply(None);
+        set_progress(app.clone(), state, None, false);
+        set_badge(app.clone(), None);
+      }
+    })
     .on_navigation(move |url| {
       if is_local_app_url(url.as_str(), nav_port.load(Ordering::SeqCst)) {
         true
@@ -835,59 +915,41 @@ fn main() {
     .manage(AppState {
       sidecar: Mutex::new(None),
       sidecar_port,
+      token: Mutex::default(),
       boot_error: Mutex::new(None),
       starting: AtomicBool::new(false),
       boot_url: Mutex::new(None),
       downloads,
+      menu: AppMenu::default(),
+      page_busy: AtomicBool::new(false),
+      quitting: AtomicBool::new(false),
+      quit_asked: AtomicBool::new(false),
     })
+    .plugin(tauri_plugin_notification::init())
     .invoke_handler(tauri::generate_handler![
       get_boot_error,
       retry_sidecar,
       set_window_theme,
       is_window_fullscreen,
       reveal_in_finder,
-      print_window
+      set_language,
+      set_menu_state,
+      set_progress,
+      set_badge,
+      notify,
+      zoom_page,
+      quit_asked,
+      quit_now
     ])
     .setup(move |app| {
-      setup_native_menu(app);
-
-      app.on_menu_event(|app_handle, event| match event.id().0.as_str() {
-        "sagent-print" => {
-          if let Some(win) = focused_or_main_window(app_handle) {
-            let _ = win.print();
-          }
-        }
-        "sagent-help-docs" => open_external_url(DOCS_URL),
-        "sagent-help-issues" => open_external_url(ISSUES_URL),
-        id => {
-          let action = match id {
-            "sagent-connect" => Some("connect"),
-            "sagent-palette" => Some("palette"),
-            "sagent-settings" => Some("settings"),
-            "sagent-refresh" => Some("refresh"),
-            "sagent-tab-home" => Some("tab:home"),
-            "sagent-tab-objects" => Some("tab:objects"),
-            "sagent-tab-insights" => Some("tab:insights"),
-            "sagent-tab-governance" => Some("tab:governance"),
-            "sagent-sidebar" => Some("sidebar"),
-            "sagent-agent" => Some("agent"),
-            _ => None,
-          };
-          if let (Some(act), Some(win)) = (action, app_handle.get_webview_window("main")) {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-            let js = format!(
-              "window.dispatchEvent(new CustomEvent('sagent:menu', {{ detail: '{}' }}));",
-              act
-            );
-            let _ = win.eval(&js);
-          }
-        }
-      });
+      let saved = window_state_path().and_then(|p| load_state(&p));
+      let lang = saved.and_then(|s| s.lang).map(|l| Lang::parse(&l)).unwrap_or_default();
+      let _ = app.state::<AppState>().menu.show(app.handle(), lang);
+      app.on_menu_event(|app, event| on_menu_click(app, event.id().as_ref()));
 
       let win = create_main_window(app, Arc::clone(&window_port), Arc::clone(&window_downloads))?;
       restore_window_bounds_and_theme(&win);
+      let _ = win.set_zoom(saved_zoom());
       let _ = win.show();
       let _ = win.set_focus();
 
@@ -940,21 +1002,18 @@ fn main() {
           }
         }
       }
+      // Here closing the window quits.
       #[cfg(not(target_os = "macos"))]
       {
-        let _ = api;
-        if let Some(win) = app_handle.get_webview_window("main") {
-          save_window_bounds(&win);
-        }
+        api.prevent_close();
+        request_quit(app_handle);
       }
     }
     #[cfg(target_os = "macos")]
     RunEvent::Reopen { .. } => {
       hide_after_fs_ref.store(false, Ordering::SeqCst);
       if let Some(win) = app_handle.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        bring_to_front(&win);
       }
     }
     RunEvent::Exit => {
@@ -965,4 +1024,33 @@ fn main() {
     }
     _ => {}
   });
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A command missing in one of the three places is refused, and the page cannot tell.
+  #[test]
+  fn the_page_may_call_every_command() {
+    let source = include_str!("main.rs");
+    let handlers = source.split("generate_handler![").nth(1).unwrap();
+    let handlers = handlers.split(']').next().unwrap();
+    let capability = include_str!("../capabilities/default.json");
+    for command in handlers.split(',').map(str::trim) {
+      let named = format!("\"{command}\",");
+      assert!(include_str!("../build.rs").contains(&named), "build.rs: {command}");
+      let allowed = format!("\"allow-{}\"", command.replace('_', "-"));
+      assert!(capability.contains(&allowed), "capabilities: {command}");
+    }
+  }
+
+  #[test]
+  fn zoom_goes_in_steps_and_stops_at_the_ends() {
+    assert_eq!(next_zoom(1.0, 1), 1.1);
+    assert_eq!(next_zoom(1.0, -1), 0.9);
+    assert_eq!(next_zoom(1.5, 1), 1.5);
+    assert_eq!(next_zoom(0.8, -1), 0.8);
+    assert_eq!(next_zoom(1.25, 0), 1.0);
+  }
 }

@@ -434,20 +434,13 @@ describe('ways around a goal', () => {
     await expect(put()).rejects.toThrow(/younger than/)
   })
 
-  it('counts what every step adds, and an empty bucket too', async () => {
-    await setGoal({ kind: 'capacity', maxBytes: 1000 })
-    expect((await propose({ type: 'put', key: 'new', size: 1000 })).status).toBe('pending')
-    await expect(propose({ type: 'put', key: 'new', size: 1001 })).rejects.toThrow(/larger/)
-  })
-
-  it('measures an upload by what arrives, not by what was said', async () => {
-    await setGoal({ kind: 'capacity', maxBytes: 1000 })
-    const data = Buffer.alloc(2000)
-    for (const size of [undefined, 10]) {
-      const change = await propose({ type: 'put', key: 'new', size })
-      const apply = applyChange(change.id, { confirmed: true, body: { data, maxBytes: 5000 } })
-      await expect(apply).rejects.toMatchObject({ code: 'goal' })
-    }
+  it('warns about a size limit and stops nobody', async () => {
+    await setGoal({ kind: 'capacity', maxGrowthBytes: 1000 })
+    const small = await propose({ type: 'put', key: 'new', size: 1000 })
+    expect(small.notes.join()).not.toContain('no longer meets')
+    const big = await propose({ type: 'put', key: 'new', size: 1001 })
+    expect(big.status).toBe('pending')
+    expect(big.notes.join()).toContain('no longer meets the goal')
   })
 
   it('refuses a rule that removes the old version of a kept object, unless it makes it better', async () => {

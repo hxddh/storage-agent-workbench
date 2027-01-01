@@ -3,20 +3,21 @@
  *
  * - Instantiates the right official SDK driver (AWS SDK v3 / ali-oss / cos-nodejs-sdk-v5 / Sandbox)
  * - Auto-discovers existing local cloud credentials from:
- *     ~/.aws/credentials, AWS_* env vars, ~/.ossutilconfig, ~/.cos.yaml,
+ *     ~/.aws, AWS_* env vars, ~/.ossutilconfig, ~/.cos.yaml,
  *     ~/.config/rclone/rclone.conf, ~/.mc/config.json
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { awsOrCompatible } from '../state/ambient.js'
+import { awsOrCompatible, listAmbientAws, mainAmbientAws } from '../state/ambient.js'
 import {
   NoConnectionError,
   readUserConfig,
   resolveStorageProfile,
   type StorageProfile,
   upsertStorageProfile,
+  withKeys,
 } from '../state/files.js'
 import { CosStorageDriver } from './cos.js'
 import { asKnownCloud, placeOf, placeOfProfile, storeOfProfile } from './identify.js'
@@ -46,7 +47,7 @@ export function clearDriverCache(connectionId?: string): void {
 }
 
 export function createDriverFromProfile(saved: StorageProfile): StorageDriver {
-  const profile = asKnownCloud(saved)
+  const profile = withKeys(asKnownCloud(saved))
   if (profile.provider === 'oss') return new OssStorageDriver(profile)
   if (profile.provider === 'cos') return new CosStorageDriver(profile)
   return new S3StorageDriver(profile)
@@ -58,7 +59,18 @@ export function connectionTarget(connectionId: string): { place: string; account
   const profile = resolveStorageProfile(connectionId)
   return {
     place: placeOfProfile(profile),
-    account: createHash('sha256').update(profile.accessKeyId).digest('hex').slice(0, 16),
+    account: createHash('sha256').update(accountKeyOf(profile)).digest('hex').slice(0, 16),
+  }
+}
+
+/** Renewed keys have a new id each time, so the AWS profile they come from stands for the account. */
+function accountKeyOf(profile: StorageProfile): string {
+  const ref = profile.credentialsFrom
+  if (!ref) return profile.accessKeyId
+  try {
+    return profile.sessionToken ? ref : profile.accessKeyId
+  } catch {
+    return ref
   }
 }
 
@@ -86,15 +98,17 @@ export function getDriver(connectionId?: string): StorageDriver {
     throw err
   }
 
-  const secretHash = createHash('sha256')
-    .update(`${chosen.secretAccessKey || ''}\0${chosen.sessionToken || ''}`)
-    .digest('hex')
+  // A driver reads the keys it refers to again by itself, except for that of COS.
+  const keys =
+    chosen.credentialsFrom && asKnownCloud(chosen).provider !== 'cos'
+      ? ['', '', chosen.credentialsFrom]
+      : [chosen.secretAccessKey || '', chosen.sessionToken || '', chosen.accessKeyId]
+  const secretHash = createHash('sha256').update(keys.join('\0')).digest('hex')
   const fp = JSON.stringify([
     chosen.name,
     chosen.provider,
     chosen.region,
     chosen.endpoint,
-    chosen.accessKeyId,
     secretHash,
     chosen.defaultBucket,
     chosen.forcePathStyle,
@@ -143,48 +157,19 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
   const home = homedir()
   const found: DiscoveredConnection[] = []
 
-  // 1. Environment variables (AWS)
-  if (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
+  // 1. and 2. AWS: the environment and the profiles in ~/.aws, which are only referred to.
+  for (const { ref, detail, region, endpoint } of listAmbientAws()) {
     found.push({
-      source: 'aws-env',
-      suggestedName: 'aws-env',
+      source: ref === 'aws-env' ? 'aws-env' : 'aws-config',
+      suggestedName: ref.replace(/^aws:/, 'aws-'),
       provider: 'aws',
-      region: process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1',
-      endpoint: process.env.AWS_ENDPOINT_URL_S3 || process.env.AWS_ENDPOINT_URL || undefined,
-      accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-      secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-      sessionToken: process.env.AWS_SESSION_TOKEN || undefined,
-      detail: 'Active AWS_ACCESS_KEY_ID environment variables',
+      region,
+      endpoint,
+      accessKeyId: '',
+      secretAccessKey: '',
+      credentialsFrom: ref,
+      detail,
     })
-  }
-
-  // 2. ~/.aws/credentials (+ region from ~/.aws/config)
-  const awsCredPath = process.env.AWS_SHARED_CREDENTIALS_FILE || join(home, '.aws', 'credentials')
-  const awsCfgPath = process.env.AWS_CONFIG_FILE || join(home, '.aws', 'config')
-  if (existsSync(awsCredPath)) {
-    try {
-      const creds = parseIniSections(readFileSync(awsCredPath, 'utf8'))
-      const cfgMap = existsSync(awsCfgPath)
-        ? parseIniSections(readFileSync(awsCfgPath, 'utf8'))
-        : {}
-      for (const [sec, kv] of Object.entries(creds)) {
-        if (!kv.aws_access_key_id || !kv.aws_secret_access_key) continue
-        const cfgSec = cfgMap[sec] || cfgMap[`profile ${sec}`] || {}
-        found.push({
-          source: 'aws-config',
-          suggestedName: sec === 'default' ? 'aws-default' : `aws-${sec}`,
-          provider: 'aws',
-          region: cfgSec.region || kv.region || 'us-east-1',
-          endpoint: cfgSec.endpoint_url || undefined,
-          accessKeyId: kv.aws_access_key_id,
-          secretAccessKey: kv.aws_secret_access_key,
-          sessionToken: kv.aws_session_token || undefined,
-          detail: `~/.aws/credentials [${sec}]`,
-        })
-      }
-    } catch {
-      // ignore unreadable file
-    }
   }
 
   // 3. ~/.ossutilconfig (Aliyun OSS official CLI)
@@ -351,6 +336,7 @@ export function importDiscoveredConnection(conn: DiscoveredConnection): StorageP
     accessKeyId: conn.accessKeyId,
     secretAccessKey: conn.secretAccessKey,
     sessionToken: conn.sessionToken,
+    credentialsFrom: conn.credentialsFrom,
     forcePathStyle: conn.forcePathStyle,
     defaultBucket: conn.defaultBucket,
   }
@@ -368,6 +354,37 @@ export interface ConnectionInfo {
   defaultBucket?: string
   isDefault: boolean
   builtIn: boolean
+  /** `aws-env` or `aws:<profile>`: it uses AWS credentials of this computer. */
+  credentialsFrom?: string
+}
+
+/** AWS credentials on this computer that no saved connection uses yet. Nothing secret. */
+export interface AmbientConnection {
+  /** For `importDiscoveredConnection`, which makes a connection that refers to them. */
+  suggestedName: string
+  /** Name of the AWS profile. Absent for the AWS_* variables. */
+  profile?: string
+  provider: string
+  region: string
+  endpoint?: string
+}
+
+/** What the commands use when no connection is saved. The workbench offers it and does not use it. */
+export function ambientConnection(): AmbientConnection | undefined {
+  const main = mainAmbientAws()
+  if (!main) return undefined
+  const saved = readUserConfig().storageProfiles ?? []
+  if (saved.some((p) => p.credentialsFrom === main.ref)) return undefined
+  const found = discoverAmbientConnections().find((c) => c.credentialsFrom === main.ref)
+  return (
+    found && {
+      suggestedName: found.suggestedName,
+      ...(main.ref === 'aws-env' ? {} : { profile: main.ref.slice(4) }),
+      provider: found.provider,
+      region: found.region,
+      endpoint: found.endpoint,
+    }
+  )
 }
 
 /** Saved connections without their secrets, then the built-in sandbox. */
@@ -385,6 +402,7 @@ export function listConnections(): ConnectionInfo[] {
       defaultBucket: p.defaultBucket,
       isDefault: p.name.toLowerCase() === fallback,
       builtIn: false,
+      ...(p.credentialsFrom ? { credentialsFrom: p.credentialsFrom } : {}),
     })),
     {
       id: 'sandbox',
