@@ -194,9 +194,9 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
   const missing = out.find((f) => f.code === 'BPA_MISSING' || f.code === 'BPA_INCOMPLETE')
   if (missing && readable('policy') && readable('acl')) {
     const open =
-      publicStatements(gov.policy).length > 0 ||
-      /public|authenticated-read/i.test(gov.acl ?? '') ||
-      gov.acl === 'custom'
+      (!on('restrictPublicBuckets') && publicStatements(gov.policy).length > 0) ||
+      (!on('ignorePublicAcls') &&
+        (/public|authenticated-read/i.test(gov.acl ?? '') || gov.acl === 'custom'))
     // Nothing is public now. It only could become so, and a goal says the same of this bucket.
     if (!open) missing.severity = 'medium'
   }

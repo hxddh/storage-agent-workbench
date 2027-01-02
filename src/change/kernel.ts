@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events'
 import { assertGoalsKept, exceptionsAt } from '../goals/guard.js'
 import { goalInput, MAX_EXCEPTIONS, newGoal } from '../goals/input.js'
 import { rememberOwn } from '../goals/news.js'
-import { affected, rereadBuckets } from '../goals/overview.js'
+import { affected, knowRenewed, rereadBuckets } from '../goals/overview.js'
 import { adjustedRules } from '../goals/remedy.js'
 import {
   contradiction,
@@ -501,6 +501,7 @@ export async function applyChange(
       )
     }
     try {
+      await knowRenewed(ran.map((u) => u.connectionId))
       rememberOwn(unitsOf(done))
       await forgetSettings(ran)
     } catch {

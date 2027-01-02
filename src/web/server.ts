@@ -72,6 +72,7 @@ import {
   type ApprovalAnswer,
   type ApprovalRequest,
   bucketFilter,
+  learnAccounts,
   loadDenyRules,
   PermissionGate,
   SAFETY_MODES,
@@ -527,6 +528,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           prompt,
           workbenchContext: context,
           connection,
+          showsTables: true,
           cwd: opts.cwd,
           mode,
           model: opts.testModel,
@@ -547,7 +549,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       })
     } catch (err) {
       const why = new Error(await explainModelError(err, spec))
-      send('error', { message: errorResponse(why).body.error })
+      send('error', { message: errorResponse(why).body.error, resume: resumeOf(session) })
     } finally {
       turns.delete(id)
       if (!c.res.writableEnded) c.res.end()
@@ -1471,9 +1473,13 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       '/api/query',
       async (c) => {
         // The rules for the agent hold here too: what is chosen in the table goes to it.
-        const filter = bucketFilter(loadDenyRules(), 'query')
+        const rules = loadDenyRules()
+        await learnAccounts(rules)
         const sql = required(await c.json(), 'sql')
-        return queryKnown(sql, { maxRows: TABLE_ROWS, filter })
+        return queryKnown(sql, {
+          maxRows: TABLE_ROWS,
+          filter: (...ops) => bucketFilter(rules, ...ops),
+        })
       },
     ],
     ['GET', '/api/sessions', () => ({ sessions: listSessions(30) })],

@@ -13,7 +13,7 @@ import { redactSecrets } from './safety/redact.js'
 import { getHomeDir } from './state/db.js'
 import { toolArgs } from './tools/args.js'
 import { skillText } from './tools/index.js'
-import { INSPECT_DESCRIPTION, inspectArgs, inspectStorage } from './tools/inspect.js'
+import { INSPECT_PLAIN, inspectPlainArgs, inspectStorage } from './tools/inspect.js'
 import { toolText } from './tools/output.js'
 import {
   changeForModel,
@@ -67,8 +67,8 @@ export function createMcpServer(cwd: string): McpServer {
   server.registerTool(
     'inspect_storage',
     {
-      description: INSPECT_DESCRIPTION,
-      inputSchema: inspectArgs,
+      description: INSPECT_PLAIN,
+      inputSchema: inspectPlainArgs,
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     (input, { signal }) =>
@@ -77,7 +77,11 @@ export function createMcpServer(cwd: string): McpServer {
         await learnAccounts(deny)
         assertAllowed(deny, 'inspect_storage', input, cwd)
         return toolText(
-          await inspectStorage(input, { cwd, signal, filter: (op) => bucketFilter(deny, op) }),
+          await inspectStorage(input, {
+            cwd,
+            signal,
+            filter: (...ops) => bucketFilter(deny, ...ops),
+          }),
           input.offset,
         )
       }),
@@ -98,16 +102,17 @@ export function createMcpServer(cwd: string): McpServer {
         const { change, leftOut } = await propose(input, 'mcp', {
           signal,
           allow: (steps) => assertAllowed(deny, 'propose_change', steps),
-          filter: bucketFilter(deny, 'query'),
+          filter: (...ops) => bucketFilter(deny, ...ops),
         })
-        if (input.draft) return toolText({ ...leftOut, ...draftForModel(change) })
+        const mayRead = bucketFilter(deny, 'changes')
+        if (input.draft) return toolText({ ...leftOut, ...draftForModel(change, mayRead) })
         const demo =
           change.op.kind === 'plan'
             ? change.op.steps.some((s) => s.connectionId === 'sandbox')
             : change.connectionId === 'sandbox'
         return toolText({
           ...leftOut,
-          ...changeForModel(change),
+          ...changeForModel(change, mayRead),
           next: `Not applied. A person must approve it in the workbench under Changes, or in a terminal with: sagent apply ${change.id}. Then call inspect_storage with operation=changes, changeId=${change.id}, waitSeconds=50 to wait for the decision and the result; call it again while it is still pending.${demo ? ' This is demo data, which exists only inside this program, so it cannot be approved elsewhere: tell the user it is an example.' : ''}`,
         })
       }),
@@ -122,11 +127,13 @@ export function createMcpServer(cwd: string): McpServer {
     },
     (input) =>
       reply(() => {
-        assertAllowed(currentDeny(), 'propose_goal', input)
+        const deny = currentDeny()
+        const mayRead = bucketFilter(deny, 'changes')
+        assertAllowed(deny, 'propose_goal', input)
         const change = proposeGoalFrom(input, 'mcp')
-        if (input.draft) return toolText(draftForModel(change))
+        if (input.draft) return toolText(draftForModel(change, mayRead))
         return toolText({
-          ...changeForModel(change),
+          ...changeForModel(change, mayRead),
           next: `Not in effect. A person must confirm it in the workbench under Changes, or in a terminal with: sagent apply ${change.id}. Then call inspect_storage with operation=changes, changeId=${change.id}, waitSeconds=50 to wait for the decision.`,
         })
       }),

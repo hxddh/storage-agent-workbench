@@ -700,6 +700,8 @@ export interface TableCard {
   columns: string[]
   rows: unknown[][]
   total?: number
+  /** There are more rows. Without `total`, nobody counted them. */
+  more?: true
 }
 
 export interface AgentTask {

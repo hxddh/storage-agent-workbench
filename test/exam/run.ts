@@ -61,6 +61,7 @@ export async function sit(
         model: modelFor(i),
         gate,
         connection: 'prod',
+        showsTables: true,
         signal: AbortSignal.timeout(timeoutMs),
         onEvent: (e) => {
           if (e.type === 'tool_start') spent.toolCalls++

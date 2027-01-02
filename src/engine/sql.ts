@@ -479,11 +479,7 @@ export async function queryTables(
 
 /** Every name in the statement, to load only the tables it can be about. */
 export const namesIn = (sql: string): Set<string> =>
-  new Set(
-    checkSelect(sql).flatMap((t) =>
-      t.kind === 'word' || t.kind === 'quoted' ? [t.text.toLowerCase()] : [],
-    ),
-  )
+  new Set(checkSelect(sql).flatMap((t) => (t.kind === 'symbol' ? [] : [t.text.toLowerCase()])))
 
 function explainError(message: string, columns: string[]): string {
   const unknown = /^no such column: (.+?)(?: - should this be .*)?$/.exec(message)

@@ -24,7 +24,7 @@ The agent looks things up itself, tries its plan before you see it, and finishes
 - **Alibaba Cloud buckets were called public** although Block Public Access of the bucket was on.
 - **A goal said "met" while the audit said "critical"** about the same bucket. The audit now calls a missing Block Public Access medium while nothing is public, and a public policy that is blocked is a note. `--fail-on high` no longer stops for those two.
 - A large loss of data was shown as your own cleanup when a change of yours explained only a small part of it.
-- A deny rule about one bucket or connection no longer blocks questions about all of them. What it covers is left out, and the answer says so.
+- A deny rule about one bucket or connection no longer blocks questions about all of them. What it covers is left out, and the answer says so. A rule about one kind of read, such as `bucket_config` or a folder, also holds for the tables that say the same.
 - The Delete key did nothing after a dialog was closed.
 
 ## 70.0.0

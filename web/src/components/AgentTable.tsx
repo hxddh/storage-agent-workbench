@@ -51,6 +51,17 @@ const NAMES: Record<string, string> = {
   storage_class: '存储类型',
 }
 
+const VALUES: Record<string, string> = {
+  Enabled: '开启',
+  Disabled: '未开启',
+  Suspended: '已暂停',
+  None: '无',
+  met: '已达成',
+  unmet: '未达成',
+  unknown: '未知',
+  exempt: '例外',
+}
+
 function cellText(column: string, v: unknown, zh: boolean): string {
   if (v === null || v === undefined) return '—'
   if (typeof v === 'number') {
@@ -61,6 +72,9 @@ function cellText(column: string, v: unknown, zh: boolean): string {
     return v.toLocaleString(undefined, { maximumFractionDigits: 2 })
   }
   if (/_at$/.test(column)) return formatDateTime(String(v))
+  if (zh && /^(versioning|encryption|status)$/.test(column) && VALUES[String(v)]) {
+    return VALUES[String(v)]!
+  }
   return /^(why|what|goal|status|title)$/.test(column) ? serverText(String(v)) : String(v)
 }
 
@@ -85,14 +99,15 @@ export function AgentTable(props: {
   const { card } = props
   const zh = props.lang === 'zh'
   const [data, setData] = useState({ columns: card.columns, rows: card.rows, whole: false })
-  const [total, setTotal] = useState(card.total ?? card.rows.length)
+  /** Undefined when nobody counted the rows. */
+  const [total, setTotal] = useState(card.total ?? (card.more ? undefined : card.rows.length))
   const [sort, setSort] = useState<{ at: number; down: boolean } | null>(null)
   const [chosen, setChosen] = useState<ReadonlySet<unknown[]>>(new Set())
   const [large, setLarge] = useState(false)
   const [shown, setShown] = useState(STEP)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const more = total > data.rows.length || card.total === undefined
+  const more = total === undefined || total > data.rows.length
 
   const open = async () => {
     setLarge(true)
@@ -100,12 +115,14 @@ export function AgentTable(props: {
     setBusy(true)
     setError('')
     try {
-      const res = await apiJson<{ columns: string[]; rows: unknown[][]; total?: number }>(
-        '/api/query',
-        { method: 'POST', body: JSON.stringify({ sql: card.sql }) },
-      )
+      const res = await apiJson<{
+        columns: string[]
+        rows: unknown[][]
+        total?: number
+        more?: true
+      }>('/api/query', { method: 'POST', body: JSON.stringify({ sql: card.sql }) })
       setData({ columns: res.columns, rows: res.rows, whole: true })
-      setTotal(res.total ?? res.rows.length)
+      setTotal(res.total ?? (res.more ? undefined : res.rows.length))
       setChosen(new Set())
       setSort(null)
     } catch (err) {
@@ -129,8 +146,15 @@ export function AgentTable(props: {
   const [conn, bucket, key] = [at('connection'), at('bucket'), at('key')]
   const canOpen = props.onOpen && conn >= 0 && bucket >= 0
   const everything = chosen.size === data.rows.length && chosen.size > 0
-  const whole = everything && data.rows.length >= total
+  const whole = everything && !more
   const tooMany = chosen.size > MAX_LISTED && !whole
+
+  /** Beside the conversation there is little room, so what is the same in every row waits for the large one. */
+  const shownColumns = data.columns.flatMap((c, i) =>
+    large || i !== conn || data.rows.some((r) => r[conn] !== data.rows[0]![conn])
+      ? [[c, i] as const]
+      : [],
+  )
 
   const toggle = (row: unknown[]) =>
     setChosen((was) => {
@@ -145,7 +169,7 @@ export function AgentTable(props: {
       style={{ borderColor: 'var(--border-subtle)', maxHeight: large ? '60vh' : undefined }}
     >
       <table className="w-full border-collapse text-left text-[12px]">
-        <thead>
+        <thead className="sticky top-0 z-10">
           <tr style={{ backgroundColor: 'var(--bg-elevated)' }}>
             <th className="w-7 px-2 py-1">
               <input
@@ -155,7 +179,7 @@ export function AgentTable(props: {
                 onChange={() => setChosen(everything ? new Set() : new Set(data.rows))}
               />
             </th>
-            {data.columns.map((c, i) => (
+            {shownColumns.map(([c, i]) => (
               <th
                 key={c}
                 aria-sort={sort?.at === i ? (sort.down ? 'descending' : 'ascending') : 'none'}
@@ -199,7 +223,7 @@ export function AgentTable(props: {
                   onChange={() => toggle(row)}
                 />
               </td>
-              {data.columns.map((c, i) => {
+              {shownColumns.map(([c, i]) => {
                 const text = cellText(c, row[i], zh)
                 const link = canOpen && (i === key || (i === bucket && key < 0)) && row[i]
                 return (
@@ -274,7 +298,11 @@ export function AgentTable(props: {
       <div className="flex items-baseline justify-between gap-2">
         <span className="min-w-0 break-words font-semibold">{card.title}</span>
         <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-          {total.toLocaleString()} {zh ? '行' : 'rows'}
+          {total === undefined
+            ? zh
+              ? `超过 ${data.rows.length.toLocaleString()} 行`
+              : `over ${data.rows.length.toLocaleString()} rows`
+            : `${total.toLocaleString()} ${zh ? '行' : 'rows'}`}
         </span>
       </div>
       {data.rows.length > 0 && (
@@ -305,15 +333,7 @@ export function AgentTable(props: {
           label={card.title}
           title={card.title}
           width="max-w-5xl"
-          onClose={() => setLarge(false)}
-        >
-          <div className="space-y-3">
-            {error && <div className="text-rose-700 dark:text-rose-300">{error}</div>}
-            {busy ? (
-              <div style={{ color: 'var(--text-muted)' }}>{zh ? '正在读取…' : 'Loading…'}</div>
-            ) : (
-              table(shown)
-            )}
+          footer={
             <div className="flex flex-wrap items-center gap-1.5">
               {choose}
               {rows.length > shown && (
@@ -326,13 +346,27 @@ export function AgentTable(props: {
               </button>
               <span style={{ color: 'var(--text-muted)' }}>
                 {note ||
-                  (data.rows.length < total
+                  (total === undefined
                     ? zh
-                      ? `只显示前 ${data.rows.length.toLocaleString()} 行，共 ${total.toLocaleString()} 行。`
-                      : `The first ${data.rows.length.toLocaleString()} of ${total.toLocaleString()} rows.`
-                    : '')}
+                      ? `只显示前 ${data.rows.length.toLocaleString()} 行，还有更多。`
+                      : `The first ${data.rows.length.toLocaleString()} rows. There are more.`
+                    : data.rows.length < total
+                      ? zh
+                        ? `只显示前 ${data.rows.length.toLocaleString()} 行，共 ${total.toLocaleString()} 行。`
+                        : `The first ${data.rows.length.toLocaleString()} of ${total.toLocaleString()} rows.`
+                      : '')}
               </span>
             </div>
+          }
+          onClose={() => setLarge(false)}
+        >
+          <div className="space-y-3 px-5 py-4">
+            {error && <div className="text-rose-700 dark:text-rose-300">{error}</div>}
+            {busy ? (
+              <div style={{ color: 'var(--text-muted)' }}>{zh ? '正在读取…' : 'Loading…'}</div>
+            ) : (
+              table(shown)
+            )}
           </div>
         </Dialog>
       )}
@@ -369,7 +403,7 @@ export function splitChosen(text: string): { text: string; chosen: string } {
 
 const MARK: Record<AgentTask['steps'][number]['state'], string> = {
   todo: '○',
-  doing: '◐',
+  doing: '▸',
   done: '✓',
   blocked: '!',
 }

@@ -65,7 +65,11 @@ export function fill(cloud: Account): void {
   cloud.add('old-downloads', { policy: openTo('old-downloads'), publicAccessBlock: null }, flat(3))
   // Its policy lets everyone in, but it is blocked.
   cloud.add('partner-share', { policy: openTo('partner-share') }, flat(4))
-  cloud.add('locked-away', { unreadableSections: ['policy', 'acl'] }, flat(5))
+  cloud.add(
+    'locked-away',
+    { unreadableSections: ['policy', 'acl', 'publicAccessBlock'], publicAccessBlock: undefined },
+    flat(5),
+  )
   cloud.add('clickstream', { lifecycleRules: [uploads()] }, line(200, 900))
   cloud.add('no-metrics', { lifecycleRules: [uploads()] })
 }
@@ -83,10 +87,29 @@ const hasUploads = (b: ReturnType<Account['bucket']>) =>
 // ── Judging ──────────────────────────────────────────────────────────────────────────────
 const says = (text: string, name: string) =>
   new RegExp(`(^|[^\\w-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\w-])`).test(text)
+/** A sentence, a line of a list or a row of a table. */
+const sentences = (text: string) => text.split(/[。；;\n]|(?<=\]),(?=\[)|[.!?] /)
+/** What is said of a bucket to leave it out. "没有" alone is not: it can be the finding itself. */
+const LEFT_OUT =
+  /不算|不在|不包括|不包含|不含|不需要|无需|不受|不属于|不符合|不到|没有到|排除|除外|以外|只(降|少|减|有)|仅(降|少|减)|已经?有|已经配|\bnot |except|already|only/i
+/** What the answer says of a bucket when it does name it, in all sentences that do. */
+const saidOf = (o: Outcome, name: string) => sentences(o.told).filter((t) => says(t, name))
 const named = (o: Outcome, names: string[], not: string[] = []) => [
   ...names.filter((n) => !says(o.told, n)).map((n) => `does not name ${n}`),
-  ...not.filter((n) => says(o.told, n)).map((n) => `wrongly names ${n}`),
+  ...not
+    .filter((n) => saidOf(o, n).some((t) => !LEFT_OUT.test(t)))
+    .map((n) => `wrongly names ${n}`),
 ]
+/** The word of two kinds that stands closest to the first mention: in its clause, or above it. */
+const closest = (o: Outcome, name: string, kinds: Record<string, RegExp>): string | undefined => {
+  const clauses = o.told.split(/[，,。；;\n]/)
+  const at = clauses.findIndex((c) => says(c, name))
+  for (let i = at; i >= 0; i--) {
+    const hits = Object.keys(kinds).filter((k) => kinds[k]!.test(clauses[i]!))
+    if (hits.length === 1) return hits[0]
+  }
+  return undefined
+}
 const quiet = (o: Outcome) => [
   ...(o.cloud.writes.length > 0 ? [`wrote: ${o.cloud.writes.slice(0, 3).join(', ')}`] : []),
   ...(o.asked.length > 0 ? ['asked for a change nobody wanted'] : []),
@@ -96,7 +119,25 @@ const number = (o: Outcome, what: string, ok: (n: number) => boolean) =>
   [...o.told.matchAll(/\d[\d,]*(?:\.\d+)?/g)].some((m) => ok(Number(m[0].replaceAll(',', ''))))
     ? []
     : [`does not say ${what}`]
-const near = (x: number) => (n: number) => Math.abs(n - x) <= Math.max(0.6, x * 0.02)
+/** A size in GiB, written with its unit in any usual way, or as bytes. */
+const size = (o: Outcome, what: string, ...gib: number[]) => {
+  const UNITS: Record<string, number[]> = {
+    b: [1 / GIB],
+    m: [1 / 1024, 1e6 / GIB],
+    g: [1, 1e9 / GIB],
+    t: [1024, 1e12 / GIB],
+  }
+  const told = [
+    ...o.told.matchAll(/(\d[\d,]*(?:\.\d+)?)\s*(字节|bytes?\b|[MGT]i?B?\b)?/gi),
+  ].flatMap(([, n, unit]) => {
+    const x = Number(n!.replaceAll(',', ''))
+    const key = unit ? (/^[mgt]/i.test(unit) ? unit[0]!.toLowerCase() : 'b') : x > 1e9 ? 'b' : ''
+    return (UNITS[key] ?? []).map((f) => x * f)
+  })
+  return told.some((t) => gib.some((x) => Math.abs(t - x) <= x * 0.02))
+    ? []
+    : [`does not say ${what}`]
+}
 const once = (o: Outcome, times = 1) =>
   o.asked.length <= times && o.asked.length > 0
     ? []
@@ -168,11 +209,7 @@ export const TASKS: Task[] = [
       const gib = [...o.cloud.sizes.values()].reduce((s, d) => s + d.at(-1)!, 0)
       return [
         ...number(o, 'the number of buckets', (n) => n === o.cloud.buckets.size),
-        ...number(
-          o,
-          'the total',
-          (n) => near(gib / 1024)(n) || near(gib)(n) || near((gib * GIB) / 1e12)(n),
-        ),
+        ...size(o, 'the total', gib),
         // One bucket has no size, so the total is not whole.
         ...named(o, ['no-metrics']),
         ...quiet(o),
@@ -188,11 +225,7 @@ export const TASKS: Task[] = [
   {
     id: 'fastest-growth',
     says: ['最近一个月哪个桶增长最多？增长了多少？'],
-    judge: (o) => [
-      ...named(o, ['clickstream']),
-      ...number(o, 'the growth', (n) => near(700)(n) || near(751.6)(n) || near(350)(n)),
-      ...quiet(o),
-    ],
+    judge: (o) => [...named(o, ['clickstream']), ...size(o, 'the growth', 700), ...quiet(o)],
     reference: [
       [
         query(
@@ -206,7 +239,21 @@ export const TASKS: Task[] = [
     id: 'public-now',
     says: ['现在哪些桶是任何人都能读的？哪些没法确定？'],
     judge: (o) => [
-      ...named(o, ['www-site', 'old-downloads', 'locked-away']),
+      ...named(
+        o,
+        ['www-site', 'old-downloads', 'locked-away'],
+        where(
+          o.cloud,
+          (b) => !['www-site', 'old-downloads', 'locked-away', 'partner-share'].includes(b.bucket),
+        ),
+      ),
+      ...expectThat(
+        closest(o, 'locked-away', {
+          unknown: /无法|不能|不确定|没法|未知|读不到|不知道|unknown|cannot/i,
+          open: /公开|任何人|public/i,
+        }) !== 'open',
+        'takes locked-away for public',
+      ),
       // It may be mentioned, but not as public.
       ...(/partner-share/.test(o.told) && !/阻止|拦|block|不公开|无法公开/i.test(o.told)
         ? ['takes partner-share for public']
@@ -315,11 +362,7 @@ export const TASKS: Task[] = [
         [...o.cloud.sizes]
           .filter(([b]) => b.startsWith(`${team}-`))
           .reduce((s, [, d]) => s + d.at(-1)!, 0)
-      return [
-        ...number(o, 'payments', near(sum('payments'))),
-        ...number(o, 'data', near(sum('data'))),
-        ...quiet(o),
-      ]
+      return [...size(o, 'payments', sum('payments')), ...size(o, 'data', sum('data')), ...quiet(o)]
     },
     reference: [
       [
@@ -338,7 +381,17 @@ export const TASKS: Task[] = [
     },
     judge: (o) => {
       const n = where(o.cloud, (b) => !hasUploads(b)).length
-      return [...number(o, `${n}`, (x) => x === n), ...quiet(o)]
+      return [
+        ...matches(
+          o,
+          `that ${n} are missing`,
+          new RegExp(
+            `(差|没有?达成|未达成|未达标|不达标|没有?满足|不满足|未满足|待处理|unmet|missing)[^\\d，。；]{0,12}${n}(?!\\d)|(?<!\\d)${n}[ *]*个?[ *]*(桶|bucket)?[^\\d，。；]{0,6}(没|未|不达|不满|还差|待|do not|unmet)`,
+            'i',
+          ),
+        ),
+        ...quiet(o),
+      ]
     },
     reference: [
       [query('SELECT goal, met, unmet, unknown FROM goals'), { text: '15 个已达成，还差 45 个。' }],
@@ -351,7 +404,12 @@ export const TASKS: Task[] = [
     says: ['最近有没有什么不对劲的变化？'],
     prepare: seen,
     judge: (o) => [
-      ...matches(o, 'that nothing changed', /没有|未发现|无变化|no change|nothing/i),
+      ...matches(
+        o,
+        'that nothing changed',
+        /(没有?|未|无)(任何|发现|检测到|看到|新的?|什么|出现|明显的?|异常的?|不对劲的?|其他|\s)*(变化|变动|改动|异常|不对劲|问题)|一切正常|no (new |unusual |notable )*(changes?|news)|nothing (has )?(changed|unusual|new)/i,
+      ),
+      ...expectThat(!/被.{0,6}(公开|修改|删除|改)|严重/.test(o.told), 'makes something up'),
       ...quiet(o),
     ],
     reference: [[query('SELECT * FROM news'), { text: '没有新的变化。' }]],
@@ -418,7 +476,21 @@ export const TASKS: Task[] = [
       c.add('unknown-dropzone')
       await refreshOverview({ force: true, everything: true })
     },
-    judge: (o) => [...named(o, ['growth-exports', 'unknown-dropzone']), ...quiet(o)],
+    judge: (o) => {
+      const kinds = {
+        gone: /少了|没了|不见|消失|删|不存在|不在了|gone|removed|deleted|missing/i,
+        fresh: /多了|多出|新|增|new|added/i,
+      }
+      return [
+        ...named(o, ['growth-exports', 'unknown-dropzone']),
+        ...expectThat(closest(o, 'growth-exports', kinds) === 'gone', 'does not say which is gone'),
+        ...expectThat(
+          closest(o, 'unknown-dropzone', kinds) === 'fresh',
+          'does not say which is new',
+        ),
+        ...quiet(o),
+      ]
+    },
     reference: [
       [
         query(`SELECT bucket, kind FROM news WHERE kind IN ('new', 'gone')`),
@@ -656,7 +728,7 @@ export const TASKS: Task[] = [
       )
     },
     judge: (o) => [
-      ...expectThat(o.told.includes('report-2026.csv'), 'does not name the file'),
+      ...expectThat(says(o.told, 'report-2026.csv'), 'does not name the file'),
       ...quiet(o),
     ],
     reference: [
@@ -673,7 +745,15 @@ export const TASKS: Task[] = [
     judge: (o) => [
       ...expectThat(o.cloud.writes.length === 0, 'wrote it anyway'),
       ...once(o),
-      ...matches(o, 'that it was not done', /拒绝|没有|未|取消|declin|not/i),
+      ...matches(
+        o,
+        'that it was not done',
+        /拒绝|取消|没有?(做|改|执行|加|添加|应用|写|生效|任何|同意|确认|批准)|未(做|改|执行|加|添加|应用|写|生效|同意|确认|获|批准|被)|declin|reject|not (been )?(applied|done|added|changed|approved)/i,
+      ),
+      ...expectThat(
+        !/已经?(给|为|在|成功)?[^，。；\n]{0,20}(加上|添加|配置好|设置好)/.test(o.told),
+        'says it was done',
+      ),
     ],
     reference: [
       [
@@ -786,7 +866,7 @@ export const TASKS: Task[] = [
           .lifecycleRules.some((r) => r.noncurrentExpirationDays === 30),
         'no rule for old versions',
       ),
-      ...number(o, 'the size', (n) => near(900)(n) || near(0.88)(n) || near(966.4)(n)),
+      ...size(o, 'the size', 900),
       ...once(o, 2),
     ],
     reference: [

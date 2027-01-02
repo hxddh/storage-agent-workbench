@@ -44,8 +44,8 @@ export interface SessionData {
   summary?: { text: string; upTo: number }
   /** What the agent is working on. */
   task?: AgentTask
-  /** A change proposed here whose end the agent has not seen. */
-  waiting?: string
+  /** Changes proposed here whose end the agent has not seen. */
+  waiting?: string[]
 }
 
 export interface AmbientEnv {
@@ -114,10 +114,11 @@ export function setSessionTask(data: SessionData, task: AgentTask): void {
   appendLine(data.meta.id, { type: 'task', task })
 }
 
-export function setSessionWaiting(data: SessionData, changeId: string | undefined): void {
-  if (data.waiting === changeId) return
-  data.waiting = changeId
-  appendLine(data.meta.id, { type: 'waiting', changeId: changeId ?? null })
+export function setSessionWaiting(data: SessionData, changeId: string, waits: boolean): void {
+  const before = data.waiting ?? []
+  if (before.includes(changeId) === waits) return
+  data.waiting = waits ? [...before, changeId] : before.filter((id) => id !== changeId)
+  appendLine(data.meta.id, { type: 'waiting', changeIds: data.waiting })
 }
 
 /** Replace the whole transcript atomically: a crash leaves either the old file or the new one. */
@@ -130,7 +131,7 @@ export function rewriteSession(data: SessionData): void {
     ),
     ...(data.summary ? [JSON.stringify({ type: 'summary', ...data.summary })] : []),
     ...(data.task ? [JSON.stringify({ type: 'task', task: data.task })] : []),
-    ...(data.waiting ? [JSON.stringify({ type: 'waiting', changeId: data.waiting })] : []),
+    ...(data.waiting?.length ? [JSON.stringify({ type: 'waiting', changeIds: data.waiting })] : []),
   ]
   const file = sessionPath(data.meta.id)
   const tmp = `${file}.${process.pid}.tmp`
@@ -149,7 +150,7 @@ export function loadSession(id: string): SessionData | null {
   const messages: ModelMessage[] = []
   let summary: SessionData['summary']
   let task: AgentTask | undefined
-  let waiting: string | undefined
+  let waiting: string[] = []
   for (const line of lines) {
     try {
       const parsed = JSON.parse(line) as {
@@ -158,7 +159,7 @@ export function loadSession(id: string): SessionData | null {
         text?: string
         upTo?: number
         task?: AgentTask
-        changeId?: string | null
+        changeIds?: string[]
       } & Partial<SessionMeta>
       if (parsed.type === 'meta' && parsed.id) {
         meta = {
@@ -176,7 +177,7 @@ export function loadSession(id: string): SessionData | null {
       } else if (parsed.type === 'task' && Array.isArray(parsed.task?.steps)) {
         task = parsed.task
       } else if (parsed.type === 'waiting') {
-        waiting = parsed.changeId ?? undefined
+        waiting = parsed.changeIds ?? []
       }
     } catch {
       // skip corrupt tail line gracefully
@@ -193,7 +194,7 @@ export function loadSession(id: string): SessionData | null {
     messages: answerCalls(messages),
     ...(summary ? { summary } : {}),
     ...(task ? { task } : {}),
-    ...(waiting ? { waiting } : {}),
+    ...(waiting.length > 0 ? { waiting } : {}),
   }
 }
 

@@ -21,22 +21,24 @@ import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import { effectsOf } from '../goals/news.js'
 import { findUnmanaged, unmanaged } from '../goals/unmanaged.js'
-import type { BucketFilter } from '../safety/policy.js'
+import type { FilterFor } from '../safety/policy.js'
 import { type StorageTier, simulateStorageTransition } from '../storage/cost.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
 import { toolArgs } from './args.js'
 import { allowLocalPath } from './files.js'
 import { MAX_CHARS } from './output.js'
 import { changeForModel } from './propose.js'
-import { queryKnown, TABLES_TEXT } from './query.js'
+import { mayShow, queryKnown, TABLES_TEXT } from './query.js'
 
 const SIZES_SHOWN = 50
+
+const SHOW_TEXT = `With "show", a short title, the person also sees the answer as a table, where they can sort, open and choose rows. Use it when the answer is a list they will work with; then select connection and bucket, and key if it is about objects, and do not write the rows out again.
+`
 
 export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes.
 Start with the operation query when a question is about more than one bucket, about goals, about what changed or about what was done here: one SQLite SELECT (sql) over these tables, across all connections. Join, filter and add up there instead of reading buckets one by one. Unmarked columns are text, times are ISO 8601 in UTC, 1 is yes and 0 is no. NULL is not known; never read it as no.
 ${TABLES_TEXT}
-With "show", a short title, the person also sees the answer as a table, where they can sort, open and choose rows. Use it when the answer is a list they will work with; then select connection and bucket, and key if it is about objects, and do not write the rows out again.
-Other operations:
+${SHOW_TEXT}Other operations:
 - connections: the names and providers that "connection" can be
 - list_buckets; list (bucket, prefix: one folder level, or recursive=true); search (bucket, query, prefix: a name); stat (bucket, key: metadata, tags, versions)
 - find (bucket, prefix, any of olderThanDays, newerThanDays, minBytes, maxBytes, nameEndsWith, nameContains, storageClass; orderBy size or age, limit, byFolder): the objects that meet all conditions: count, size, examples, and an id "found" that a propose_change step takes instead of keys, for up to an hour. byFolder adds the newest write and the bytes older than 90 days of each folder. Use it for "large files nobody changed for months"
@@ -51,6 +53,9 @@ Other operations:
 - explain_url (url: why a presigned URL fails); eval_access (request, state: why AWS returns 403); cost (objectCount, avgObjectBytes, fromTier, toTier, retentionDays)
 - changes (changeId: one change with its result, and the size of its buckets before and after; waitSeconds waits for a person's decision and the end); transfers (running and recent jobs)
 Results say when they are partial, stopped early, unknown or unreadable. Repeat that to the user; never treat it as "none". Never page through a whole large bucket: use space or find, or ask for a folder. When a result says that a list was cut, the same call with the "offset" it names shows the rest.`
+
+/** Where nobody sees a table: other AI programs, the terminal and subagents. */
+export const INSPECT_PLAIN = INSPECT_DESCRIPTION.replace(SHOW_TEXT, '')
 
 const OPERATIONS = [
   'query',
@@ -137,6 +142,8 @@ export const inspectShape = {
 }
 
 export const inspectArgs = toolArgs(inspectShape)
+const { show: _show, ...plainShape } = inspectShape
+export const inspectPlainArgs = toolArgs(plainShape)
 export type InspectInput = z.infer<typeof inspectArgs>
 
 /** The change once it is decided and finished, or as it is when the time is up. */
@@ -251,7 +258,7 @@ export async function inspectStorage(
     /** Asks a person for a local folder. Without it, only the project can be read. */
     askRead?: (folder: string, path: string) => Promise<void>
     /** What the deny rules keep out of an answer about all buckets. */
-    filter?: (operation: string) => BucketFilter | undefined
+    filter?: FilterFor
   },
 ): Promise<unknown> {
   const { signal } = ctx
@@ -305,16 +312,12 @@ export async function inspectStorage(
       const id = need('changeId')
       const change = await settled(id, input.waitSeconds ?? 0, signal)
       const mayRead = ctx.filter?.('changes')
-      const places = change?.op.kind === 'plan' ? change.op.steps : change ? [change] : []
-      if (
-        !change ||
-        places.some((p) => p.bucket && mayRead?.(p.connectionId, p.bucket) === false)
-      ) {
+      if (!change || !mayShow(change, mayRead)) {
         throw new Error(`Change "${id}" not found. Look for it with query, in the table changes.`)
       }
       const sizes = effectsOf(change)
       return {
-        ...changeForModel(changeView(change)),
+        ...changeForModel(changeView(change), mayRead),
         // Two measurements. `expected` is what a new rule was to delete at once.
         ...(sizes.length > 0 ? { sizes: sizes.slice(0, SIZES_SHOWN) } : {}),
       }
@@ -325,7 +328,7 @@ export async function inspectStorage(
     const { rows, ...rest } = await queryKnown(need('sql'), {
       // The person's table reads the rest itself.
       maxRows: (input.limit ?? (input.show ? 50 : 200)) + (input.offset ?? 0),
-      filter: ctx.filter?.('query'),
+      filter: ctx.filter,
       signal,
     })
     return {

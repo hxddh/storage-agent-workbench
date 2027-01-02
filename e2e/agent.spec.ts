@@ -39,6 +39,9 @@ class FakeAgent {
           new ReadableStream({
             start: (controller) => {
               w.agent.stream = controller
+              init?.signal?.addEventListener('abort', () =>
+                controller.error(new DOMException('Stopped', 'AbortError')),
+              )
             },
           }),
           { headers: { 'content-type': 'text/event-stream' } },
@@ -314,7 +317,7 @@ test('an answer is a table: sort it, choose rows, open a bucket, and go on with 
     },
   })
   await agent.finish(1)
-  const names = () => table(page).locator('tbody tr td:nth-child(3)').allTextContents()
+  const names = () => table(page).locator('tbody tr td:nth-child(2)').allTextContents()
   await table(page).getByRole('button', { name: '规则数' }).click()
   expect(await names()).toEqual(['c-third', 'a-first', 'b-second'])
   await table(page).getByRole('button', { name: '规则数' }).click()
@@ -392,7 +395,10 @@ test('a task stays in view, and goes on by itself when its change is done', asyn
   })
   await agent.send(1, 'task', task('doing', 'todo'))
   await expect(page.getByTestId('agent-task')).toContainText('0/2')
-  await agent.finish(1, { stopReason: 'complete', resume: { ready: false, changeId: change.id } })
+  await agent.finish(1, {
+    stopReason: 'complete',
+    resume: { ready: false, changeIds: [change.id] },
+  })
   await expect(page.getByTestId('agent-task')).toContainText('改动完成后接着做')
   await expect(panel(page).getByRole('button', { name: '继续', exact: true })).toHaveCount(0)
   await api.post(`/api/changes/${change.id}/apply`, { confirm: true })
@@ -435,4 +441,37 @@ test('a conversation that was closed in the middle offers to go on', async ({ pa
   await expect.poll(async () => (await agent.turns()).length).toBe(1)
   expect((await agent.turns())[0]).toMatchObject({ resume: true, sessionId: 'old' })
   await agent.finish(1)
+})
+
+test('goes on when the change ended while the answer was still being written', async () => {
+  await agent.ask('Make the folder and check it')
+  await agent.send(1, 'session', { sessionId: 's1' })
+  await agent.send(1, 'text', { delta: 'It runs.' })
+  await agent.finish(1, {
+    stopReason: 'complete',
+    resume: { ready: true, changeIds: ['chg_1'] },
+  })
+  await expect.poll(async () => (await agent.turns()).length).toBe(2)
+  expect((await agent.turns())[1]).toMatchObject({ resume: true, sessionId: 's1' })
+  await agent.finish(2, { stopReason: 'complete' })
+  await expect.poll(async () => (await agent.turns()).length).toBe(2)
+})
+
+test('can still go on after an error and after a stop', async ({ page }) => {
+  await page.route('**/api/sessions/s1', (route) =>
+    route.fulfill({ json: { meta: { id: 's1' }, messages: [], resume: { ready: true } } }),
+  )
+  const goOn = panel(page).getByRole('button', { name: '继续', exact: true })
+  await agent.ask('Tidy up')
+  await agent.send(1, 'session', { sessionId: 's1' })
+  await agent.send(1, 'task', { task: { goal: 'Tidy', steps: [{ what: 'Look', state: 'doing' }] } })
+  await agent.send(1, 'error', { message: 'overloaded', resume: { ready: true } })
+  await page.evaluate(() => (window as any).agent.stream.close())
+  await goOn.click()
+  await agent.send(2, 'text', { delta: 'Looking.' })
+  await expect(goOn).toHaveCount(0)
+  await panel(page)
+    .getByRole('button', { name: /^(停止|Stop)$/ })
+    .click()
+  await expect(goOn).toBeVisible()
 })

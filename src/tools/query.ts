@@ -9,6 +9,7 @@ import { getDriver } from '../drivers/registry.js'
 import type { BucketGovernance } from '../drivers/types.js'
 import { allFound } from '../engine/find.js'
 import { namesIn, type OwnTable, queryTables } from '../engine/sql.js'
+import { allShut } from '../goals/evaluate.js'
 import { goalInput } from '../goals/input.js'
 import { news } from '../goals/news.js'
 import {
@@ -21,16 +22,21 @@ import {
 } from '../goals/overview.js'
 import { isOpen } from '../goals/seen.js'
 import { historyOf, listGoals, placeOf, type StoredFacts, storeOf } from '../goals/store.js'
-import type { BucketFilter } from '../safety/policy.js'
+import type { Goal } from '../goals/types.js'
+import type { BucketFilter, FilterFor } from '../safety/policy.js'
 
 type Cell = string | number | null
 type Row = Array<Cell | boolean | undefined>
 interface Table {
   columns: string
+  /** The other reads that say the same. A deny rule about one of them holds here too. */
+  like: string[]
   rows: (ctx: Context) => Row[]
 }
 interface Context {
   filter?: BucketFilter
+  /** A bucket that two connections reach has one of their names in every table, so that joins work. */
+  nameOf: (connection: string, bucket: string) => string
   facts: StoredFacts[]
   known: ReturnType<typeof overview>
   notes: string[]
@@ -49,6 +55,7 @@ const readable = (s: BucketGovernance, section: string) =>
 /** 1, 0, or unknown when something that decides it could not be read. */
 function isPublic(f: StoredFacts, s: BucketGovernance): boolean | undefined {
   if (isOpen(f, s)) return true
+  if (allShut(f.provider, s)) return false
   if (f.provider === 'r2' || (!readable(s, 'acl') && !readable(s, 'policy'))) return undefined
   return s.unreadableSections?.some((x) => ['acl', 'policy', 'publicAccessBlock'].includes(x))
     ? undefined
@@ -61,32 +68,41 @@ const unitsOf = (
   c.op.kind === 'goal' ? [] : c.op.kind === 'plan' ? c.op.steps : [c as never]
 
 /** Changes that touched nothing a deny rule covers. */
-const changes = ({ filter }: Context) =>
-  listChanges({ limit: CHANGES_KEPT }).filter(
-    (c) => !filter || unitsOf(c).every((u) => filter(u.connectionId, u.bucket)),
-  )
+const changes = ({ filter, notes }: Context) => {
+  const all = listChanges({ limit: CHANGES_KEPT })
+  if (all.length === CHANGES_KEPT && !notes.some((n) => n.startsWith('changes '))) {
+    notes.push(`changes holds only the newest ${CHANGES_KEPT}.`)
+  }
+  return all.filter((c) => mayShow(c, filter))
+}
 
-/** Goals whose sentence names nothing a deny rule covers. */
+export const mayShow = (c: Change, filter?: BucketFilter): boolean =>
+  !filter ||
+  (c.op.kind === 'goal'
+    ? [c.op.before, c.op.after].every((g) => !g || mayName(g, filter))
+    : unitsOf(c).every((u) => !u.bucket || filter(u.connectionId, u.bucket)))
+
+/** Whether the sentence of a goal names nothing a deny rule covers. */
+function mayName(goal: Goal, filter: BucketFilter): boolean {
+  const { connections, buckets } = goal.scope
+  const named = [
+    ...buckets.flatMap((b) => (connections.length > 0 ? connections : inUse()).map((c) => [c, b])),
+    ...(buckets.length === 0 ? connections.map((c) => [c, '*']) : []),
+    ...goal.exceptions.flatMap((e) =>
+      (e.connection ? [e.connection] : inUse()).map((c) => [c, e.bucket]),
+    ),
+  ]
+  return named.every(([c, b]) => filter(c!, b!))
+}
+
 const goals = ({ filter, known }: Context) =>
-  known.goals.filter(({ goal }) => {
-    if (!filter) return true
-    const connections = goal.scope.connections
-    const named = [
-      ...goal.scope.buckets.flatMap((b) =>
-        (connections.length > 0 ? connections : inUse()).map((c) => [c, b]),
-      ),
-      ...(goal.scope.buckets.length === 0 ? connections.map((c) => [c, '*']) : []),
-      ...goal.exceptions.flatMap((e) =>
-        (e.connection ? [e.connection] : inUse()).map((c) => [c, e.bucket]),
-      ),
-    ]
-    return named.every(([c, b]) => filter(c!, b!))
-  })
+  known.goals.filter(({ goal }) => !filter || mayName(goal, filter))
 const inUse = () => connectionsInUse(listGoals())
 
 /** `name type` for each column. The text is also what the model reads. */
 const TABLES: Record<string, Table> = {
   buckets: {
+    like: ['bucket_config', 'audit', 'space', 'overview'],
     columns:
       'connection, provider, bucket, region, bytes INTEGER, objects INTEGER, usd_per_month REAL, growth_bytes INTEGER, growth_days INTEGER, measured_at, size_problem, versioning, encryption, public INTEGER, logging INTEGER, lifecycle_rules INTEGER, policy, acl, settings_at, settings_problem, is_new INTEGER',
     rows: ({ facts, known }) => {
@@ -117,7 +133,7 @@ const TABLES: Record<string, Table> = {
           s && isPublic(f, s),
           s?.loggingEnabled,
           value('lifecycle', s?.lifecycleRules.length) as number,
-          value('policy', s?.policy ? JSON.stringify(s.policy) : undefined) as string,
+          value('policy', s?.policy ? JSON.stringify(s.policy) : 'None') as string,
           value('acl', s?.acl) as string,
           f.settingsAt,
           f.settings && 'error' in f.settings
@@ -131,6 +147,7 @@ const TABLES: Record<string, Table> = {
     },
   },
   rules: {
+    like: ['bucket_config', 'audit', 'overview'],
     columns:
       'connection, bucket, rule, enabled INTEGER, prefix, delete_after_days INTEGER, move_after_days INTEGER, move_to, old_versions_days INTEGER, unfinished_uploads_days INTEGER',
     rows: ({ facts }) =>
@@ -155,6 +172,7 @@ const TABLES: Record<string, Table> = {
       ),
   },
   sizes: {
+    like: ['space', 'overview'],
     columns: 'connection, bucket, day, bytes INTEGER, objects INTEGER',
     rows: ({ facts, notes }) => {
       const out: Row[] = []
@@ -169,11 +187,14 @@ const TABLES: Record<string, Table> = {
     },
   },
   goals: {
+    like: ['goals'],
     columns:
       'goal_id, goal, kind, met INTEGER, unmet INTEGER, unknown INTEGER, exempt INTEGER, rule',
     rows: (ctx) =>
       goals(ctx).map(({ goal, text, buckets }) => {
-        const shown = buckets.filter((b) => ctx.filter?.(b.connection, b.bucket) ?? true)
+        const shown = buckets.filter(
+          (b) => ctx.filter?.(ctx.nameOf(b.connection, b.bucket), b.bucket) ?? true,
+        )
         const count = (s: string) => shown.filter((b) => b.status === s).length
         return [
           goal.id,
@@ -188,15 +209,16 @@ const TABLES: Record<string, Table> = {
       }),
   },
   goal_status: {
+    like: ['goals', 'bucket_config', 'audit'],
     columns: 'goal_id, connection, bucket, status, public_now INTEGER, why, checked_at',
     rows: (ctx) =>
       goals(ctx).flatMap(({ goal, buckets }) =>
         buckets
-          .filter((b) => ctx.filter?.(b.connection, b.bucket) ?? true)
+          .filter((b) => ctx.filter?.(ctx.nameOf(b.connection, b.bucket), b.bucket) ?? true)
           .map(
             (b): Row => [
               goal.id,
-              b.connection,
+              ctx.nameOf(b.connection, b.bucket),
               b.bucket,
               b.status,
               Boolean(b.publicNow),
@@ -207,10 +229,12 @@ const TABLES: Record<string, Table> = {
       ),
   },
   news: {
+    like: ['news', 'bucket_config'],
     columns:
       'connection, bucket, kind, what, urgent INTEGER, setting, can_put_back INTEGER, change_id, last_known',
-    rows: ({ filter }) =>
+    rows: ({ filter, nameOf }) =>
       news()
+        .map((n) => ({ ...n, connection: nameOf(n.connection, n.bucket) }))
         .filter((n) => filter?.(n.connection, n.bucket) ?? true)
         .flatMap((n) =>
           n.items.map(
@@ -229,6 +253,7 @@ const TABLES: Record<string, Table> = {
         ),
   },
   changes: {
+    like: ['changes'],
     columns:
       'change_id, created_at, finished_at, by, title, goal, reason, status, steps INTEGER, steps_done INTEGER, undone_by, error',
     rows: (ctx) =>
@@ -248,29 +273,42 @@ const TABLES: Record<string, Table> = {
       ]),
   },
   change_steps: {
+    like: ['changes'],
     columns: 'change_id, step INTEGER, connection, bucket, title, status',
     rows: (ctx) =>
       changes(ctx).flatMap((c) =>
-        unitsOf(c).map((u, i): Row => [c.id, i + 1, u.connectionId, u.bucket, u.title, u.status]),
+        unitsOf(c).map(
+          (u, i): Row => [
+            c.id,
+            i + 1,
+            ctx.nameOf(u.connectionId, u.bucket),
+            u.bucket,
+            u.title,
+            u.status,
+          ],
+        ),
       ),
   },
   objects: {
+    like: ['find', 'list', 'search', 'stat'],
     columns: 'found, connection, bucket, key, bytes INTEGER, modified_at, storage_class',
-    rows: ({ filter }) =>
+    rows: ({ filter, nameOf }) =>
       allFound().flatMap(([id, f]) =>
         filter?.(f.connection, f.bucket) === false
           ? []
-          : f.objects.map(
-              (o): Row => [
-                id,
-                f.connection,
-                f.bucket,
-                o.key,
-                o.size,
-                o.lastModified,
-                o.storageClass,
-              ],
-            ),
+          : f.objects
+              .filter((o) => filter?.(f.connection, f.bucket, o.key) ?? true)
+              .map(
+                (o): Row => [
+                  id,
+                  nameOf(f.connection, f.bucket),
+                  f.bucket,
+                  o.key,
+                  o.size,
+                  o.lastModified,
+                  o.storageClass,
+                ],
+              ),
       ),
   },
 }
@@ -286,7 +324,7 @@ const columnsOf = (text: string): OwnTable['columns'] =>
 
 const MEANS: Record<string, string> = {
   buckets:
-    'every bucket. bytes is NULL when the provider does not say. public: 1 anyone can read something now, 0 no, NULL unknown. growth_bytes is over growth_days. usd_per_month: storage at list price. policy: JSON',
+    'every bucket. bytes is NULL when the provider does not say. public: 1 anyone can read something now, 0 no, NULL unknown. growth_bytes is over growth_days. usd_per_month: storage at list price. policy: JSON, or None',
   rules: 'lifecycle rules, one row per move. prefix is empty for the whole bucket',
   sizes: 'the size of each bucket per day',
   goals: 'what the person wants to stay true, and how many buckets meet it',
@@ -356,34 +394,64 @@ async function refreshed(
 /** Runs one SELECT over the tables above. */
 export async function queryKnown(
   sql: string,
-  opts: { maxRows: number; filter?: BucketFilter; signal?: AbortSignal },
+  opts: { maxRows: number; filter?: FilterFor; signal?: AbortSignal },
 ): Promise<KnownAnswer> {
   const said = namesIn(sql)
   const names = Object.keys(TABLES).filter((n) => said.has(n))
-  const notes = await refreshed(names, opts.filter, opts.signal)
+  const notes = await refreshed(names, opts.filter?.('query'), opts.signal)
   const known = overview()
   const all = storedFacts(listGoals())
-  const allowed = opts.filter ? all.filter((f) => opts.filter!(f.connection, f.bucket)) : all
-  if (allowed.length < all.length) notes.push('Buckets that a deny rule covers are left out.')
+  /** What each table may hold: a rule can be about one kind of answer only. */
+  const filters = new Map(names.map((n) => [n, opts.filter?.('query', ...TABLES[n]!.like)]))
+  const left = (filter?: BucketFilter) =>
+    filter ? all.filter((f) => filter(f.connection, f.bucket)) : all
+  const factsFor = new Map(
+    names.map((n) => [n, once(left(filters.get(n)), (f) => !settingsOf(f))] as const),
+  )
+  if (names.some((n) => left(filters.get(n)).length < all.length)) {
+    notes.push('Buckets that a deny rule covers are left out.')
+  }
+  const allowed = left(opts.filter?.('query'))
   const facts = once(allowed, (f) => !settingsOf(f))
-  if (names.some((n) => NEEDS_SIZES.includes(n))) {
-    const listed = new Set(facts.map((f) => f.connection))
-    for (const c of new Set(allowed.map((f) => f.connection))) {
-      if (!listed.has(c)) {
-        notes.push(`All buckets of "${c}" are also reached by another connection and listed there.`)
-      }
+  const stores = new Map<string, string>()
+  const idOf = (connection: string, bucket: string) => {
+    if (!stores.has(connection)) stores.set(connection, storeOf(connection))
+    return JSON.stringify([stores.get(connection), bucket])
+  }
+  const shownAs = new Map(facts.map((f) => [idOf(f.connection, f.bucket), f.connection]))
+  const nameOf = (connection: string, bucket: string) => {
+    try {
+      return shownAs.get(idOf(connection, bucket)) ?? connection
+    } catch {
+      return connection
+    }
+  }
+  if (names.length > 0) {
+    const elsewhere = Map.groupBy(
+      allowed.filter((f) => nameOf(f.connection, f.bucket) !== f.connection),
+      (f) => `"${f.connection}" are also reached by "${nameOf(f.connection, f.bucket)}"`,
+    )
+    for (const [what, list] of elsewhere) {
+      notes.push(`${list.length} bucket(s) of ${what} and listed only under that name.`)
     }
   }
   const unread = facts.filter((f) => !f.settings).length
   if (unread > 0 && names.some((n) => NEEDS_SETTINGS.includes(n))) {
     notes.push(`The settings of ${unread} bucket(s) are not read yet, so they are NULL.`)
   }
-  const ctx: Context = { filter: opts.filter, facts, known, notes }
   const tables = names.map(
     (name): OwnTable => ({
       name,
       columns: columnsOf(TABLES[name]!.columns),
-      rows: TABLES[name]!.rows(ctx).map((r) =>
+      rows: TABLES[name]!.rows({
+        filter: filters.get(name),
+        facts: factsFor
+          .get(name)!
+          .map((f) => ({ ...f, connection: nameOf(f.connection, f.bucket) })),
+        nameOf,
+        known,
+        notes,
+      }).map((r) =>
         r.map((v) => (v === undefined ? null : typeof v === 'boolean' ? Number(v) : v)),
       ),
     }),
@@ -407,7 +475,7 @@ const MAX_CHOSEN = 1000
 /** The buckets that a query names, for the steps of a plan. */
 export async function bucketsOf(
   sql: string,
-  opts: { filter?: BucketFilter; signal?: AbortSignal },
+  opts: { filter?: FilterFor; signal?: AbortSignal },
 ): Promise<Array<{ connection: string; bucket: string }>> {
   const { columns, rows, more } = await queryKnown(sql, { ...opts, maxRows: MAX_CHOSEN })
   const [c, b] = [columns.indexOf('connection'), columns.indexOf('bucket')]

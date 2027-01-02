@@ -26,7 +26,7 @@ import {
   resolveLanguageModel,
 } from './model.js'
 import { buildSystemPrompt } from './prompt.js'
-import { type AgentTask, resumeOf, taskText } from './task.js'
+import { type AgentTask, overIn, taskText } from './task.js'
 
 /** Why the turn ended. Anything but `complete` means the answer is unfinished. */
 export type StopReason =
@@ -62,6 +62,8 @@ export interface RunTurnOptions {
   onEvent?: (event: AgentEvent) => void
   steerQueue?: string[]
   isSubagent?: boolean
+  /** Tables of the answer are shown to a person. */
+  showsTables?: boolean
 }
 
 export interface RunTurnResult {
@@ -160,8 +162,8 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
       .filter(Boolean)
       .join('\n\n'),
   )
-  // It was told now. What is proposed from here on is waited for again.
-  if (!isSubagent && resumeOf(session)?.ready) setSessionWaiting(session, undefined)
+  // The prompt tells how these ended. They are forgotten once a model has really read it.
+  let told = isSubagent ? [] : overIn(session)
 
   const totals = { inputTokens: 0, outputTokens: 0 }
 
@@ -176,7 +178,8 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
       setSessionTask(session, task)
       onEvent?.({ type: 'task', task })
     },
-    onWaiting: (changeId) => setSessionWaiting(session, changeId),
+    onWaiting: (changeId, waits) => setSessionWaiting(session, changeId, waits),
+    showsTables: Boolean(opts.showsTables) && !isSubagent,
     hasSteer: () => Boolean(steerQueue?.length),
     onSpawnSubagent: isSubagent
       ? undefined
@@ -273,6 +276,8 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
       onError: () => {},
       onStepFinish: (step) => {
         for (const m of step.response.messages) remember(m as ModelMessage)
+        for (const id of told) setSessionWaiting(session, id, false)
+        told = []
         open.reset()
         steps++
         finishReason = step.finishReason

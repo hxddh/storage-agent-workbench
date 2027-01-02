@@ -129,6 +129,25 @@ export const publicNow = (
   s: BucketGovernance,
 ) => isPublic(judgeAccess(goal, exceptionsFor(goal, at.connection, at.bucket), at, s).problems)
 
+/** S3 applies what is on for the bucket or for its account. */
+function blockOf(s: BucketGovernance): PublicAccessBlockConfig | null | undefined {
+  const no = (list?: string[]) => list?.includes('publicAccessBlock')
+  const own =
+    no(s.unreadableSections) || no(s.unsupportedSections) ? undefined : s.publicAccessBlock
+  const account = s.accountPublicAccessBlock
+  if (!account) return own
+  return {
+    blockPublicAcls: Boolean(own?.blockPublicAcls || account.blockPublicAcls),
+    ignorePublicAcls: Boolean(own?.ignorePublicAcls || account.ignorePublicAcls),
+    blockPublicPolicy: Boolean(own?.blockPublicPolicy || account.blockPublicPolicy),
+    restrictPublicBuckets: Boolean(own?.restrictPublicBuckets || account.restrictPublicBuckets),
+  }
+}
+
+/** Nothing in the bucket can be public, whatever its policy and ACL say. */
+export const allShut = (provider: BucketFacts['provider'], s: BucketGovernance): boolean =>
+  (isAws(provider) && allBlocked(blockOf(s))) || s.publicBlocked === true
+
 export function judgeAccess(
   goal: GoalSpec,
   exceptions: GoalException[],
@@ -145,18 +164,8 @@ export function judgeAccess(
     )
     return out
   }
-  const own = readable('publicAccessBlock') ? s.publicAccessBlock : undefined
-  // S3 applies what is on for the bucket or for its account.
-  const account = s.accountPublicAccessBlock
-  const block = account
-    ? {
-        blockPublicAcls: Boolean(own?.blockPublicAcls || account.blockPublicAcls),
-        ignorePublicAcls: Boolean(own?.ignorePublicAcls || account.ignorePublicAcls),
-        blockPublicPolicy: Boolean(own?.blockPublicPolicy || account.blockPublicPolicy),
-        restrictPublicBuckets: Boolean(own?.restrictPublicBuckets || account.restrictPublicBuckets),
-      }
-    : own
-  if ((isAws(f.provider) && allBlocked(block)) || s.publicBlocked) return out
+  const block = blockOf(s)
+  if (allShut(f.provider, s)) return out
   const seen: AccessSettings = {
     acl: readable('acl') ? s.acl : undefined,
     policy: readable('policy') ? s.policy : undefined,

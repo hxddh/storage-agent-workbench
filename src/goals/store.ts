@@ -100,29 +100,49 @@ export function loadFacts(place: string): Map<string, StoredFacts> {
   return new Map(rows.map((r) => [String(r.bucket), parse(r) as StoredFacts]))
 }
 
+/** What is stored under keys that no connection has any more, for a connection never listed before. */
+function formerPlaces(connection: string): Array<[place: string, StoredFacts[]]> {
+  const key = keyOf(connection)
+  if (key === 'sandbox' || goneFrom(key) !== undefined) return []
+  const inUse = new Set(listConnections().map((c) => keyOf(c.id)))
+  const store = storeOf(connection)
+  const rows = getDb()
+    .prepare("SELECT place, body FROM bucket_fact WHERE lower(body->>'$.connection') = ?")
+    .all(connection.toLowerCase())
+  return [...Map.groupBy(rows, (r) => String(r.place))].flatMap(([place, list]) =>
+    !inUse.has(place) && list.every((r) => parse(r).store === store)
+      ? [[place, list.map((r) => parse(r) as StoredFacts)] as [string, StoredFacts[]]]
+      : [],
+  )
+}
+/** Whether the key was renewed and nobody has listed its buckets since. */
+export const mayBeRenewed = (connection: string) => formerPlaces(connection).length > 0
+
 /**
  * A renewed key looks like another account. When the same connection shows the same buckets of the
  * same store, it is the same one, and what the person saw of them and what waits for them stays.
  */
 export function adoptFacts(connection: string, buckets: string[]): void {
   const key = keyOf(connection)
-  if (key === 'sandbox' || goneFrom(key) !== undefined || loadFacts(key).size > 0) return
-  const inUse = new Set(listConnections().map((c) => keyOf(c.id)))
   const now = new Set(buckets)
-  const store = storeOf(connection)
-  const rows = getDb()
-    .prepare("SELECT place, bucket, body FROM bucket_fact WHERE lower(body->>'$.connection') = ?")
-    .all(connection.toLowerCase())
-  const old = [...Map.groupBy(rows, (r) => String(r.place))]
-    .filter(([place, list]) => {
-      const same = list.filter((r) => now.has(String(r.bucket))).length
-      return (
-        !inUse.has(place) && list.every((r) => parse(r).store === store) && same * 2 >= list.length
-      )
-    })
+  const old = formerPlaces(connection)
+    .filter(([, list]) => list.filter((f) => now.has(f.bucket)).length * 2 >= list.length)
     .sort((a, b) => b[1].length - a[1].length)[0]?.[0]
   if (!old) return
+  // A change can have read a bucket with the new key before all were listed.
+  const fresh = loadFacts(key)
   transact((db) => {
+    for (const f of fresh.values()) {
+      const before = factsOf(old, f.bucket)
+      if (!before) continue
+      db.prepare('DELETE FROM bucket_fact WHERE place = ? AND bucket = ?').run(old, f.bucket)
+      saveFacts({
+        ...before,
+        ...f,
+        ...(before.seen ? { seen: before.seen } : {}),
+        ...(before.foundAt ? { foundAt: before.foundAt } : {}),
+      })
+    }
     db.prepare(
       "UPDATE bucket_fact SET place = ?1, body = json_set(body, '$.place', ?1) WHERE place = ?2",
     ).run(key, old)

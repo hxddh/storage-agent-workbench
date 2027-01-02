@@ -1,5 +1,5 @@
 /**
- * One matter, one task: what is to be reached, its steps, and the change it waits for. It is kept with
+ * One matter, one task: what is to be reached, its steps, and the changes it waits for. It is kept with
  * the conversation, so the agent goes on where it was after a long change or after the window was closed.
  */
 import { z } from 'zod'
@@ -30,11 +30,14 @@ export const TASK_DESCRIPTION = `Keep the steps of work that takes more than one
 
 const RUNNING = ['pending', 'applying']
 
-/** The change this conversation waits for, and whether it is over. */
+/** The changes this conversation waits for, and those of them that are over. */
 function awaited(session: SessionData) {
-  const change = session.waiting ? getChange(session.waiting) : null
-  return change ? { change, over: !RUNNING.includes(change.status) } : null
+  const all = (session.waiting ?? []).flatMap((id) => getChange(id) ?? [])
+  return { all, over: all.filter((c) => !RUNNING.includes(c.status)) }
 }
+
+/** Changes that are over. Once the model has read a turn with them, they are no longer waited for. */
+export const overIn = (session: SessionData): string[] => awaited(session).over.map((c) => c.id)
 
 const isOpen = (task?: AgentTask) =>
   Boolean(task && !task.result && task.steps.some((s) => s.state !== 'done'))
@@ -42,13 +45,14 @@ const isOpen = (task?: AgentTask) =>
 export interface Resume {
   /** There is something to go on with now. */
   ready: boolean
-  changeId?: string
+  /** The changes that are waited for. */
+  changeIds?: string[]
 }
 
 /** Whether an idle conversation has unfinished work. */
 export function resumeOf(session: SessionData): Resume | undefined {
-  const wait = awaited(session)
-  if (wait) return { ready: wait.over, changeId: wait.change.id }
+  const { all, over } = awaited(session)
+  if (all.length > 0) return { ready: over.length > 0, changeIds: all.map((c) => c.id) }
   return isOpen(session.task) ? { ready: true } : undefined
 }
 
@@ -56,15 +60,14 @@ export function resumeOf(session: SessionData): Resume | undefined {
 export const GOES_ON = '[The task goes on]'
 
 export function resumePrompt(session: SessionData): string {
-  const wait = awaited(session)
+  const { over } = awaited(session)
   return [
     GOES_ON,
-    ...(wait
-      ? [
-          `Change ${wait.change.id} (${JSON.stringify(wait.change.title)}) is now ${wait.change.status}. Read its result with inspect_storage changes.`,
-        ]
-      : []),
-    wait?.change.status === 'rejected' || wait?.change.status === 'expired'
+    ...over.map(
+      (c) =>
+        `Change ${c.id} (${JSON.stringify(c.title)}) is now ${c.status}. Read its result with inspect_storage changes.`,
+    ),
+    over.length > 0 && over.every((c) => c.status === 'rejected' || c.status === 'expired')
       ? 'It was not applied. Say what stays open. Do not propose the same again unless the person asks.'
       : 'Go on from where you were: check what was done, do the next step and report. Do not repeat what is done.',
   ].join('\n')
@@ -73,7 +76,6 @@ export function resumePrompt(session: SessionData): string {
 /** For the system prompt: the model must not lose it when older messages are summarised. */
 export function taskText(session: SessionData): string {
   const { task } = session
-  const wait = awaited(session)
   return [
     ...(task && isOpen(task)
       ? [
@@ -83,10 +85,8 @@ export function taskText(session: SessionData): string {
           'If the person now asks for something else, do that.',
         ]
       : []),
-    ...(wait
-      ? [
-          `Change ${wait.change.id}, which you proposed in this conversation, is now ${wait.change.status}.`,
-        ]
-      : []),
+    ...awaited(session).all.map(
+      (c) => `Change ${c.id}, which you proposed in this conversation, is now ${c.status}.`,
+    ),
   ].join('\n')
 }

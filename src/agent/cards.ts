@@ -48,6 +48,8 @@ export interface TableCard {
   columns: string[]
   rows: unknown[][]
   total?: number
+  /** There are more rows than these. Without `total`, nobody counted them. */
+  more?: true
 }
 
 export type AgentActionCard = ChangeCard | FixCard | SqlCard | InsightCard | TableCard
@@ -78,8 +80,8 @@ export function cardsFromToolResult(
   const at = { connectionId: str(out.connectionId), bucket: str(inp.bucket) }
   if (inp.operation === 'query') {
     if (!str(inp.show) || !Array.isArray(out.columns) || !Array.isArray(out.rows)) return []
-    const { columns, rows, total } = out as { columns: string[]; rows: unknown[][]; total?: number }
-    return [{ kind: 'table', title: str(inp.show), sql: str(inp.sql), columns, rows, total }]
+    const { columns, rows, total, more } = out as unknown as TableCard
+    return [{ kind: 'table', title: str(inp.show), sql: str(inp.sql), columns, rows, total, more }]
   }
   if (inp.operation === 'sql' && Array.isArray(out.columns) && Array.isArray(out.rows)) {
     return [

@@ -15,7 +15,8 @@ import {
 import { getDriver } from '../drivers/registry.js'
 import { foundBefore, recheck } from '../engine/find.js'
 import { goalShape, parseGoal } from '../goals/input.js'
-import type { BucketFilter } from '../safety/policy.js'
+import { affected } from '../goals/overview.js'
+import type { BucketFilter, FilterFor } from '../safety/policy.js'
 import { toolArgs } from './args.js'
 import { bucketsOf } from './query.js'
 
@@ -100,7 +101,7 @@ const TAKES_BUCKETS = ['goal', 'fix', 'put_back']
 /** One step for each bucket that the query of a step names. */
 async function withBuckets(
   input: ProposeInput,
-  filter: BucketFilter | undefined,
+  filter: FilterFor | undefined,
   signal?: AbortSignal,
 ): Promise<ProposeInput> {
   const steps: ProposeInput['steps'] = []
@@ -254,7 +255,7 @@ export async function propose(
     /** The connection of steps that name none. */
     current?: string
     allow: (input: { steps: object[] }) => void
-    filter?: BucketFilter
+    filter?: FilterFor
   },
 ): Promise<{ change: ChangeView; leftOut: object }> {
   // First as it was sent, so that a forbidden place is not even read.
@@ -310,6 +311,14 @@ function withoutLink(receipt: ChangeReceipt | undefined) {
   if (!receipt) return {}
   const { shareUrl: _link, observed: _observed, ...safe } = receipt
   return { receipt: shortChecks(safe) }
+}
+
+/** A goal about all buckets names them in its notes, also those the agent may not know of. */
+function mayTell(note: string, op: ChangeView['op'], mayRead?: BucketFilter): boolean {
+  if (op.kind !== 'goal' || !op.after || !mayRead) return true
+  return !affected(op.after).some(
+    (b) => !mayRead(b.connection, b.bucket) && note.includes(b.bucket),
+  )
 }
 
 const MAX_DIFF_LINES = 100
@@ -387,19 +396,19 @@ const DRAFT_NEXT =
   'This was only tried. Nothing is stored and the person has not seen it. If it is right, send the same call without draft; else correct it.'
 
 /** What a trial says: as a change, but with nothing that could be taken for one. */
-export function draftForModel(change: ChangeView) {
+export function draftForModel(change: ChangeView, mayRead?: BucketFilter) {
   const {
     id: _id,
     status: _status,
     createdAt: _at,
     needsConfirm: _c,
     ...rest
-  } = changeForModel(change)
+  } = changeForModel(change, mayRead)
   return { draft: true, ...rest, next: DRAFT_NEXT }
 }
 
 /** The part of a change a model needs: no 1,000-item lists, no Terraform unless there is some. */
-export function changeForModel(change: ChangeView) {
+export function changeForModel(change: ChangeView, mayRead?: BucketFilter) {
   const {
     op,
     provider: _provider,
@@ -411,6 +420,7 @@ export function changeForModel(change: ChangeView) {
   const lines = rest.diff.split('\n')
   return {
     ...rest,
+    ...(rest.notes ? { notes: rest.notes.filter((n) => mayTell(n, op, mayRead)) } : {}),
     diff:
       lines.length > MAX_DIFF_LINES
         ? `${lines.slice(0, MAX_DIFF_LINES).join('\n')}\n… ${lines.length - MAX_DIFF_LINES} more lines; the person sees all.`

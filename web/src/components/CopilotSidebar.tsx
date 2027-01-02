@@ -90,7 +90,7 @@ const STOPPED: Record<string, { zh: string; en: string }> = {
 /** Work this conversation can go on with, now or when its change is done. */
 interface Resume {
   ready: boolean
-  changeId?: string
+  changeIds?: string[]
 }
 /** How a stored message starts that no person typed. */
 const GOES_ON = '[The task goes on]'
@@ -409,6 +409,7 @@ export function CopilotSidebar(props: {
       pendingSteersRef.current = []
       sentSteersRef.current = []
       const context = opts?.followUp ?? contextRef.current
+      let goOn = false
       setSessionsOpen(false)
       setResume(null)
       if (!opts?.resume) setInput('')
@@ -562,12 +563,15 @@ export function CopilotSidebar(props: {
           const stopped = STOPPED[String(payload.stopReason)]
           const next = payload.resume as Resume | undefined
           // A finished answer can end with a question. Then the person goes on, not a button.
-          setResume(next && (next.changeId || stopped) ? next : null)
+          setResume(next && (next.changeIds || stopped) ? next : null)
+          // It ended while the answer was still being written, so no event will tell of it.
+          if (next?.ready && next.changeIds && !stopped) goOn = true
           if (stopped) {
             const text = stopped[props.lang]
             setMessages((prev) => [...prev, { id: uniqueId('n'), role: 'notice', text }])
           }
         } else if (curEvent === 'error') {
+          setResume((payload.resume as Resume | undefined) ?? null)
           setMessages((prev) => [
             ...prev,
             {
@@ -648,8 +652,21 @@ export function CopilotSidebar(props: {
             ),
         )
         followUpsRef.current.push(...pendingSteersRef.current.splice(0))
-        if (wasAborted) followUpsRef.current = []
-        else startFollowUp()
+        if (wasAborted) {
+          followUpsRef.current = []
+          // Nothing tells the page what is still open after a stop.
+          const id = sessionIdRef.current
+          if (id) {
+            void apiJson<{ resume?: Resume }>(`/api/sessions/${encodeURIComponent(id)}`)
+              .then((s) => {
+                if (!streamingRef.current && sessionIdRef.current === id) {
+                  setResume(s.resume ?? null)
+                }
+              })
+              .catch(() => {})
+          }
+        } else if (followUpsRef.current.length > 0) startFollowUp()
+        else if (goOn) setTimeout(() => void sendPromptRef.current?.('', { resume: true }), 0)
       }
     },
     [
@@ -666,21 +683,34 @@ export function CopilotSidebar(props: {
   )
   sendPromptRef.current = sendPrompt
 
-  // The change it waits for is done: go on, unless the person stopped the agent or turned it down.
+  // A change it waits for is done: go on, unless the person stopped the agent or turned it down.
+  const waitsFor = resume?.changeIds?.join(' ')
   useEffect(() => {
-    const id = resume?.changeId
-    if (!id || streaming) return
-    const onChange = (ev: Event) => {
-      const detail = (ev as CustomEvent<ChangeEventDetail>).detail
-      if (detail.id !== id || !detail.status) return
-      if (['pending', 'applying'].includes(detail.status)) return
-      setResume({ ready: true, changeId: id })
-      if (detail.status === 'rejected' || lastTurnAbortedRef.current) return
+    if (!waitsFor || streaming) return
+    const ids = waitsFor.split(' ')
+    const ended = (status: string) => {
+      if (['pending', 'applying'].includes(status)) return
+      setResume({ ready: true, changeIds: ids })
+      if (status === 'rejected' || lastTurnAbortedRef.current) return
       void sendPromptRef.current?.('', { resume: true })
+    }
+    const onChange = (ev: Event) => {
+      const { id, status } = (ev as CustomEvent<ChangeEventDetail>).detail
+      if (id && status && ids.includes(id)) ended(status)
+      // The connection was lost for a while, so an end may have been missed.
+      if (!id && sessionIdRef.current) {
+        void apiJson<{ resume?: Resume }>(
+          `/api/sessions/${encodeURIComponent(sessionIdRef.current)}`,
+        )
+          .then((s) => {
+            if (s.resume?.ready && !streamingRef.current) ended('applied')
+          })
+          .catch(() => {})
+      }
     }
     window.addEventListener(CHANGE_EVENT, onChange)
     return () => window.removeEventListener(CHANGE_EVENT, onChange)
-  }, [resume?.changeId, streaming])
+  }, [waitsFor, streaming])
 
   const submit = () => {
     if (!input.trim()) return
@@ -1127,7 +1157,7 @@ export function CopilotSidebar(props: {
           <TaskList
             lang={props.lang}
             task={task}
-            waiting={Boolean(resume?.changeId && !resume.ready)}
+            waiting={Boolean(resume?.changeIds && !resume.ready)}
             onContinue={goOn}
           />
         )}

@@ -7,14 +7,22 @@ import { GOES_ON, resumeOf } from '../src/agent/task.js'
 import { applyChange, proposeGoal, proposePlan } from '../src/change/kernel.js'
 import { getChange, listChanges } from '../src/change/store.js'
 import type { Change } from '../src/change/types.js'
+import { getDriver } from '../src/drivers/registry.js'
 import { S3StorageDriver } from '../src/drivers/s3.js'
+import { runAudit } from '../src/engine/audit.js'
 import { parseGoal } from '../src/goals/input.js'
 import { news } from '../src/goals/news.js'
 import { refreshOverview } from '../src/goals/overview.js'
 import { listGoals } from '../src/goals/store.js'
-import { bucketFilter, loadDenyRules, PermissionGate } from '../src/safety/policy.js'
+import {
+  bucketFilter,
+  type FilterFor,
+  loadDenyRules,
+  PermissionGate,
+} from '../src/safety/policy.js'
 import { createSession, loadSession } from '../src/state/files.js'
 import { buildCoreTools } from '../src/tools/index.js'
+import { INSPECT_DESCRIPTION, INSPECT_PLAIN } from '../src/tools/inspect.js'
 import { toolText } from '../src/tools/output.js'
 import { queryKnown } from '../src/tools/query.js'
 import { startWebServer } from '../src/web/server.js'
@@ -38,6 +46,10 @@ afterEach(() => {
 const ask = (sql: string, maxRows = 200) => queryKnown(sql, { maxRows })
 const deny = (...rules: string[]) =>
   writeFileSync(join(env.home, 'policy.json'), JSON.stringify({ deny: rules }))
+const ruled =
+  (rules = loadDenyRules()): FilterFor =>
+  (...ops) =>
+    bucketFilter(rules, ...ops)
 const yes = (c: Change) => applyChange(c.id, { confirmed: true })
 const setGoal = async (goal: object) => {
   await yes(proposeGoal({ spec: parseGoal(goal), actor: 'human' }))
@@ -64,7 +76,10 @@ describe('query', () => {
       lifecycleRules: [rule({ id: 'x', prefix: 'logs/', expirationDays: 30 })],
       versioning: 'Enabled',
     })
-    cloud.add('dark', { unreadableSections: ['policy', 'acl'] })
+    cloud.add('dark', {
+      unreadableSections: ['policy', 'acl', 'publicAccessBlock'],
+      publicAccessBlock: undefined,
+    })
     expect(
       (await ask(`SELECT bucket, public FROM buckets WHERE connection = 'prod' ORDER BY 1`)).rows,
     ).toEqual([
@@ -117,7 +132,7 @@ describe('query', () => {
       }),
     )
     deny('payroll')
-    const filter = bucketFilter(loadDenyRules(), 'query')
+    const filter = ruled()
     const secret = async (sql: string) => {
       const res = await queryKnown(sql, { maxRows: 100, filter })
       expect(JSON.stringify(res)).not.toContain('payroll')
@@ -138,6 +153,75 @@ describe('query', () => {
     })
     expect(seen.rows.flat()).not.toContain('prod')
     expect(seen.rows.flat()).toContain('other')
+  })
+
+  it('holds a deny rule about another read of the same, a folder or a name in a goal', async () => {
+    cloud.add('hr', { policy: openTo('hr') })
+    cloud.add('fine')
+    cloud.put('hr', 'salaries/boss.csv', 10, 5)
+    cloud.put('hr', 'open/menu.csv', 10, 5)
+    const free = toolsOf()
+    await free('inspect_storage', { operation: 'find', bucket: 'hr', nameEndsWith: '.csv' })
+    const rows = async (sql: string) =>
+      JSON.stringify((await queryKnown(sql, { maxRows: 100, filter: ruled() })).rows)
+    expect(await rows('SELECT key FROM objects')).toContain('boss')
+    deny('"operation":"(bucket_config|find|list|search)".*"bucket":"hr"')
+    expect(await rows('SELECT bucket, policy FROM buckets')).not.toContain('"hr"')
+    expect(await rows('SELECT bucket, policy FROM buckets')).toContain('"fine"')
+    expect(await rows('SELECT key FROM objects')).toBe('[]')
+    // Only sizes are not what the rule is about.
+    for (const r of ['"bucket":"hr".*"prefix":"salaries/"', '"bucket":"hr".*"key":"salaries/']) {
+      deny(r)
+      expect(await rows('SELECT key FROM objects')).toBe('[["open/menu.csv"]]')
+    }
+    deny()
+    await setGoal({ kind: 'private', buckets: ['hr'], connections: ['prod'] })
+    const id = listChanges({ limit: 1 })[0]!.id
+    deny('"bucket":"hr"')
+    expect(await rows('SELECT title FROM changes')).toBe('[]')
+    const call = toolsOf(new PermissionGate('plan'))
+    await expect(call('inspect_storage', { operation: 'changes', changeId: id })).rejects.toThrow(
+      /not found/,
+    )
+    const draft = await call('propose_goal', {
+      kind: 'cleanup',
+      uploadsDays: 7,
+      connections: ['prod'],
+      draft: true,
+    })
+    expect(JSON.stringify(draft)).not.toContain('hr')
+  })
+
+  it('gives a bucket that two connections reach one name in every table', async () => {
+    cloud.add('x')
+    await setGoal({ kind: 'cleanup', uploadsDays: 7 })
+    cloud.connect('second')
+    const both = await ask(
+      `SELECT count(DISTINCT b.bucket) FROM buckets b JOIN goal_status USING (connection, bucket) WHERE b.bucket = 'x'`,
+    )
+    expect(both.rows).toEqual([[1]])
+    expect(both.notes!.join()).toMatch(/1 bucket\(s\) of "(prod|second)" are also reached by/)
+  })
+
+  it('says None for no policy, and shut for a blocked bucket that cannot be read', async () => {
+    cloud.add('plain')
+    cloud.add('blocked', { unreadableSections: ['policy', 'acl'], publicAccessBlock: CLOSED })
+    const { rows } = await ask(
+      `SELECT bucket, public, policy FROM 'buckets' WHERE connection = 'prod' ORDER BY 1`,
+    )
+    expect(rows).toEqual([
+      ['blocked', 0, null],
+      ['plain', 0, 'None'],
+    ])
+  })
+
+  it('only speaks of a table for the person where one is shown', async () => {
+    cloud.add('a')
+    const call = toolsOf()
+    const input = { operation: 'query', sql: 'SELECT bucket FROM buckets', show: 'All' }
+    await expect(call('inspect_storage', input)).rejects.toThrow(/show/)
+    expect(INSPECT_PLAIN).not.toContain('"show"')
+    expect(INSPECT_DESCRIPTION).toContain('With "show"')
   })
 
   it('holds no key, and cannot write or open a file', async () => {
@@ -175,7 +259,7 @@ describe('query', () => {
     for (let i = 0; i < 3000; i++) cloud.add(`b${i}`)
     await refreshOverview({ force: true, everything: true })
     deny('never-there')
-    const filter = bucketFilter(loadDenyRules(), 'query')
+    const filter = ruled()
     const start = performance.now()
     const res = await queryKnown('SELECT count(*) FROM buckets WHERE lifecycle_rules = 0', {
       maxRows: 1,
@@ -348,7 +432,7 @@ describe('a task', () => {
     })
     expect(JSON.stringify(seen[1])).toContain('How far is it?')
     const open = loadSession(session.meta.id)!
-    expect(resumeOf(open)).toMatchObject({ ready: false, changeId: open.waiting })
+    expect(resumeOf(open)).toMatchObject({ ready: false, changeIds: open.waiting })
     finish()
     await vi.waitFor(() => expect(resumeOf(open)).toMatchObject({ ready: true }))
 
@@ -370,7 +454,7 @@ describe('a task', () => {
       const res = await chat({ resume: true, sessionId: session.meta.id })
       const text = await res.text()
       expect(text).toContain('It worked.')
-      expect(JSON.stringify(mock.seen[0])).toContain(`Change ${open.waiting}`)
+      expect(JSON.stringify(mock.seen[0])).toContain(`Change ${open.waiting![0]}`)
       const after = loadSession(session.meta.id)!
       expect(after.waiting).toBeUndefined()
       expect(after.messages.at(-2)!.content).toContain(GOES_ON)
@@ -388,8 +472,78 @@ describe('a task', () => {
     })
     const open = loadSession(session.meta.id)!
     expect(resumeOf(open)).toMatchObject({ ready: false })
-    await yes(getChange(open.waiting!)!)
+    await yes(getChange(open.waiting![0]!)!)
     expect(resumeOf(open)).toMatchObject({ ready: true })
+  })
+})
+
+describe('what a conversation waits for', () => {
+  const plan = (bucket: string) => ({
+    tool: 'propose_change',
+    input: {
+      goal: 'Tidy',
+      steps: [{ type: 'fix', bucket, fix: 'add_abort_multipart_rule', days: 7 }],
+    },
+  })
+  const run = (
+    model: ReturnType<typeof scriptedModel>['model'],
+    answer: () => Promise<'deny' | 'dismissed'>,
+    session = createSession(env.home),
+  ) =>
+    runAgentTurn({
+      session,
+      prompt: 'Tidy up',
+      cwd: env.home,
+      mode: 'default',
+      model,
+      connection: 'prod',
+      gate: new PermissionGate('default', answer as never),
+    }).then(
+      () => session,
+      () => session,
+    )
+  const later = async () => 'dismissed' as const
+
+  it('is each change, and forgets only the one it heard of', async () => {
+    cloud.add('a')
+    cloud.add('b')
+    const script = [{ calls: [plan('a')] }, { calls: [plan('b')] }, { text: 'Both wait.' }]
+    const session = await run(scriptedModel(script).model, later)
+    const [a, b] = session.waiting!
+    await yes(getChange(b!)!)
+    expect(resumeOf(loadSession(session.meta.id)!)).toEqual({ ready: true, changeIds: [a, b] })
+    await run(scriptedModel([{ text: 'b is done.' }]).model, later, session)
+    expect(loadSession(session.meta.id)!.waiting).toEqual([a])
+  })
+
+  it('stays when the model could not be reached', async () => {
+    cloud.add('a')
+    const session = await run(
+      scriptedModel([{ calls: [plan('a')] }, { text: 'It waits.' }]).model,
+      later,
+    )
+    await yes(getChange(session.waiting![0]!)!)
+    const broken = scriptedModel(() => {
+      throw new Error('overloaded')
+    }).model
+    await run(broken, later, session)
+    expect(resumeOf(loadSession(session.meta.id)!)).toMatchObject({ ready: true })
+  })
+
+  it('goes to the end also when another window confirmed it', async () => {
+    cloud.add('a')
+    const real = vi.mocked(S3StorageDriver.prototype.putBucketLifecycle).getMockImplementation()!
+    vi.mocked(S3StorageDriver.prototype.putBucketLifecycle).mockImplementation(async (...args) => {
+      await new Promise((r) => setTimeout(r, 900))
+      return real(...args)
+    })
+    const mock = scriptedModel([{ calls: [plan('a')] }, { text: 'Done.' }])
+    const session = await run(mock.model, async () => {
+      void yes(listChanges({ limit: 1 })[0]!)
+      return 'deny'
+    })
+    expect(JSON.stringify(mock.seen[1])).toContain('\\"status\\":\\"applied\\"')
+    expect(session.waiting ?? []).toEqual([])
   })
 })
 
@@ -434,6 +588,42 @@ describe('errors that had to go', () => {
     cloud.connect('prod', 'AKIACCCCCCCCCCCCCCCC')
     await refreshOverview({ force: true, everything: true })
     expect(news()).toMatchObject([{ bucket: 'a', urgent: true }])
+  })
+
+  it('keeps it also when something is changed before the first look with the new key', async () => {
+    for (const b of ['a', 'b', 'c']) cloud.add(b)
+    await setGoal({ kind: 'cleanup', uploadsDays: 7, connections: ['prod'] })
+    await refreshOverview({ force: true, everything: true })
+    cloud.bucket('a').policy = openTo('a')
+    cloud.bucket('a').publicAccessBlock = null
+    await refreshOverview({ force: true, everything: true })
+    cloud.connect('prod', 'AKIAEEEEEEEEEEEEEEEE')
+    await yes(
+      await proposePlan({
+        goal: 'x',
+        actor: 'human',
+        steps: [
+          {
+            connectionId: 'prod',
+            bucket: 'b',
+            intent: { type: 'fix', fix: 'add_abort_multipart_rule', days: 7 },
+          },
+        ],
+      } as never),
+    )
+    await refreshOverview({ force: true, everything: true })
+    expect(news()).toMatchObject([{ bucket: 'a', urgent: true }])
+  })
+
+  it('does not call a setting critical that lets nothing in', async () => {
+    cloud.add('p', {
+      policy: openTo('p'),
+      publicAccessBlock: { ...CLOSED, blockPublicAcls: false },
+    })
+    const { buckets } = (await runAudit(getDriver('prod'), { bucket: 'p' } as never)) as Json
+    const found = buckets[0].findings as Array<{ code: string; severity: string }>
+    expect(found.find((f) => f.code === 'BPA_INCOMPLETE')?.severity).toBe('medium')
+    expect(found.filter((f) => f.severity === 'critical')).toEqual([])
   })
 
   it('does not take another account for the same one', async () => {
