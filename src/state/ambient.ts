@@ -6,15 +6,25 @@ import { join } from 'node:path'
 import { registerRuntimeSecret } from '../safety/redact.js'
 import type { StorageProfile } from './files.js'
 
+const MAX_CRED_CACHE = 64
 const exportedAwsCredCache = new Map<
   string,
   { profile: StorageProfile | null; expiresAt: number }
 >()
 
+function cacheAwsCred(target: string, profile: StorageProfile | null, ttlMs: number): void {
+  if (exportedAwsCredCache.size >= MAX_CRED_CACHE && !exportedAwsCredCache.has(target)) {
+    const oldest = exportedAwsCredCache.keys().next().value
+    if (oldest !== undefined) exportedAwsCredCache.delete(oldest)
+  }
+  exportedAwsCredCache.set(target, { profile, expiresAt: Date.now() + ttlMs })
+}
+
 function tryExportAwsCliCredentials(
   target: string,
   cfg?: Record<string, string>,
 ): StorageProfile | null {
+  if (!target || target.startsWith('-') || !/^[\w.:@/+=-]+$/.test(target)) return null
   const cached = exportedAwsCredCache.get(target)
   if (cached && cached.expiresAt > Date.now()) return cached.profile
 
@@ -32,7 +42,7 @@ function tryExportAwsCliCredentials(
       if (eq > 0) vars[line.slice(0, eq).trim()] = line.slice(eq + 1).trim()
     }
     if (!vars.AWS_ACCESS_KEY_ID || !vars.AWS_SECRET_ACCESS_KEY) {
-      exportedAwsCredCache.set(target, { profile: null, expiresAt: Date.now() + 30_000 })
+      cacheAwsCred(target, null, 30_000)
       return null
     }
     registerRuntimeSecret(vars.AWS_SECRET_ACCESS_KEY)
@@ -55,10 +65,10 @@ function tryExportAwsCliCredentials(
     // the profile can be changed.
     const good = Date.parse(vars.AWS_CREDENTIAL_EXPIRATION ?? '') - Date.now() - 6 * 60_000
     const kept = Math.min(10 * 60_000, Math.max(60_000, good || 0))
-    exportedAwsCredCache.set(target, { profile, expiresAt: Date.now() + kept })
+    cacheAwsCred(target, profile, kept)
     return profile
   } catch {
-    exportedAwsCredCache.set(target, { profile: null, expiresAt: Date.now() + 30_000 })
+    cacheAwsCred(target, null, 30_000)
     return null
   }
 }
@@ -150,7 +160,7 @@ function readAwsProfile(profileName?: string): StorageProfile | null {
     }
   }
   // Transparently support AWS SSO, IAM AssumeRole, credential_process & MFA via aws CLI
-  if (cfg || profileName || process.env.AWS_PROFILE) {
+  if (cfg || target === 'default' || target === process.env.AWS_PROFILE) {
     return tryExportAwsCliCredentials(target, cfg)
   }
   return null

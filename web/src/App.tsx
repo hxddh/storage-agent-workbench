@@ -162,7 +162,7 @@ function DesktopBootScreen(props: { lang: Lang; error: string; onRetry: () => vo
             setTimedOut(false)
             setNativeErr('')
             if (IS_TAURI_RUNTIME) {
-              void invokeTauri('retry_sidecar').then((res) => {
+              void invokeTauri<boolean>('retry_sidecar').then((res) => {
                 if (res === null) props.onRetry()
               })
             } else {
@@ -460,6 +460,7 @@ export function App() {
   }, [sidebarWidth])
 
   useEffect(() => {
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
     writePref('sagent.lang', lang)
   }, [lang])
 
@@ -952,9 +953,9 @@ export function App() {
   }
 
   const jumpToUri = async (uri: string) => {
-    const schemeMatch = /^(s3|oss|cos):\/\//i.exec(uri.trim())
+    const schemeMatch = /^(s3|oss|cos|bos):\/\//i.exec(uri.trim())
     const scheme = schemeMatch ? schemeMatch[1]!.toLowerCase() : 's3'
-    const clean = uri.trim().replace(/^(s3|oss|cos):\/\//i, '')
+    const clean = uri.trim().replace(/^(s3|oss|cos|bos):\/\//i, '')
     const slash = clean.indexOf('/')
     const targetBucket = slash >= 0 ? clean.slice(0, slash) : clean
     const rest = slash >= 0 ? clean.slice(slash + 1) : ''
@@ -966,6 +967,7 @@ export function App() {
       const score = (c: typeof a) => {
         if (scheme === 'oss' && c.provider === 'oss') return 0
         if (scheme === 'cos' && c.provider === 'cos') return 0
+        if (scheme === 'bos' && c.provider === 'bos') return 0
         if (c.id === activeConn) return 1
         return c.builtIn ? 3 : 2
       }
@@ -1484,6 +1486,7 @@ export function App() {
               onFix={handleFixCard}
               onOpenSqlStudio={handleOpenSqlStudioCard}
               onOpenInsight={handleOpenInsightCard}
+              onOpen={() => setCopilotOpen(true)}
               onClose={() => setCopilotOpen(false)}
             />
           </div>
@@ -1626,7 +1629,11 @@ export function App() {
             </Dialog>
           )}
 
-          <div className="pointer-events-none fixed bottom-9 left-1/2 z-[60] flex w-max max-w-[min(calc(100vw-32px),520px)] -translate-x-1/2 flex-col items-center gap-2">
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none fixed bottom-9 left-1/2 z-[60] flex w-max max-w-[min(calc(100vw-32px),520px)] -translate-x-1/2 flex-col items-center gap-2"
+          >
             {toasts.map((toast) => (
               <div
                 key={toast.id}

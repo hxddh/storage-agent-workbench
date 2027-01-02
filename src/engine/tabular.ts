@@ -261,19 +261,27 @@ function significantDigits(text: string): number {
 
 /** JSON.parse, except that numbers a double would round come back as ExactNumber. */
 export function parseJsonExact(text: string): unknown {
-  if (!/\d(?:\.?\d){15}/.test(text)) return JSON.parse(text)
+  if (!/\d(?:\.?\d){14}|[eE][+-]?\d{3}/.test(text)) return JSON.parse(text)
+  let mark = EXACT_MARK
+  while (text.includes(mark)) mark = `\u0000${Math.random().toString(36).slice(2)}:`
+  const encodedMark = JSON.stringify(mark).slice(1, -1)
   let marked = false
   const safe = text.replace(JSON_TOKEN_RE, (token) => {
     if (token[0] === '"') return token
+    const num = Number(token)
     const isInt = /^-?\d+$/.test(token)
-    if (isInt ? Number.isSafeInteger(Number(token)) : significantDigits(token) <= 17) return token
+    if (
+      isInt ? Number.isSafeInteger(num) : Number.isFinite(num) && significantDigits(token) <= 15
+    ) {
+      return token
+    }
     marked = true
-    return `"\\u0000n${token}"`
+    return `"${encodedMark}${token}"`
   })
   if (!marked) return JSON.parse(text)
   return JSON.parse(safe, (_key, value) =>
-    typeof value === 'string' && value.startsWith(EXACT_MARK)
-      ? new ExactNumber(value.slice(2))
+    typeof value === 'string' && value.startsWith(mark)
+      ? new ExactNumber(value.slice(mark.length))
       : value,
   )
 }
@@ -504,7 +512,13 @@ export interface ParquetFile {
   }): Promise<{ rows: Cell[][]; truncated: boolean }>
 }
 
-const isoDate = (days: number): string => new Date(days * 86_400_000).toISOString().slice(0, 10)
+const MAX_DATE_MS = 8.64e15
+
+function isoDate(days: number): string {
+  const ms = days * 86_400_000
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return `date(${days}d)`
+  return new Date(ms).toISOString().slice(0, 10)
+}
 
 function isoTimestamp(value: bigint, unitsPerSecond: bigint, digits: number): string {
   let seconds = value / unitsPerSecond
@@ -513,8 +527,12 @@ function isoTimestamp(value: bigint, unitsPerSecond: bigint, digits: number): st
     rest += unitsPerSecond
     seconds -= 1n
   }
-  const base = new Date(Number(seconds) * 1000).toISOString().slice(0, -5)
+  const ms = Number(seconds) * 1000
   const fraction = rest === 0n ? '' : `.${String(rest).padStart(digits, '0').replace(/0+$/, '')}`
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) {
+    return `${seconds}${fraction}s`
+  }
+  const base = new Date(ms).toISOString().slice(0, -5)
   return `${base}${fraction}Z`
 }
 

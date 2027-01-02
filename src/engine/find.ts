@@ -134,7 +134,11 @@ class Matches {
     if (orderBy === 'size') this.kept.sort((a, b) => b.size - a.size)
     // Objects without a date come last.
     if (orderBy === 'age') {
-      this.kept.sort((a, b) => (timeOf(a) || Infinity) - (timeOf(b) || Infinity) || 0)
+      const rank = (o: Found) => {
+        const t = timeOf(o)
+        return Number.isNaN(t) ? Infinity : t
+      }
+      this.kept.sort((a, b) => rank(a) - rank(b) || 0)
     }
     this.kept.length = Math.min(this.limit, this.kept.length)
   }

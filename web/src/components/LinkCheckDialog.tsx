@@ -17,27 +17,39 @@ export function LinkCheckDialog(props: {
   const [busy, setBusy] = useState(false)
   const notify = useRef(props.onNotify)
   notify.current = props.onNotify
+  const abortRef = useRef<AbortController | null>(null)
+  const seqRef = useRef(0)
 
   const check = useCallback(async (text: string) => {
     if (!text.trim()) return
+    abortRef.current?.abort()
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
+    const seq = ++seqRef.current
     setBusy(true)
     setResult(null)
     try {
-      setResult(
-        await apiJson<Record<string, any>>('/api/explain-url', {
-          method: 'POST',
-          body: JSON.stringify({ url: text.trim() }),
-        }),
-      )
+      const next = await apiJson<Record<string, any>>('/api/explain-url', {
+        method: 'POST',
+        body: JSON.stringify({ url: text.trim() }),
+        signal: ctrl.signal,
+      })
+      if (seq !== seqRef.current) return
+      setResult(next)
     } catch (err) {
+      if (ctrl.signal.aborted || seq !== seqRef.current) return
       notify.current(messageOf(err), 'err')
     } finally {
-      setBusy(false)
+      if (seq === seqRef.current) setBusy(false)
     }
   }, [])
   const { initial } = props
   useEffect(() => {
     if (initial) void check(initial)
+    return () => {
+      seqRef.current++
+      abortRef.current?.abort()
+    }
   }, [initial, check])
 
   return (
@@ -46,6 +58,7 @@ export function LinkCheckDialog(props: {
       label={t(props.lang, 'xrayTitle')}
       title={t(props.lang, 'xrayTitle')}
       width="max-w-2xl"
+      closable={!busy}
       onClose={props.onClose}
     >
       <div className="space-y-4 overflow-y-auto p-5">

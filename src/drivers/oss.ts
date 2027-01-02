@@ -222,9 +222,13 @@ export class OssStorageDriver implements StorageDriver {
 
   /** OSS serves a bucket only from its own region's endpoint, and buckets can be in any region. */
   private regionOf(bucket: string): Promise<string> {
-    if (this.endpoint) return Promise.resolve(this.region)
     const known = this.regions.get(bucket)
     if (known) return known
+    const isGlobalAccelerate = Boolean(
+      this.endpoint &&
+        /^https?:\/\/oss-accelerate(?:-overseas)?\.aliyuncs\.com(?:[:/]|$)/i.test(this.endpoint),
+    )
+    if (this.endpoint && !isGlobalAccelerate) return Promise.resolve(this.region)
     const lookup = this.newClient(this.region)
       .listBuckets({ prefix: bucket, 'max-keys': 1000 })
       .then((res: { buckets?: Array<{ name: string; region: string }> | null }) => {
@@ -555,7 +559,16 @@ export class OssStorageDriver implements StorageDriver {
       return { etag: cleanEtag(res.data?.etag) }
     }
 
-    const { tag } = await source.getObjectTagging(sourceKey)
+    const tag = await source.getObjectTagging(sourceKey).then(
+      (res: { tag?: Record<string, string> }) => res.tag ?? {},
+      (err: unknown) => {
+        const code = storageErrorCode(err)
+        if (code === 'NoSuchTagSet' || code === 'NotImplemented' || code === 'MethodNotAllowed') {
+          return {}
+        }
+        throw err
+      },
+    )
     if (Object.keys(tag).length > 0) headers['x-oss-tagging'] = encodeTags(tag)
     const { uploadId } = await c.initMultipartUpload(name, { headers, meta: metadata })
     return runMultipart({
@@ -647,7 +660,7 @@ export class OssStorageDriver implements StorageDriver {
 
   async abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void> {
     const c = await this.clientFor(bucket)
-    await c.abortMultipartUpload(key, uploadId)
+    await c.abortMultipartUpload(checkKey(key), uploadId)
   }
 
   async getObjectAcl(bucket: string, key: string): Promise<string | null> {

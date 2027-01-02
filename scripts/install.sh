@@ -142,11 +142,14 @@ case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
     SHELL_NAME=$(basename "${SHELL:-sh}")
+    SAFE_INSTALL_DIR=$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")
     if [ "$SHELL_NAME" = "fish" ]; then
       FISH_CFG="$HOME/.config/fish/config.fish"
       mkdir -p "$(dirname "$FISH_CFG")"
-      printf '\n# Storage Agent (sagent)\nfish_add_path "%s"\n' "$INSTALL_DIR" >> "$FISH_CFG"
-      ADDED_RC="$FISH_CFG"
+      if [ ! -f "$FISH_CFG" ] || ! grep -Fq "$INSTALL_DIR" "$FISH_CFG"; then
+        printf "\n# Storage Agent (sagent)\nfish_add_path '%s'\n" "$SAFE_INSTALL_DIR" >> "$FISH_CFG"
+        ADDED_RC="$FISH_CFG"
+      fi
     else
       if [ "$SHELL_NAME" = "zsh" ]; then
         RC_FILE="$HOME/.zshrc"
@@ -156,7 +159,7 @@ case ":${PATH}:" in
         RC_FILE="$HOME/.profile"
       fi
       if [ ! -f "$RC_FILE" ] || ! grep -Fq "$INSTALL_DIR" "$RC_FILE"; then
-        printf '\n# Storage Agent (sagent)\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$RC_FILE"
+        printf "\n# Storage Agent (sagent)\nexport PATH='%s':\"\$PATH\"\n" "$SAFE_INSTALL_DIR" >> "$RC_FILE"
         ADDED_RC="$RC_FILE"
       fi
     fi

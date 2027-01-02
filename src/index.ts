@@ -476,8 +476,25 @@ const terminalPrompter =
   }
 
 async function askApproval(req: ApprovalRequest): Promise<ApprovalDecision> {
-  if (req.change) printChange(getChange(req.change.id)!, true)
-  else process.stderr.write(`\n${yellow(plain(req.reason))}\n${dim(plain(req.preview))}\n`)
+  if (req.change) {
+    const change = getChange(req.change.id)
+    if (change) {
+      printChange(change, true)
+      const kept = change.op.kind === 'plan' ? change.op.steps : []
+      const risks = change.op.kind === 'plan' ? kept.flatMap((s) => s.risks) : change.risks
+      const strong = risks.some((r) => r.code !== 'overwrite' && r.code !== 'goal')
+      if (strong) {
+        const buckets = new Set(kept.length > 0 ? kept.map((s) => s.bucket) : [change.bucket])
+        const word = buckets.size === 1 ? [...buckets][0]!.toLowerCase() : 'apply'
+        const answer = await ask(
+          buckets.size === 1
+            ? '\nType the bucket name to apply this: '
+            : `\nThis changes ${buckets.size} buckets. Type "apply" to apply it: `,
+        )
+        return answer === word ? 'allow-once' : 'deny'
+      }
+    }
+  } else process.stderr.write(`\n${yellow(plain(req.reason))}\n${dim(plain(req.preview))}\n`)
   const answer = await ask(
     req.sessionGrant ? 'Allow? [y] once / [s] for this session / [N] no: ' : 'Apply this? [y/N]: ',
   )
@@ -610,7 +627,7 @@ async function runWorkbench(
   }
   console.log(`Storage Agent v${APP_VERSION} listening on ${running.url}`)
   if (!desktop) {
-    const url = `${running.url}/?token=${running.token}`
+    const url = `${running.url}/?token=${encodeURIComponent(running.token)}`
     console.log(`Open: ${url}`)
     if (!values['no-open'] && process.stdout.isTTY && !process.env.CI) openBrowserUrl(url)
   }
@@ -700,15 +717,24 @@ function goalsFrom(file: string): GoalSpec[] {
 async function runGoals([action, target]: string[], json: boolean): Promise<void> {
   if (action === 'export') return print(listGoals().map(goalInput))
   if (action === 'import' && target) {
+    const results: Array<{ status: string; goal: string; id: string }> = []
+    let hadFailure = false
     for (const spec of goalsFrom(target)) {
       if (listGoals().some((g) => sameJson(goalInput(g), goalInput(spec)))) continue
       const change = proposeGoal({ spec, actor: 'human' })
       const done = await applyChange(change.id, { confirmed: true })
-      console.log(`${done.status}: ${plain(goalText(spec))}`)
+      if (done.status !== 'applied') hadFailure = true
+      results.push({ id: done.id, status: done.status, goal: goalText(spec) })
+      if (!json) console.log(`${done.status}: ${plain(goalText(spec))}`)
     }
+    if (json) print({ imported: results })
+    if (hadFailure) process.exitCode = 1
     return
   }
   if (action === 'remove' && target) {
+    if (!process.stdin.isTTY || !process.stderr.isTTY) {
+      throw new UsageError('Removing a goal needs a person at an interactive terminal.')
+    }
     return confirmAndApply(proposeGoal({ id: target, spec: null, actor: 'human' }), json)
   }
   if (action) throw new UsageError('Usage: sagent goals [export | import <file> | remove <id>]')
@@ -937,6 +963,9 @@ async function main(): Promise<void> {
       }
       if (values.except && values['remove-goal']) {
         throw new UsageError('Use --except or --remove-goal, not both.')
+      }
+      if (command === 'undo' && (!process.stdin.isTTY || !process.stderr.isTTY)) {
+        throw new UsageError('Undoing a change needs a person at an interactive terminal.')
       }
       const change =
         command === 'undo'

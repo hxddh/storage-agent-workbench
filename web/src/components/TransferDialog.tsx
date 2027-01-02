@@ -106,7 +106,7 @@ export function TransferDialog(props: {
         : { type: 'copy', keys, prefixes, base: props.prefix, destPrefix: target, ...to, ...tier }
     try {
       const done = await changes.run({ conn: props.conn, bucket: props.bucket, intent })
-      if (done) props.onClose()
+      if (done && done.status !== 'failed' && done.status !== 'conflict') props.onClose()
     } finally {
       setBusy(false)
     }
@@ -130,6 +130,7 @@ export function TransferDialog(props: {
       label={verb}
       title={<span className="truncate">{zh ? `${verb} ${what} 到…` : `${verb} ${what} to…`}</span>}
       width="max-w-lg"
+      closable={!busy}
       onClose={props.onClose}
       footer={
         <>
@@ -141,7 +142,7 @@ export function TransferDialog(props: {
                   : 'Each original is deleted after its copy was checked'
                 : '')}
           </span>
-          <button type="button" onClick={props.onClose} className="btn">
+          <button type="button" disabled={busy} onClick={props.onClose} className="btn">
             {t(lang, 'cancel')}
           </button>
           <button

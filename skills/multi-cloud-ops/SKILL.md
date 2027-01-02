@@ -1,11 +1,11 @@
 ---
 name: multi-cloud-ops
-description: Work across AWS S3, Aliyun OSS, Tencent COS, Cloudflare R2, MinIO and S3-compatible stores - find data, compare configuration, and plan copies between clouds. Includes commands the user can run for GCS and Azure.
+description: Work across AWS S3, Aliyun OSS, Tencent COS, Baidu BOS, Cloudflare R2, MinIO and S3-compatible stores - find data, compare configuration, and plan copies or moves between clouds. Includes commands the user can run for GCS and Azure.
 ---
 
 # Working across clouds
 
-You reach AWS S3, OSS, COS, R2, MinIO and S3-compatible stores through the user's saved connections. Google Cloud Storage and Azure Blob have no connection type here: you cannot read them, so give the user commands instead. Never ask for keys in the chat; the user adds connections in the app.
+You reach AWS S3, OSS, COS, Baidu BOS, R2, MinIO and S3-compatible stores through the user's saved connections. Google Cloud Storage and Azure Blob have no connection type here: you cannot read them, so give the user commands instead. Never ask for keys in the chat; the user adds connections in the app.
 
 ## Look (`inspect_storage`)
 - `list_buckets`, `list`, `search`, `stat`, `preview` to find data. A truncated listing is not the whole bucket.
@@ -13,14 +13,14 @@ You reach AWS S3, OSS, COS, R2, MinIO and S3-compatible stores through the user'
 - `transfers` and `changes` for running jobs and past changes.
 
 ## What differs
-- **Block Public Access**: AWS has it per bucket and per account; you see only the bucket level. OSS has its own version, which you do not see. R2 public access (r2.dev, custom domains) is visible only in the Cloudflare dashboard.
+- **Block Public Access**: AWS has it per bucket and per account; `bucket_config` reads both when the connection can call `s3:GetAccountPublicAccessBlock`. OSS has its own version, which you do not see. R2 public access (r2.dev, custom domains) is visible only in the Cloudflare dashboard.
 - **Policies**: OSS names principals as `["<uid>"]`, and `["*"]` or an empty list means everyone. COS uses `{"qcs": ["qcs::cam::anyone:anyone"]}` for everyone. Do not copy an AWS policy to another cloud. R2 has no bucket policy API.
 - **Storage classes** have different names and minimums. Name the class of the destination cloud.
 - **ETags** are not comparable between clouds, or after multipart uploads and KMS encryption. Compare sizes, and content where it matters.
 
-## Copy (`propose_change`)
+## Copy and move (`propose_change`)
 - `copy` for listed keys, `sync` for a prefix. Neither deletes extra files in the destination.
-- To move objects, use one plan with a copy step and then a delete step. The run stops when the copy fails, so nothing is deleted that was not copied.
+- `move` moves listed keys or prefixes (copy, verify destination, then delete source); if a copy fails, the source is not deleted.
 - Before proposing, `stat` a few objects on both sides and tell the user the object count, the total size and what already exists in the destination.
 - Read the notes on the returned change. If the source listing stopped early, the copy is partial.
 - After it is applied, check the receipt in `changes`, then `stat` a few copied objects. Report conflicts and failures by key.

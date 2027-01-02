@@ -23,6 +23,7 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['applying', '执行中'],
   ['partial', '部分完成'],
   ['failed', '失败'],
+  ['Failed', '失败'],
   ['conflict', '有冲突'],
   ['rejected', '已拒绝'],
   ['expired', '已过期'],
@@ -1732,6 +1733,27 @@ const TEXT: Array<[en: string, zh: string]> = [
     'The bucket ACL has grants of its own, which would be lost. Edit it in the provider console.',
     '桶的 ACL 含有自定义授权，在这里修改会丢失它们。请到云厂商控制台修改。',
   ],
+  [
+    'The original disappeared while it was copied. The copy was left at the destination.',
+    '原对象在拷贝过程中消失，目标位置的副本已保留。',
+  ],
+  ['Nothing to copy.', '没有需要拷贝的对象。'],
+  ['Default encryption changes from {} to {}.', '默认加密将从 $1 改为 $2。'],
+  [
+    'Anyone with this link can download "{}" for more than 24 hours ({} hours).',
+    '拿到这个链接的人在超过 24 小时（$2 小时）内都可以下载 "$1"。',
+  ],
+  [
+    'Inventory manifest {} exceeds the {} MiB size limit.',
+    '清单文件 $1 超过了 $2 MiB 的大小上限。',
+  ],
+  ['The compressed SVG could not be decompressed cleanly.', '这个压缩 SVG 无法完整解压。'],
+  ['Invalid imported connection name "{}".', '导入的连接名称 "$1" 无效。'],
+  ['Expires ({}s) must be greater than 0.', '有效期（$1 秒）必须大于 0。'],
+  [
+    'Set expires to a positive number of seconds between 1 and 604800.',
+    '请将有效期设为 1 到 604800 之间的正整数秒。',
+  ],
 ]
 
 /** These fit many sentences, so they come last, and only for a single sentence. */
@@ -1743,9 +1765,18 @@ const BROAD: Array<[string, string]> = [
   ['{*}, and {*}', '$1；$2'],
 ]
 
+let exact: Map<string, string> | undefined
 let rules: Array<{ match: RegExp; kinds: string[]; zh: string; broad: boolean }> | undefined
-const compile = () =>
-  [...TEXT, ...BROAD].map(([en, zh], i) => {
+const compile = () => {
+  exact = new Map()
+  const out: Array<{ match: RegExp; kinds: string[]; zh: string; broad: boolean }> = []
+  const all = [...TEXT, ...BROAD]
+  for (let i = 0; i < all.length; i++) {
+    const [en, zh] = all[i]!
+    if (!en.includes('{')) {
+      if (!exact.has(en)) exact.set(en, zh)
+      continue
+    }
     const kinds: string[] = []
     const source = en.replace(/\{([*,;]?)\}|[\\^$.*+?()[\]{}|]/g, (part, kind, at) => {
       if (kind === undefined) return `\\${part}`
@@ -1753,8 +1784,10 @@ const compile = () =>
       if (kind === '' && en[at - 1] === '"' && en[at + 2] === '"') return '([^"]*)'
       return '([\\s\\S]*?)'
     })
-    return { match: new RegExp(`^${source}$`), kinds, zh, broad: i >= TEXT.length }
-  })
+    out.push({ match: new RegExp(`^${source}$`), kinds, zh, broad: i >= TEXT.length })
+  }
+  return out
+}
 
 const RULE = '(?:Not public|(?:Kept|Deleted|Moved|Unfinished uploads|Old versions|At most) [^;:"]+)'
 const GOAL = new RegExp(
@@ -1783,6 +1816,8 @@ function goalInChinese(text: string): string | undefined {
 /** The Chinese for a sentence from the server, or the sentence itself when there is none. */
 export function toChinese(text: string): string {
   rules ??= compile()
+  const direct = exact!.get(text)
+  if (direct !== undefined) return direct
   if (text.includes('\n')) return text.split('\n').map(toChinese).join('\n')
   const goal = goalInChinese(text)
   if (goal) return goal
@@ -1800,5 +1835,18 @@ export function toChinese(text: string): string {
       return kind === ';' ? value.split('; ').map(toChinese).join('；') : value
     })
   }
-  return sentences.length > 1 ? sentences.map(toChinese).join('') : text
+  if (sentences.length <= 1) return text
+  const parts = sentences.map(toChinese)
+  let joined = parts[0] ?? ''
+  for (let i = 1; i < parts.length; i++) {
+    const prev = joined
+    const cur = parts[i]!
+    const needSpace =
+      prev.length > 0 &&
+      cur.length > 0 &&
+      !/[\u3000-\u9fff\uff00-\uffef]$/.test(prev) &&
+      !/^[\u3000-\u9fff\uff00-\uffef]/.test(cur)
+    joined += (needSpace ? ' ' : '') + cur
+  }
+  return joined
 }

@@ -6,6 +6,7 @@ import type { BucketGovernance, CloudProvider, LifecycleRuleView } from '../driv
 import {
   accessProblems,
   allBlocked,
+  coldness,
   lifecycleProblems,
   onlyPart,
   perPrefix,
@@ -37,15 +38,30 @@ export function sectionsToChange(
   }
   if (goal.rule.kind !== 'private') return ['lifecycle']
   const exceptions = exceptionsFor(goal, at.connection, at.bucket)
+  const account = gov.accountPublicAccessBlock
+  const block = account
+    ? {
+        blockPublicAcls: Boolean(gov.publicAccessBlock?.blockPublicAcls || account.blockPublicAcls),
+        ignorePublicAcls: Boolean(
+          gov.publicAccessBlock?.ignorePublicAcls || account.ignorePublicAcls,
+        ),
+        blockPublicPolicy: Boolean(
+          gov.publicAccessBlock?.blockPublicPolicy || account.blockPublicPolicy,
+        ),
+        restrictPublicBuckets: Boolean(
+          gov.publicAccessBlock?.restrictPublicBuckets || account.restrictPublicBuckets,
+        ),
+      }
+    : gov.publicAccessBlock
   const keys = accessProblems(goal, exceptions, at.bucket, at.provider, {
     acl: gov.acl,
     policy: gov.policy,
-    block: gov.publicAccessBlock,
+    block,
     ownership: gov.ownership,
   }).map((p) => p.key)
   // Turning on Block Public Access covers the ACL and the policy, but would also close a folder
   // that is public on purpose.
-  if (aws(at.provider) && !onlyPart(goal, exceptions) && !allBlocked(gov.publicAccessBlock)) {
+  if (aws(at.provider) && !onlyPart(goal, exceptions) && !allBlocked(block)) {
     return keys.length > 0 ? ['publicAccessBlock'] : []
   }
   return [
@@ -194,10 +210,10 @@ const DAY_FIELDS = [
   'abortIncompleteMultipartDays',
 ] as const
 
+const ACTION_FIELDS = [...DAY_FIELDS, 'infrequentDays', 'archiveDays'] as const
+
 /** What the rules of a goal do, in the fields of a rule. */
-function actionsOf({ rule }: GoalSpec): Partial<Record<(typeof DAY_FIELDS)[number], number>> & {
-  moveDays?: number
-} {
+function actionsOf({ rule }: GoalSpec): Partial<Record<(typeof ACTION_FIELDS)[number], number>> {
   if (rule.kind === 'retention') {
     return { expirationDays: rule.deleteAfterDays, noncurrentExpirationDays: rule.deleteAfterDays }
   }
@@ -207,7 +223,12 @@ function actionsOf({ rule }: GoalSpec): Partial<Record<(typeof DAY_FIELDS)[numbe
       abortIncompleteMultipartDays: rule.uploadsDays,
     }
   }
-  return rule.kind === 'tiering' ? { moveDays: rule.afterDays } : {}
+  if (rule.kind === 'tiering') {
+    return rule.to === 'archive'
+      ? { archiveDays: rule.afterDays }
+      : { infrequentDays: rule.afterDays }
+  }
+  return {}
 }
 
 /**
@@ -229,7 +250,7 @@ export function leftoverRules(
       !exceptionsFor(g, at.connection, at.bucket).some((e) => !e.prefix),
   )
   /** The earliest that a goal still asks for. */
-  const now = (prefix: string, field: keyof ReturnType<typeof actionsOf>) =>
+  const now = (prefix: string, field: (typeof ACTION_FIELDS)[number]) =>
     Math.min(
       ...stay
         .filter((g) => prefixesOf(g).includes(prefix))
@@ -239,8 +260,14 @@ export function leftoverRules(
     const prefix = r.prefix ?? ''
     if (!made(r) || r.status !== 'Enabled' || !fullyDescribed(r)) return false
     if (!prefixesOf(before).includes(prefix)) return false
-    const own = { ...r, moveDays: r.transitions?.[0]?.days }
-    return ([...DAY_FIELDS, 'moveDays'] as const).some(
+    const t = r.transitions?.[0]
+    const tier = t ? coldness(t.storageClass) : undefined
+    const own = {
+      ...r,
+      infrequentDays: tier === 1 ? t?.days : undefined,
+      archiveDays: tier === 2 ? t?.days : undefined,
+    }
+    return ACTION_FIELDS.some(
       (f) => had[f] !== undefined && own[f] === had[f] && now(prefix, f) > own[f]!,
     )
   })

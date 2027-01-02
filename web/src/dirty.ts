@@ -48,22 +48,38 @@ export function useDirty(id: string, isDirty: boolean, drop: () => void): void {
   }, [id, isDirty])
 }
 
-export const hasDrafts = () => dirty.size > 0
+export const hasDrafts = (scope?: string) => (scope ? dirty.has(scope) : dirty.size > 0)
+
+let prompting = false
 
 /** Runs `go` now, or after the person agrees to drop their unsaved edits. Else `stay` runs. */
-export function guard(go: () => void, stay?: () => void): void {
-  if (dirty.size === 0) {
+export function guard(go: () => void, stay?: () => void, scope?: string): void {
+  const keys = scope ? (dirty.has(scope) ? [scope] : []) : [...dirty.keys()]
+  if (keys.length === 0) {
     go()
     return
   }
-  void ask().then((ok) => {
-    if (!ok) return stay?.()
-    // The view may stay on screen, so the edits have to go too, not only the warning about them.
-    for (const drop of dirty.values()) drop()
-    dirty.clear()
-    told()
-    go()
-  })
+  if (prompting) {
+    stay?.()
+    return
+  }
+  prompting = true
+  void ask()
+    .then((ok) => {
+      prompting = false
+      if (!ok) return stay?.()
+      // The view may stay on screen, so the edits have to go too, not only the warning about them.
+      for (const k of keys) {
+        dirty.get(k)?.()
+        dirty.delete(k)
+      }
+      told()
+      go()
+    })
+    .catch(() => {
+      prompting = false
+      stay?.()
+    })
 }
 
 if (typeof window !== 'undefined') {

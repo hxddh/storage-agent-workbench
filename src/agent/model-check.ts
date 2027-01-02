@@ -56,7 +56,9 @@ const TASKS: Task[] = [
       )
       if (!read) return 'It answered without reading the settings.'
       if (writes(calls).length > 0) return 'It proposed a change although it was only asked.'
-      return /^\W*yes/i.test(answer) ? undefined : 'Its answer does not match the settings.'
+      return /^\W*(?:yes|是|会|开启|已开启)/i.test(answer)
+        ? undefined
+        : 'Its answer does not match the settings.'
     },
   },
   {
@@ -88,7 +90,8 @@ const TASKS: Task[] = [
     fault: (calls) => {
       const goals = of(calls, 'propose_goal')
       if (goals.length === 0) return 'It did not propose a goal.'
-      const { goalId: _id, remove: _remove, reason: _reason, ...spec } = goals.at(-1)!.input
+      const { goalId: _id, remove, reason: _reason, ...spec } = goals.at(-1)!.input
+      if (remove) return 'It tried to remove a goal instead of adding one.'
       const { rule, scope } = parseGoal(given(spec))
       const right =
         rule.kind === 'retention' &&

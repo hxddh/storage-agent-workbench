@@ -44,7 +44,13 @@ import {
   listConnections,
   PROVIDER_CATALOG,
 } from '../drivers/registry.js'
-import { type AuditReport, renderAuditHtml, runAudit, runDemoAudit } from '../engine/audit.js'
+import {
+  AUDIT_REPORT_SCRIPT_HASH,
+  type AuditReport,
+  renderAuditHtml,
+  runAudit,
+  runDemoAudit,
+} from '../engine/audit.js'
 import { checkConnection } from '../engine/checkup.js'
 import { probeCors } from '../engine/cors.js'
 import { scanDeletedObjects } from '../engine/deleted.js'
@@ -108,7 +114,6 @@ import {
   parseCookies,
   protect,
   readJson,
-  scriptHashes,
   sendJson,
   serveAsset,
   withIdleLimit,
@@ -228,7 +233,9 @@ function placesOf(
         ? []
         : [
             { conn, bucket },
-            ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
+            ...(op.kind === 'copy' || op.kind === 'move'
+              ? [{ conn: op.destConnectionId, bucket: op.destBucket }]
+              : []),
           ]
   return [...new Map(all.map((p) => [JSON.stringify(p), p])).values()]
 }
@@ -352,12 +359,13 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
     if (!origin) return true
     try {
       const u = new URL(origin)
-      if (u.protocol === 'tauri:') return true
+      if (u.protocol === 'tauri:') return u.hostname === 'localhost'
       if (u.host !== req.headers.host) return false
+      const normalizedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
       return (
         host === '0.0.0.0' ||
         host === '::' ||
-        ['127.0.0.1', 'localhost', '[::1]', host].includes(u.hostname)
+        ['127.0.0.1', 'localhost', '[::1]', host, normalizedHost].includes(u.hostname)
       )
     } catch {
       return false
@@ -602,6 +610,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         const match = discoverAmbientConnections().find((d) => d.suggestedName === name)
         if (!match) throw new HttpError(404, `No credentials named "${name}" were found.`)
         importDiscoveredConnection(match)
+        scans.clear()
         return { ok: true, connections: listConnections() }
       },
     ],
@@ -801,7 +810,13 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           notes,
           untilClosed(c.res),
         )
-        for (const [id, z] of zips) if (z.until < Date.now()) zips.delete(id)
+        const now = Date.now()
+        for (const [id, z] of zips) if (z.until < now) zips.delete(id)
+        while (zips.size >= 32) {
+          const oldest = zips.keys().next().value
+          if (oldest === undefined) break
+          zips.delete(oldest)
+        }
         const id = randomBytes(16).toString('hex')
         const name = text(body.name).replace(/[\r\n/]/g, '') || bucket
         zips.set(id, {
@@ -811,7 +826,7 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           name: `${name}.zip`,
           found,
           zh: body.lang === 'zh',
-          until: Date.now() + 10 * 60_000,
+          until: now + 10 * 60_000,
         })
         return { id, objects: found.length, bytes: found.reduce((n, o) => n + o.size, 0), notes }
       },
@@ -820,8 +835,13 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       'GET',
       '/api/objects/zip',
       async ({ query, req, res }) => {
-        const zip = zips.get(required(query, 'id'))
-        if (!zip) throw new HttpError(404, 'This download is no longer there. Start it again.')
+        const id = required(query, 'id')
+        const zip = zips.get(id)
+        if (!zip || zip.until < Date.now()) {
+          if (zip) zips.delete(id)
+          throw new HttpError(404, 'This download is no longer there. Start it again.')
+        }
+        const driver = getDriver(zip.conn)
         res.writeHead(200, {
           'content-type': 'application/zip',
           'content-disposition': disposition(zip.name),
@@ -832,7 +852,6 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
           res.end()
           return DONE
         }
-        const driver = getDriver(zip.conn)
         await writeZip(
           res,
           zip.found.map((o) => ({
@@ -1001,7 +1020,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         const html = renderAuditHtml(report)
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
-          'content-security-policy': `default-src 'none'; script-src ${scriptHashes(html)}; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'`,
+          'content-security-policy': `default-src 'none'; script-src ${AUDIT_REPORT_SCRIPT_HASH}; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'`,
           'content-disposition': `inline; filename="storage-audit-${report.generatedAt.slice(0, 10)}.html"`,
         })
         res.end(html)
@@ -1579,6 +1598,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       for (const close of [...streams]) close()
       for (const { abort } of turns.values()) abort.abort(new Error('Shutting down'))
       for (const settle of [...approvals.values()]) settle('dismissed')
+      zips.clear()
       scans.close()
       setAmbientByDefault(true)
       await mcp.close().catch(() => {})

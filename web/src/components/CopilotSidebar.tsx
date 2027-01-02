@@ -110,6 +110,7 @@ export function CopilotSidebar(props: {
   onFix: (card: FixCard) => void
   onOpenSqlStudio: (card: SqlCard) => void
   onOpenInsight: (card: InsightCard) => void
+  onOpen?: () => void
   onClose: () => void
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -420,9 +421,15 @@ export function CopilotSidebar(props: {
           setSessionId(sid)
           if (pendingSteersRef.current.length > 0) {
             const early = pendingSteersRef.current.splice(0, pendingSteersRef.current.length)
-            for (const typed of early) {
-              void dispatchSteer(sid, typed).catch(() => followUpsRef.current.push(typed))
-            }
+            void (async () => {
+              for (const typed of early) {
+                try {
+                  await dispatchSteer(sid, typed)
+                } catch {
+                  followUpsRef.current.push(typed)
+                }
+              }
+            })()
           }
         } else if (curEvent === 'thinking' && payload.delta) {
           const aid = ensureAssistantSegment()
@@ -763,9 +770,21 @@ export function CopilotSidebar(props: {
     }
   }
 
-  if (!props.open) return null
-
   const zh = props.lang === 'zh'
+  if (!props.open) {
+    if (!approval) return null
+    return (
+      <button
+        type="button"
+        data-testid="collapsed-approval-badge"
+        onClick={() => props.onOpen?.()}
+        className="surface-float fixed right-4 bottom-10 z-40 flex items-center gap-2 rounded-full border border-amber-500/40 px-3.5 py-2 text-xs font-medium text-amber-800 dark:text-amber-300"
+      >
+        <span className="h-2 w-2 rounded-full bg-amber-500" />
+        {zh ? 'Agent 等待审批 — 点击查看' : 'Agent awaiting approval — click to review'}
+      </button>
+    )
+  }
   const bucketLabel = props.bucket || (zh ? '当前桶' : 'this bucket')
   const inspectedName = props.inspectedKey
     ? props.inspectedKey.split('/').pop() || props.inspectedKey
@@ -1186,7 +1205,7 @@ export function CopilotSidebar(props: {
                 </>
               ) : (
                 <>
-                  <div className="leading-relaxed">{approval.reason}</div>
+                  <div className="leading-relaxed">{serverText(approval.reason)}</div>
                   <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-all rounded-md bg-[var(--bg-field)] p-2.5 font-code text-[11px]">
                     {approval.preview}
                   </pre>

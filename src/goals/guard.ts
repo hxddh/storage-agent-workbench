@@ -206,6 +206,16 @@ function breaks(
       )
     }
     // Replacing an object destroys it at once, or later when a rule removes its old version early.
+    const replaced =
+      op.kind === 'copy'
+        ? op.items.map((i) => ({ ...i, key: i.destKey }))
+        : op.kind === 'put'
+          ? [op]
+          : []
+    const touched = replaced.filter((i) => i.destEtag !== null && inScope(i.key))
+    if (touched.length > 0 && gov?.unreadableSections?.includes('lifecycle')) {
+      return 'The lifecycle rules of this bucket could not be read, so it is not known whether replaced versions are deleted early.'
+    }
     const gone = (key: string) =>
       step.risks.some((r) => r.code === 'overwrite') ||
       gov?.lifecycleRules
@@ -216,16 +226,8 @@ function breaks(
             (r.noncurrentExpirationDays ?? keep) < keep &&
             key.startsWith(r.prefix ?? ''),
         )
-    const replaced =
-      op.kind === 'copy'
-        ? op.items.map((i) => ({ ...i, key: i.destKey }))
-        : op.kind === 'put'
-          ? [op]
-          : []
     return tooYoung(
-      replaced
-        .filter((i) => i.destEtag !== null && inScope(i.key) && gone(i.key))
-        .map((i) => ({ key: i.key, lastModified: i.destModified })),
+      touched.filter((i) => gone(i.key)).map((i) => ({ key: i.key, lastModified: i.destModified })),
       keep,
     )
   }
@@ -263,7 +265,12 @@ export async function assertGoalsKept(
   unread?: Map<number, string>,
 ): Promise<string[]> {
   if (goals.length === 0) return []
-  await lookForNewBuckets(goals, steps.map(guardedPlace))
+  await lookForNewBuckets(
+    goals,
+    steps.flatMap((s) =>
+      s.op.kind === 'move' ? [guardedPlace(s), writtenPlace(s)] : [guardedPlace(s)],
+    ),
+  )
   // A bucket is the same one through every connection that reaches it.
   const asked = steps.flatMap((step, index) => {
     const at = guardedPlace(step)

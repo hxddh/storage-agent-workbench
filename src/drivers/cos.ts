@@ -17,6 +17,7 @@ import {
   isWebPage,
   notAStore,
   requireEtag,
+  storageErrorCode,
   storageErrorStatus,
 } from './errors.js'
 import { limitedAgents } from './limits.js'
@@ -69,8 +70,8 @@ const UPLOAD_PART_BYTES = 8 * 1024 * 1024
 const MAX_COPY_BYTES = 5 * 1024 ** 3
 
 const REGIONAL_HOST =
-  /^(?:(?:cos|cos-internal|cos-dualstack)\.[a-z0-9.-]+\.(?:myqcloud\.com|tencentcos\.cn)|(?:cn-south|cn-south-2|cn-north|cn-east|cn-southwest|sg)\.myqcloud\.com)(?::\d+)?$/i
-const GLOBAL_HOST = /^service\.cos\.(?:myqcloud\.com|tencentcos\.cn)(?::\d+)?$/i
+  /^(?:(?:cos|cos-internal|cos-dualstack)\.[a-z0-9.-]+\.(?:myqcloud\.com|tencentcos\.cn|tencentcos\.com)|(?:cn-south|cn-south-2|cn-north|cn-east|cn-southwest|sg)\.myqcloud\.com)(?::\d+)?$/i
+const GLOBAL_HOST = /^service\.cos\.(?:myqcloud\.com|tencentcos\.cn|tencentcos\.com)(?::\d+)?$/i
 
 export interface CosEndpoint {
   Domain?: string
@@ -165,7 +166,10 @@ export class CosStorageDriver implements StorageDriver {
     if (this.endpoint) {
       assertSafeCosEndpoint(this.endpoint, this.region, this.defaultBucket)
     }
-    if (!this.endpoint || /\.(myqcloud\.com|tencentcos\.cn)(?:[:/]|$)/i.test(this.endpoint)) {
+    if (
+      !this.endpoint ||
+      /\.(myqcloud\.com|tencentcos\.cn|tencentcos\.com)(?:[:/]|$)/i.test(this.endpoint)
+    ) {
       this.getBucketTotals = (bucket, signal) => tencentBucketTotals(profile, bucket, { signal })
       this.getManyTotals = (buckets, signal) => tencentTotals(profile, buckets, { signal })
     }
@@ -477,10 +481,14 @@ export class CosStorageDriver implements StorageDriver {
         acl: opts?.acl,
       }),
     }
+    const cosDomain =
+      /\.(tencentcos\.(?:cn|com)|myqcloud\.com)(?:[:/]|$)/i.exec(this.endpoint ?? '')?.[1] ??
+      'myqcloud.com'
+    const rawEtag = (opts?.sourceIfMatch ?? attributes.etag)?.replace(/^"|"$/g, '')
     const from = {
-      // The SDK only accepts the canonical COS host here, whatever domain requests are sent to.
-      CopySource: `${sourceBucket}.cos.${source.Region}.myqcloud.com/${sourceKey.split('/').map(encodeURIComponent).join('/')}`,
-      CopySourceIfMatch: `"${opts?.sourceIfMatch ?? attributes.etag}"`,
+      // The SDK expects the canonical regional COS host here, matching the configured partition domain.
+      CopySource: `${sourceBucket}.cos.${source.Region}.${cosDomain}/${sourceKey.split('/').map(encodeURIComponent).join('/')}`,
+      ...(rawEtag ? { CopySourceIfMatch: `"${rawEtag}"` } : {}),
     }
 
     if (attributes.size <= MAX_COPY_BYTES) {
@@ -495,7 +503,16 @@ export class CosStorageDriver implements StorageDriver {
     }
 
     // The SDK's own multipart copy drops tags, does not pin the source, and leaves its parts behind.
-    const tags = toTagMap((await this.cos.getObjectTagging(source)).Tags)
+    const tags = await this.cos.getObjectTagging(source).then(
+      (res: { Tags?: unknown }) => toTagMap(res.Tags as never),
+      (err: unknown) => {
+        const code = storageErrorCode(err)
+        if (code === 'NoSuchTagSet' || code === 'NotImplemented' || code === 'MethodNotAllowed') {
+          return {}
+        }
+        throw err
+      },
+    )
     if (Object.keys(tags).length > 0) headers['x-cos-tagging'] = encodeTags(tags)
     const { UploadId } = await this.cos.multipartInit({ ...dest, Headers: headers })
     return runMultipart({

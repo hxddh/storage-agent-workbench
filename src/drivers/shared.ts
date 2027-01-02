@@ -179,8 +179,9 @@ export async function* chunksOf(body: Uint8Array | Readable, size: number) {
   let pending: Buffer[] = []
   let length = 0
   for await (const chunk of body) {
-    pending.push(Buffer.from(chunk))
-    length += chunk.length
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    pending.push(buf)
+    length += buf.byteLength
     while (length >= size) {
       const all = Buffer.concat(pending)
       yield all.subarray(0, size)

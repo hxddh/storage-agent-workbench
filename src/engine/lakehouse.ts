@@ -503,7 +503,15 @@ async function inspectDelta(ctx: Ctx, root: string): Promise<LakehouseTableRepor
     )
   }
   if (recs.length === 0) recs.push('Delta table metadata and file layout look healthy.')
-  const location = escapeSqlBacktick(`s3://${ctx.bucket}/${root.replace(/\/$/, '')}`)
+  const scheme =
+    ctx.driver.provider === 'oss'
+      ? 'oss'
+      : ctx.driver.provider === 'cos'
+        ? 'cos'
+        : ctx.driver.provider === 'bos'
+          ? 'bos'
+          : 's3'
+  const location = escapeSqlBacktick(`${scheme}://${ctx.bucket}/${root.replace(/\/$/, '')}`)
   return {
     ...report,
     metadataComplete: true,
@@ -541,15 +549,22 @@ async function latestFromVersionHint(ctx: Ctx, metaPrefix: string): Promise<LogO
     let latest: LogObject | null = null
     for (let step = 0; step < 20; step++) {
       checkAbort(ctx.signal)
-      const key = `${metaPrefix}v${Number(hint) + step}.metadata.json`
-      ctx.counter.getCalls++
-      try {
-        const st = await ctx.driver.statObject(ctx.bucket, key)
-        latest = { key, size: st.size, lastModified: st.lastModified }
-      } catch (err) {
-        return isNotFound(err) ? latest : null
+      const base = `${metaPrefix}v${Number(hint) + step}.metadata.json`
+      let found: LogObject | null = null
+      for (const key of [base, `${base}.gz`]) {
+        ctx.counter.getCalls++
+        try {
+          const st = await ctx.driver.statObject(ctx.bucket, key)
+          found = { key, size: st.size, lastModified: st.lastModified }
+          break
+        } catch (err) {
+          if (!isNotFound(err)) return null
+        }
       }
+      if (!found) return latest
+      latest = found
     }
+    return null
   } catch {
     checkAbort(ctx.signal)
   }

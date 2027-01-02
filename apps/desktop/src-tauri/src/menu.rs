@@ -110,9 +110,9 @@ const ITEMS: &[Item] = &[
   item("tab:home", ("首页", "Home"), both("CmdOrCtrl+1"), FromStart),
   item("tab:objects", ("文件", "Files"), both("CmdOrCtrl+2"), FromStart),
   item("tab:insights", ("洞察", "Insights"), both("CmdOrCtrl+3"), FromStart),
-  item("tab:governance", ("治理", "Governance"), both("CmdOrCtrl+4"), FromStart),
+  item("tab:governance", ("治理", "Guard"), both("CmdOrCtrl+4"), FromStart),
   item("sidebar", ("侧边栏", "Sidebar"), both("CmdOrCtrl+B"), FromStart),
-  item("inspector", ("检查器", "Inspector"), both("CmdOrCtrl+Alt+I"), Told),
+  item("inspector", ("检查器", "Inspector"), both("CmdOrCtrl+I"), Told),
   // With the space that Chinese puts next to a Latin word.
   item("agent", (" Agent", "Agent"), both("CmdOrCtrl+L"), FromStart),
   item("zoom-in", ("放大", "Zoom In"), both("CmdOrCtrl+="), Always),

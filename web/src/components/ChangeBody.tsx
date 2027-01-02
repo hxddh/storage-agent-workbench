@@ -933,7 +933,7 @@ export function ChangeBody(props: {
       {!plan && <Checks lang={lang} change={c} />}
       <Sizes lang={lang} change={c} />
       {r?.shareUrl && (
-        <div className="field items-center gap-2">
+        <div className="field flex items-center gap-2">
           <input
             readOnly
             value={r.shareUrl}

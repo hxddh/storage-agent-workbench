@@ -24,7 +24,7 @@ How to read the result:
 - It does not report orphan files. For those, use the engine's own dry run (Step 3).
 
 ## Step 2 — Optional check of a local copy
-If the user has a complete local copy of the table (data and metadata, with original file times), they can run:
+If the user has a complete local copy of the table (data and metadata, with original file times), you can inspect it directly with `inspect_storage(operation="inspect_local_table", tableFormat="<delta|iceberg|hudi>", localDir="<local-table-dir>", retentionDays=7)`, or they can run:
 ```bash
 sagent inspect-table --format <delta|iceberg|hudi> --dir <local-table-dir> --retention-days 7
 ```

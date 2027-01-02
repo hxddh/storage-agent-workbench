@@ -186,8 +186,14 @@ function typeCsvColumn(name: string, raw: Cell[], notes: string[]): Cell[] {
   let cells = raw
   let values = cells.filter((c): c is string => typeof c === 'string')
   if (values.length === 0) return cells
+  const nonBlank = values.filter((v) => v.trim() !== '')
+  if (nonBlank.length === 0) return cells
   // "a, b": the space belongs to the separator, not to the values. Next to a number it means nothing.
-  if (values.every((v) => /^\s/.test(v)) || values.every((v) => isCsvNumber(v.trim()))) {
+  const allSpaced = nonBlank.every((v) => /^\s/.test(v))
+  const allNumericOrMissing = nonBlank.every(
+    (v) => isCsvNumber(v.trim()) || NO_VALUE_RE.test(v.trim()),
+  )
+  if (allSpaced || allNumericOrMissing) {
     cells = cells.map((c) => (typeof c === 'string' ? c.trim() || null : c))
     values = values.map((v) => v.trim()).filter(Boolean)
   }
@@ -201,7 +207,7 @@ function typeCsvColumn(name: string, raw: Cell[], notes: string[]): Cell[] {
     cells = cells.map((c) => {
       if (typeof c !== 'string') return c
       const v = c.trim()
-      return NO_VALUE_RE.test(v) ? null : v
+      return !v || NO_VALUE_RE.test(v) ? null : v
     })
   }
   const odd = values.find((v) => !isCsvNumber(v))

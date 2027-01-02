@@ -210,6 +210,7 @@ export function ConnectCloudModal(props: {
       title={t(props.lang, 'connectModalTitle')}
       subtitle={t(props.lang, 'connectModalSub')}
       width="max-w-xl"
+      closable={!saving && !importingName}
       onClose={props.onClose}
     >
       <form
@@ -664,6 +665,7 @@ export function ModelSetupModal(props: {
       title={zh ? '设置' : 'Settings'}
       subtitle={`Storage Agent ${props.version}`}
       width="max-w-2xl"
+      closable={!saving}
       onClose={props.onClose}
     >
       <div className="flex-1 space-y-4 overflow-y-auto p-5">

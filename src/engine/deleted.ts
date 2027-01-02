@@ -20,13 +20,15 @@ export async function scanDeletedObjects(
   const found = new Map<string, DeletedObject>()
   let scannedVersions = 0
   let cursor: string | undefined
+  let truncated = false
   for (let page = 0; page < MAX_PAGES; page++) {
     signal?.throwIfAborted()
     const res = await driver.listObjectVersions(bucket, { prefix, maxKeys: 1000, cursor })
     scannedVersions += res.versions.length
     for (const v of res.versions) {
-      if (v.isLatest && v.isDeleteMarker)
+      if (v.isLatest && v.isDeleteMarker && !found.has(v.key)) {
         found.set(v.key, { key: v.key, deletedAt: v.lastModified })
+      }
       const entry = found.get(v.key)
       // Versions arrive newest first, so the first real one is what a restore brings back.
       if (entry && !v.isDeleteMarker && !entry.previousVersionId) {
@@ -34,9 +36,16 @@ export async function scanDeletedObjects(
         entry.previousSize = v.size
       }
     }
-    cursor = res.truncated ? res.nextCursor : undefined
+    if (!res.truncated) {
+      truncated = false
+      break
+    }
+    truncated = true
+    cursor = res.nextCursor
     if (!cursor) break
   }
-  const deleted = [...found.values()].sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
-  return { deleted, scannedVersions, truncated: Boolean(cursor) }
+  const deleted = [...found.values()].sort(
+    (a, b) => (Date.parse(b.deletedAt) || 0) - (Date.parse(a.deletedAt) || 0),
+  )
+  return { deleted, scannedVersions, truncated }
 }

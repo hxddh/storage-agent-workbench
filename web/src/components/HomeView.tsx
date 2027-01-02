@@ -81,20 +81,22 @@ function useOverview(connections: string, onError: (msg: string) => void) {
       if (me.gone) return
       setData(next)
       setError('')
-      if (next.progress.running || next.unmanaged.running)
-        me.timer = window.setTimeout(
-          () => void load('watch'),
-          POLL_MS[Math.min(me.looks++, POLL_MS.length - 1)],
-        )
-      else if (me.again) {
+      if (next.progress.running || next.unmanaged.running) {
+        if (!me.hidden) {
+          me.timer = window.setTimeout(
+            () => void load('watch'),
+            POLL_MS[Math.min(me.looks++, POLL_MS.length - 1)],
+          )
+        }
+      } else if (me.again) {
         me.again = false
-        me.timer = window.setTimeout(() => void load(), 0)
+        if (!me.hidden) me.timer = window.setTimeout(() => void load(), 0)
       }
     } catch (err) {
       if (me.gone) return
       setError(messageOf(err))
       if (how === 'all') me.onError(messageOf(err))
-      me.timer = window.setTimeout(() => void load('watch'), RETRY_MS)
+      if (!me.hidden) me.timer = window.setTimeout(() => void load('watch'), RETRY_MS)
     } finally {
       me.busy = false
     }
@@ -114,7 +116,7 @@ function useOverview(connections: string, onError: (msg: string) => void) {
         () => {
           me.soon = 0
           me.last = Date.now()
-          if (!me.busy) void load()
+          if (!me.busy && !me.hidden) void load()
         },
         Math.max(0, me.last + 1000 - Date.now()),
       )
@@ -133,7 +135,13 @@ function useOverview(connections: string, onError: (msg: string) => void) {
   const wasShown = useRef(shown)
   live.current.hidden = !shown
   useEffect(() => {
-    if (shown && !wasShown.current && !live.current.busy) void load()
+    if (!shown) {
+      window.clearTimeout(live.current.timer)
+      window.clearTimeout(live.current.soon)
+      live.current.soon = 0
+    } else if (!wasShown.current && !live.current.busy) {
+      void load()
+    }
     wasShown.current = shown
   }, [shown, load])
 

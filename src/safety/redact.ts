@@ -20,16 +20,16 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   ],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, '$1[REDACTED_TOKEN]'],
   [
-    /\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35})\b/g,
+    /\b(sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|xox[baprs]-[A-Za-z0-9-]{10,}|rk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35})\b/g,
     '[REDACTED_API_KEY]',
   ],
   [
     /((?:secret[\s_-]?access[\s_-]?key|access[\s_-]?key[\s_-]?secret|secret[\s_-]?key|session[\s_-]?token|x-amz-security-token)(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)[^\s"',}\\]{12,}/gi,
     '$1[REDACTED_SECRET]',
   ],
-  // .env style: DB_PASSWORD="..."
+  // .env and YAML style: DB_PASSWORD="...", api_key: ...
   [
-    /((?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY)\s*=\s*(?:\\*["'])?)(?:[^\s"'\\]|\\\\|\\(?![nrt"'\\])){6,}/g,
+    /((?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|CLIENT_SECRET)\s*[:=]\s*(?:\\*["'])?)(?:[^\s"'\\]|\\\\|\\(?![nrt"'\\])){6,}/gi,
     '$1[REDACTED]',
   ],
   [/\b((?:AKIA|ASIA)[0-9A-Z]{16}\s*[,:=]\s*)([A-Za-z0-9/+=]{40})\b/g, '$1[REDACTED_AWS_SECRET]'],
@@ -48,7 +48,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(AccountKey=)[^;\s"']+/gi, '$1[REDACTED_KEY]'],
 ]
 
-/** Never passed to external MCP servers. */
+/** Never passed to external MCP servers (LLM keys, internal tokens, and cloud storage secrets). */
 const CHILD_STRIPPED_ENV_KEYS: ReadonlySet<string> = new Set([
   'ANTHROPIC_API_KEY',
   'OPENAI_API_KEY',
@@ -60,10 +60,6 @@ const CHILD_STRIPPED_ENV_KEYS: ReadonlySet<string> = new Set([
   'SAGENT_API_KEY',
   'SAGENT_WEB_TOKEN',
   'SAGENT_TOKEN',
-])
-
-const AMBIENT_SECRET_ENV_KEYS = [
-  ...CHILD_STRIPPED_ENV_KEYS,
   'AWS_SECRET_ACCESS_KEY',
   'AWS_SESSION_TOKEN',
   'AZURE_STORAGE_KEY',
@@ -75,7 +71,9 @@ const AMBIENT_SECRET_ENV_KEYS = [
   'COS_SECRET_KEY',
   'TENCENTCLOUD_SECRET_KEY',
   'BCE_SECRET_ACCESS_KEY',
-]
+])
+
+const AMBIENT_SECRET_ENV_KEYS = [...CHILD_STRIPPED_ENV_KEYS]
 
 const literalSecrets = new Set<string>()
 
@@ -92,7 +90,7 @@ export function registerAmbientEnvSecrets(): void {
   }
 }
 
-/** Return a child-process env with LLM / sagent-internal API keys stripped. */
+/** Return a child-process env with LLM, sagent-internal, and cloud storage credentials stripped. */
 export function buildSanitizedChildEnv(
   extra?: Record<string, string | undefined>,
 ): NodeJS.ProcessEnv {
@@ -121,6 +119,8 @@ const encodedOnce = (text: string) => {
   }
 }
 
+const jsonEscaped = (text: string) => JSON.stringify(text).slice(1, -1)
+
 export function redactSecrets(input: string): string {
   if (!input) return input
   registerAmbientEnvSecrets()
@@ -129,8 +129,8 @@ export function redactSecrets(input: string): string {
     out = out.replace(re, replacement)
   }
   for (const secret of literalSecrets) {
-    // A URL holds it encoded.
-    for (const form of new Set([secret, encodedOnce(secret)])) {
+    // A URL holds it encoded; JSON holds quotes/backslashes escaped.
+    for (const form of new Set([secret, encodedOnce(secret), jsonEscaped(secret)])) {
       if (out.includes(form)) out = out.split(form).join('[REDACTED_SECRET]')
     }
   }
@@ -174,10 +174,12 @@ const PROTECTED_PATH_REGEXES: RegExp[] = [
   /(^|[\\/])\.(kube|aliyun|tccli|gnupg|password-store|oci|terraform\.d|huggingface)([\\/]|$)/i,
   /(^|[\\/])\.config[\\/](gh|glab-cli|hub|doctl|op)([\\/]|$)/i,
   /(^|[\\/])\.?(git-credentials|npmrc|yarnrc(\.yml)?|pypirc|pgpass|my\.cnf|s3cfg|boto|vault-token|terraformrc|passwd-s3fs|htpasswd)$/i,
-  /(^|[\\/])\.(cargo[\\/]credentials|claude[\\/]\.credentials|codex[\\/]auth\.json)/i,
+  /(^|[\\/])\.(cargo[\\/]credentials|claude[\\/]\.credentials|codex[\\/]*auth\.json)/i,
   /(^|[\\/])\.(m2[\\/]settings|gradle[\\/]gradle)[\w-]*\.(xml|properties)$/i,
   /(^|[\\/])(id_(rsa|dsa|ecdsa|ed25519)(?![^\\/]*\.pub$)[^\\/]*|[^\\/]+\.(pem|key|p12|pfx|jks|keystore|kdbx|ppk))$/i,
   /(^|[\\/])Library[\\/](Keychains|Cookies)([\\/]|$)/i,
+  /(^|[\\/])\.env(?:\.(?!example$|sample$|template$)[^\\/]+)?$/i,
+  /(^|[\\/])(?:terraform\.tfvars(?:\.json)?|[^\\/]+\.tfstate(?:\.backup)?)$/i,
 ]
 
 /** Where the links in a path lead. What does not exist is where its folder is. */
@@ -234,24 +236,15 @@ export function readProjectMarkdown(cwd: string, path: string): string | null {
   }
 }
 
-/** Resolves symlinks (`realpathSync`) so symlink escapes cannot read/write credentials. */
+/** Resolves symlinks (`realPath`) recursively so symlink escapes cannot read/write credentials. */
 export function isProtectedCredentialPath(rawPath: string, cwd = process.cwd()): boolean {
   const expanded = expandUserPath(rawPath, cwd)
   const candidates = new Set<string>([expanded.replace(/\\/g, '/')])
 
   try {
-    if (existsSync(expanded)) {
-      candidates.add(realpathSync(expanded).replace(/\\/g, '/'))
-    } else {
-      const parent = dirname(expanded)
-      if (existsSync(parent)) {
-        const realParent = realpathSync(parent)
-        const base = expanded.slice(parent.length).replace(/^[\\/]+/, '')
-        if (base) candidates.add(resolve(realParent, base).replace(/\\/g, '/'))
-      }
-    }
+    candidates.add(realPath(expanded).replace(/\\/g, '/'))
   } catch {
-    // If realpath cannot be resolved cleanly, keep lexical candidate check
+    // Keep lexical candidate check if realPath fails
   }
 
   for (const c of candidates) {

@@ -15,6 +15,11 @@ export default defineConfig({
         'src/agent/**/*.ts',
         'src/safety/**/*.ts',
         'src/tools/**/*.ts',
+        'src/goals/**/*.ts',
+        'src/storage/**/*.ts',
+        'src/drivers/**/*.ts',
+        'src/web/**/*.ts',
+        'src/cli/**/*.ts',
         'src/mcp-server.ts',
       ],
       thresholds: {

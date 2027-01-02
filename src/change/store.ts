@@ -11,12 +11,13 @@ const BEAT_MS = 60_000
 const BEATS_MISSED = 5
 
 function ownerAlive(owner: string): boolean {
-  if (owner.startsWith(INSTANCE)) return true
-  const [pidText, , beat] = owner.split(':')
-  if (Date.now() - Number(beat) > BEATS_MISSED * BEAT_MS) return false
+  const [pidText, instanceId, beat] = owner.split(':')
+  const ts = Number(beat)
+  if (!Number.isFinite(ts) || Date.now() - ts > BEATS_MISSED * BEAT_MS) return false
+  if (`${pidText}:${instanceId}` === INSTANCE) return true
   const pid = Number(pidText)
   // Same pid but another instance: the earlier process died and its pid was reused by us.
-  if (!Number.isInteger(pid) || pid === process.pid) return false
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false
   try {
     process.kill(pid, 0)
     return true
@@ -139,6 +140,14 @@ export function keepAlive(id: string): () => void {
   }, BEAT_MS)
   timer.unref()
   return () => clearInterval(timer)
+}
+
+export function releasePending(id: string): void {
+  transact((db) => {
+    db.prepare(
+      "UPDATE change SET status = 'pending', owner = NULL WHERE id = ? AND status = 'applying' AND owner LIKE ? || ':%'",
+    ).run(id, INSTANCE)
+  })
 }
 
 export function rejectPending(id: string): Change {

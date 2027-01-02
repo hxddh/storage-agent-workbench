@@ -342,24 +342,18 @@ impl DownloadTracker {
     }
   }
 
-  pub fn is_revealable_path(&self, candidate: &Path, downloads_dir: Option<&Path>) -> bool {
+  pub fn is_revealable_path(&self, candidate: &Path) -> bool {
     let Ok(canon_candidate) = fs::canonicalize(candidate) else {
       return false;
     };
     if !canon_candidate.is_file() {
       return false;
     }
-    if self.completed_paths.iter().any(|p| {
+    self.completed_paths.iter().any(|p| {
       fs::canonicalize(p)
         .map(|cp| cp == canon_candidate)
         .unwrap_or(false)
-    }) {
-      return true;
-    }
-    if let Some(canon_dir) = downloads_dir.and_then(|d| fs::canonicalize(d).ok()) {
-      return canon_candidate.starts_with(&canon_dir);
-    }
-    false
+    })
   }
 }
 
@@ -443,8 +437,14 @@ mod tests {
     assert!(done1.ok);
     assert_eq!(done1.file_name, "Report.csv");
     assert_eq!(done1.saved_path.as_deref(), Some(p1.as_path()));
-    assert!(tracker.is_revealable_path(&p1, Some(&dir)));
-    assert!(!tracker.is_revealable_path(Path::new("/etc/hosts"), Some(&dir)));
+    assert!(tracker.is_revealable_path(&p1));
+    assert!(!tracker.is_revealable_path(Path::new("/etc/hosts")));
+    let preexisting = dir.join("preexisting-secret.txt");
+    fs::write(&preexisting, b"not-downloaded-by-app").unwrap();
+    assert!(
+      !tracker.is_revealable_path(&preexisting),
+      "arbitrary pre-existing file in downloads dir must not be revealable"
+    );
 
     // Simulate failed download leaving partial file -> must be deleted
     fs::write(&p2, b"partial").unwrap();

@@ -16,10 +16,10 @@ Ask for the full error text, the caller's ARN, the action and the key. For calle
 S3 also returns 403 for a missing key if the caller has no `s3:ListBucket`. For a presigned URL, start with `inspect_storage` operation `explain_url`: it shows expiry, region and signing problems.
 
 ## Step 2: collect what you can see (`inspect_storage`)
-- `bucket_config`: policy, bucket-level Block Public Access, ownership, encryption key. Unreadable means unknown.
+- `bucket_config`: policy, bucket-level Block Public Access (and AWS account-level Block Public Access when the caller has `s3:GetAccountPublicAccessBlock`), ownership, encryption key. Unreadable means unknown.
 - `stat` on the object: whether it exists for this connection, and its details.
 
-You see the bucket through the saved connection, not as the failing caller. You cannot see IAM policies, SCPs, KMS key policies, VPC endpoint policies, object ACLs or account-level Block Public Access.
+You see the bucket through the saved connection, not as the failing caller. You cannot see IAM policies, SCPs, KMS key policies, VPC endpoint policies or object ACLs (and account-level Block Public Access only when readable).
 
 ## Step 3: ask the user for the rest (you cannot run these)
 Only what the case needs, for example:
@@ -32,7 +32,7 @@ aws s3api get-object-acl --bucket BUCKET --key KEY
 ```
 
 ## Step 4: evaluate
-Call `eval_access` with:
+Call `inspect_storage(operation="eval_access")` with:
 - `request`: `action`, `bucket`, `key`, `principalArn`, `kmsKeyArn` for KMS-encrypted objects, and `context` for condition keys you know (for example `aws:SourceIp`).
 - `state`: `bucketOwnerAccountId`, `bucketPolicy`, `bucketBpa`, `accountBpa`, `ownershipControls`, `bucketAcl`, `objectAcl`, `identityPolicy`, `permissionBoundary`, `sessionPolicy`, `scpPolicy`, `vpcePolicy`, `kmsKeyPolicy`.
 - `scpPolicy` is a list of organization levels (root, each OU, the account), and each level is the list of policies attached to it: `[[rootPolicy], [ouPolicy1, ouPolicy2]]`. Every level must allow the action.

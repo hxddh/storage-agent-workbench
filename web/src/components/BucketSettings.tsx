@@ -12,6 +12,7 @@ import type {
   CorsRule,
   PublicAccessBlock,
 } from '../types'
+import { useShown } from './Kept'
 
 const muted = { color: 'var(--text-muted)' }
 
@@ -119,6 +120,7 @@ export function BucketSettings(props: {
   onNotify: (msg: string, tone?: 'ok' | 'err') => void
 }) {
   const zh = props.lang === 'zh'
+  const shown = useShown()
   const changes = useChanges()
   const [gov, setGov] = useState<BucketView | null>(null)
   const [govLoading, setGovLoading] = useState(false)
@@ -136,52 +138,73 @@ export function BucketSettings(props: {
   const [corsHere, setCorsHere] = useState(true)
   const [corsLoading, setCorsLoading] = useState(false)
   const govSeqRef = useRef(0)
+  const govAbortRef = useRef<AbortController | null>(null)
+  const loadedScopeRef = useRef('')
   const corsSeqRef = useRef(0)
   useEffect(() => {
     if (props.testNonce) setTestOpen(true)
   }, [props.testNonce])
 
+  const scopeKey = `${props.conn}\0${props.bucket}`
+  const [shownScope, setShownScope] = useState(scopeKey)
+  if (shownScope !== scopeKey) {
+    setShownScope(scopeKey)
+    setGov(null)
+    setGovError('')
+    setDrafts({})
+    setCorsResult(null)
+    setCorsLoading(false)
+    loadedScopeRef.current = ''
+  }
+
   const loadGovernance = useCallback(async () => {
     if (!props.bucket) return
+    govAbortRef.current?.abort()
+    const ac = new AbortController()
+    govAbortRef.current = ac
     const seq = ++govSeqRef.current
     setGovLoading(true)
     setGovError('')
     try {
       const data = await apiJson<BucketView>(
         `/api/governance${qs({ conn: props.conn, bucket: props.bucket })}`,
+        { signal: ac.signal },
       )
-      if (govSeqRef.current !== seq) return
+      if (govSeqRef.current !== seq || ac.signal.aborted) return
       // Drafts stay, each with the version it started from.
       setGov(data)
+      loadedScopeRef.current = scopeKey
     } catch (err) {
-      if (govSeqRef.current !== seq) return
+      if (govSeqRef.current !== seq || ac.signal.aborted) return
       const msg = messageOf(err)
       setGovError(msg)
       setGov(null)
     } finally {
       if (govSeqRef.current === seq) setGovLoading(false)
     }
-  }, [props.conn, props.bucket])
+  }, [props.conn, props.bucket, scopeKey])
 
-  // Nothing of another bucket stays on screen.
+  // Nothing of another bucket stays on screen; hidden view pauses loads.
   useEffect(() => {
-    setGov(null)
-    setGovError('')
-    setDrafts({})
-    setCorsResult(null)
-    setCorsLoading(false)
-    void loadGovernance()
+    if (!shown) {
+      govAbortRef.current?.abort()
+      setGovLoading(false)
+      return
+    }
+    if (loadedScopeRef.current !== scopeKey) void loadGovernance()
     return () => {
+      govAbortRef.current?.abort()
       govSeqRef.current += 1
       corsSeqRef.current += 1
     }
-  }, [loadGovernance])
+  }, [shown, scopeKey, loadGovernance])
   const read = useRef(props.refreshNonce ?? 0)
   useEffect(() => {
     if ((props.refreshNonce ?? 0) === read.current) return
     read.current = props.refreshNonce ?? 0
-    void loadGovernance()
-  }, [props.refreshNonce, loadGovernance])
+    if (!shown) loadedScopeRef.current = ''
+    else void loadGovernance()
+  }, [props.refreshNonce, shown, loadGovernance])
 
   const isStale = (section: Editable) =>
     Boolean(drafts[section]) && gov !== null && drafts[section]!.base !== gov.versions[section]

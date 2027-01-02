@@ -114,11 +114,17 @@ export async function eachLimit<T>(
   fn: (item: T, index: number) => Promise<void>,
 ): Promise<void> {
   let next = 0
+  let failed = false
   await Promise.all(
     Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (next < items.length) {
+      while (!failed && next < items.length) {
         const i = next++
-        await fn(items[i]!, i)
+        try {
+          await fn(items[i]!, i)
+        } catch (err) {
+          failed = true
+          throw err
+        }
       }
     }),
   )

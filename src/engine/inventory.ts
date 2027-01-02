@@ -523,6 +523,11 @@ export async function analyzeBucketInventory(
     checkAbort()
     requests++
     const rawBytes = await driver.getObjectRange(invBucket, keyClean, 0, MAX_MANIFEST_BYTES - 1)
+    if (rawBytes.byteLength >= MAX_MANIFEST_BYTES) {
+      throw new InventoryValidationError(
+        `Inventory manifest ${keyClean} exceeds the ${MAX_MANIFEST_BYTES / (1024 * 1024)} MiB size limit.`,
+      )
+    }
     const parsed = parseInventoryManifestJson(Buffer.from(rawBytes).toString('utf8'))
     // One bucket often collects the inventories of several others.
     const source = parsed.sourceBucket?.split(':').at(-1)

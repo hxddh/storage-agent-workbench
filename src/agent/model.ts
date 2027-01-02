@@ -165,16 +165,31 @@ export function modelAccess(provider: ProviderName, baseUrlOverride?: string): M
   const baseUrl =
     normaliseBaseUrl(provider, custom) || (provider === 'compatible' ? localOllamaUrl() : '')
   const { env } = process
-  const own = {
-    anthropic: env.ANTHROPIC_API_KEY,
-    openai: env.OPENAI_API_KEY,
-    gemini: env.GEMINI_API_KEY || env.GOOGLE_API_KEY,
+  const envBase = normaliseBaseUrl(provider, env.SAGENT_BASE_URL || '')
+  const cfgBase = normaliseBaseUrl(provider, cfg.baseUrls?.[provider] || '')
+  const matchesEnvBase = Boolean(envBase) && baseUrl === envBase
+  const matchesCfgBase = Boolean(cfgBase) && baseUrl === cfgBase
+  const officialHost = {
+    anthropic: !baseUrl || /^https:\/\/api\.anthropic\.com(?:[:/]|$)/i.test(baseUrl),
+    openai: !baseUrl || /^https:\/\/api\.openai\.com(?:[:/]|$)/i.test(baseUrl),
+    gemini: !baseUrl || /^https:\/\/generativelanguage\.googleapis\.com(?:[:/]|$)/i.test(baseUrl),
     // Never give the OpenAI key to another vendor that merely speaks the same protocol.
-    compatible: /^https:\/\/api\.openai\.com(?:[:/]|$)/i.test(baseUrl)
-      ? env.OPENAI_API_KEY
-      : undefined,
+    compatible: /^https:\/\/api\.openai\.com(?:[:/]|$)/i.test(baseUrl),
   }[provider]
-  const fromEnv = env.SAGENT_API_KEY || own
+  const allowOwnEnv =
+    provider === 'compatible'
+      ? officialHost
+      : officialHost || matchesEnvBase || (!baseUrlOverride && matchesCfgBase)
+  const own = allowOwnEnv
+    ? {
+        anthropic: env.ANTHROPIC_API_KEY,
+        openai: env.OPENAI_API_KEY,
+        gemini: env.GEMINI_API_KEY || env.GOOGLE_API_KEY,
+        compatible: env.OPENAI_API_KEY,
+      }[provider]
+    : undefined
+  const allowSagentKey = !baseUrlOverride || officialHost || matchesEnvBase || matchesCfgBase
+  const fromEnv = (allowSagentKey ? env.SAGENT_API_KEY : undefined) || own
   if (fromEnv) return { baseUrl, apiKey: fromEnv, keySource: 'env' }
   const saved = cfg.apiKeys?.[apiKeySlot(provider, baseUrl)]?.trim()
   return { baseUrl, apiKey: saved ?? '', keySource: saved ? 'saved' : null }
@@ -344,7 +359,10 @@ export async function discoverOllamaModels(hostUrl?: string): Promise<string[]> 
     .replace(/\/v1\/?$/, '')
     .replace(/\/$/, '')
   try {
-    const res = await fetch(`${root}/api/tags`, { signal: AbortSignal.timeout(3000) })
+    const res = await fetch(`${root}/api/tags`, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(3000),
+    })
     if (!res.ok) return []
     const data = (await res.json()) as { models?: Array<{ name?: string }> }
     return (data.models || []).map((m) => m.name || '').filter(Boolean)
@@ -508,6 +526,7 @@ export async function verifyModelConnection(opts: {
       const page = (after = '') =>
         fetch(`${base}/models${after}`, {
           headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+          redirect: 'error',
           signal: AbortSignal.timeout(8000),
         })
       const res = await page()
@@ -548,6 +567,7 @@ export async function verifyModelConnection(opts: {
       const base = rawBase || 'https://api.openai.com/v1'
       const res = await fetch(`${base}/models`, {
         headers: { authorization: `Bearer ${key}` },
+        redirect: 'error',
         signal: AbortSignal.timeout(8000),
       })
       const latencyMs = Date.now() - started
@@ -580,6 +600,7 @@ export async function verifyModelConnection(opts: {
       }
       const base = rawBase || 'https://generativelanguage.googleapis.com/v1beta'
       const res = await fetch(`${base}/models?pageSize=1000&key=${encodeURIComponent(key)}`, {
+        redirect: 'error',
         signal: AbortSignal.timeout(8000),
       })
       const latencyMs = Date.now() - started
@@ -603,6 +624,7 @@ export async function verifyModelConnection(opts: {
     if (key) headers.authorization = `Bearer ${key}`
     const res = await fetch(`${base}/models`, {
       headers,
+      redirect: 'error',
       signal: AbortSignal.timeout(8000),
     })
     const latencyMs = Date.now() - started

@@ -7,7 +7,7 @@ import { formatDateTime, type Lang, t } from '../i18n'
 import type { AuditFinding, AuditReport, FixId } from '../types'
 import { BucketSettings } from './BucketSettings'
 import { DeletedObjects } from './DeletedObjects'
-import { Kept } from './Kept'
+import { Kept, useShown } from './Kept'
 import { StatusBar, Toolbar, useShell } from './Shell'
 
 const SEV_TEXT: Record<string, string> = {
@@ -68,6 +68,7 @@ export function GovernanceOpsView(props: {
 }) {
   const { lang } = props
   const zh = lang === 'zh'
+  const shown = useShown()
   const { canAsk } = useShell()
   const changes = useChanges()
   const [subTab, setSubTab] = useState<'audit' | 'config' | 'undelete'>('audit')
@@ -82,42 +83,65 @@ export function GovernanceOpsView(props: {
   /** Findings in many buckets whose list is open. */
   const [unfolded, setUnfolded] = useState<Set<string>>(new Set())
   const auditSeqRef = useRef(0)
+  const auditAbortRef = useRef<AbortController | null>(null)
+  const loadedAuditScopeRef = useRef('')
+
+  const auditScope = `${props.conn}\0${auditAll ? '*' : props.bucket}`
+  const [shownAuditScope, setShownAuditScope] = useState(auditScope)
+  if (shownAuditScope !== auditScope) {
+    setShownAuditScope(auditScope)
+    setAudit(null)
+    setAuditError('')
+    setSevFilter('all')
+    loadedAuditScopeRef.current = ''
+  }
 
   const runAudit = useCallback(async () => {
     if (!props.bucket) return
+    auditAbortRef.current?.abort()
+    const ac = new AbortController()
+    auditAbortRef.current = ac
     const seq = ++auditSeqRef.current
     setAuditLoading(true)
     setAuditError('')
     try {
       const data = await apiJson<AuditReport>('/api/audit', {
         method: 'POST',
+        signal: ac.signal,
         body: JSON.stringify({ conn: props.conn, bucket: auditAll ? undefined : props.bucket }),
       })
-      if (auditSeqRef.current !== seq) return
+      if (auditSeqRef.current !== seq || ac.signal.aborted) return
       setAudit(data)
+      loadedAuditScopeRef.current = auditScope
     } catch (err) {
-      if (auditSeqRef.current !== seq) return
+      if (auditSeqRef.current !== seq || ac.signal.aborted) return
       const msg = messageOf(err)
       setAuditError(msg)
       setAudit(null)
     } finally {
       if (auditSeqRef.current === seq) setAuditLoading(false)
     }
-  }, [props.conn, props.bucket, auditAll])
+  }, [props.conn, props.bucket, auditAll, auditScope])
 
+  const auditVisible = shown && subTab === 'audit'
   useEffect(() => {
-    auditSeqRef.current += 1
-    setAudit(null)
-    setAuditError('')
-    setSevFilter('all')
-    void runAudit()
-  }, [runAudit])
+    if (!auditVisible) {
+      auditAbortRef.current?.abort()
+      setAuditLoading(false)
+      return
+    }
+    if (loadedAuditScopeRef.current !== auditScope) void runAudit()
+    return () => {
+      auditAbortRef.current?.abort()
+    }
+  }, [auditVisible, auditScope, runAudit])
   const read = useRef(props.refreshNonce ?? 0)
   useEffect(() => {
     if ((props.refreshNonce ?? 0) === read.current) return
     read.current = props.refreshNonce ?? 0
-    void runAudit()
-  }, [props.refreshNonce, runAudit])
+    if (!auditVisible) loadedAuditScopeRef.current = ''
+    else void runAudit()
+  }, [props.refreshNonce, auditVisible, runAudit])
 
   // The app only reports changes of the open bucket.
   useEffect(() => {
@@ -126,11 +150,14 @@ export function GovernanceOpsView(props: {
       const { status, places } = (ev as CustomEvent<ChangeEventDetail>).detail
       if (!status || ['pending', 'rejected', 'applying'].includes(status)) return
       const elsewhere = places?.every((p) => p.bucket !== props.bucket)
-      if (elsewhere && places?.some((p) => p.conn === props.conn)) void runAudit()
+      if (elsewhere && places?.some((p) => p.conn === props.conn)) {
+        if (!auditVisible) loadedAuditScopeRef.current = ''
+        else void runAudit()
+      }
     }
     window.addEventListener(CHANGE_EVENT, onChange)
     return () => window.removeEventListener(CHANGE_EVENT, onChange)
-  }, [auditAll, props.conn, props.bucket, runAudit])
+  }, [auditAll, auditVisible, props.conn, props.bucket, runAudit])
 
   const consume = useRef(props.onConsumeFocusTool)
   consume.current = props.onConsumeFocusTool

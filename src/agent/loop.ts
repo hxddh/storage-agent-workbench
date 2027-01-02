@@ -147,6 +147,8 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
 
   const system = systemMessages(resolved.provider, fixed, opts.workbenchContext)
 
+  const totals = { inputTokens: 0, outputTokens: 0 }
+
   const tools = buildCoreTools({
     cwd,
     gate,
@@ -169,12 +171,15 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
               prompt: task,
               cwd,
               mode: 'plan',
+              gate,
               model: resolved,
               signal,
               workbenchContext: opts.workbenchContext,
               connection: opts.connection,
               isSubagent: true,
             })
+            totals.inputTokens += res.inputTokens
+            totals.outputTokens += res.outputTokens
             onEvent?.({ type: 'subagent_end', role, summary: res.answer.slice(0, 180) })
             return res.stopReason === 'complete'
               ? res.answer
@@ -212,16 +217,26 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
   remember({ role: 'user', content: prompt })
 
   let answer = ''
-  let lastCall = ''
-  let repeats = 0
+  const recentCalls: string[] = []
+  let loopDetected = false
   let steps = 0
   let streamError: unknown
   const open = new OpenStep()
   const inputs = new Map<string, unknown>()
-  const totals = { inputTokens: 0, outputTokens: 0 }
   let finishReason = ''
   let trimAbove = limits.trimAbove
   let outOfSteps = false
+
+  const canonical = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(canonical)
+      : v && typeof v === 'object'
+        ? Object.fromEntries(
+            Object.entries(v as Record<string, unknown>)
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([k, val]) => [k, canonical(val)]),
+          )
+        : v
 
   const consume = async () => {
     const left = maxSteps - steps
@@ -252,16 +267,17 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
           remember(note)
           extra.push(note)
         }
-        if (repeats >= 3) {
-          repeats = 0
+        if (loopDetected) {
+          loopDetected = false
+          recentCalls.length = 0
           extra.push({
             role: 'user',
             content:
-              '[System guard] You made the same tool call 3 times. Change approach, or say what you have verified so far.',
+              '[System guard] You are repeating the same tool call pattern. Change approach, or say what you have verified so far.',
           })
         }
-        // Whoever asked gets only the text, so the last step is for writing it.
-        outOfSteps = isSubagent && stepNumber >= left - 1
+        // Whoever asked gets only the text, so the last step of a subagent is for writing it.
+        outOfSteps = isSubagent && left > 1 && stepNumber >= left - 1
         if (outOfSteps) {
           extra.push({
             role: 'user',
@@ -290,9 +306,20 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
       } else if (part.type === 'tool-call') {
         inputs.set(part.toolCallId, part.input)
         open.call(part.toolCallId, part.toolName, part.input)
-        const signature = `${part.toolName}:${JSON.stringify(part.input ?? {})}`
-        repeats = signature === lastCall ? repeats + 1 : 1
-        lastCall = signature
+        const signature = `${part.toolName}:${JSON.stringify(canonical(part.input ?? {}))}`
+        recentCalls.push(signature)
+        if (recentCalls.length > 4) recentCalls.shift()
+        const n = recentCalls.length
+        const triple =
+          n >= 3 &&
+          recentCalls[n - 1] === recentCalls[n - 2] &&
+          recentCalls[n - 2] === recentCalls[n - 3]
+        const alternating =
+          n === 4 &&
+          recentCalls[0] === recentCalls[2] &&
+          recentCalls[1] === recentCalls[3] &&
+          recentCalls[0] !== recentCalls[1]
+        if (triple || alternating) loopDetected = true
         onEvent?.({
           type: 'tool_start',
           callId: part.toolCallId,
@@ -348,6 +375,7 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
         : 'The conversation is longer than this model can read. Older results were left out.',
     })
     streamError = undefined
+    outOfSteps = false
     try {
       await consume()
     } catch (err) {

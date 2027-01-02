@@ -121,10 +121,11 @@ export function recordTotals(place: string, bucket: string, t: BucketTotals): vo
       `INSERT INTO bucket_total (place, bucket, day, bytes, objects) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (place, bucket, day) DO UPDATE SET bytes = excluded.bytes, objects = excluded.objects`,
     )
-    for (const p of [
-      ...t.trend,
-      { date: t.asOf, bytes: t.totalBytes, objectCount: t.objectCount },
-    ]) {
+    const points =
+      t.trend.length > 0
+        ? t.trend
+        : [{ date: t.asOf, bytes: t.totalBytes, objectCount: t.objectCount }]
+    for (const p of points) {
       put.run(place, bucket, p.date.slice(0, 10), p.bytes, p.objectCount ?? null)
     }
     db.prepare(

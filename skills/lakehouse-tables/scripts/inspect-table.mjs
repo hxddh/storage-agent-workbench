@@ -13,7 +13,8 @@
  *   node inspect-table.mjs --format hudi --dir /tmp/my-hudi-table
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { join, relative, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { gunzipSync, inflateRawSync } from 'node:zlib'
 
 /** Also the minimum: a file younger than this may belong to a write that is still running. */
@@ -115,13 +116,22 @@ export function decodeAvroOcf(buf, maxRecords = 200_000) {
   while (st.pos < buf.length) {
     const count = readVarInt(buf, st)
     const blockLen = readVarInt(buf, st)
+    if (
+      !Number.isSafeInteger(count) ||
+      count < 0 ||
+      !Number.isSafeInteger(blockLen) ||
+      blockLen < 0 ||
+      st.pos + blockLen + 16 > buf.length
+    ) {
+      throw new Error('Corrupt Avro OCF block header')
+    }
     const raw = buf.subarray(st.pos, st.pos + blockLen)
     st.pos += blockLen
     const marker = buf.subarray(st.pos, st.pos + 16)
     st.pos += 16
     if (!marker.equals(sync)) throw new Error('Avro sync marker mismatch')
     let decoded = raw
-    if (codec === 'deflate') decoded = inflateRawSync(raw)
+    if (codec === 'deflate') decoded = inflateRawSync(raw, { maxOutputLength: 64 * 1024 * 1024 })
     else if (codec !== 'null') throw new Error(`Unsupported Avro codec: ${codec}`)
     const bst = { pos: 0 }
     for (let i = 0; i < count; i++) {
@@ -400,7 +410,10 @@ export function inspectLocalTable(format, dir, options = {}) {
   }
 }
 
-if (process.argv[1]?.endsWith('inspect-table.mjs') && import.meta.url === `file://${process.argv[1]}`) {
+if (
+  process.argv[1]?.endsWith('inspect-table.mjs') &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+) {
   const fmtIdx = process.argv.indexOf('--format')
   const dirIdx = process.argv.indexOf('--dir')
   const retIdx = process.argv.indexOf('--retention-days')

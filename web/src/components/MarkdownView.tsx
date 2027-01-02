@@ -53,7 +53,7 @@ function CodeBlock(props: { lang: string; code: string; uiLang?: 'zh' | 'en' }) 
 
 function renderInline(text: string, onJumpUri?: (uri: string) => void) {
   const parts = text.split(
-    /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|(?:s3|oss|cos):\/\/[^\s)`"'，。；：！？）》】]+)/g,
+    /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|(?:s3|oss|cos|bos):\/\/[^\s)`"'，。；：！？）》】]+)/g,
   )
   return parts.map((part, idx) => {
     if (!part) return null
@@ -89,7 +89,7 @@ function renderInline(text: string, onJumpUri?: (uri: string) => void) {
         </a>
       )
     }
-    if (/^(?:s3|oss|cos):\/\//i.test(part) && onJumpUri) {
+    if (/^(?:s3|oss|cos|bos):\/\//i.test(part) && onJumpUri) {
       const cleaned = part.replace(/[.,;:!?]+$/, '')
       const trailing = part.slice(cleaned.length)
       return (
@@ -264,7 +264,7 @@ export function MarkdownView(props: {
                         className="whitespace-nowrap border-b px-2.5 py-1.5 font-semibold"
                         style={{ borderColor: 'var(--border-subtle)' }}
                       >
-                        {h}
+                        {renderInline(h, props.onJumpUri)}
                       </th>
                     ))}
                   </tr>

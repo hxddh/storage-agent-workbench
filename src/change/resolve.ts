@@ -233,27 +233,42 @@ function markersToRemove(
   own?: string,
 ): { markers: string[] } | { reason: string } {
   if (!mine.some((v) => v.isLatest && v.isDeleteMarker)) return { reason: 'is not deleted' }
-  const ownAt = mine.find((v) => v.versionId === own)?.lastModified
+  const timeOf = (v: ObjectVersion): number => Date.parse(v.lastModified)
+  const ownVer = mine.find((v) => v.versionId === own)
+  const ownAt = ownVer ? timeOf(ownVer) : Number.NaN
   // A delete whose answer was lost is sent again, and leaves a second marker right above its own.
   // Times are whole seconds. Unless ours is the latest, what has the same time can be newer too.
   const last = mine.some((v) => v.versionId === own && v.isLatest)
-  const since = mine.filter(
-    (v) =>
-      v.versionId !== own &&
-      (v.isLatest || (ownAt && (last ? v.lastModified > ownAt : v.lastModified >= ownAt))),
-  )
+  const since = mine.filter((v) => {
+    if (v.versionId === own) return false
+    if (v.isLatest) return true
+    if (!Number.isFinite(ownAt)) return false
+    const t = timeOf(v)
+    if (!Number.isFinite(t)) return false
+    return last ? t > ownAt : t >= ownAt
+  })
   const again = (v: ObjectVersion) =>
-    v.isDeleteMarker && ownAt && Date.parse(v.lastModified) - Date.parse(ownAt) < SENT_AGAIN_MS
-  if (own && !(ownAt && since.every(again))) {
+    v.isDeleteMarker && Number.isFinite(ownAt) && timeOf(v) - ownAt < SENT_AGAIN_MS
+  if (own && !(Number.isFinite(ownAt) && since.every(again))) {
     return { reason: 'was changed and deleted again since' }
   }
   const real = mine.filter((v) => !v.isDeleteMarker)
   if (real.length === 0) return { reason: 'has no older version left to restore' }
   if (own) return { markers: [own, ...since.map((v) => v.versionId)] }
-  const newestReal = real.reduce((a, b) => (a.lastModified >= b.lastModified ? a : b)).lastModified
-  const markers = mine.filter(
-    (v) => v.isDeleteMarker && (v.isLatest || v.lastModified >= newestReal),
-  )
+  const newestReal = real.reduce((a, b) => {
+    const ta = timeOf(a)
+    const tb = timeOf(b)
+    if (Number.isFinite(ta) && Number.isFinite(tb)) return ta >= tb ? a : b
+    return a.lastModified >= b.lastModified ? a : b
+  })
+  const newestRealTime = timeOf(newestReal)
+  const markers = mine.filter((v) => {
+    if (!v.isDeleteMarker) return false
+    if (v.isLatest) return true
+    const t = timeOf(v)
+    if (Number.isFinite(t) && Number.isFinite(newestRealTime)) return t >= newestRealTime
+    return v.lastModified >= newestReal.lastModified
+  })
   return { markers: markers.map((v) => v.versionId) }
 }
 
@@ -621,7 +636,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           ctx.signal,
         )
         notes.push(...impact.notes)
-        risks = impact.risks
+        risks = [...goalRisks, ...impact.risks]
         reached = { ...reached, ...impact.impact }
       }
       return {
@@ -730,8 +745,10 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
     case 'move': {
       const dest = ctx.connect(intent.destConnectionId || driver.id)
       const into = asDestDir(intent.destPrefix)
+      const sameStore = dest.id === driver.id || storeOf(dest.id) === storeOf(driver.id)
       if (
         intent.type === 'move' &&
+        sameStore &&
         intent.destBucket === bucket &&
         intent.prefixes?.some((p) => into.startsWith(p))
       ) {
@@ -754,6 +771,9 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           title: (n) => `Move ${n} from ${bucket} to ${to}`,
           signal: ctx.signal,
         })
+      }
+      if (pairs.length === 0) {
+        throw new ChangeError('noop', notes[0] ?? 'Nothing to copy.')
       }
       const same = dest.id === driver.id && intent.destBucket === bucket
       if (same && pairs.some((p) => p.destKey === p.src.key)) {
