@@ -1,5 +1,32 @@
 # Changelog
 
+## 71.0.0
+
+The agent looks things up itself, tries its plan before you see it, and finishes what it started.
+
+### Agent
+
+- **It asks in SQL.** Buckets, their settings, rules, sizes per day, goals, what happened, past changes and found objects are read-only tables. One question covers every bucket of every connection. What is not known is empty and never counts as "no".
+- **It tries a plan first.** The same checks, effects, risks and goals as a real proposal, but nothing is stored and nobody is asked.
+- **One step for many buckets.** A step can name its buckets with a query, up to 1,000, instead of 20 single steps.
+- **One matter, one task.** Longer work has a list of steps you can see. It waits until a change is done, however long that takes, checks the result and reports. Close the window in between, and **Continue** goes on from there. Every write still needs your yes.
+- **Answers you can use.** A list comes as a table: sort it, open a bucket or file, tick rows and say what should happen to them.
+- It knows today's date, and its results take less room in the conversation.
+
+### For other agents (MCP)
+
+- The same tables, trials and steps for many buckets. `inspect_storage` has the operation `query`, which replaces `overview`, `goals` and `news`. `changes` is now about one change, by its `changeId`. Look for changes in the table `changes`.
+
+### Fixed
+
+- **Files could be lost** when you took the copy step out of a plan that then deletes the originals. Both go together now.
+- **What waited for you disappeared when an access key was renewed.** It stays now, when the same connection shows the same buckets.
+- **Alibaba Cloud buckets were called public** although Block Public Access of the bucket was on.
+- **A goal said "met" while the audit said "critical"** about the same bucket. The audit now calls a missing Block Public Access medium while nothing is public, and a public policy that is blocked is a note. `--fail-on high` no longer stops for those two.
+- A large loss of data was shown as your own cleanup when a change of yours explained only a small part of it.
+- A deny rule about one bucket or connection no longer blocks questions about all of them. What it covers is left out, and the answer says so. A rule about one kind of read, such as `bucket_config` or a folder, also holds for the tables that say the same.
+- The Delete key did nothing after a dialog was closed.
+
 ## 70.0.0
 
 The first page starts with what happened to your buckets since you last looked.

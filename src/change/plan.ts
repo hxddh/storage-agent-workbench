@@ -329,7 +329,24 @@ export async function freezeSteps(
   if (steps.length === 0) throw nothingLeft(notes)
   if (!independent) notes.push(...(await assertGoalsKept(steps)))
   await confirmFindings(steps, notes, signal)
+  noteNeeds(steps)
   return { steps, notes, independent }
+}
+
+/** A step that removes originals is only right when the step that copies them has run. */
+function noteNeeds(steps: PlanStep[]): void {
+  const copied = new Map<string, number[]>()
+  for (const [i, step] of steps.entries()) {
+    const { op } = step
+    if (op.kind !== 'copy' && op.kind !== 'delete' && op.kind !== 'move') continue
+    const ids = op.items.map(({ key }) => JSON.stringify([storePlaceOf(step), key]))
+    if (op.kind === 'copy') {
+      for (const id of ids) copied.set(id, [...(copied.get(id) ?? []), i])
+      continue
+    }
+    const needs = [...new Set(ids.flatMap((id) => copied.get(id) ?? []))]
+    if (needs.length > 0) step.needs = needs
+  }
 }
 
 const placeOf = (u: { connectionId: string; bucket: string }) =>

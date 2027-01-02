@@ -75,14 +75,21 @@ function withSection(to: BucketGovernance, from: BucketGovernance, section: Kept
 export function takeOver(kept: BucketGovernance, now: BucketGovernance): BucketGovernance {
   let out = kept
   for (const section of KEPT) if (isKnown(now, section)) out = withSection(out, now, section)
-  return now.accountPublicAccessBlock === undefined
-    ? out
-    : { ...out, accountPublicAccessBlock: now.accountPublicAccessBlock }
+  return { ...out, ...blocksOf(now) }
 }
+
+/** What keeps everyone out from above the bucket's own policy and ACL, as far as it could be read. */
+const blocksOf = (s: BucketGovernance) => ({
+  ...(s.accountPublicAccessBlock === undefined
+    ? {}
+    : { accountPublicAccessBlock: s.accountPublicAccessBlock }),
+  ...(s.publicBlocked === undefined ? {} : { publicBlocked: s.publicBlocked }),
+})
 
 /** All that is compared, so that two readings with the same words can be told apart. */
 export const stateOf = (s: BucketGovernance) => [
   s.accountPublicAccessBlock,
+  s.publicBlocked,
   ...KEPT.map((section) => {
     if (!isKnown(s, section)) return null
     const value = keptValue(s, section as ConfigSection)
@@ -171,10 +178,11 @@ const CHANGED: Record<Exclude<Writable, 'lifecycle'>, string> = {
 /** Settings that could not be read now or then are left out: they say nothing. */
 export function differences(at: Place, was: BucketGovernance, is: BucketGovernance): Difference[] {
   // The setting of the account is read with two more requests, which can fail by themselves.
-  const account = (s: BucketGovernance, other: BucketGovernance) =>
-    s.accountPublicAccessBlock === undefined
-      ? { ...s, accountPublicAccessBlock: other.accountPublicAccessBlock }
-      : s
+  const account = (s: BucketGovernance, other: BucketGovernance): BucketGovernance => ({
+    ...s,
+    ...blocksOf(other),
+    ...blocksOf(s),
+  })
   const [before, after] = [account(was, is), account(is, was)]
   const readable = (['policy', 'acl', 'publicAccessBlock'] as const).every(
     (s) => before.unreadableSections?.includes(s) === after.unreadableSections?.includes(s),
@@ -199,6 +207,9 @@ export function differences(at: Place, was: BucketGovernance, is: BucketGovernan
     after.ownership !== before.ownership
   ) {
     out.push({ text: 'ACLs count in this bucket again.' })
+  }
+  if (before.publicBlocked && after.publicBlocked === false) {
+    out.push({ text: 'Block Public Access was turned off.', ...(opened ? { urgent: true } : {}) })
   }
   for (const section of WRITABLE) {
     const [a, b] = [keptValue(before, section), keptValue(after, section)]
@@ -252,9 +263,7 @@ export function seenAfter(
       settings = withSection(settings, now, section)
     }
   }
-  if (settings.accountPublicAccessBlock === undefined) {
-    settings = { ...settings, accountPublicAccessBlock: now.accountPublicAccessBlock }
-  }
+  settings = { ...settings, ...blocksOf(now), ...blocksOf(settings) }
   // Also what is no news, such as versioning that is on now: turning it off again is.
   if (differences(at, settings, now).length === 0) {
     return { ...seen, at: readAt, settings: takeOver(settings, now) }

@@ -376,7 +376,7 @@ interface ChildResult {
 
 async function runChild(
   header: Record<string, unknown>,
-  rows: Cell[][],
+  tables: Cell[][][],
   signal?: AbortSignal,
 ): Promise<ChildResult> {
   signal?.throwIfAborted()
@@ -417,13 +417,16 @@ async function runChild(
   const gone = closed.catch(() => {})
   try {
     let batch = `${JSON.stringify(header)}\n`
-    for (const row of rows) {
-      batch += `${JSON.stringify(row.map(encodeCell))}\n`
-      if (batch.length > 256 * 1024) {
-        const ready = child.stdin.write(batch)
-        batch = ''
-        if (!ready) await Promise.race([once(child.stdin, 'drain').catch(() => {}), gone])
-        if (child.exitCode !== null || child.signalCode !== null) break
+    sending: for (const [i, rows] of tables.entries()) {
+      batch += `${i}\n`
+      for (const row of rows) {
+        batch += `${JSON.stringify(row.map(encodeCell))}\n`
+        if (batch.length > 256 * 1024) {
+          const ready = child.stdin.write(batch)
+          batch = ''
+          if (!ready) await Promise.race([once(child.stdin, 'drain').catch(() => {}), gone])
+          if (child.exitCode !== null || child.signalCode !== null) break sending
+        }
       }
     }
     child.stdin.end(batch)
@@ -440,6 +443,43 @@ async function runChild(
   }
   return JSON.parse(text) as ChildResult
 }
+
+/** A table made by this program. */
+export interface OwnTable {
+  name: string
+  columns: Array<{ name: string; type: 'TEXT' | 'INTEGER' | 'REAL' }>
+  rows: Cell[][]
+}
+
+/** One SELECT over tables of this program, in the same separate process. */
+export async function queryTables(
+  sql: string,
+  tables: OwnTable[],
+  opts: { maxRows: number; signal?: AbortSignal },
+): Promise<{ columns: string[]; rows: unknown[][]; total: number | null }> {
+  checkSelect(sql)
+  const res = await withSlot(opts.signal, () =>
+    runChild(
+      {
+        sql,
+        tables: tables.map(({ name, columns }) => ({ name, columns })),
+        blankRows: 0,
+        maxRows: opts.maxRows,
+        maxResultBytes: MAX_RESULT_BYTES,
+        maxMemoryBytes: MAX_MEMORY_BYTES,
+        timeoutMs: TIMEOUT_MS,
+      },
+      tables.map((t) => t.rows),
+      opts.signal,
+    ),
+  )
+  if (res.error !== undefined) throw new Error(`SQL error: ${res.error}`)
+  return { ...res, columns: uniqueColumnNames(res.columns) }
+}
+
+/** Every name in the statement, to load only the tables it can be about. */
+export const namesIn = (sql: string): Set<string> =>
+  new Set(checkSelect(sql).flatMap((t) => (t.kind === 'symbol' ? [] : [t.text.toLowerCase()])))
 
 function explainError(message: string, columns: string[]): string {
   const unknown = /^no such column: (.+?)(?: - should this be .*)?$/.exec(message)
@@ -607,14 +647,14 @@ export async function queryCloudObjectSql(
     const res = await runChild(
       {
         sql,
-        columns: source.table.columns,
+        tables: [{ name: 'data', columns: source.table.columns }],
         blankRows: source.blankRows ?? 0,
         maxRows: maxResultRows,
         maxResultBytes: MAX_RESULT_BYTES,
         maxMemoryBytes: MAX_MEMORY_BYTES,
         timeoutMs: TIMEOUT_MS,
       },
-      source.table.rows,
+      [source.table.rows],
       signal,
     )
     if (res.error !== undefined) throw new Error(explainError(res.error, source.allColumns))

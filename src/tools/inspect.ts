@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { readBucket } from '../change/config.js'
 import { jobs } from '../change/jobs.js'
 import { changeView } from '../change/kernel.js'
-import { getChange, listChanges } from '../change/store.js'
+import { getChange } from '../change/store.js'
 import { getDriver, listConnections } from '../drivers/registry.js'
 import type { StorageDriver } from '../drivers/types.js'
 import { type AuditFinding, type AuditReport, runAudit } from '../engine/audit.js'
@@ -19,47 +19,46 @@ import type { SpaceReport } from '../engine/space-types.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
-import { goalInput } from '../goals/input.js'
-import { effectsOf, news } from '../goals/news.js'
-import {
-  type BucketRow,
-  connectionsInUse,
-  failuresOf,
-  type GoalResult,
-  overview,
-  refreshOverview,
-} from '../goals/overview.js'
-import { listGoals } from '../goals/store.js'
+import { effectsOf } from '../goals/news.js'
 import { findUnmanaged, unmanaged } from '../goals/unmanaged.js'
+import type { FilterFor } from '../safety/policy.js'
 import { type StorageTier, simulateStorageTransition } from '../storage/cost.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
 import { toolArgs } from './args.js'
 import { allowLocalPath } from './files.js'
 import { MAX_CHARS } from './output.js'
 import { changeForModel } from './propose.js'
+import { mayShow, queryKnown, TABLES_TEXT } from './query.js'
 
-const NEWS_SHOWN = 50
+const SIZES_SHOWN = 50
 
-export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes. Operations:
+const SHOW_TEXT = `With "show", a short title, the person also sees the answer as a table, where they can sort, open and choose rows. Use it when the answer is a list they will work with; then select connection and bucket, and key if it is about objects, and do not write the rows out again.
+`
+
+export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes.
+Start with the operation query when a question is about more than one bucket, about goals, about what changed or about what was done here: one SQLite SELECT (sql) over these tables, across all connections. Join, filter and add up there instead of reading buckets one by one. Unmarked columns are text, times are ISO 8601 in UTC, 1 is yes and 0 is no. NULL is not known; never read it as no.
+${TABLES_TEXT}
+${SHOW_TEXT}Other operations:
 - connections: the names and providers that "connection" can be
 - list_buckets; list (bucket, prefix: one folder level, or recursive=true); search (bucket, query, prefix: a name); stat (bucket, key: metadata, tags, versions)
 - find (bucket, prefix, any of olderThanDays, newerThanDays, minBytes, maxBytes, nameEndsWith, nameContains, storageClass; orderBy size or age, limit, byFolder): the objects that meet all conditions: count, size, examples, and an id "found" that a propose_change step takes instead of keys, for up to an hour. byFolder adds the newest write and the bytes older than 90 days of each folder. Use it for "large files nobody changed for months"
 - preview (bucket, key: text, CSV, JSON, Parquet rows); sql (bucket, key, sql: SQLite SELECT over table "data")
 - bucket_config (bucket: policy, CORS, lifecycle, public access, encryption... and the "versions" needed to change a section)
-- audit (all buckets, grouped by finding, or one bucket in detail: security, protection and cost findings)
-- goals: every goal of the person, how many buckets meet it, and the others grouped by reason. With a bucket: that one in detail. Read this before you judge or change a bucket
-- news: what happened to the buckets since the person last looked: settings changed somewhere else, such as a new rule that deletes everything or a bucket that is public now, new and missing buckets, sizes that jumped, and rules made here without effect. Use it for "what changed" and "is anything wrong"
+- audit (all buckets of one connection, grouped by finding, with limit names each; or one bucket in detail): security, protection and cost findings
 - unmanaged (connection, bucket: optional): folders with dates in their names, such as logs/2023-12-27/, that no lifecycle rule and no goal looks after, oldest first. Names only: no size, and a date in a name is a hint, because rules count from the time an object was written. Use it when storage grows, when a size goal is exceeded, or when the person asks what can be cleaned up
-- overview (orderBy growth, size or cost): every bucket of every connection with size, objects, growth and estimated storage cost, and the totals of all
 - space (bucket): whole-bucket size, cost and trend from the provider's monitoring, at any size. With prefix, also exact numbers for that folder within a fixed number of requests
 - inventory_discover (bucket); inventory_analyze (bucket, manifestKey, inventoryBucket): numbers from the provider's inventory files
 - lakehouse (bucket, prefix: Delta, Iceberg, Lance tables); inspect_local_table (path, format)
 - deleted (bucket, prefix: restorable objects); cors_probe (bucket, key, origin, method, requestHeaders: checked against the bucket's rules)
 - explain_url (url: why a presigned URL fails); eval_access (request, state: why AWS returns 403); cost (objectCount, avgObjectBytes, fromTier, toTier, retentionDays)
-- changes (recent changes, or one by changeId; waitSeconds waits for a person's decision and the result); transfers (running and recent jobs)
+- changes (changeId: one change with its result, and the size of its buckets before and after; waitSeconds waits for a person's decision and the end); transfers (running and recent jobs)
 Results say when they are partial, stopped early, unknown or unreadable. Repeat that to the user; never treat it as "none". Never page through a whole large bucket: use space or find, or ask for a folder. When a result says that a list was cut, the same call with the "offset" it names shows the rest.`
 
+/** Where nobody sees a table: other AI programs, the terminal and subagents. */
+export const INSPECT_PLAIN = INSPECT_DESCRIPTION.replace(SHOW_TEXT, '')
+
 const OPERATIONS = [
+  'query',
   'connections',
   'list_buckets',
   'list',
@@ -70,9 +69,6 @@ const OPERATIONS = [
   'sql',
   'bucket_config',
   'audit',
-  'goals',
-  'overview',
-  'news',
   'unmanaged',
   'space',
   'inventory_discover',
@@ -100,7 +96,8 @@ export const inspectShape = {
   prefix: z.string().optional(),
   key: z.string().optional(),
   query: z.string().optional().describe('search: text the key must contain'),
-  sql: z.string().optional(),
+  sql: z.string().optional().describe('query, sql: one SELECT'),
+  show: z.string().max(80).optional().describe('query: title of the table for the person'),
   recursive: z.boolean().optional(),
   limit: z
     .number()
@@ -122,7 +119,7 @@ export const inspectShape = {
   nameEndsWith: z.string().min(1).optional().describe('find: such as ".csv", in any case'),
   nameContains: z.string().min(1).optional().describe('find: text in the key, in any case'),
   storageClass: z.string().min(1).optional().describe('find: the class the objects are in now'),
-  orderBy: z.enum(['size', 'age', 'growth', 'cost']).optional(),
+  orderBy: z.enum(['size', 'age']).optional(),
   byFolder: z.boolean().optional(),
   cursor: z.string().optional().describe('list: nextCursor from the previous page'),
   manifestKey: z.string().optional(),
@@ -145,6 +142,8 @@ export const inspectShape = {
 }
 
 export const inspectArgs = toolArgs(inspectShape)
+const { show: _show, ...plainShape } = inspectShape
+export const inspectPlainArgs = toolArgs(plainShape)
 export type InspectInput = z.infer<typeof inspectArgs>
 
 /** The change once it is decided and finished, or as it is when the time is up. */
@@ -181,95 +180,10 @@ const names = (list: string[], limit = NAMES_SHOWN) => ({
   ...(list.length > limit ? { bucketsNotShown: list.length - limit } : {}),
 })
 
-/** "97 buckets: no rule" instead of 97 entries. Numbers and names in a sentence do not split a group. */
-function byReason(rows: GoalResult[], limit?: number) {
-  const kind = (b: GoalResult) =>
-    JSON.stringify([b.status, b.publicNow, b.why.map((w) => w.replace(/"[^"]*"|[\d.,]+/g, '#'))])
-  return [...Map.groupBy(rows, kind).values()]
-    .sort((a, b) => Number(Boolean(b[0]!.publicNow)) - Number(Boolean(a[0]!.publicNow)))
-    .map((list) => {
-      const { status, why, publicNow, reason } = list[0]!
-      const same = list.every((b) => JSON.stringify(b.why) === JSON.stringify(why))
-      return {
-        status,
-        ...(publicNow ? { publicNow } : {}),
-        ...(status === 'exempt' ? { example: reason } : same ? { why } : { whyForExample: why }),
-        ...names(
-          list.map((b) => `${b.connection}/${b.bucket}`),
-          limit,
-        ),
-      }
-    })
-}
-
-const ROWS_SHOWN = 300
-
-/** All buckets in short: the totals, then one line each, the biggest first. */
-function shortOverview(rows: BucketRow[], orderBy: 'size' | 'growth' | 'cost', limit = ROWS_SHOWN) {
-  const costOf = (b: BucketRow) => b.monthlyUsd
-  const by = {
-    size: (b: BucketRow) => b.bytes,
-    growth: (b: BucketRow) => b.growth?.bytes,
-    cost: costOf,
-  }
-  const value = (b: BucketRow) => by[orderBy](b) ?? -Infinity
-  const sorted = [...rows].sort((a, b) => (value(b) > value(a) ? 1 : value(b) < value(a) ? -1 : 0))
-  const sum = (list: BucketRow[], of: (b: BucketRow) => number | undefined) =>
-    list.reduce((n, b) => n + (of(b) ?? 0), 0)
-  const usd = (n: number) => Math.round(n * 100) / 100
-  const sized = rows.filter((b) => b.bytes !== undefined)
-  const priced = rows.filter((b) => costOf(b) !== undefined)
-  const rest = sorted.slice(limit)
-  const unread = Map.groupBy(
-    rows.filter((b) => b.sizeError),
-    (b) => b.sizeError!,
-  )
-  return {
-    totals: {
-      buckets: rows.length,
-      bytes: sum(rows, (b) => b.bytes),
-      objects: sum(rows, (b) => b.objects),
-      monthlyUsd: usd(sum(rows, costOf)),
-      ...(sized.length < rows.length ? { withoutSize: rows.length - sized.length } : {}),
-      ...(priced.length < rows.length ? { withoutCost: rows.length - priced.length } : {}),
-    },
-    orderBy,
-    columns:
-      'connection/bucket | bytes | objects | growth in bytes | in days | storage, USD per month',
-    buckets: sorted
-      .slice(0, limit)
-      .map((b) =>
-        [
-          `${b.connection}/${b.bucket}`,
-          b.bytes,
-          b.objects,
-          b.growth?.bytes,
-          b.growth?.days,
-          costOf(b) === undefined ? undefined : usd(costOf(b)!),
-        ]
-          .map((v) => v ?? '?')
-          .join(' | '),
-      ),
-    ...(rest.length > 0
-      ? { bucketsNotShown: { count: rest.length, bytes: sum(rest, (b) => b.bytes) } }
-      : {}),
-    ...(unread.size > 0
-      ? {
-          sizeProblems: [...unread].map(([why, list]) => ({
-            why,
-            ...names(list.map((b) => `${b.connection}/${b.bucket}`)),
-          })),
-        }
-      : {}),
-    meaning:
-      '"?" is not known, and the totals leave it out. Cost is storage at list price, without requests and traffic. Sizes are what the provider measured last, usually hours to two days ago.',
-  }
-}
-
 const AUDITED_IN_FULL = 10
 
 /** Many buckets: what is wrong, and where. One bucket can be asked for in full. */
-function shortAudit(report: AuditReport) {
+function shortAudit(report: AuditReport, limit?: number) {
   const { buckets, incompleteReasons, ...rest } = report
   if (buckets.length <= AUDITED_IN_FULL) return report
   const order = ['critical', 'high', 'medium', 'info']
@@ -287,7 +201,10 @@ function shortAudit(report: AuditReport) {
           remediation,
           ...(fix ? { fix } : {}),
           ...(goal ? { goal } : {}),
-          ...names(same.map((f) => f.bucket)),
+          ...names(
+            same.map((f) => f.bucket),
+            limit,
+          ),
         }
       })
   const unread = Map.groupBy(
@@ -325,7 +242,7 @@ async function listPage(
       truncated: page.truncated,
       nextCursor: page.nextCursor,
     }
-    const size = JSON.stringify(short, null, 1).length
+    const size = JSON.stringify(short).length
     if (size < MAX_CHARS * 0.9 || maxKeys <= 1) return short
     maxKeys = Math.max(1, Math.floor((maxKeys * MAX_CHARS * 0.7) / size))
   }
@@ -340,6 +257,8 @@ export async function inspectStorage(
     signal?: AbortSignal
     /** Asks a person for a local folder. Without it, only the project can be read. */
     askRead?: (folder: string, path: string) => Promise<void>
+    /** What the deny rules keep out of an answer about all buckets. */
+    filter?: FilterFor
   },
 ): Promise<unknown> {
   const { signal } = ctx
@@ -390,95 +309,32 @@ export async function inspectStorage(
     case 'transfers':
       return { jobs: jobs.list(input.limit ?? 20) }
     case 'changes': {
-      if (input.changeId) {
-        const change = await settled(input.changeId, input.waitSeconds ?? 0, signal)
-        if (!change) throw new Error(`Change "${input.changeId}" not found.`)
-        const sizes = effectsOf(change)
-        return {
-          ...changeForModel(changeView(change)),
-          // Two measurements. `expected` is what a new rule was to delete at once.
-          ...(sizes.length > 0 ? { sizes: sizes.slice(0, NEWS_SHOWN) } : {}),
-        }
+      const id = need('changeId')
+      const change = await settled(id, input.waitSeconds ?? 0, signal)
+      const mayRead = ctx.filter?.('changes')
+      if (!change || !mayShow(change, mayRead)) {
+        throw new Error(`Change "${id}" not found. Look for it with query, in the table changes.`)
       }
-      const found = listChanges({
-        limit: input.limit ?? 20,
-        connectionId: input.connection,
-        bucket: input.bucket,
-      })
+      const sizes = effectsOf(change)
       return {
-        changes: found.map(({ id, createdAt, actor, connectionId, bucket, title, status }) => ({
-          id,
-          createdAt,
-          actor,
-          connectionId,
-          bucket,
-          title,
-          status,
-        })),
+        ...changeForModel(changeView(change), mayRead),
+        // Two measurements. `expected` is what a new rule was to delete at once.
+        ...(sizes.length > 0 ? { sizes: sizes.slice(0, SIZES_SHOWN) } : {}),
       }
     }
   }
 
-  if (input.operation === 'goals' || input.operation === 'overview') {
-    const only = input.connection ? getDriver(input.connection).id : undefined
-    if (only && !connectionsInUse(listGoals()).includes(only)) {
-      throw new Error(`"${only}" is not part of the overview. Leave the connection out.`)
-    }
-    await refreshOverview()
-    const now = overview(undefined, only)
-    const mine = (b: { bucket: string }) => !input.bucket || b.bucket === input.bucket
-    const shared = { failures: now.failures, ...(now.demo ? { demo: true } : {}) }
-    if (input.operation === 'overview') {
-      const { orderBy = 'growth' } = input
-      if (orderBy === 'age') throw new Error('"orderBy" is growth, size or cost for overview.')
-      return { ...shared, ...shortOverview(now.buckets.filter(mine), orderBy, input.limit) }
-    }
+  if (input.operation === 'query') {
+    const { rows, ...rest } = await queryKnown(need('sql'), {
+      // The person's table reads the rest itself.
+      maxRows: (input.limit ?? (input.show ? 50 : 200)) + (input.offset ?? 0),
+      filter: ctx.filter,
+      signal,
+    })
     return {
-      ...shared,
-      goals: now.goals.map((g) => ({
-        goalId: g.goal.id,
-        goal: g.text,
-        input: goalInput(g.goal),
-        counts: g.counts,
-        ...(input.bucket
-          ? { buckets: g.buckets.filter(mine) }
-          : // Those that meet it are only counted.
-            {
-              groups: byReason(
-                g.buckets.filter((b) => mine(b) && b.status !== 'met'),
-                input.limit,
-              ),
-            }),
-      })),
-    }
-  }
-
-  if (input.operation === 'news') {
-    const only = input.connection ? getDriver(input.connection).id : undefined
-    if (only && !connectionsInUse(listGoals()).includes(only)) {
-      throw new Error(`"${only}" is not part of the overview. Leave the connection out.`)
-    }
-    await refreshOverview({ everything: true })
-    const all = news(only).filter((n) => !input.bucket || n.bucket === input.bucket)
-    const from = input.offset ?? 0
-    const shown = all.slice(from, from + (input.limit ?? NEWS_SHOWN))
-    const next = from + shown.length
-    return {
-      failures: failuresOf(only ? [only] : connectionsInUse(listGoals())),
-      total: all.length,
-      buckets: shown.map(({ id: _id, since, back, items, ...n }) => ({
-        ...n,
-        lastKnown: since,
-        changes: items.map(({ text, urgent, change }) => ({
-          text,
-          ...(urgent ? { urgent } : {}),
-          ...(change ? { changeId: change } : {}),
-        })),
-        ...(back.length > 0 ? { canPutBack: back } : {}),
-      })),
-      ...(next < all.length ? { more: `Use offset ${next} for the rest.` } : {}),
-      meaning:
-        'Settings were changed somewhere else, not through this tool. Who did it, and exactly when, is not known. An empty list means that nothing differs in what could be read.',
+      ...rest,
+      ...(input.show ? { shown: 'The person sees all rows as a table.' } : {}),
+      rows,
     }
   }
 
@@ -491,12 +347,17 @@ export async function inspectStorage(
     const time = AbortSignal.timeout(FOLDER_TIME_LIMIT_MS)
     await findUnmanaged({ ...which, signal: signal ? AbortSignal.any([signal, time]) : time })
     signal?.throwIfAborted()
-    const { folders, running: _running, done: _done, total: _total, ...rest } = unmanaged(which)
+    const found = unmanaged(which)
+    const { running: _running, done: _done, total: _total, ...rest } = found
+    const mayRead = ctx.filter?.('unmanaged')
+    const folders = found.folders.filter((f) => mayRead?.(f.connection, f.bucket) ?? true)
     const limit = input.limit ?? 100
     return {
+      ...rest,
+      notRead: found.notRead.filter((f) => mayRead?.(f.connection, f.bucket) ?? true),
+      failures: found.failures.filter((f) => mayRead?.(f.connection, '*') ?? true),
       folders: folders.slice(0, limit),
       ...(folders.length > limit ? { foldersNotShown: folders.length - limit } : {}),
-      ...rest,
       meaning:
         'undated: folders without a rule whose names carry no date, so nothing is known about them. partly: buckets of which only a part was looked at. never: buckets not looked at, because the time ran out; ask for them one by one.',
     }
@@ -513,6 +374,7 @@ export async function inspectStorage(
           timeLimitMs: FOLDER_TIME_LIMIT_MS,
           signal,
         }),
+        input.limit,
       )
     }
     const bucket = need('bucket')
@@ -533,13 +395,8 @@ export async function inspectStorage(
           signal,
         })
       case 'find': {
-        const { orderBy } = input
-        if (orderBy === 'growth' || orderBy === 'cost') {
-          throw new Error('"orderBy" is size or age for find.')
-        }
         return findObjects(driver, bucket, {
           ...input,
-          orderBy,
           timeLimitMs: FOLDER_TIME_LIMIT_MS,
           signal,
         })

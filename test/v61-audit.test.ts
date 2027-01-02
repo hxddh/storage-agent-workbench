@@ -158,16 +158,35 @@ describe('runAudit coverage', () => {
 describe('runAudit rules', () => {
   it('treats a missing AWS Block Public Access config as off', async () => {
     const f = await find(fakeDriver('aws', { publicAccessBlock: null }), 'BPA_MISSING')
-    expect(f).toMatchObject({ severity: 'critical', fix: 'enable_bpa' })
+    // Nothing is public now: it only could become so.
+    expect(f).toMatchObject({ severity: 'medium', fix: 'enable_bpa' })
+    const open = { publicAccessBlock: null, acl: 'public-read' }
+    expect(await find(fakeDriver('aws', open), 'BPA_MISSING')).toMatchObject({
+      severity: 'critical',
+    })
     expect(f?.detail).toContain('Account-level Block Public Access is not visible')
   })
 
   it('offers fixes only where the driver can write the section', async () => {
     const policy = { Statement: [{ Effect: 'Allow', Principal: ['*'], Action: ['oss:GetObject'] }] }
     expect((await find(fakeDriver('oss', { policy }), 'PUBLIC_BUCKET_POLICY'))?.fix).toBeUndefined()
-    expect((await find(fakeDriver('aws', { policy }), 'PUBLIC_BUCKET_POLICY'))?.fix).toBe(
-      'remove_public_policy',
-    )
+    const open = fakeDriver('aws', { policy, publicAccessBlock: null })
+    expect((await find(open, 'PUBLIC_BUCKET_POLICY'))?.fix).toBe('remove_public_policy')
+    // While it is blocked, it lets nobody in, and a goal that says "not public" agrees.
+    const shut = fakeDriver('aws', { policy })
+    expect(await find(shut, 'PUBLIC_BUCKET_POLICY')).toBeUndefined()
+    expect(await find(shut, 'PUBLIC_POLICY_BLOCKED')).toMatchObject({ severity: 'info' })
+  })
+
+  it('knows that OSS lets nobody in while Block Public Access is on', async () => {
+    const policy = { Statement: [{ Effect: 'Allow', Principal: ['*'], Action: ['oss:GetObject'] }] }
+    const bucket = { policy, acl: 'public-read' }
+    const codes = async (publicBlocked: boolean) =>
+      (await runAudit(fakeDriver('oss', { ...bucket, publicBlocked }))).buckets[0]!.findings.filter(
+        (f) => f.code.startsWith('PUBLIC_') && f.severity !== 'info',
+      ).map((f) => f.code)
+    expect(await codes(true)).toEqual([])
+    expect(await codes(false)).toEqual(['PUBLIC_BUCKET_ACL', 'PUBLIC_BUCKET_POLICY'])
   })
 
   it('raises the small-object hint only where small objects really move, and never with a fix', async () => {
@@ -267,7 +286,7 @@ describe('runAudit rules', () => {
         { Sid: '<img src=x>\x1b[2J', Effect: 'Allow', Principal: '*', Action: 's3:GetObject' },
       ],
     }
-    const report = await runAudit(fakeDriver('aws', { policy }))
+    const report = await runAudit(fakeDriver('aws', { policy, publicAccessBlock: null }))
     expect(renderAuditHtml(report)).not.toContain('<img')
     expect(formatAuditTerminal(report)).not.toContain('\x1b[2J')
     expect(auditExitCode(report, 'high')).toBe(2)

@@ -547,6 +547,8 @@ export interface PlanStep {
   impact?: StepImpact
   /** The change that took back this step alone. */
   undoneBy?: string
+  /** 0-based steps that save a copy of what this one removes. */
+  needs?: number[]
 }
 
 export interface ChangeView {
@@ -690,7 +692,26 @@ export interface InsightCard {
   inventoryBucket?: string
 }
 
-export type AgentActionCard = { kind: 'change'; changeId: string } | FixCard | SqlCard | InsightCard
+/** An answer about the storage, with the query to read all of it. */
+export interface TableCard {
+  kind: 'table'
+  title: string
+  sql: string
+  columns: string[]
+  rows: unknown[][]
+  total?: number
+  /** There are more rows. Without `total`, nobody counted them. */
+  more?: true
+}
+
+export interface AgentTask {
+  goal: string
+  steps: Array<{ what: string; state: 'todo' | 'doing' | 'done' | 'blocked' }>
+  result?: string
+}
+
+export type AgentActionCard =
+  { kind: 'change'; changeId: string } | FixCard | SqlCard | InsightCard | TableCard
 
 export interface GoalInput {
   kind: 'private' | 'retention' | 'tiering' | 'cleanup' | 'capacity'

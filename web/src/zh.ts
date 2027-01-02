@@ -120,7 +120,7 @@ const TEXT: Array<[en: string, zh: string]> = [
     '策略语句 $1 允许所有人访问，但目前不生效',
   ],
   [
-    'Block Public Access of the AWS account keeps everyone outside this account out. The statement would work again if that is turned off.',
+    'Block Public Access keeps everyone outside this account out. The statement would work again if that is turned off.',
     'AWS 账号级的公共访问阻止把账号以外的人都挡住了。如果它被关闭，这条语句会重新生效。',
   ],
   [
@@ -550,26 +550,18 @@ const TEXT: Array<[en: string, zh: string]> = [
   ],
   ['Bucket ACL is {}, but it has no effect', '桶 ACL 是 $1，但现在不生效'],
   [
-    'Block Public Access makes S3 ignore public ACLs. It would work again if that is turned off.',
+    'Block Public Access makes the provider ignore public ACLs. It would work again if that is turned off.',
     '公共访问阻止让 S3 忽略公开的 ACL。关掉后，这个 ACL 会重新生效。',
   ],
   ['Bucket ACL is {}', '桶 ACL 是 $1'],
-  ['The ACL gives access to people outside this account.{*}', '这个 ACL 允许账号以外的人访问。$1'],
-  [
-    ' The OSS Block Public Access setting is not visible to this audit.',
-    '这里看不到 OSS 的阻止公共访问设置。',
-  ],
+  ['The ACL gives access to people outside this account.', '这个 ACL 允许账号以外的人访问。'],
   ['Policy statement {} allows everyone', '策略语句 $1 允许所有人'],
   [
-    '{*} is allowed {} and no Condition limits it to a fixed identity, network or narrow IP range.{*}',
-    '$1被允许执行 $2，而且没有条件把它限定到固定的身份、网络或较小的 IP 段。$3',
+    '{*} is allowed {} and no Condition limits it to a fixed identity, network or narrow IP range.',
+    '$1被允许执行 $2，而且没有条件把它限定到固定的身份、网络或较小的 IP 段。',
   ],
   ['A wildcard principal', '任何人'],
   ['Allow with NotPrincipal', '除指定主体以外的所有人 (NotPrincipal)'],
-  [
-    ' RestrictPublicBuckets currently blocks anonymous use of it.',
-    'RestrictPublicBuckets 目前阻止了匿名访问。',
-  ],
   ['No default server-side encryption', '没有默认服务端加密'],
   ['The bucket has no default encryption rule.', '桶上没有默认加密规则。'],
   ['Uploaders keep ownership of their objects (ObjectWriter)', '对象归上传者所有 (ObjectWriter)'],
@@ -1040,6 +1032,11 @@ const TEXT: Array<[en: string, zh: string]> = [
     'These steps cannot be taken out: at least one must stay.',
     '不能去掉这些步骤：至少要保留一步。',
   ],
+  [
+    'Step {} removes what step {} was to copy. Take both out, or none.',
+    '第 $1 步要删除的，正是第 $2 步要复制的。请两步都去掉，或都保留。',
+  ],
+  ['Block Public Access was turned off.', '“阻止公共访问”被关掉了。'],
   ['None of its steps can be undone.', '它的步骤都不能撤销。'],
   [
     '{*} Every step is prepared against how things are now, before any step has run.',
@@ -1053,6 +1050,9 @@ const TEXT: Array<[en: string, zh: string]> = [
     'The audit of "{}" does not show {} now, so that will not be checked afterwards.',
     '"$1" 的体检现在没有发现 $2，所以执行后不会检查它。',
   ],
+  ['SQL error: {}', 'SQL 出错：$1'],
+  ['The task is already going on.', '任务正在进行。'],
+  ['There is nothing to go on with.', '没有可以接着做的事。'],
   ['The bucket could not be audited again.', '没能重新体检这个桶。'],
   ['Not everything could be read: {,}.', '有内容没能读取：$1。'],
   ['A new audit no longer finds it.', '重新体检后已经没有这个问题。'],

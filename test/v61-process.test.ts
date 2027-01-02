@@ -402,8 +402,11 @@ describe('MCP', () => {
       await script(
         `const { applyChange } = await import('$B/change/kernel.js'); await applyChange('${proposed.id}', { confirmed: true })`,
       )
-      const read = JSON.parse((await call('inspect_storage', { operation: 'goals' })).text)
-      expect(read.goals[0].counts.unmet).toBeGreaterThan(0)
+      const read = JSON.parse(
+        (await call('inspect_storage', { operation: 'query', sql: 'SELECT unmet FROM goals' }))
+          .text,
+      )
+      expect(read.rows[0][0]).toBeGreaterThan(0)
       const { versions } = JSON.parse(
         (
           await call('inspect_storage', {

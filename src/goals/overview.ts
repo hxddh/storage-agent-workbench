@@ -16,6 +16,7 @@ import { evaluate, growthOf, isPublic } from './evaluate.js'
 import { covers, exceptionsFor, goalText, withStores } from './scope.js'
 import { differences, type Seen, seenAfter, seenWithOwn, sizeDifference } from './seen.js'
 import {
+  adoptFacts,
   factsOf,
   goneFrom,
   historyOf,
@@ -23,6 +24,7 @@ import {
   keyOf,
   listGoals,
   loadFacts,
+  mayBeRenewed,
   placeOf,
   recordTotals,
   replaceGoal,
@@ -212,6 +214,10 @@ export async function listConnection(connection: string): Promise<StoredFacts[] 
   try {
     listed = await driver.listBuckets()
     // A single-bucket connection only sees its own bucket, never the whole account.
+    adoptFacts(
+      connection,
+      listed.map((b) => b.name),
+    )
     if (!driver.defaultBucket) {
       complete = key !== 'sandbox' && goneFrom(key) !== undefined
       keepFacts(
@@ -323,11 +329,22 @@ export function refreshOverview(
   return current
 }
 
+const tried = new Set<string>()
+/** Keeps what was known under an older key before something is written for the new one. */
+export async function knowRenewed(connections: string[]): Promise<void> {
+  for (const c of new Set(connections)) {
+    const key = keyOf(c)
+    if (tried.has(key) || !mayBeRenewed(c)) continue
+    tried.add(key)
+    await listConnection(c).catch(() => undefined)
+  }
+}
 /** Reads the settings of these buckets again, for example after they were changed. */
 export async function rereadBuckets(
   places: Array<{ connection: string; bucket: string }>,
 ): Promise<StoredFacts[]> {
   const out: StoredFacts[] = []
+  await knowRenewed(places.map((p) => p.connection))
   await eachLimit(places, BUCKETS, async ({ connection, bucket }) => {
     const driver = getDriver(connection)
     const key = keyOf(connection)

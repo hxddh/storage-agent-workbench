@@ -1,6 +1,6 @@
 {
   "name": "storage-agent",
-  "version": "70.0.0",
+  "version": "71.0.0",
   "description": "A workbench and agent for object storage: AWS S3, Alibaba Cloud OSS, Tencent Cloud COS, Cloudflare R2, MinIO and S3-compatible stores. Every write goes through one path that shows it first, never overwrites newer data unasked, and leaves a receipt.",
   "type": "module",
   "license": "Apache-2.0",
@@ -32,6 +32,7 @@
     "check": "pnpm check:version && pnpm lint && pnpm build && pnpm typecheck",
     "test": "node scripts/embed-assets.mjs && vitest run",
     "test:servers": "node scripts/embed-assets.mjs && vitest run --config vitest.servers.config.ts",
+    "exam": "node scripts/embed-assets.mjs && vitest run --config vitest.exam.config.ts",
     "test:coverage": "node scripts/embed-assets.mjs && vitest run --coverage",
     "test:e2e": "playwright test",
     "test:all": "pnpm test && pnpm test:e2e",

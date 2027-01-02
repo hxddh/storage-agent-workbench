@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events'
 import { assertGoalsKept, exceptionsAt } from '../goals/guard.js'
 import { goalInput, MAX_EXCEPTIONS, newGoal } from '../goals/input.js'
 import { rememberOwn } from '../goals/news.js'
-import { affected, rereadBuckets } from '../goals/overview.js'
+import { affected, knowRenewed, rereadBuckets } from '../goals/overview.js'
 import { adjustedRules } from '../goals/remedy.js'
 import {
   contradiction,
@@ -111,6 +111,7 @@ function record(
     undoOf?: Change
     independent?: boolean
     goals?: GoalEdit[]
+    draft?: boolean
   },
 ): Change {
   const { actor, undoOf, goals } = meta
@@ -180,7 +181,7 @@ function record(
     status: 'pending',
     ...(undoOf ? { undoOf: undoOf.id } : {}),
   }
-  return store(change)
+  return meta.draft ? change : store(change)
 }
 
 /** One goal, one approval. With a single step this is an ordinary change. */
@@ -192,6 +193,8 @@ export async function proposePlan(req: {
   signal?: AbortSignal
   /** Throws when these exact steps may not even be proposed. */
   check?: (steps: PlanStep[]) => void
+  /** Only to look at: it is not stored, nobody is asked, and it cannot be applied. */
+  draft?: boolean
 }): Promise<Change> {
   if (req.steps.length > 1 && !req.goal?.trim()) {
     throw new ChangeError('invalid', 'A plan needs a goal.')
@@ -218,6 +221,8 @@ export function proposeGoal(req: {
   from?: GoalSpec
   reason?: string
   actor: Actor
+  /** As for a plan. */
+  draft?: boolean
 }): Change {
   const before = req.id ? getGoal(req.id) : null
   if (req.id && !before) throw new ChangeError('not_found', `There is no goal "${req.id}".`)
@@ -232,7 +237,7 @@ export function proposeGoal(req: {
 function recordGoal(
   before: Goal | null,
   after: Goal | null,
-  meta: { actor: Actor; reason?: string; undoOf?: Change },
+  meta: { actor: Actor; reason?: string; undoOf?: Change; draft?: boolean },
 ): Change {
   const text = (g: Goal | null) => (g ? visible(goalText(g)) : undefined)
   if (before && after && sameJson(goalInput(before), goalInput(after)))
@@ -304,7 +309,7 @@ function recordGoal(
         },
       ]
     : []
-  return store({
+  const change: Change = {
     id: newId(),
     createdAt: now,
     updatedAt: now,
@@ -322,7 +327,8 @@ function recordGoal(
     status: 'pending',
     diff: [before && `- ${text(before)}`, after && `+ ${text(after)}`].filter(Boolean).join('\n'),
     ...(meta.undoOf ? { undoOf: meta.undoOf.id } : {}),
-  })
+  }
+  return meta.draft ? change : store(change)
 }
 
 function applyGoal(change: Change): Change {
@@ -386,6 +392,16 @@ export async function applyChange(
   }
   if (drop.size > 0 && (drop.size >= total || [...drop].some((i) => !(i in unitsOf(proposed))))) {
     throw new ChangeError('invalid', 'These steps cannot be taken out: at least one must stay.')
+  }
+  if (drop.size > 0 && proposed.op.kind === 'plan') {
+    for (const [i, { needs }] of proposed.op.steps.entries()) {
+      const gone = drop.has(i) ? undefined : needs?.find((n) => drop.has(n))
+      if (gone === undefined) continue
+      throw new ChangeError(
+        'invalid',
+        `Step ${i + 1} removes what step ${gone + 1} was to copy. Take both out, or none.`,
+      )
+    }
   }
   // A goal can have been added since this was proposed, and only now the real size of an upload is
   // known. Without a length it can become as large as is allowed.
@@ -485,6 +501,7 @@ export async function applyChange(
       )
     }
     try {
+      await knowRenewed(ran.map((u) => u.connectionId))
       rememberOwn(unitsOf(done))
       await forgetSettings(ran)
     } catch {

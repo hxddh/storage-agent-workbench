@@ -191,6 +191,61 @@ function goalSpellings(input: unknown): unknown[] {
   ]
 }
 
+/**
+ * For reads about every connection: what a rule keeps out of the answer. A rule about any of these
+ * operations holds, because the answer says the same as they would. Undefined when there is no rule.
+ */
+export function bucketFilter(rules: RegExp[], ...operations: string[]): BucketFilter | undefined {
+  if (rules.length === 0) return undefined
+  // The input is spelled out once for each connection, with marks where the bucket and key go.
+  const [BUCKET, KEY] = ['\u0001', '\u0002']
+  const inside = (text: string) => JSON.stringify(text).slice(1, -1)
+  const [bucketMark, keyMark] = [inside(BUCKET), inside(KEY)]
+  const hit = (text: string) => rules.some((r) => r.test(text))
+  const spelled = new Map<string, { bucket: string[]; key: string[] }>()
+  const textsFor = (connection: string) => {
+    let texts = spelled.get(connection)
+    if (!texts) {
+      const say = (more: object) =>
+        operations.flatMap((operation) =>
+          spellings({ operation, connection, bucket: BUCKET, ...more }).map(
+            (x) => `inspect_storage ${JSON.stringify(x)}`,
+          ),
+        )
+      texts = { bucket: say({}), key: [...say({ prefix: KEY }), ...say({ key: KEY })] }
+      spelled.set(connection, texts)
+    }
+    return texts
+  }
+  const known = new Map<string, boolean>()
+  return (connection, bucket, key) => {
+    const texts = textsFor(connection)
+    const id = JSON.stringify([connection, bucket])
+    const named = (text: string) => text.replaceAll(bucketMark, () => inside(bucket))
+    let open = known.get(id)
+    if (open === undefined) {
+      open = !texts.bucket.some((t) => hit(named(t)))
+      known.set(id, open)
+    }
+    if (!open || key === undefined) return open
+    // The object itself, and each folder it is in.
+    const folders = [...key.matchAll(/\//g)].map((m) => key.slice(0, m.index + 1))
+    return ![key, ...folders].some((k) =>
+      texts.key.some((t) => hit(named(t).replaceAll(keyMark, () => inside(k)))),
+    )
+  }
+}
+export type BucketFilter = (connection: string, bucket: string, key?: string) => boolean
+/** The filter for an answer that says what these operations would. */
+export type FilterFor = (...operations: string[]) => BucketFilter | undefined
+
+/** Reads that are about every connection when they name none. Their answers are filtered instead. */
+export const WIDE = ['query', 'unmanaged', 'changes']
+const isWide = (tool: string, input: unknown) => {
+  const { operation, connection } = (input ?? {}) as Record<string, unknown>
+  return tool === 'inspect_storage' && WIDE.includes(String(operation)) && !connection
+}
+
 export function assertAllowed(
   rules: RegExp[],
   tool: string,
@@ -201,7 +256,11 @@ export function assertAllowed(
   // Each step of a plan is judged alone, as if it had been proposed alone. The goal is only prose.
   const steps = tool === 'propose_change' && (input as { steps?: unknown } | null)?.steps
   const parts = Array.isArray(steps) ? steps : [input]
-  const spelled = tool === 'propose_goal' ? goalSpellings : spellings
+  const spelled = isWide(tool, input)
+    ? (x: unknown) => [x]
+    : tool === 'propose_goal'
+      ? goalSpellings
+      : spellings
   const all = parts.flatMap((p) => [p, ...pathSpellings(p, cwd)])
   const texts = all.flatMap(spelled).map((x) => `${tool} ${JSON.stringify(x)}`)
   const rule = rules.find((r) => texts.some((text) => r.test(text)))
@@ -223,6 +282,8 @@ export class PermissionGate {
   assertAllowed(tool: string, input: unknown, cwd?: string): void {
     assertAllowed(this.deny, tool, input, cwd)
   }
+
+  bucketFilter: FilterFor = (...operations) => bucketFilter(this.deny, ...operations)
 
   /** Ask a person about one cloud change. `later`: nobody can answer now, so it stays pending. */
   async askChange(

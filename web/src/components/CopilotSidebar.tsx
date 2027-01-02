@@ -14,17 +14,20 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiJson, messageOf, serverText } from '../api'
+import { CHANGE_EVENT, type ChangeEventDetail } from '../changes'
 import { type Lang, t } from '../i18n'
 import { isComposing, mod } from '../platform'
 import type {
   ActiveTab,
   AgentActionCard,
+  AgentTask,
   ChangeView,
   FixCard,
   InsightCard,
   SqlCard,
 } from '../types'
 import { AgentActionCardView } from './AgentActionCard'
+import { type ChosenRows, chosenText, splitChosen, TaskList } from './AgentTable'
 import { applyLabel, ChangeBody, changeTitle } from './ChangeBody'
 import { MarkdownView } from './MarkdownView'
 
@@ -36,6 +39,8 @@ interface ChatMessage {
   toolName?: string
   ok?: boolean
   card?: AgentActionCard
+  /** A notice that is no warning. */
+  calm?: boolean
 }
 
 interface PendingApproval {
@@ -57,7 +62,7 @@ interface WorkbenchContext {
   activeTab: ActiveTab
 }
 
-interface Typed {
+interface TypedMessage {
   text: string
   context: WorkbenchContext
 }
@@ -82,6 +87,22 @@ const STOPPED: Record<string, { zh: string; en: string }> = {
   cancelled: { zh: '已停止，任务没有做完。', en: 'Stopped before it was finished.' },
 }
 
+/** Work this conversation can go on with, now or when its change is done. */
+interface Resume {
+  ready: boolean
+  changeIds?: string[]
+}
+/** How a stored message starts that no person typed. */
+const GOES_ON = '[The task goes on]'
+const isOver = (task: AgentTask) =>
+  Boolean(task.result) || task.steps.every((s) => s.state === 'done')
+
+interface SendOptions {
+  followUp?: WorkbenchContext
+  /** Goes on with the task instead of sending a message. */
+  resume?: boolean
+}
+
 interface SessionSummary {
   id: string
   title: string
@@ -90,6 +111,17 @@ interface SessionSummary {
 
 function uniqueId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+}
+
+/** What the person wrote, and a word on the rows that went with it. */
+function Typed(props: { text: string }) {
+  const { text, chosen } = splitChosen(props.text)
+  return (
+    <>
+      {chosen && <div className="text-[11px] opacity-70">{chosen}</div>}
+      {text}
+    </>
+  )
 }
 
 export function CopilotSidebar(props: {
@@ -110,6 +142,7 @@ export function CopilotSidebar(props: {
   onFix: (card: FixCard) => void
   onOpenSqlStudio: (card: SqlCard) => void
   onOpenInsight: (card: InsightCard) => void
+  onOpenPlace: (connection: string, bucket: string, key: string) => void
   onOpen?: () => void
   onClose: () => void
 }) {
@@ -125,6 +158,11 @@ export function CopilotSidebar(props: {
   const [approval, setApproval] = useState<PendingApproval | null>(null)
   const [tokenUsage, setTokenUsage] = useState<{ inTok: number; outTok: number } | null>(null)
   const [resuming, setResuming] = useState(false)
+  const [task, setTask] = useState<AgentTask | null>(null)
+  const [resume, setResume] = useState<Resume | null>(null)
+  /** Rows of an answer that go with the next message. */
+  const [chosen, setChosen] = useState<ChosenRows | null>(null)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const messagesScrollRef = useRef<HTMLDivElement | null>(null)
   const approvalCardRef = useRef<HTMLDivElement | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
@@ -172,15 +210,13 @@ export function CopilotSidebar(props: {
 
   const abortRef = useRef<AbortController | null>(null)
   /** Typed before the server named the session. */
-  const pendingSteersRef = useRef<Typed[]>([])
+  const pendingSteersRef = useRef<TypedMessage[]>([])
   /** Delivered into the running turn, in order. */
-  const sentSteersRef = useRef<Typed[]>([])
+  const sentSteersRef = useRef<TypedMessage[]>([])
   /** Not seen by the finished turn, so they become the next one. */
-  const followUpsRef = useRef<Typed[]>([])
+  const followUpsRef = useRef<TypedMessage[]>([])
   const lastTurnAbortedRef = useRef(false)
-  const sendPromptRef = useRef<
-    ((text: string, opts?: { followUp?: WorkbenchContext }) => Promise<void>) | null
-  >(null)
+  const sendPromptRef = useRef<((text: string, opts?: SendOptions) => Promise<void>) | null>(null)
   const [approving, setApproving] = useState(false)
   /** Steps of the plan in the approval card that the person took out. */
   const [dropped, setDropped] = useState<number[]>([])
@@ -292,7 +328,7 @@ export function CopilotSidebar(props: {
   }, [])
 
   const dispatchSteer = useCallback(
-    async (sid: string, typed: Typed) => {
+    async (sid: string, typed: TypedMessage) => {
       sentSteersRef.current.push(typed)
       const res = await fetch('/api/chat', {
         method: 'POST',
@@ -329,7 +365,7 @@ export function CopilotSidebar(props: {
       setMessages((prev) => [...prev, { id: uniqueId('st'), role: 'steer', text: clean }])
       setTimeout(scrollToBottom, 20)
       const sid = sessionIdRef.current
-      const typed: Typed = { text: clean, context: contextRef.current }
+      const typed: TypedMessage = { text: clean, context: contextRef.current }
       if (!sid) {
         // Queue until `event: session` arrives (or fall back to follow-up if turn finishes first)
         pendingSteersRef.current.push(typed)
@@ -355,10 +391,11 @@ export function CopilotSidebar(props: {
   )
 
   const sendPrompt = useCallback(
-    async (text: string, opts?: { followUp?: WorkbenchContext }) => {
+    async (text: string, opts?: SendOptions) => {
       const clean = text.trim()
-      if (!clean || resumingRef.current) return
+      if ((!clean && !opts?.resume) || resumingRef.current) return
       if (streamingRef.current) {
+        if (opts?.resume) return
         await sendSteer(clean)
         return
       }
@@ -372,9 +409,14 @@ export function CopilotSidebar(props: {
       pendingSteersRef.current = []
       sentSteersRef.current = []
       const context = opts?.followUp ?? contextRef.current
+      let goOn = false
       setSessionsOpen(false)
-      setInput('')
-      if (!opts?.followUp) {
+      setResume(null)
+      if (!opts?.resume) setInput('')
+      if (opts?.resume) {
+        const text = props.lang === 'zh' ? '接着做' : 'Going on'
+        setMessages((m) => [...m, { id: uniqueId('g'), role: 'notice', text, calm: true }])
+      } else if (!opts?.followUp) {
         setMessages((m) => [...m, { id: uniqueId('u'), role: 'user', text: clean }])
       }
       setStreaming(true)
@@ -395,6 +437,16 @@ export function CopilotSidebar(props: {
         activeAssistantId = nextId
         setMessages((prev) => [...prev, { id: nextId, role: 'assistant', text: '', thinking: '' }])
         return nextId
+      }
+
+      const addCard = (card: AgentActionCard) => {
+        setMessages((prev) =>
+          card.kind === 'change' &&
+          prev.some((m) => m.card?.kind === 'change' && m.card.changeId === card.changeId)
+            ? prev
+            : [...prev, { id: uniqueId('card'), role: 'card', text: '', card }],
+        )
+        scrollToBottom()
       }
 
       const handleSseLine = (rawLine: string, stateRef: { curEvent: string }) => {
@@ -484,23 +536,18 @@ export function CopilotSidebar(props: {
             ),
           )
         } else if (curEvent === 'action_card' && payload.card) {
-          const card = payload.card as AgentActionCard
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `card_${payload.callId}_${uniqueId('c')}`,
-              role: 'card',
-              text: '',
-              card,
-            },
-          ])
+          addCard(payload.card as AgentActionCard)
           scrollToBottom()
         } else if (curEvent === 'notice' && payload.message) {
           const text = String(payload.message)
           setMessages((prev) => [...prev, { id: uniqueId('n'), role: 'notice', text }])
+        } else if (curEvent === 'task' && payload.task) {
+          setTask(payload.task as AgentTask)
         } else if (curEvent === 'change' && payload.change?.status !== 'pending') {
           // Decided in another window: the question is gone.
           setApproval((cur) => (cur?.change?.id === payload.change.id ? null : cur))
+          // It can run for hours, so its progress shows from the start.
+          addCard({ kind: 'change', changeId: String(payload.change.id) })
         } else if (curEvent === 'usage') {
           setTokenUsage({
             inTok: Number(payload.inputTokens || 0),
@@ -514,11 +561,17 @@ export function CopilotSidebar(props: {
           const unseen = Number(payload.unconsumedSteers) || 0
           if (unseen > 0) followUpsRef.current.push(...sentSteersRef.current.splice(-unseen))
           const stopped = STOPPED[String(payload.stopReason)]
+          const next = payload.resume as Resume | undefined
+          // A finished answer can end with a question. Then the person goes on, not a button.
+          setResume(next && (next.changeIds || stopped) ? next : null)
+          // It ended while the answer was still being written, so no event will tell of it.
+          if (next?.ready && next.changeIds && !stopped) goOn = true
           if (stopped) {
             const text = stopped[props.lang]
             setMessages((prev) => [...prev, { id: uniqueId('n'), role: 'notice', text }])
           }
         } else if (curEvent === 'error') {
+          setResume((payload.resume as Resume | undefined) ?? null)
           setMessages((prev) => [
             ...prev,
             {
@@ -537,7 +590,7 @@ export function CopilotSidebar(props: {
           headers: { 'content-type': 'application/json' },
           signal: ac.signal,
           body: JSON.stringify({
-            prompt: clean,
+            ...(opts?.resume ? { resume: true } : { prompt: clean }),
             sessionId: sessionIdRef.current || sessionId || undefined,
             workbenchContext: context,
           }),
@@ -599,8 +652,21 @@ export function CopilotSidebar(props: {
             ),
         )
         followUpsRef.current.push(...pendingSteersRef.current.splice(0))
-        if (wasAborted) followUpsRef.current = []
-        else startFollowUp()
+        if (wasAborted) {
+          followUpsRef.current = []
+          // Nothing tells the page what is still open after a stop.
+          const id = sessionIdRef.current
+          if (id) {
+            void apiJson<{ resume?: Resume }>(`/api/sessions/${encodeURIComponent(id)}`)
+              .then((s) => {
+                if (!streamingRef.current && sessionIdRef.current === id) {
+                  setResume(s.resume ?? null)
+                }
+              })
+              .catch(() => {})
+          }
+        } else if (followUpsRef.current.length > 0) startFollowUp()
+        else if (goOn) setTimeout(() => void sendPromptRef.current?.('', { resume: true }), 0)
       }
     },
     [
@@ -616,6 +682,42 @@ export function CopilotSidebar(props: {
     ],
   )
   sendPromptRef.current = sendPrompt
+
+  // A change it waits for is done: go on, unless the person stopped the agent or turned it down.
+  const waitsFor = resume?.changeIds?.join(' ')
+  useEffect(() => {
+    if (!waitsFor || streaming) return
+    const ids = waitsFor.split(' ')
+    const ended = (status: string) => {
+      if (['pending', 'applying'].includes(status)) return
+      setResume({ ready: true, changeIds: ids })
+      if (status === 'rejected' || lastTurnAbortedRef.current) return
+      void sendPromptRef.current?.('', { resume: true })
+    }
+    const onChange = (ev: Event) => {
+      const { id, status } = (ev as CustomEvent<ChangeEventDetail>).detail
+      if (id && status && ids.includes(id)) ended(status)
+      // The connection was lost for a while, so an end may have been missed.
+      if (!id && sessionIdRef.current) {
+        void apiJson<{ resume?: Resume }>(
+          `/api/sessions/${encodeURIComponent(sessionIdRef.current)}`,
+        )
+          .then((s) => {
+            if (s.resume?.ready && !streamingRef.current) ended('applied')
+          })
+          .catch(() => {})
+      }
+    }
+    window.addEventListener(CHANGE_EVENT, onChange)
+    return () => window.removeEventListener(CHANGE_EVENT, onChange)
+  }, [waitsFor, streaming])
+
+  const submit = () => {
+    if (!input.trim()) return
+    const text = chosen ? `${chosenText(chosen)}\n\n${input.trim()}` : input
+    setChosen(null)
+    void sendPrompt(text)
+  }
 
   const queuedRef = useRef(props.onConsumeQueuedPrompt)
   queuedRef.current = props.onConsumeQueuedPrompt
@@ -637,6 +739,8 @@ export function CopilotSidebar(props: {
         meta: { id: string }
         messages: Array<{ role: string; content: unknown }>
         cardsByCallId?: Record<string, AgentActionCard[]>
+        task?: AgentTask
+        resume?: Resume
       }>(`/api/sessions/${encodeURIComponent(id)}`)
       sessionIdRef.current = data.meta.id
       setSessionId(data.meta.id)
@@ -656,6 +760,11 @@ export function CopilotSidebar(props: {
                     .join('\n')
                 : ''
           const cleaned = text.replace(/^\[Active Workbench Context:[\s\S]*?\]\n\n/, '').trim()
+          if (cleaned.startsWith(GOES_ON)) {
+            const text = props.lang === 'zh' ? '接着做' : 'Going on'
+            parsed.push({ id: `hist_g_${i}`, role: 'notice', text, calm: true })
+            return
+          }
           if (cleaned) {
             const isSteer = cleaned.startsWith('[Live user steering note]\n')
             parsed.push({
@@ -751,6 +860,10 @@ export function CopilotSidebar(props: {
       })
 
       setMessages(parsed)
+      setTask(data.task ?? null)
+      setResume(data.resume ?? null)
+      setChosen(null)
+      lastTurnAbortedRef.current = false
       setTokenUsage(null)
       setApproval(null)
       setExpandedThinking({})
@@ -785,6 +898,10 @@ export function CopilotSidebar(props: {
       </button>
     )
   }
+  const goOn =
+    resume?.ready && !streaming && !resuming && props.configured
+      ? () => void sendPrompt('', { resume: true })
+      : undefined
   const bucketLabel = props.bucket || (zh ? '当前桶' : 'this bucket')
   const inspectedName = props.inspectedKey
     ? props.inspectedKey.split('/').pop() || props.inspectedKey
@@ -911,6 +1028,9 @@ export function CopilotSidebar(props: {
                 sessionIdRef.current = ''
                 setSessionId('')
                 setMessages([])
+                setTask(null)
+                setResume(null)
+                setChosen(null)
                 setTokenUsage(null)
                 setApproval(null)
                 setExpandedThinking({})
@@ -1033,6 +1153,15 @@ export function CopilotSidebar(props: {
           )}
         </div>
 
+        {task && (!isOver(task) || streaming) && (
+          <TaskList
+            lang={props.lang}
+            task={task}
+            waiting={Boolean(resume?.changeIds && !resume.ready)}
+            onContinue={goOn}
+          />
+        )}
+
         {/* Messages Feed */}
         <div
           ref={messagesScrollRef}
@@ -1078,7 +1207,7 @@ export function CopilotSidebar(props: {
                 key={m.id}
                 className="ml-8 break-words rounded-lg bg-[var(--accent-soft)] px-3 py-2 leading-relaxed"
               >
-                {m.text}
+                <Typed text={m.text} />
               </div>
             ) : m.role === 'steer' ? (
               <div
@@ -1088,7 +1217,9 @@ export function CopilotSidebar(props: {
                 <span className="shrink-0 font-mono-num text-[11px] font-semibold opacity-75">
                   ↪ {zh ? '纠偏' : 'Steer'}
                 </span>
-                <span>{m.text}</span>
+                <span>
+                  <Typed text={m.text} />
+                </span>
               </div>
             ) : m.role === 'card' && m.card ? (
               <AgentActionCardView
@@ -1098,6 +1229,11 @@ export function CopilotSidebar(props: {
                 onFix={props.onFix}
                 onOpenSqlStudio={props.onOpenSqlStudio}
                 onOpenInsight={props.onOpenInsight}
+                onOpenPlace={props.onOpenPlace}
+                onChoose={(rows) => {
+                  setChosen(rows)
+                  setTimeout(() => inputRef.current?.focus())
+                }}
               />
             ) : m.role === 'tool' ? (
               <div
@@ -1123,7 +1259,7 @@ export function CopilotSidebar(props: {
               <div
                 key={m.id}
                 data-testid="agent-notice"
-                className="break-words text-amber-800 dark:text-amber-300"
+                className={`break-words ${m.calm ? 'text-[11px] text-[var(--text-muted)]' : 'text-amber-800 dark:text-amber-300'}`}
               >
                 {m.text}
               </div>
@@ -1235,13 +1371,37 @@ export function CopilotSidebar(props: {
               </div>
             </div>
           )}
+          {goOn && !(task && !isOver(task)) && (
+            <button type="button" onClick={goOn} className="btn-primary">
+              {zh ? '继续' : 'Continue'}
+            </button>
+          )}
           <div ref={bottomRef} />
         </div>
 
         {/* Floating Input Composer (stays active during streaming for live Mid-Turn Steer) */}
         <div className="space-y-1.5 p-3">
+          {chosen && (
+            <div
+              data-testid="agent-chosen"
+              className="flex items-center justify-between gap-2 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1"
+            >
+              <span className="truncate">
+                {chosen.title} · {chosen.rows.length.toLocaleString()} {zh ? '行' : 'rows'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setChosen(null)}
+                className="icon-btn"
+                aria-label={zh ? '不带上选中的行' : 'Remove the chosen rows'}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
           <div className="field flex !h-auto items-end gap-1 !p-1.5">
             <textarea
+              ref={inputRef}
               rows={2}
               disabled={resuming}
               value={input}
@@ -1250,15 +1410,19 @@ export function CopilotSidebar(props: {
                 if (isComposing(e.nativeEvent)) return
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
-                  void sendPrompt(input)
+                  submit()
                 }
               }}
               placeholder={
-                streaming
+                chosen && !streaming
                   ? zh
-                    ? '补充或纠正，按回车发送'
-                    : 'Add or correct something, then press Enter'
-                  : t(props.lang, 'askPlaceholder')
+                    ? '要对这些做什么？'
+                    : 'What should happen to these?'
+                  : streaming
+                    ? zh
+                      ? '补充或纠正，按回车发送'
+                      : 'Add or correct something, then press Enter'
+                    : t(props.lang, 'askPlaceholder')
               }
               className="flex-1 resize-none bg-transparent px-1 text-[13px] leading-relaxed outline-none disabled:cursor-not-allowed disabled:opacity-50"
             />
@@ -1268,7 +1432,7 @@ export function CopilotSidebar(props: {
                   <button
                     type="button"
                     disabled={steering}
-                    onClick={() => void sendSteer(input)}
+                    onClick={submit}
                     title={zh ? '发送中途纠偏' : 'Send live steer'}
                     className="icon-btn text-[var(--accent-text)]"
                     aria-label={serverText('Steer')}
@@ -1298,7 +1462,7 @@ export function CopilotSidebar(props: {
               <button
                 type="button"
                 disabled={resuming || !input.trim()}
-                onClick={() => void sendPrompt(input)}
+                onClick={submit}
                 className="icon-btn text-[var(--accent-text)]"
                 aria-label={serverText('Send')}
               >

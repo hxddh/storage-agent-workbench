@@ -556,13 +556,17 @@ describe('what the agent reads', () => {
   it('shows every goal with its reasons, however many buckets there are', async () => {
     for (let i = 0; i < 150; i++) add(`team-service-${i}-production-logs`)
     for (let i = 1; i <= 8; i++) await setGoal({ kind: 'cleanup', uploadsDays: i })
-    const result = await inspectStorage({ operation: 'goals' } as never, { cwd: home.home })
+    const result = await inspectStorage(
+      {
+        operation: 'query',
+        sql: 'SELECT goal_id, status, why, count(*) AS n FROM goal_status GROUP BY 1, 2, 3',
+      } as never,
+      { cwd: home.home },
+    )
     const out = JSON.parse(toolText(result))
-    expect(out.outputCut ?? []).not.toContainEqual(expect.stringMatching(/^goals:/))
-    expect(out.goals).toHaveLength(8)
-    expect(out.goals[0].groups).toMatchObject([
-      { status: 'unmet', count: 150, why: ['No rule removes unfinished uploads.'] },
-    ])
+    expect(out.outputCut).toBeUndefined()
+    expect(out.rows).toHaveLength(8)
+    expect(out.rows[0].slice(1)).toEqual(['unmet', 'No rule removes unfinished uploads.', 150])
   })
 
   it('audits every bucket and names each finding once', async () => {

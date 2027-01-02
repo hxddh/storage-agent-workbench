@@ -191,6 +191,16 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
     }
   }
 
+  const missing = out.find((f) => f.code === 'BPA_MISSING' || f.code === 'BPA_INCOMPLETE')
+  if (missing && readable('policy') && readable('acl')) {
+    const open =
+      (!on('restrictPublicBuckets') && publicStatements(gov.policy).length > 0) ||
+      (!on('ignorePublicAcls') &&
+        (/public|authenticated-read/i.test(gov.acl ?? '') || gov.acl === 'custom'))
+    // Nothing is public now. It only could become so, and a goal says the same of this bucket.
+    if (!open) missing.severity = 'medium'
+  }
+
   if (driver.provider === 'r2') {
     out.push({
       severity: 'info',
@@ -202,12 +212,10 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
     })
   }
 
-  const ownBlockNote =
-    driver.provider === 'oss'
-      ? ' The OSS Block Public Access setting is not visible to this audit.'
-      : ''
+  /** Nothing in the bucket is public while this is on, whatever its ACL and policy say. */
+  const shut = gov.publicBlocked === true
   if (readable('acl') && gov.acl && /public-read|authenticated-read/i.test(gov.acl)) {
-    const ignored = isAws && on('ignorePublicAcls')
+    const ignored = (isAws && on('ignorePublicAcls')) || shut
     out.push(
       ignored
         ? {
@@ -216,7 +224,7 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
             code: 'PUBLIC_ACL_IGNORED',
             title: `Bucket ACL is ${gov.acl}, but it has no effect`,
             detail:
-              'Block Public Access makes S3 ignore public ACLs. It would work again if that is turned off.',
+              'Block Public Access makes the provider ignore public ACLs. It would work again if that is turned off.',
             remediation: 'Set the bucket ACL to private.',
           }
         : {
@@ -224,7 +232,7 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
             category: 'security',
             code: 'PUBLIC_BUCKET_ACL',
             title: `Bucket ACL is ${gov.acl}`,
-            detail: `The ACL gives access to people outside this account.${ownBlockNote}`,
+            detail: 'The ACL gives access to people outside this account.',
             remediation:
               'Set the bucket ACL to private and share objects through a CDN or signed URLs.',
           },
@@ -247,27 +255,25 @@ function securityFindings({ driver, gov, unreadable, unsupported }: BucketFacts)
   if (readable('policy')) {
     for (const st of publicStatements(gov.policy)) {
       const read = (name: string) => Object.entries(st).find(([k]) => k.toLowerCase() === name)?.[1]
-      const contained = isAws && bpa?.restrictPublicBuckets === true
-      if (isAws && !contained && account?.restrictPublicBuckets) {
+      if (shut || (isAws && on('restrictPublicBuckets'))) {
         out.push({
           severity: 'info',
           category: 'security',
           code: 'PUBLIC_POLICY_BLOCKED',
           title: `Policy statement ${String(read('sid') || '(no Sid)')} allows everyone, but it has no effect`,
           detail:
-            'Block Public Access of the AWS account keeps everyone outside this account out. The statement would work again if that is turned off.',
+            'Block Public Access keeps everyone outside this account out. The statement would work again if that is turned off.',
           remediation: 'Remove the statement if nobody outside the account needs it.',
+          ...(driver.putBucketPolicy ? { fix: 'remove_public_policy' as const } : {}),
         })
         continue
       }
       out.push({
-        severity: contained ? 'high' : 'critical',
+        severity: 'critical',
         category: 'security',
         code: 'PUBLIC_BUCKET_POLICY',
         title: `Policy statement ${String(read('sid') || '(no Sid)')} allows everyone`,
-        detail: `${read('notprincipal') !== undefined ? 'Allow with NotPrincipal' : 'A wildcard principal'} is allowed ${JSON.stringify(read('action') ?? { NotAction: read('notaction') })} and no Condition limits it to a fixed identity, network or narrow IP range.${
-          contained ? ' RestrictPublicBuckets currently blocks anonymous use of it.' : ownBlockNote
-        }`,
+        detail: `${read('notprincipal') !== undefined ? 'Allow with NotPrincipal' : 'A wildcard principal'} is allowed ${JSON.stringify(read('action') ?? { NotAction: read('notaction') })} and no Condition limits it to a fixed identity, network or narrow IP range.`,
         remediation:
           'Name the principals that need access, or add a Condition with a fixed organization, account, VPC or IP range.',
         ...(driver.putBucketPolicy ? { fix: 'remove_public_policy' } : {}),

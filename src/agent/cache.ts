@@ -13,8 +13,10 @@ export function systemMessages(
   provider: string,
   fixed: string,
   view?: string,
+  /** The task, which changes as well. */
+  task = '',
 ): string | SystemModelMessage[] {
-  const second = view?.trim() ? workbenchSection(view) : ''
+  const second = [view?.trim() ? workbenchSection(view) : '', task].filter(Boolean).join('\n\n')
   // Some servers that speak the OpenAI protocol take only one system message.
   if (provider !== 'anthropic') return [fixed, second].filter(Boolean).join('\n\n')
   return [
