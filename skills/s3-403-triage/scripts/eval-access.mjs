@@ -930,7 +930,10 @@ export function evaluateAccess(request, state) {
 }
 
 // CLI entrypoint
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (
+  process.argv[1]?.endsWith('eval-access.mjs') &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+) {
   const idx = process.argv.indexOf('--input')
   const raw = idx >= 0 && process.argv[idx + 1] ? readFileSync(process.argv[idx + 1], 'utf8') : readFileSync(0, 'utf8')
   const parsed = JSON.parse(raw)

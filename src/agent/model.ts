@@ -176,7 +176,10 @@ export function modelAccess(provider: ProviderName, baseUrlOverride?: string): M
     // Never give the OpenAI key to another vendor that merely speaks the same protocol.
     compatible: /^https:\/\/api\.openai\.com(?:[:/]|$)/i.test(baseUrl),
   }[provider]
-  const allowOwnEnv = officialHost || matchesEnvBase || (!baseUrlOverride && matchesCfgBase)
+  const allowOwnEnv =
+    provider === 'compatible'
+      ? officialHost
+      : officialHost || matchesEnvBase || (!baseUrlOverride && matchesCfgBase)
   const own = allowOwnEnv
     ? {
         anthropic: env.ANTHROPIC_API_KEY,

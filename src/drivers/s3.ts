@@ -1069,7 +1069,7 @@ export class S3StorageDriver implements StorageDriver {
       return { etag: cleanEtag(res.CopyObjectResult?.ETag) }
     }
 
-    const tags = await this.readTags(sourceBucket, sourceKey).catch(() => ({}))
+    const tags = await this.readTags(sourceBucket, sourceKey)
     const { UploadId } = await this.send(
       new CreateMultipartUploadCommand({
         ...target,

@@ -564,7 +564,7 @@ async function latestFromVersionHint(ctx: Ctx, metaPrefix: string): Promise<LogO
       if (!found) return latest
       latest = found
     }
-    return latest
+    return null
   } catch {
     checkAbort(ctx.signal)
   }

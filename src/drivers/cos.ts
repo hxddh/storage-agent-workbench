@@ -17,6 +17,7 @@ import {
   isWebPage,
   notAStore,
   requireEtag,
+  storageErrorCode,
   storageErrorStatus,
 } from './errors.js'
 import { limitedAgents } from './limits.js'
@@ -502,10 +503,16 @@ export class CosStorageDriver implements StorageDriver {
     }
 
     // The SDK's own multipart copy drops tags, does not pin the source, and leaves its parts behind.
-    const tags = await this.cos
-      .getObjectTagging(source)
-      .then((res: { Tags?: unknown }) => toTagMap(res.Tags as never))
-      .catch(() => ({}))
+    const tags = await this.cos.getObjectTagging(source).then(
+      (res: { Tags?: unknown }) => toTagMap(res.Tags as never),
+      (err: unknown) => {
+        const code = storageErrorCode(err)
+        if (code === 'NoSuchTagSet' || code === 'NotImplemented' || code === 'MethodNotAllowed') {
+          return {}
+        }
+        throw err
+      },
+    )
     if (Object.keys(tags).length > 0) headers['x-cos-tagging'] = encodeTags(tags)
     const { UploadId } = await this.cos.multipartInit({ ...dest, Headers: headers })
     return runMultipart({

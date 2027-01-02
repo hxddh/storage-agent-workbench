@@ -44,9 +44,21 @@ function dosTime(iso?: string): { time: number; date: number } {
 
 function prependBytes(prefix: Buffer, rest: Readable): Readable {
   if (prefix.length === 0) return rest
+  let earlyError: unknown
+  let hasEarlyError = false
+  const onEarlyError = (err: unknown) => {
+    if (!hasEarlyError) {
+      hasEarlyError = true
+      earlyError = err
+    }
+  }
+  rest.on('error', onEarlyError)
+  rest.pause()
   async function* combined() {
     yield prefix
+    if (hasEarlyError) throw earlyError
     if (!rest.readableEnded && !rest.destroyed) {
+      rest.off('error', onEarlyError)
       for await (const chunk of rest) yield chunk
     }
   }
@@ -182,7 +194,30 @@ export async function writeZip(
     return next
   }
 
-  const add = async (entry: ZipEntry, source: Readable) => {
+  type Armed = {
+    source: Readable
+    failed: () => { has: boolean; error: unknown }
+    disarm: () => void
+  }
+  const armStream = (source: Readable): Armed => {
+    let has = false
+    let error: unknown
+    const onError = (err: unknown) => {
+      if (!has) {
+        has = true
+        error = err
+      }
+    }
+    source.on('error', onError)
+    return {
+      source,
+      failed: () => ({ has, error }),
+      disarm: () => source.off('error', onError),
+    }
+  }
+
+  const add = async (entry: ZipEntry, armed: Armed) => {
+    const { source } = armed
     const name = Buffer.from(unique(nameOf(entry)))
     const { time, date } = dosTime(entry.modified)
     const long = entry.size >= LONG_FROM
@@ -211,6 +246,7 @@ export async function writeZip(
     const start = at
     const deflate = createDeflateRaw({ level: constants.Z_BEST_SPEED })
     source.on('error', (err) => deflate.destroy(err))
+    armed.disarm()
     source.on('data', (part: Buffer) => {
       crc = crc32(part, crc)
       size += part.length
@@ -263,15 +299,15 @@ export async function writeZip(
     central.push(Buffer.concat([record, name, more]))
   }
 
-  type Opened = { source?: Readable; error?: unknown }
+  type Opened = { armed?: Armed; error?: unknown }
   const open = async (e: ZipEntry): Promise<Opened> => {
     try {
-      if (e.name.endsWith('/') && e.size === 0) return { source: Readable.from([]) }
+      if (e.name.endsWith('/') && e.size === 0) return { armed: armStream(Readable.from([])) }
       const got = await e.open()
-      const { stream, gunzipped } = await plain(got.stream, e.name, got.contentEncoding)
-      // Never buffer gunzipped output unboundedly into RAM (gzip-bomb protection).
-      if (e.size > SMALL || gunzipped) return { source: stream }
-      return { source: await readBounded(stream, SMALL * 2) }
+      const { stream } = await plain(got.stream, e.name, got.contentEncoding)
+      // Bound RAM for small entries (including gzip-encoded streams) while catching corrupt payloads immediately.
+      const source = e.size > SMALL ? stream : await readBounded(stream, SMALL * 2)
+      return { armed: armStream(source) }
     } catch (error) {
       return { error }
     }
@@ -288,26 +324,35 @@ export async function writeZip(
       ) {
         ahead.push(open(entries[next++]!))
       }
-      const { source, error } = await ahead.shift()!
+      const { armed, error } = await ahead.shift()!
       if (signal.aborted) {
-        source?.destroy()
+        armed?.source.destroy()
         signal.throwIfAborted()
       }
-      if (source) await add(entry, source)
-      else {
+      if (armed) {
+        const early = armed.failed()
+        if (early.has) {
+          armed.source.destroy()
+          skipped.push(
+            `${entry.name}: ${early.error instanceof Error ? early.error.message : String(early.error)}`,
+          )
+        } else {
+          await add(entry, armed)
+        }
+      } else {
         skipped.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
   } finally {
     for (const pending of ahead) {
-      void pending.then((item) => item.source?.destroy()).catch(() => {})
+      void pending.then((item) => item.armed?.source.destroy()).catch(() => {})
     }
   }
   if (skipped.length > 0) {
     const text = Buffer.from([skippedFile.intro, '', ...skipped, ''].join('\r\n'))
     await add(
       { name: skippedFile.name, size: text.length, open: () => Promise.reject() },
-      Readable.from([text]),
+      armStream(Readable.from([text])),
     )
   }
 

@@ -211,4 +211,61 @@ describe('v69 security, policy, risk, zip, and analyzer hardening', () => {
     )
     expect(res.rows).toEqual([{ name: 'bob' }])
   })
+
+  it('catches corrupt prefetched gunzip entries cleanly without unhandled stream errors', async () => {
+    const chunks: Buffer[] = []
+    const out = new PassThrough()
+    out.on('data', (c: Buffer) => chunks.push(c))
+    const { skipped } = await writeZip(
+      out,
+      [
+        {
+          name: 'slow-first.txt',
+          size: 5,
+          open: async () => {
+            await new Promise((r) => setTimeout(r, 40))
+            return { stream: Readable.from([Buffer.from('hello')]) }
+          },
+        },
+        {
+          name: 'corrupt-second.txt',
+          size: 4,
+          open: async () => ({
+            // Valid gzip magic header followed by truncated garbage
+            stream: Readable.from([Buffer.from([0x1f, 0x8b, 0x08, 0x00])]),
+            contentEncoding: 'gzip',
+          }),
+        },
+      ],
+      { name: 'SKIPPED.txt', intro: 'Skipped:' },
+      new AbortController().signal,
+    )
+    expect(skipped).toHaveLength(1)
+    expect(skipped[0]).toContain('corrupt-second.txt')
+    expect(Buffer.concat(chunks).toString('latin1')).toContain('slow-first.txt')
+  })
+
+  it('does not leak OPENAI_API_KEY to third-party compatible endpoints', async () => {
+    const { modelAccess } = await import('../src/agent/model.js')
+    const prevBase = process.env.SAGENT_BASE_URL
+    const prevOpenAi = process.env.OPENAI_API_KEY
+    const prevSagentKey = process.env.SAGENT_API_KEY
+    try {
+      process.env.SAGENT_BASE_URL = 'https://third-party.example/v1'
+      process.env.OPENAI_API_KEY = 'sk-openai-should-not-leak'
+      delete process.env.SAGENT_API_KEY
+      const thirdParty = modelAccess('compatible')
+      expect(thirdParty.apiKey).not.toBe('sk-openai-should-not-leak')
+
+      const official = modelAccess('compatible', 'https://api.openai.com/v1')
+      expect(official.apiKey).toBe('sk-openai-should-not-leak')
+    } finally {
+      if (prevBase === undefined) delete process.env.SAGENT_BASE_URL
+      else process.env.SAGENT_BASE_URL = prevBase
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY
+      else process.env.OPENAI_API_KEY = prevOpenAi
+      if (prevSagentKey === undefined) delete process.env.SAGENT_API_KEY
+      else process.env.SAGENT_API_KEY = prevSagentKey
+    }
+  })
 })

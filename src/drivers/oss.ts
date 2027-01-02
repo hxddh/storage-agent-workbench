@@ -559,7 +559,16 @@ export class OssStorageDriver implements StorageDriver {
       return { etag: cleanEtag(res.data?.etag) }
     }
 
-    const { tag } = await source.getObjectTagging(sourceKey).catch(() => ({ tag: {} }))
+    const tag = await source.getObjectTagging(sourceKey).then(
+      (res: { tag?: Record<string, string> }) => res.tag ?? {},
+      (err: unknown) => {
+        const code = storageErrorCode(err)
+        if (code === 'NoSuchTagSet' || code === 'NotImplemented' || code === 'MethodNotAllowed') {
+          return {}
+        }
+        throw err
+      },
+    )
     if (Object.keys(tag).length > 0) headers['x-oss-tagging'] = encodeTags(tag)
     const { uploadId } = await c.initMultipartUpload(name, { headers, meta: metadata })
     return runMultipart({
