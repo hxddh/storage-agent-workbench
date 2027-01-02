@@ -7,9 +7,7 @@ mod menu;
 mod quit;
 mod routing;
 
-use bounds::{
-  clamp_bounds_to_monitors, load_state, save_state_atomic, update_state, MonitorWorkArea, WindowState,
-};
+use bounds::{clamp_bounds_to_monitors, load_state, update_state, MonitorWorkArea};
 use downloads::DownloadTracker;
 use engine::{push_tail, random_hex, sha256_hex, RestartBudget};
 use menu::{is_about_selection, page_id, AppMenu, Lang, MenuState};
@@ -19,6 +17,8 @@ use routing::{
 };
 use std::io::Read;
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -65,8 +65,8 @@ fn get_boot_error(state: tauri::State<'_, AppState>) -> Option<String> {
 }
 
 #[tauri::command]
-fn retry_sidecar(app: tauri::AppHandle) {
-  run_engine_async(app);
+fn retry_sidecar(app: tauri::AppHandle) -> bool {
+  run_engine_async(app)
 }
 
 #[tauri::command]
@@ -179,10 +179,14 @@ fn zoom_page(app: tauri::AppHandle, step: Option<i32>) -> f64 {
     return now;
   };
   let next = next_zoom(now, step);
-  if let (Some(win), Some(path)) = (app.get_webview_window("main"), window_state_path()) {
+  if let Some(win) = focused_or_main_window(&app) {
     let _ = win.set_zoom(next);
+    if win.label() == "main" {
+      send_to_page(&win, "sagent:zoom", next);
+    }
+  }
+  if let Some(path) = window_state_path() {
     update_state(&path, |s| s.zoom = Some(next));
-    send_to_page(&win, "sagent:zoom", next);
   }
   next
 }
@@ -199,16 +203,14 @@ fn quit_now(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn reveal_in_finder(
-  app: tauri::AppHandle,
   state: tauri::State<'_, AppState>,
   path: String,
 ) -> Result<(), String> {
   let candidate = PathBuf::from(&path);
-  let downloads_dir = preferred_downloads_dir(&app);
   let allowed = state
     .downloads
     .lock()
-    .map(|tracker| tracker.is_revealable_path(&candidate, downloads_dir.as_deref()))
+    .map(|tracker| tracker.is_revealable_path(&candidate))
     .unwrap_or(false);
   if !allowed {
     return Err("Path is not a verified downloaded file".to_string());
@@ -436,22 +438,23 @@ fn save_window_bounds(win: &tauri::WebviewWindow) {
   let Some(path) = window_state_path() else {
     return;
   };
-  let kept = load_state(&path).unwrap_or_default();
-  let next = WindowState {
-    logical_width: Some(size.width.round()),
-    logical_height: Some(size.height.round()),
-    logical_x: Some(pos.x.round()),
-    logical_y: Some(pos.y.round()),
-    dark: kept.dark,
-    lang: kept.lang,
-    zoom: kept.zoom,
-    ..Default::default()
-  };
-  let _ = save_state_atomic(&path, &next);
+  update_state(&path, |s| {
+    s.logical_width = Some(size.width.round());
+    s.logical_height = Some(size.height.round());
+    s.logical_x = Some(pos.x.round());
+    s.logical_y = Some(pos.y.round());
+  });
 }
 
-fn pick_preferred_port() -> u16 {
-  if let Ok(addr) = TcpListener::bind(("127.0.0.1", PREFERRED_PORT)).and_then(|l| l.local_addr()) {
+fn pick_preferred_port(force_ephemeral: bool) -> u16 {
+  if let Some(addr) = (!force_ephemeral)
+    .then(|| {
+      TcpListener::bind(("127.0.0.1", PREFERRED_PORT))
+        .and_then(|l| l.local_addr())
+        .ok()
+    })
+    .flatten()
+  {
     return addr.port();
   }
   TcpListener::bind("127.0.0.1:0")
@@ -479,7 +482,11 @@ fn resolve_sidecar_path(handle: &tauri::AppHandle) -> PathBuf {
   let candidates: &[&str] = if cfg!(target_os = "windows") {
     &["sagent.exe", "sagent-x86_64-pc-windows-msvc.exe"]
   } else if cfg!(target_os = "macos") {
-    &["sagent", "sagent-aarch64-apple-darwin"]
+    if cfg!(target_arch = "aarch64") {
+      &["sagent", "sagent-aarch64-apple-darwin", "sagent-x86_64-apple-darwin"]
+    } else {
+      &["sagent", "sagent-x86_64-apple-darwin", "sagent-aarch64-apple-darwin"]
+    }
   } else if cfg!(target_arch = "aarch64") {
     &[
       "sagent",
@@ -535,6 +542,8 @@ fn kill_existing_sidecar(handle: &tauri::AppHandle) {
     .and_then(|mut guard| guard.take());
 
   if let Some(mut child) = child_opt {
+    #[cfg(unix)]
+    let pid = child.id();
     // Drop stdin pipe first so sidecar receives EOF and flushes gracefully before forced kill.
     drop(child.stdin.take());
     let deadline = Instant::now() + Duration::from_millis(500);
@@ -545,6 +554,14 @@ fn kill_existing_sidecar(handle: &tauri::AppHandle) {
         Err(_) => break,
       }
     }
+    #[cfg(unix)]
+    {
+      let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    }
     let _ = child.kill();
     let _ = child.wait();
   }
@@ -552,10 +569,13 @@ fn kill_existing_sidecar(handle: &tauri::AppHandle) {
 
 /// Starts one engine and waits until it answers its health check with our nonce.
 /// On success returns its process id, start time, stderr tail and the URL to open.
-fn start_engine(handle: &tauri::AppHandle) -> Result<RunningEngine, String> {
+fn start_engine(
+  handle: &tauri::AppHandle,
+  force_ephemeral: bool,
+) -> Result<RunningEngine, String> {
   kill_existing_sidecar(handle);
 
-  let port = pick_preferred_port();
+  let port = pick_preferred_port(force_ephemeral);
   handle
     .state::<AppState>()
     .sidecar_port
@@ -568,14 +588,18 @@ fn start_engine(handle: &tauri::AppHandle) -> Result<RunningEngine, String> {
     kept.clone_from(&token);
   }
 
-  let mut proc = Command::new(&sidecar)
+  let mut cmd = Command::new(&sidecar);
+  cmd
     .args(["--port", &port.to_string(), "--no-open"])
     .env("SAGENT_TOKEN", &token)
     .env("SAGENT_INSTANCE_NONCE", &nonce)
     .env("SAGENT_DESKTOP_PARENT", "1")
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
-    .stderr(Stdio::piped())
+    .stderr(Stdio::piped());
+  #[cfg(unix)]
+  cmd.process_group(0);
+  let mut proc = cmd
     .spawn()
     .map_err(|err| format!("Failed to launch local engine ({}): {}", sidecar.display(), err))?;
 
@@ -698,9 +722,9 @@ impl Drop for StartGuard {
 
 /// Starts the engine and watches it for as long as it is the current one. If it dies it is
 /// restarted a bounded number of times, then the boot-error screen is shown.
-fn run_engine_async(handle: tauri::AppHandle) {
+fn run_engine_async(handle: tauri::AppHandle) -> bool {
   let Some(first_claim) = StartGuard::claim(&handle) else {
-    return;
+    return false;
   };
   if let Ok(mut err) = handle.state::<AppState>().boot_error.lock() {
     *err = None;
@@ -710,10 +734,13 @@ fn run_engine_async(handle: tauri::AppHandle) {
     let mut claim = Some(first_claim);
     let mut budget = RestartBudget::default();
     let mut has_run = false;
+    let mut force_ephemeral = false;
+    let mut retried_port = false;
     loop {
-      let (error, uptime) = match start_engine(&handle) {
+      let (error, uptime) = match start_engine(&handle, force_ephemeral) {
         Ok(engine) => {
           has_run = true;
+          force_ephemeral = false;
           if let (Some(win), Ok(url)) = (handle.get_webview_window("main"), engine.url.parse()) {
             let _ = win.navigate(url);
           }
@@ -736,6 +763,13 @@ fn run_engine_async(handle: tauri::AppHandle) {
         }
         Err(error) => (error, Duration::ZERO),
       };
+      // If first start failed on the preferred port (e.g., port raced between probe and bind),
+      // retry once immediately on an OS-assigned ephemeral port before showing the boot error.
+      if !has_run && !retried_port {
+        retried_port = true;
+        force_ephemeral = true;
+        continue;
+      }
       // A failed first start goes straight to the error screen, which has a retry button.
       if !has_run || !budget.allow(uptime) {
         show_boot_error_page(&handle, &error);
@@ -744,6 +778,7 @@ fn run_engine_async(handle: tauri::AppHandle) {
       std::thread::sleep(Duration::from_secs(1));
     }
   });
+  true
 }
 
 /// Records the error and shows it on the bundled boot page. The workbench page itself was served
@@ -775,12 +810,34 @@ fn open_managed_audit_report(app_handle: tauri::AppHandle, url: tauri::Url) {
       let _ = existing.set_focus();
       return;
     }
-    let lang = app_handle.state::<AppState>().menu.lang();
+    let state = app_handle.state::<AppState>();
+    let lang = state.menu.lang();
+    let nav_port = Arc::clone(&state.sidecar_port);
+    let popup_port = Arc::clone(&state.sidecar_port);
     let _ = WebviewWindowBuilder::new(&app_handle, "audit-report", WebviewUrl::External(url))
       .title(lang.pick("安全审计报告 — Storage Agent", "Security Audit Report — Storage Agent"))
       .inner_size(1040.0, 820.0)
       .min_inner_size(720.0, 520.0)
       .center()
+      .on_navigation(move |target| {
+        let port = nav_port.load(Ordering::SeqCst);
+        if is_audit_report_url(target.as_str(), port)
+          || target.as_str().eq_ignore_ascii_case("about:blank")
+        {
+          true
+        } else {
+          open_external_url(target.as_str());
+          false
+        }
+      })
+      .on_new_window(move |target, _features| {
+        let port = popup_port.load(Ordering::SeqCst);
+        if !is_local_app_url(target.as_str(), port) {
+          open_external_url(target.as_str());
+        }
+        NewWindowResponse::Deny
+      })
+      .on_download(|_, _| false)
       .build();
   });
 }
@@ -956,7 +1013,7 @@ fn main() {
       if let Ok(mut boot_url) = app.state::<AppState>().boot_url.lock() {
         *boot_url = win.url().ok();
       }
-      run_engine_async(app.handle().clone());
+      let _ = run_engine_async(app.handle().clone());
 
       Ok(())
     })

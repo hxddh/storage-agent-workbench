@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static STATE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const MIN_LOGICAL_WIDTH: f64 = 960.0;
 pub const MIN_LOGICAL_HEIGHT: f64 = 640.0;
@@ -54,28 +59,41 @@ pub struct ClampedBounds {
   pub y: Option<f64>,
 }
 
-pub fn load_state(path: &Path) -> Option<WindowState> {
+fn load_state_unlocked(path: &Path) -> Option<WindowState> {
   let raw = fs::read_to_string(path).ok()?;
   serde_json::from_str::<WindowState>(&raw).ok()
 }
 
-pub fn save_state_atomic(path: &Path, state: &WindowState) -> std::io::Result<()> {
+fn save_state_atomic_unlocked(path: &Path, state: &WindowState) -> std::io::Result<()> {
   if let Some(parent) = path.parent() {
     fs::create_dir_all(parent)?;
   }
   let json = serde_json::to_string_pretty(state)
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-  let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+  let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+  let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
   fs::write(&tmp, json)?;
   fs::rename(&tmp, path)?;
   Ok(())
 }
 
+pub fn load_state(path: &Path) -> Option<WindowState> {
+  let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+  load_state_unlocked(path)
+}
+
+#[cfg(test)]
+pub fn save_state_atomic(path: &Path, state: &WindowState) -> std::io::Result<()> {
+  let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+  save_state_atomic_unlocked(path, state)
+}
+
 /// Changes one thing and keeps the rest.
 pub fn update_state(path: &Path, change: impl FnOnce(&mut WindowState)) {
-  let mut state = load_state(path).unwrap_or_default();
+  let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+  let mut state = load_state_unlocked(path).unwrap_or_default();
   change(&mut state);
-  let _ = save_state_atomic(path, &state);
+  let _ = save_state_atomic_unlocked(path, &state);
 }
 
 pub fn clamp_bounds_to_monitors(

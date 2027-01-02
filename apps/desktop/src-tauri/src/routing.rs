@@ -85,13 +85,70 @@ fn parse_http_url(url: &str) -> Option<ParsedHttpUrl<'_>> {
   })
 }
 
+fn parse_legacy_ipv4_part(part: &str) -> Option<u32> {
+  if part.is_empty() {
+    return None;
+  }
+  if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+    if hex.is_empty() {
+      return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+  } else if part.starts_with('0') && part.len() > 1 {
+    u32::from_str_radix(&part[1..], 8).ok()
+  } else {
+    part.parse::<u32>().ok()
+  }
+}
+
+fn parse_legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+  let parts: Vec<&str> = host.split('.').collect();
+  if parts.is_empty() || parts.len() > 4 {
+    return None;
+  }
+  let mut nums = Vec::with_capacity(parts.len());
+  for p in parts {
+    nums.push(parse_legacy_ipv4_part(p)?);
+  }
+  let combined = match nums.as_slice() {
+    [a] => *a,
+    [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
+    [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+    [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+      (a << 24) | (b << 16) | (c << 8) | d
+    }
+    _ => return None,
+  };
+  Some(std::net::Ipv4Addr::from(combined))
+}
+
 fn is_loopback_host(host: &str) -> bool {
-  let lower = host.to_ascii_lowercase();
-  lower == "localhost"
-    || lower == "[::1]"
-    || lower == "0.0.0.0"
-    || lower == "127.0.0.1"
-    || lower.starts_with("127.")
+  let lower = host.trim().to_ascii_lowercase();
+  let inner = lower
+    .strip_prefix('[')
+    .and_then(|s| s.strip_suffix(']'))
+    .unwrap_or(&lower);
+  let trimmed = inner.trim_end_matches('.');
+  if trimmed == "localhost" || trimmed.ends_with(".localhost") {
+    return true;
+  }
+  if let Ok(ip) = inner.parse::<std::net::IpAddr>() {
+    return match ip {
+      std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+      std::net::IpAddr::V6(v6) => {
+        if v6.is_loopback() || v6.is_unspecified() {
+          return true;
+        }
+        let segs = v6.segments();
+        if matches!(segs, [0, 0, 0, 0, 0, 0xffff | 0, _, _]) {
+          let v4 = std::net::Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+          return v4.is_loopback() || v4.is_unspecified();
+        }
+        false
+      }
+    };
+  }
+  parse_legacy_ipv4(inner).is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
 }
 
 pub fn is_local_app_url(url_str: &str, sidecar_port: u16) -> bool {
@@ -287,6 +344,15 @@ mod tests {
       "https://evil.example/?foo=1&token=sa_secret"
     ));
     assert!(!is_allowed_external_url("https://evil.example/\r\ncalc"));
+    // IPv6, IPv4-mapped IPv6, *.localhost, and legacy IPv4 loopback forms blocked
+    assert!(!is_allowed_external_url("http://[::ffff:127.0.0.1]:17420/"));
+    assert!(!is_allowed_external_url("http://[0:0:0:0:0:0:0:1]:17420/"));
+    assert!(!is_allowed_external_url("http://[::]:17420/"));
+    assert!(!is_allowed_external_url("http://sub.localhost:17420/"));
+    assert!(!is_allowed_external_url("http://2130706433/"));
+    assert!(!is_allowed_external_url("http://0x7f000001/"));
+    assert!(!is_allowed_external_url("http://0177.0.0.1/"));
+    assert!(!is_allowed_external_url("http://127.1/"));
   }
 
   fn serve_once(response: &'static str) -> (u16, std::thread::JoinHandle<()>) {
