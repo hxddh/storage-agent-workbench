@@ -1,5 +1,32 @@
 # Changelog
 
+## 69.0.0
+
+A full-stack reliability, security, and craft hardening release across the engine, write kernel, multi-cloud drivers, web workbench, macOS desktop app, and release pipeline.
+
+### Security & runtime
+
+- **Strict SSRF and policy hardening**: blocked IPv6 link-local `fe80::/10`, IPv4-mapped/NAT64 IPv6, COS host placeholder injection, and overly wide IPv4-mapped IPv6 CIDRs (`< /104`) in policy evaluation.
+- **Safer downloads, redaction, and subprocesses**: fixed 1-byte gzip stream peeking in ZIP downloads, hardened secret redaction patterns (OpenAI/Anthropic/GitHub/Bearer/PEM), hardened SQLite file permissions (`0600`) and connection limits, and fixed `eval-access.mjs` malformed CIDR / empty SCP / access-point policy evaluation.
+- **Risk detection**: KMS-to-AES256 encryption downgrades and >24h GET share links are now flagged as risky before execution.
+
+### Write kernel, goals & multi-cloud drivers
+
+- **TOCTOU & concurrency safety**: re-validates Goal Guard constraints at apply time, verifies lock heartbeat freshness, cleans up stale locks reliably, and fixes rollback handling for failed or partial plans.
+- **Goals & canonical identity**: escaped regex metacharacters in dotted bucket names, guarded invalid dates in growth calculations, and hardened canonical bucket identity matching across AWS, OSS, COS, and BOS.
+- **Drivers & monitoring**: fixed BOS region caching and redirect retries, improved Tencent Cloud Monitoring error handling, and hardened S3/OSS/COS pagination, upload abort, and lifecycle/encryption round-trips.
+
+### Agent, engines & workbench UI
+
+- **Agent & MCP**: sequential early steer delivery, clickable pending-approval badge when the Agent sidebar is collapsed, localized approval reasons and Lakehouse diagnostics, and stricter tool/SQL guards.
+- **Finder-grade UI & lifecycle**: scoped unsaved-draft prompts so independent views do not collide, paused/aborted hidden view scans and polling, eliminated 1-frame stale flashes when switching buckets, used `useLayoutEffect` in dialogs so `Escape` never misses a frame, added `bos://` URI navigation across the command palette and Markdown, clamped context submenus to viewport bounds, and upgraded type-ahead cycling.
+
+### macOS desktop & release CI
+
+- **Hardened Tauri shell**: enabled an explicit Content Security Policy, removed `disable-library-validation`, restricted `reveal_in_finder` strictly to session-tracked downloads, sandboxed the audit-report window's navigation/popups/downloads, strengthened loopback host checks against IPv6/legacy IPv4 bypasses, serialized `window-state.json` updates with a mutex and unique temp names, isolated sidecar process groups for clean shutdown, and added ephemeral port fallback.
+- **Menu polish**: aligned the English tab label to `Guard` and switched the Inspector shortcut to `⌘I` / `Ctrl+I` to avoid DevTools collisions.
+- **Release gate**: added headless Apple keychain partition configuration for codesigning and gated GitHub Releases on real MinIO + Versity Gateway server tests.
+
 ## 68.0.0
 
 Files work as they do in Finder, and everything is faster.

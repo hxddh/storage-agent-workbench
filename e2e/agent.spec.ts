@@ -138,7 +138,7 @@ test('says when an answer stopped early, and says nothing otherwise', async ({ p
   await expect(page.getByTestId('agent-notice')).toHaveCount(1)
   await agent.type('Short task')
   await agent.send(2, 'text', { delta: 'All of it.' })
-  await agent.finish(2, { stopReason: 'stop' })
+  await agent.finish(2)
   await expect(panel(page).getByText('All of it.')).toBeVisible()
   await expect(page.getByTestId('agent-notice')).toHaveCount(1)
 })
@@ -220,16 +220,16 @@ test('a step of a plan can be taken out before it is approved', async ({ page, a
   await agent.finish(1)
 })
 
-test('a command can be allowed for the session', async ({ page }) => {
-  await agent.ask('Run something')
+test('a session-grantable action can be allowed for the session', async ({ page }) => {
+  await agent.ask('Import a local connection')
   await agent.send(1, 'approval_request', {
     id: 'approval-2',
-    tool: 'run_shell',
-    reason: 'Run a command',
-    preview: 'ls -la',
-    sessionGrant: 'shell:ls',
+    tool: 'manage_connections',
+    reason: 'Import discovered credentials',
+    preview: 'import aws-default (us-east-1)',
+    sessionGrant: 'connections:import',
   })
-  await expect(card(page)).toContainText('ls -la')
+  await expect(card(page)).toContainText('import aws-default (us-east-1)')
   await button(page, 'allow-session').click()
   expect(await agent.decisions()).toEqual([{ id: 'approval-2', decision: 'allow-session' }])
   await agent.finish(1)

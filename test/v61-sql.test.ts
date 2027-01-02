@@ -243,7 +243,13 @@ describe('SQL safety', () => {
 })
 
 describe('inside a compiled binary', () => {
-  const hasBun = spawnSync('bun', ['--version']).status === 0
+  const bunCheck = spawnSync('bun', ['--version'], { encoding: 'utf8' })
+  const bunParts = (bunCheck.stdout || '').trim().split('.').map(Number)
+  const hasBun =
+    bunCheck.status === 0 &&
+    bunParts.length >= 3 &&
+    (bunParts[0]! > 1 ||
+      (bunParts[0] === 1 && (bunParts[1]! > 4 || (bunParts[1] === 4 && bunParts[2]! >= 5))))
 
   it.skipIf(!hasBun)('runs SQL when the app itself is the only executable', () => {
     const dir = mkdtempSync(join(tmpdir(), 'v61-sql-'))
