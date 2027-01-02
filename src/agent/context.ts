@@ -35,10 +35,13 @@ export function limitsFor(window = DEFAULT_WINDOW, overhead = 0) {
 export function modelMessages(session: SessionData): ModelMessage[] {
   const { summary, messages } = session
   if (!summary) return [...messages]
-  return [
-    { role: 'user', content: `[Summary of the conversation so far]\n${summary.text}` },
-    ...messages.slice(summary.upTo),
-  ]
+  const rest = messages.slice(summary.upTo)
+  const prefix = `[Summary of the conversation so far]\n${summary.text}`
+  const first = rest[0]
+  if (first?.role === 'user' && typeof first.content === 'string') {
+    return [{ role: 'user', content: `${prefix}\n\n${first.content}` }, ...rest.slice(1)]
+  }
+  return [{ role: 'user', content: prefix }, ...rest]
 }
 
 function clip(text: string): string {

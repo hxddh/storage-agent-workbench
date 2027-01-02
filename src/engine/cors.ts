@@ -151,13 +151,22 @@ export async function probeCors(
     const missing = requestHeaders.filter(
       (h) => !acah.includes(h.toLowerCase()) && !acah.includes('*'),
     )
-    const methods = acam.split(',').map((m) => m.trim())
+    const methods = acam
+      .split(',')
+      .map((m) => m.trim())
+      .filter(Boolean)
+    const safelistedMethod = method === 'GET' || method === 'HEAD' || method === 'POST'
+    const methodBlocked = acam
+      ? !methods.includes(method) && !methods.includes('*')
+      : !safelistedMethod
     const why = !acao
       ? 'missing Access-Control-Allow-Origin header'
       : acao !== '*' && acao !== origin
         ? `ACAO="${acao}" did not match "${origin}"`
-        : acam && !methods.includes(method) && !methods.includes('*')
-          ? `method ${method} is not allowed, only ${methods.join(', ')}`
+        : methodBlocked
+          ? acam
+            ? `method ${method} is not allowed, only ${methods.join(', ')}`
+            : `missing Access-Control-Allow-Methods header for ${method}`
           : missing.length > 0
             ? `request header(s) ${missing.join(', ')} not allowed`
             : resp.status < 200 || resp.status >= 300

@@ -5,6 +5,7 @@
  */
 import type { Risk, StepImpact } from '../change/types.js'
 import type { LifecycleRuleView, StorageDriver } from '../drivers/types.js'
+import { perPrefix } from '../goals/evaluate.js'
 import { bytesText } from '../goals/scope.js'
 import {
   archiveOverhead,
@@ -84,7 +85,7 @@ export async function lifecycleImpact(
   signal?: AbortSignal,
 ): Promise<{ notes: string[]; risks: Risk[]; impact: StepImpact }> {
   const deadline = Date.now() + TIME_LIMIT_MS
-  const active = rules.filter(
+  const active = rules.flatMap(perPrefix).filter(
     (r) =>
       r.status === 'Enabled' &&
       (r.transitions?.length ||
@@ -245,11 +246,13 @@ export async function lifecycleImpact(
         })
       } else notes.push(text)
 
-      const kept = (rule.expirationDays ?? Number.POSITIVE_INFINITY) - (days ?? 0)
-      if (minDays && kept < minDays) {
-        notes.push(
-          `${label} deletes objects ${kept} days after moving them to ${storageClass}, but ${minDays} days are billed.`,
-        )
+      if (minDays && days !== undefined && rule.expirationDays !== undefined) {
+        const kept = rule.expirationDays - days
+        if (kept < minDays) {
+          notes.push(
+            `${label} deletes objects ${kept} days after moving them to ${storageClass}, but ${minDays} days are billed.`,
+          )
+        }
       }
     }
     return { notes, risks, rule, matched, noFolder }

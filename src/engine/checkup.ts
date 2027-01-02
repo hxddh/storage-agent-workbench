@@ -60,6 +60,8 @@ const escaped = (s: string) => s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')
 
 /** What providers and SDKs put into messages about who asked for what. */
 const PRIVATE: Array<[RegExp, string]> = [
+  // AWS VPC endpoints and Alibaba PrivateLink endpoints carry private endpoint IDs.
+  [/\b(?:vpce-[0-9a-z-]+|ep-[0-9a-z-]+)(?:\.[a-z0-9-]+)*\.(?:vpce\.amazonaws\.com(?:\.cn)?|privatelink\.aliyuncs\.com)\b/gi, '<private endpoint>'],
   // A bucket in front of the address of its cloud.
   [
     /[a-z0-9][a-z0-9.-]*(?=\.(?:cos\.[a-z0-9-]+\.(?:myqcloud|tencentcos)\.|s3(?:[.-][a-z0-9-]+)*\.amazonaws\.|oss-[a-z0-9-]+\.aliyuncs\.|(?:s3\.)?[a-z-]+\.bcebos\.))/gi,
@@ -162,9 +164,11 @@ export async function checkConnection(driver: StorageDriver, bucket?: string): P
   }
 
   let name = bucket || driver.defaultBucket
+  if (name) add(name, '<bucket>')
   await attempt('List buckets', async () => {
     const buckets = await driver.listBuckets()
     name ||= buckets[0]?.name
+    if (name) add(name, '<bucket>')
     for (const b of buckets) if (b.name !== name) add(b.name, '<other bucket>')
     return `${buckets.length} found`
   })

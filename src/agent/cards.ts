@@ -43,20 +43,24 @@ export interface InsightCard {
 export type AgentActionCard = ChangeCard | FixCard | SqlCard | InsightCard
 
 const SEVERITIES = ['critical', 'high', 'medium', 'info']
+const severityRank = (s: string) => {
+  const i = SEVERITIES.indexOf(s)
+  return i < 0 ? 99 : i
+}
 
 export function cardsFromToolResult(
   tool: string,
   input: unknown,
   output: string,
 ): AgentActionCard[] {
-  if (tool !== 'inspect_storage' && tool !== 'propose_change') return []
+  if (tool !== 'inspect_storage' && tool !== 'propose_change' && tool !== 'propose_goal') return []
   let out: Record<string, unknown>
   try {
     out = JSON.parse(output) as Record<string, unknown>
   } catch {
     return []
   }
-  if (tool === 'propose_change') {
+  if (tool === 'propose_change' || tool === 'propose_goal') {
     return typeof out.id === 'string' ? [{ kind: 'change', changeId: out.id }] : []
   }
   const inp = (input ?? {}) as Record<string, unknown>
@@ -91,20 +95,54 @@ export function cardsFromToolResult(
       },
     ]
   }
-  if (inp.operation === 'audit' && Array.isArray(out.buckets)) {
-    return (out.buckets as Array<{ findings?: Array<Record<string, unknown>> }>)
-      .flatMap((b) => b.findings ?? [])
-      .filter((f) => typeof f.fix === 'string' && typeof f.bucket === 'string')
-      .sort((a, b) => SEVERITIES.indexOf(str(a.severity)) - SEVERITIES.indexOf(str(b.severity)))
+  if (inp.operation === 'audit') {
+    const rawFindings: Array<{
+      bucket: string
+      fix: FixId
+      code: string
+      title: string
+      severity: string
+    }> = []
+    if (Array.isArray(out.buckets)) {
+      for (const b of out.buckets as Array<{ findings?: Array<Record<string, unknown>> }>) {
+        for (const f of b.findings ?? []) {
+          if (typeof f.fix === 'string' && typeof f.bucket === 'string') {
+            rawFindings.push({
+              bucket: f.bucket,
+              fix: f.fix as FixId,
+              code: str(f.code),
+              title: str(f.title),
+              severity: str(f.severity),
+            })
+          }
+        }
+      }
+    } else if (Array.isArray(out.findings)) {
+      for (const f of out.findings as Array<Record<string, unknown>>) {
+        if (typeof f.fix !== 'string') continue
+        const buckets = Array.isArray(f.buckets)
+          ? (f.buckets as unknown[]).filter((x): x is string => typeof x === 'string')
+          : typeof f.bucket === 'string'
+            ? [f.bucket]
+            : []
+        if (buckets[0]) {
+          rawFindings.push({
+            bucket: buckets[0],
+            fix: f.fix as FixId,
+            code: str(f.code),
+            title: str(f.title),
+            severity: str(f.severity),
+          })
+        }
+      }
+    }
+    return rawFindings
+      .sort((a, b) => severityRank(a.severity) - severityRank(b.severity))
       .slice(0, 3)
       .map((f) => ({
         kind: 'fix',
         connectionId: at.connectionId,
-        bucket: str(f.bucket),
-        fix: f.fix as FixId,
-        code: str(f.code),
-        title: str(f.title),
-        severity: str(f.severity),
+        ...f,
       }))
   }
   return []

@@ -372,7 +372,7 @@ export function decodeRoaringBitmap32(buf: Uint8Array): Set<number> | null {
         if (start + len > 65536) return null
         for (let k = 0; k < len; k++) {
           result.add(high + start + k)
-          if (++ops >= ROARING_MAX_ELEMENTS || result.size >= ROARING_MAX_ELEMENTS) return result
+          if (++ops >= ROARING_MAX_ELEMENTS || result.size >= ROARING_MAX_ELEMENTS) return null
         }
       }
       off = pos
@@ -381,7 +381,7 @@ export function decodeRoaringBitmap32(buf: Uint8Array): Set<number> | null {
       for (let j = 0; j < hdr.card; j++) {
         result.add(high + view.getUint16(pos, true))
         pos += 2
-        if (++ops >= ROARING_MAX_ELEMENTS || result.size >= ROARING_MAX_ELEMENTS) return result
+        if (++ops >= ROARING_MAX_ELEMENTS || result.size >= ROARING_MAX_ELEMENTS) return null
       }
       off = pos
     } else {
@@ -391,7 +391,7 @@ export function decodeRoaringBitmap32(buf: Uint8Array): Set<number> | null {
         while (b !== 0) {
           const tz = Math.clz32(b & -b) ^ 31
           result.add(high + byteIdx * 8 + tz)
-          if (++ops >= ROARING_MAX_ELEMENTS || result.size >= ROARING_MAX_ELEMENTS) return result
+          if (++ops >= ROARING_MAX_ELEMENTS || result.size >= ROARING_MAX_ELEMENTS) return null
           b &= b - 1
         }
       }
@@ -1136,6 +1136,9 @@ async function readLanceManifest(
   counter: LanceInspectCounter,
   checkAbort: () => void,
 ): Promise<ParsedLanceManifest> {
+  if (latest.size <= 0) {
+    throw new MetadataIncompleteError('unreadable', `${latest.key} is empty (0 bytes)`)
+  }
   if (latest.size > MAX_MANIFEST_BYTES) {
     throw new MetadataIncompleteError('too-large', `${latest.key} is ${latest.size} bytes`)
   }
@@ -1143,7 +1146,14 @@ async function readLanceManifest(
   for (let attempt = 0; attempt < 3; attempt++) {
     checkAbort()
     counter.getCalls++
+    const expected = latest.size - start
     const buf = await driver.getObjectRange(bucket, latest.key, start, latest.size - 1)
+    if (buf.byteLength < expected) {
+      throw new MetadataIncompleteError(
+        'unreadable',
+        `${latest.key}: short read (${buf.byteLength} of ${expected} bytes)`,
+      )
+    }
     const res = parseLanceManifestSlice(buf, start)
     if (res.ok) return res.manifest
     if (res.needsRangeFrom === undefined || res.needsRangeFrom >= start) {

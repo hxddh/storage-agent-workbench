@@ -22,7 +22,12 @@ if (!archive) {
 const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
 const isWindows = process.platform === 'win32'
 const work = mkdtempSync(join(tmpdir(), 'sagent-smoke-'))
-const env = { ...process.env, SAGENT_HOME: join(work, 'data'), SAGENT_INSTALL_DIR: join(work, 'bin') }
+const env = {
+  ...process.env,
+  SAGENT_HOME: join(work, 'data'),
+  SAGENT_INSTALL_DIR: join(work, 'bin'),
+  SAGENT_NO_MODIFY_PATH: '1',
+}
 for (const k of Object.keys(env)) if (/^AWS_/i.test(k)) delete env[k]
 env.HOME = work
 env.USERPROFILE = work

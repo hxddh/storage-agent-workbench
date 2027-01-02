@@ -109,14 +109,22 @@ export async function findDatedFolders(
       deadline - Date.now(),
       signal,
     )
+    const folders = page.folders
+      .filter((e) => e.key !== prefix)
+      .map((e) => ({
+        key: e.key,
+        name: e.key.slice(prefix.length).replace(/\/$/, ''),
+        isFolder: true,
+      }))
+    const files = page.objects
+      .filter((e) => e.key !== prefix)
+      .map((e) => ({
+        key: e.key,
+        name: e.key.slice(prefix.length).replace(/\/$/, ''),
+        isFolder: e.key.endsWith('/'),
+      }))
     return {
-      names: [...page.folders, ...page.objects]
-        .filter((e) => e.key !== prefix)
-        .map((e) => ({
-          key: e.key,
-          name: e.key.slice(prefix.length).replace(/\/$/, ''),
-          isFolder: e.key.endsWith('/'),
-        })),
+      names: [...folders, ...files],
       truncated: page.truncated,
     }
   }
@@ -145,12 +153,19 @@ export async function findDatedFolders(
     let oldest = past[0]
     let newest = past.at(-1)
     if (!oldest || !newest) return undefined
-    // 2023/12/27/: two more steps to the oldest day.
+    // 2023/12/27/: two more steps to the oldest day. Skip empty oldest year folders if later years exist.
     let since = oldest.date
     let until: string | undefined = newest.date
+    let oldestIdx = 0
     while (oldest.isFolder && since.length < 10) {
       const inside = await parts(oldest.key, since)
       if (inside.length === 0) {
+        if (since.length === 4 && oldestIdx + 1 < past.length) {
+          oldestIdx++
+          oldest = past[oldestIdx]!
+          since = oldest.date
+          continue
+        }
         // users/2001/ is a number, unless something says that it is a year.
         if (since.length === 4 && !oldest.name.includes('=')) return undefined
         break
@@ -165,10 +180,16 @@ export async function findDatedFolders(
       }
       if (!oldest.key.endsWith('/')) break
     }
-    if (truncated && group.at(-1)!.key === names.at(-1)!.key) {
+    const lastFolderKey = names.filter((n) => n.isFolder).at(-1)?.key
+    const lastFileKey = names.filter((n) => !n.isFolder).at(-1)?.key
+    const groupTail = group.at(-1)!
+    const atPageEnd = groupTail.isFolder
+      ? groupTail.key === lastFolderKey
+      : groupTail.key === lastFileKey
+    if (truncated && atPageEnd) {
       // The newest names are on some later page. The names of this month are asked for directly.
       until = undefined
-      const text = FULL.exec(group.at(-1)!.name)
+      const text = FULL.exec(groupTail.name)
       if (text) {
         const month = now.toISOString().slice(0, 7)
         const page = await list(`${folder}${start}${month.replace('-', text[2]!)}`)

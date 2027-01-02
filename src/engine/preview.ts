@@ -2,6 +2,7 @@
  * Object previews: Parquet, CSV, TSV and JSONL as tables, text and JSON as their exact source text,
  * images inline, anything else as hex. Reads are bounded and every cut is reported.
  */
+import { gunzipSync } from 'node:zlib'
 import type { ContentInfo, StorageDriver } from '../drivers/types.js'
 import {
   assertUnchanged,
@@ -246,18 +247,33 @@ export async function previewObject(
 
   if (imageExt || stat.contentType?.startsWith('image/')) {
     const cap = Math.min(stat.size, MAX_IMAGE_BYTES)
-    const bytes =
+    const rawBytes =
       start && start.bytes.byteLength >= cap
         ? start.bytes
         : cap > 0
           ? await driver.getObjectRange(bucket, key, 0, cap - 1)
           : new Uint8Array(0)
-    const contentType = stat.contentType || IMAGE_TYPES[imageExt ?? 'jpg']!
-    const truncated = bytes.byteLength < stat.size
+    const contentType = stat.contentType?.startsWith('image/')
+      ? stat.contentType
+      : IMAGE_TYPES[imageExt ?? 'jpg']!
+    let bytes = rawBytes
+    let truncated = rawBytes.byteLength < stat.size
+    const warnings: string[] = []
+    if (
+      contentType.includes('svg') &&
+      (stat.contentEncoding === 'gzip' || (rawBytes[0] === 0x1f && rawBytes[1] === 0x8b))
+    ) {
+      try {
+        bytes = gunzipSync(rawBytes, { maxOutputLength: MAX_IMAGE_BYTES })
+      } catch {
+        warnings.push('The compressed SVG could not be decompressed cleanly.')
+      }
+    }
+    if (truncated) warnings.push('Only the first 4 MiB were read, so the image is incomplete.')
     return {
       kind: 'image',
       ...base,
-      warnings: truncated ? ['Only the first 4 MiB were read, so the image is incomplete.'] : [],
+      warnings,
       contentType,
       dataUrl: `data:${contentType};base64,${Buffer.from(bytes).toString('base64')}`,
       truncated,

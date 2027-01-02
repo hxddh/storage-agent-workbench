@@ -2,13 +2,15 @@
  * `sagent mcp`: the same reads and the same proposals the built-in agent has, for any MCP client.
  * A proposal lands in the shared change queue; only a person, in the workbench or CLI, can apply it.
  */
+import { statSync } from 'node:fs'
+import { join } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { getDriver } from './drivers/registry.js'
 import { APP_VERSION } from './generated/assets.js'
 import { assertAllowed, loadDenyRules } from './safety/policy.js'
 import { redactSecrets } from './safety/redact.js'
+import { getHomeDir } from './state/db.js'
 import { toolArgs } from './tools/args.js'
 import { skillText } from './tools/index.js'
 import { INSPECT_DESCRIPTION, inspectArgs, inspectStorage } from './tools/inspect.js'
@@ -42,7 +44,24 @@ export function createMcpServer(cwd: string): McpServer {
         'Object storage of the person, by connection. Call inspect_storage with operation=connections for the names and providers; without a "connection", tools use the default one. Changes are only proposed: a person applies them.',
     },
   )
-  const deny = loadDenyRules()
+  let cachedPolicyPath = ''
+  let cachedMtime = -1
+  let cachedDeny = loadDenyRules()
+  const currentDeny = (): RegExp[] => {
+    const path = join(getHomeDir(), 'policy.json')
+    let mtime = -2
+    try {
+      mtime = statSync(path).mtimeMs
+    } catch {
+      mtime = -2
+    }
+    if (path !== cachedPolicyPath || mtime !== cachedMtime) {
+      cachedDeny = loadDenyRules()
+      cachedPolicyPath = path
+      cachedMtime = mtime
+    }
+    return cachedDeny
+  }
 
   server.registerTool(
     'inspect_storage',
@@ -53,7 +72,7 @@ export function createMcpServer(cwd: string): McpServer {
     },
     (input, { signal }) =>
       reply(async () => {
-        assertAllowed(deny, 'inspect_storage', input, cwd)
+        assertAllowed(currentDeny(), 'inspect_storage', input, cwd)
         return toolText(await inspectStorage(input, { cwd, signal }), input.offset)
       }),
   )
@@ -68,11 +87,15 @@ export function createMcpServer(cwd: string): McpServer {
     },
     (input, { signal }) =>
       reply(async () => {
+        const deny = currentDeny()
         const { change, leftOut } = await propose(input, 'mcp', {
           signal,
           allow: (steps) => assertAllowed(deny, 'propose_change', steps),
         })
-        const demo = input.steps.some((s) => getDriver(s.connection).id === 'sandbox')
+        const demo =
+          change.op.kind === 'plan'
+            ? change.op.steps.some((s) => s.connectionId === 'sandbox')
+            : change.connectionId === 'sandbox'
         return toolText({
           ...leftOut,
           ...changeForModel(change),
@@ -90,7 +113,7 @@ export function createMcpServer(cwd: string): McpServer {
     },
     (input) =>
       reply(() => {
-        assertAllowed(deny, 'propose_goal', input)
+        assertAllowed(currentDeny(), 'propose_goal', input)
         const change = proposeGoalFrom(input, 'mcp')
         return toolText({
           ...changeForModel(change),

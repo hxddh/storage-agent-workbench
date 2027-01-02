@@ -448,18 +448,31 @@ export class S3StorageDriver implements StorageDriver {
           // Cloud Monitor wants the account id, which is what BOS gives as the owner. A key may be
           // allowed to list buckets but not to read their ACL.
           const send = { abortSignal: signal }
-          const region = (await this.regionOf(bucket)) ?? this.region
+          let region = this.regions.get(bucket) ?? this.region
           const { Owner } = await this.clientFor(region)
             .send(new GetBucketAclCommand({ Bucket: bucket }), send)
             .catch(async (err) => {
               if (signal?.aborted) throw err
+              const redirected = regionIn(err)
+              if (redirected && redirected !== region) {
+                region = redirected
+                this.regions.set(bucket, redirected)
+                const retry = await this.clientFor(redirected)
+                  .send(new GetBucketAclCommand({ Bucket: bucket }), send)
+                  .catch(() => null)
+                if (retry?.Owner?.ID) return retry
+              }
               const list = await this.client
                 .send(new ListBucketsCommand({}), send)
                 .catch(() => null)
               if (!list?.Buckets?.some((b) => b.Name === bucket)) throw err
+              for (const b of list.Buckets || []) {
+                if (b.Name && b.BucketRegion) this.regions.set(b.Name, b.BucketRegion)
+              }
               return list
             })
           if (!Owner?.ID) throw new Error('BOS did not say which account owns this bucket.')
+          region = this.regions.get(bucket) ?? region
           return bosBucketTotals(profile, region, Owner.ID, bucket, { signal })
         }
         this.probes = (bucket) => {

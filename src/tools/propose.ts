@@ -77,7 +77,7 @@ const stepShape = {
 export const proposeShape = {
   goal: z.string().min(1),
   reason: z.string().optional(),
-  steps: z.array(toolArgs(stepShape)).min(1).max(100),
+  steps: z.array(toolArgs(stepShape)).min(1).max(20),
 }
 
 export const proposeArgs = toolArgs(proposeShape)

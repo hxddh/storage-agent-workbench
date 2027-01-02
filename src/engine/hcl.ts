@@ -402,10 +402,15 @@ function renderSection(bucket: string, section: ConfigSection, value: unknown): 
     }
     case 'referer':
       return refuse('AWS has no referer section')
-    case 'acl':
+    case 'acl': {
+      const acl = String(value ?? '')
+      if (!/^(?:private|public-read|public-read-write|authenticated-read)$/.test(acl)) {
+        return refuse(`unsupported canned ACL "${acl}"`)
+      }
       return resource('aws_s3_bucket_acl', bucket, {
-        attrs: [['acl', hclString(String(value))]],
+        attrs: [['acl', hclString(acl)]],
       })
+    }
   }
 }
 

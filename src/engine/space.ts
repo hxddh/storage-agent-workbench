@@ -128,7 +128,16 @@ export class UsageTotals {
   }
 
   setState(folder: string, state: ReadState) {
-    this.addFolder(folder).state = state
+    const entry = this.folders.get(folder)
+    if (entry) {
+      entry.state = state
+      return
+    }
+    if (this.folders.size < MAX_FOLDERS_TRACKED) {
+      this.addFolder(folder).state = state
+    } else if (state !== 'complete' && this.other.state !== 'unreadable') {
+      this.other.state = state
+    }
   }
 
   /** Bounds memory: the smaller half moves to "(other)". */
@@ -441,8 +450,10 @@ async function readFolder(
     l.state !== 'open' ? l.state : here.state === 'unreadable' ? 'unreadable' : 'stopped'
   const all = [here, ...objectListings]
   const done = inOrder ? objectListings[0]!.state === 'complete' : all.every(isComplete)
-  const state: ReadState =
-    here.state === 'unreadable' ? 'unreadable' : done ? 'complete' : 'stopped'
+  const allUnread =
+    here.state === 'unreadable' ||
+    (objectListings.length > 0 && objectListings.every((l) => l.state === 'unreadable'))
+  const state: ReadState = allUnread ? 'unreadable' : done ? 'complete' : 'stopped'
   for (const name of names) {
     // In key order, every folder before the last key was read to its end.
     const passed =

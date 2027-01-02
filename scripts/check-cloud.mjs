@@ -148,7 +148,7 @@ const ruleRoundTrip = async (section, valueWith) => {
     if (restored) error ??= new Error('The new rule was not there after it was written.')
     else if (!error) {
       try {
-        await finish((await kernel.proposeUndo(id, 'human')).id)
+        await finish((await kernel.proposeUndo(id, { actor: 'human' })).id)
       } catch (err) {
         error = new Error(`Undo did not work. ${shared.providerWords(err)}`)
       }

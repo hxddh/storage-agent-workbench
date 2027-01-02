@@ -19,8 +19,9 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const root = resolve(new URL('..', import.meta.url).pathname)
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const args = process.argv.slice(2)
 const mode = args[0]
 const rest = args.slice(1)
@@ -162,8 +163,17 @@ function runPrStage() {
     return
   }
 
-  run('git', ['add', '-A'])
-  const status = capture('git', ['status', '--porcelain'])
+  const releaseStageFiles = [...versionFiles, 'src/generated/assets.ts', 'CHANGELOG.md']
+  const existingStageFiles = releaseStageFiles.filter((f) => {
+    try {
+      readFileSync(resolve(root, f))
+      return true
+    } catch {
+      return false
+    }
+  })
+  run('git', ['add', '--', ...existingStageFiles])
+  const status = capture('git', ['diff', '--cached', '--name-only'])
   if (status) {
     run('git', ['commit', '-m', `release: ${tagName}`])
   }

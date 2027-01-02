@@ -17,6 +17,8 @@
  */
 import { readFileSync } from 'node:fs'
 import { BlockList, isIP } from 'node:net'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const ALL_USERS_URI = 'http://acs.amazonaws.com/groups/global/AllUsers'
 const AUTH_USERS_URI = 'http://acs.amazonaws.com/groups/global/AuthenticatedUsers'
@@ -132,6 +134,10 @@ function resolveKey(key, ctx) {
       const user = /:user\/(?:.*\/)?([^/]+)$/.exec(arn || '')
       return user ? [user[1]] : undefined
     }
+    case 's3:dataaccesspointarn':
+      return values(req.accessPointArn)
+    case 's3:dataaccesspointaccount':
+      return values(req.accessPointArn ? parseArn(req.accessPointArn).accountId : undefined)
   }
   if (k in REQUIRED_KEYS) {
     const field = REQUIRED_KEYS[k]
@@ -182,10 +188,13 @@ function matchPattern(pattern, value, ctx) {
 // ---------------------------------------------------------------------------------------------
 
 function matchIp(cidr, ip) {
-  const [net, prefixText] = String(cidr).split('/')
+  const parts = String(cidr).split('/')
+  if (parts.length > 2) return null
+  const [net, prefixText] = parts
   const netVersion = isIP(net)
   const ipVersion = isIP(ip)
   if (!netVersion || !ipVersion) return null
+  if (prefixText !== undefined && !/^\d+$/.test(prefixText)) return null
   if (netVersion !== ipVersion) return false
   const prefix = prefixText === undefined ? (netVersion === 6 ? 128 : 32) : Number(prefixText)
   try {
@@ -458,7 +467,10 @@ function mergePolicies(evs) {
 function evalScps(raw, label, ctx, action, resource) {
   const evaluate = (policy) => evalPolicy(policy, label, ctx, action, resource, false)
   if (!Array.isArray(raw)) return [evaluate(raw)]
-  if (raw.some(Array.isArray)) return raw.map((level) => mergePolicies(toArr(level).map(evaluate)))
+  if (raw.length === 0) return []
+  if (raw.some(Array.isArray)) {
+    return raw.filter((level) => toArr(level).length > 0).map((level) => mergePolicies(toArr(level).map(evaluate)))
+  }
   const merged = mergePolicies(raw.map(evaluate))
   // A policy that only denies is never alone on its level, or that level would block everything.
   const allowing = raw.filter((p) => readPolicy(p, label, ctx)?.some((st) => st?.Effect === 'Allow'))
@@ -534,6 +546,12 @@ function decide(req, state, ctx, optimistic) {
   const isBucketAction = BUCKET_ACTION_RE.test(action)
   const bucketArn = `arn:${partitionOf(req, state)}:s3:::${req.bucket}`
   const resourceArn = req.key && !isBucketAction ? `${bucketArn}/${req.key}` : bucketArn
+  const accessPointTarget = req.accessPointArn
+    ? req.key && !isBucketAction
+      ? `${req.accessPointArn}/object/${req.key}`
+      : req.accessPointArn
+    : undefined
+  const identityTarget = accessPointTarget || resourceArn
 
   let explicitDeny = null
   const add = (layer, effect, reason) => {
@@ -578,8 +596,8 @@ function decide(req, state, ctx, optimistic) {
     }
     const evaluated =
       field === 'scpPolicy'
-        ? evalScps(state[field], label, ctx, action, resourceArn)
-        : [evalPolicy(state[field], label, ctx, action, resourceArn, hasPrincipal)]
+        ? evalScps(state[field], label, ctx, action, identityTarget)
+        : [evalPolicy(state[field], label, ctx, action, identityTarget, hasPrincipal)]
     for (const ev of evaluated) {
       // Within one account a grant to the exact user or session is not limited by an implicit
       // deny in a boundary, and a grant to the exact session not by one in a session policy.
@@ -596,8 +614,8 @@ function decide(req, state, ctx, optimistic) {
       else if (exempt) add(label, 'NEUTRAL', `${label} does not limit this direct bucket policy grant.`)
       else {
         capBlocked = true
-        add(label, ev.allow === null ? 'UNKNOWN' : 'BLOCKED', `${label} does not allow ${action} on ${resourceArn}.`)
-        minimalFixes.push(`Add Allow for ${action} on ${resourceArn} in ${label}.`)
+        add(label, ev.allow === null ? 'UNKNOWN' : 'BLOCKED', `${label} does not allow ${action} on ${identityTarget}.`)
+        minimalFixes.push(`Add Allow for ${action} on ${identityTarget} in ${label}.`)
       }
     }
   }
@@ -655,8 +673,7 @@ function decide(req, state, ctx, optimistic) {
     if (state.accessPointPolicy === undefined) {
       if (!missing('accessPointPolicy', 'the request goes through an access point.')) capBlocked = true
     } else if (state.accessPointPolicy !== null) {
-      const target = req.key && !isBucketAction ? `${req.accessPointArn}/object/${req.key}` : req.accessPointArn
-      const ev = evalPolicy(state.accessPointPolicy, 'Access Point Policy', ctx, action, target, true)
+      const ev = evalPolicy(state.accessPointPolicy, 'Access Point Policy', ctx, action, accessPointTarget, true)
       if (ev.deny) add('Access Point Policy', 'EXPLICIT_DENY', `Explicitly denied by the access point policy (${name(ev.denySid)}).`)
       else if (no(ev.deny) || !yes(ev.allow)) {
         capBlocked = true
@@ -761,7 +778,7 @@ function decide(req, state, ctx, optimistic) {
       identityAllows = true
       add(label, 'ALLOW', 'The account root user needs no IAM policy.')
     } else {
-      const ev = evalIdentity(action, resourceArn)
+      const ev = evalIdentity(action, identityTarget)
       if (ev.deny) add(label, 'EXPLICIT_DENY', `Explicitly denied by IAM identity policy (${name(ev.denySid)}).`)
       else if (no(ev.deny)) {
         capBlocked = true
@@ -913,7 +930,7 @@ export function evaluateAccess(request, state) {
 }
 
 // CLI entrypoint
-if (process.argv[1]?.endsWith('eval-access.mjs') && import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const idx = process.argv.indexOf('--input')
   const raw = idx >= 0 && process.argv[idx + 1] ? readFileSync(process.argv[idx + 1], 'utf8') : readFileSync(0, 'utf8')
   const parsed = JSON.parse(raw)

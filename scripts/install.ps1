@@ -83,13 +83,21 @@ try {
   }
   if ($HadOld) { Remove-Item -Path $OldExe -Force -ErrorAction SilentlyContinue }
 
-  $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-  $PathParts = if ($UserPath) { $UserPath -split ";" } else { @() }
-  if ($PathParts -notcontains $InstallDir) {
-    $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-    $env:Path = "$InstallDir;$env:Path"
-    Write-Host "Added $InstallDir to your User PATH."
+  if ($env:SAGENT_NO_MODIFY_PATH -ne "1") {
+    $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    try {
+      $RawUserPath = $EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      $ValueKind = try { $EnvKey.GetValueKind("Path") } catch { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+      $PathParts = if ($RawUserPath) { $RawUserPath -split ";" | Where-Object { $_ } } else { @() }
+      if ($PathParts -notcontains $InstallDir) {
+        $NewPath = if ($RawUserPath) { "$RawUserPath;$InstallDir" } else { $InstallDir }
+        $EnvKey.SetValue("Path", $NewPath, $ValueKind)
+        $env:Path = "$InstallDir;$env:Path"
+        Write-Host "Added $InstallDir to your User PATH."
+      }
+    } finally {
+      if ($EnvKey) { $EnvKey.Close() }
+    }
   }
 
   Write-Host ""

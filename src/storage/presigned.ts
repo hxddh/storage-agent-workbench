@@ -36,7 +36,7 @@ export function isLikelyPresignedUrl(text: string): boolean {
   const s = text.trim()
   if (!/^https?:\/\/\S+$/i.test(s) || /\s/.test(s)) return false
   if (/[?&]authorization=bce-auth-v/i.test(s)) return true
-  return /[?&](?:X-Amz-Signature|X-Amz-Algorithm|X-Goog-Signature|X-Goog-Algorithm|Signature|OSSAccessKeyId|x-oss-signature|q-signature)=/i.test(
+  return /[?&](?:X-Amz-Signature|X-Amz-Algorithm|X-Goog-Signature|X-Goog-Algorithm|Signature|OSSAccessKeyId|x-oss-signature|x-oss-signature-version|q-signature|q-sign-algorithm)=/i.test(
     s,
   )
 }
@@ -183,7 +183,15 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
       }
       if (Number.isFinite(expSec)) {
         expiresInSeconds = expSec
-        if (expSec > 604_800) {
+        if (expSec <= 0) {
+          status = 'expired'
+          issues.push({
+            severity: 'critical',
+            code: 'INVALID_EXPIRES',
+            message: `Expires (${expSec}s) must be greater than 0.`,
+            fix: 'Set expires to a positive number of seconds between 1 and 604800.',
+          })
+        } else if (expSec > 604_800) {
           issues.push({
             severity: 'critical',
             code: 'EXPIRES_EXCEEDS_7_DAYS',
@@ -194,7 +202,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
         const expMs = parsedDate.getTime() + expSec * 1000
         expiresAt = toIso(expMs)
         const deltaSec = (expMs - now.getTime()) / 1000
-        if (deltaSec <= 0) {
+        if (expSec > 0 && deltaSec <= 0) {
           status = 'expired'
           humanTimeDelta = `expired ${formatDuration(-deltaSec)} ago`
           issues.push({
@@ -203,7 +211,7 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
             message: `Presigned URL ${humanTimeDelta} (expired at ${expiresAt}).`,
             fix: 'Generate a fresh presigned URL (remember STS role credentials cap effective TTL to role session remaining lifetime).',
           })
-        } else if (status !== 'not-yet-valid') {
+        } else if (expSec > 0 && status !== 'not-yet-valid') {
           status = 'active'
           humanTimeDelta = `valid for ${formatDuration(deltaSec)}`
         }
@@ -225,7 +233,9 @@ export function explainPresignedUrl(rawUrl: string, now = new Date()): Presigned
     const hostRegionMatch =
       scheme === 'oss-v4'
         ? /(?:^|\.)oss-(?!accelerate)([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$/i.exec(u.hostname)
-        : /\.s3[.-]([a-z]{2}-[a-z]+-\d)\.amazonaws\.com$/i.exec(u.hostname)
+        : /(?:^|\.)s3(?:-(?:fips|accesspoint))?(?:\.dualstack)?[.-]([a-z]{2}(?:-[a-z]+)+-\d)\.amazonaws\.com(?:\.cn)?$/i.exec(
+            u.hostname,
+          )
     if (hostRegionMatch && region && hostRegionMatch[1]!.toLowerCase() !== region.toLowerCase()) {
       issues.push({
         severity: 'critical',

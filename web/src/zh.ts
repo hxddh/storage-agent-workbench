@@ -1732,6 +1732,27 @@ const TEXT: Array<[en: string, zh: string]> = [
     'The bucket ACL has grants of its own, which would be lost. Edit it in the provider console.',
     '桶的 ACL 含有自定义授权，在这里修改会丢失它们。请到云厂商控制台修改。',
   ],
+  [
+    'The original disappeared while it was copied. The copy was left at the destination.',
+    '原对象在拷贝过程中消失，目标位置的副本已保留。',
+  ],
+  ['Nothing to copy.', '没有需要拷贝的对象。'],
+  ['Default encryption changes from {} to {}.', '默认加密将从 $1 改为 $2。'],
+  [
+    'Anyone with this link can download "{}" for more than 24 hours ({} hours).',
+    '拿到这个链接的人在超过 24 小时（$2 小时）内都可以下载 "$1"。',
+  ],
+  [
+    'Inventory manifest {} exceeds the {} MiB size limit.',
+    '清单文件 $1 超过了 $2 MiB 的大小上限。',
+  ],
+  ['The compressed SVG could not be decompressed cleanly.', '这个压缩 SVG 无法完整解压。'],
+  ['Invalid imported connection name "{}".', '导入的连接名称 "$1" 无效。'],
+  ['Expires ({}s) must be greater than 0.', '有效期（$1 秒）必须大于 0。'],
+  [
+    'Set expires to a positive number of seconds between 1 and 604800.',
+    '请将有效期设为 1 到 604800 之间的正整数秒。',
+  ],
 ]
 
 /** These fit many sentences, so they come last, and only for a single sentence. */

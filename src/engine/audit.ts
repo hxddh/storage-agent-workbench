@@ -18,7 +18,7 @@ import type {
   StorageDriver,
 } from '../drivers/types.js'
 import { APP_VERSION } from '../generated/assets.js'
-import { covers, ruleText } from '../goals/scope.js'
+import { covers, exceptionsFor, ruleText } from '../goals/scope.js'
 import { dismissals, listGoals, placeOf } from '../goals/store.js'
 import type { GoalRule } from '../goals/types.js'
 import { minimumBillableBytes } from '../storage/cost.js'
@@ -661,7 +661,12 @@ function markFindings(driver: StorageDriver, buckets: AuditedBucket[]): void {
   for (const b of buckets) {
     for (const f of b.findings) {
       const same = goalKindOf(f.code)
-      const goal = goals.find((g) => same(g.rule) && covers(g, driver.id, b.bucket))
+      const goal = goals.find(
+        (g) =>
+          same(g.rule) &&
+          covers(g, driver.id, b.bucket) &&
+          !exceptionsFor(g, driver.id, b.bucket).some((e) => !e.prefix),
+      )
       if (goal) f.goal = ruleText(goal.rule)
       if (hidden.has(`${b.bucket}\0${f.code}`)) f.dismissed = true
     }
@@ -904,14 +909,13 @@ export function renderAuditHtml(report: AuditReport): string {
   const rows = report.buckets
     .flatMap((b) => {
       const name = `<td><code>${esc(b.bucket)}</code><div class="sub">${esc(b.status === 'failed' ? 'not read' : sampleText(b))}</div>${b.unsupported.length > 0 ? `<div class="sub">${esc(unsupportedText(b))}</div>` : ''}</td>`
-      if (b.findings.length === 0) {
+      const visible = b.findings.filter((x) => !x.dismissed)
+      if (visible.length === 0) {
         return [
           `<tr data-sev="pass">${name}<td class="sev pass">PASS</td><td>${esc(passText(b))}</td><td></td></tr>`,
         ]
       }
-      return b.findings
-        .filter((x) => !x.dismissed)
-        .map((f) => {
+      return visible.map((f) => {
           const unread = f.code === 'AUDIT_COVERAGE_INCOMPLETE'
           const sev = unread ? 'unread' : f.severity
           return `<tr data-sev="${sev}">${name}<td class="sev ${sev}">${unread ? 'NOT READ' : f.severity.toUpperCase()}</td><td><strong>${esc(f.title)}</strong><div class="sub">${esc(f.detail)}</div><div class="sub">${esc(f.code)}</div></td><td>${esc(f.remediation)}</td></tr>`

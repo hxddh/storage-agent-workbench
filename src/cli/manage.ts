@@ -69,6 +69,7 @@ async function askMasked(promptText: string): Promise<string> {
     stdin.resume()
     stdin.setEncoding('utf8')
     let buf = ''
+    let inEscape = false
     const cleanup = () => {
       stdin.off('data', onData)
       stdin.setRawMode(Boolean(wasRaw))
@@ -77,7 +78,15 @@ async function askMasked(promptText: string): Promise<string> {
     }
     const onData = (chunk: string) => {
       for (const ch of chunk) {
-        if (ch === '\r' || ch === '\n') {
+        if (inEscape) {
+          if ((ch >= '@' && ch <= '~') || ch === '\u001b') inEscape = false
+          continue
+        }
+        if (ch === '\u001b') {
+          inEscape = true
+          continue
+        }
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') {
           cleanup()
           resolve(buf.trim())
           return
@@ -390,7 +399,7 @@ export async function runDoctor(cwd: string, modelSpec?: string, live = false): 
         }
         const passed = tasks.filter((t) => t.ok).length
         if (passed < tasks.length) {
-          warn(
+          failed(
             `This model passed ${passed} of ${tasks.length} tasks. Look closely at what it proposes, or choose another model.`,
           )
         }
@@ -519,7 +528,7 @@ export function replaceBinary(
       return version
     }
     // Windows cannot overwrite a running .exe but can rename it, so move the old one aside first.
-    const old = `${target}.old`
+    const old = `${target}.${process.pid}.${Date.now()}.old`
     rmSync(old, { force: true })
     renameSync(target, old)
     try {
