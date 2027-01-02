@@ -359,6 +359,7 @@ export function SpaceAnalyticsView(props: {
   const loadSeqRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const loadedScopeRef = useRef('')
+  const loadingScopeRef = useRef('')
   const foundScopeRef = useRef('')
   const growingScopeRef = useRef('')
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
@@ -447,6 +448,7 @@ export function SpaceAnalyticsView(props: {
       const ac = new AbortController()
       abortRef.current = ac
       const seq = ++loadSeqRef.current
+      loadingScopeRef.current = scopeKey
       setLoading(true)
       setStopped(false)
       setOutdated(false)
@@ -483,7 +485,10 @@ export function SpaceAnalyticsView(props: {
         if (loadSeqRef.current !== seq || ac.signal.aborted) return
         setError(messageOf(err))
       } finally {
-        if (loadSeqRef.current === seq) setLoading(false)
+        if (loadSeqRef.current === seq) {
+          loadingScopeRef.current = ''
+          setLoading(false)
+        }
       }
     },
     [props.conn, props.bucket, props.prefix, full, effectiveInventory, scopeKey],
@@ -520,31 +525,35 @@ export function SpaceAnalyticsView(props: {
     onConsumeInventoryRef.current?.()
   }, [props.initialInventory, effectiveInventory])
 
-  // Abort any in-flight scan immediately when scope changes.
-  const prevScopeRef = useRef(scopeKey)
-  useEffect(() => {
-    if (prevScopeRef.current === scopeKey) return
-    prevScopeRef.current = scopeKey
-    abortRef.current?.abort()
-    loadSeqRef.current += 1
-  }, [scopeKey])
+  // A scan goes on while another page is open. It ends with the place that it is about.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the place is what ends it.
+  useEffect(
+    () => () => {
+      abortRef.current?.abort()
+      loadSeqRef.current += 1
+      loadingScopeRef.current = ''
+    },
+    [scopeKey],
+  )
 
-  // Only while it is looked at; a scan nobody waits for is stopped.
   const spaceVisible = shown && mode === 'space'
   useEffect(() => {
-    if (!spaceVisible) {
-      pendingInvKeyRef.current = null
-      abortRef.current?.abort()
-      setLoading(false)
-      return
-    }
+    if (mode === 'space') return
+    pendingInvKeyRef.current = null
+    abortRef.current?.abort()
+    loadSeqRef.current += 1
+    loadingScopeRef.current = ''
+    setLoading(false)
+  }, [mode])
+  useEffect(() => {
+    if (!spaceVisible) return
     if (pendingInvKeyRef.current !== null) {
       if (invKey !== pendingInvKeyRef.current) return
       pendingInvKeyRef.current = null
     }
-    if (loadedScopeRef.current !== scopeKey) void load()
-    return () => abortRef.current?.abort()
-  }, [spaceVisible, scopeKey, invKey, load])
+    if (stopped || loadedScopeRef.current === scopeKey) return
+    if (loadingScopeRef.current !== scopeKey) void load()
+  }, [spaceVisible, stopped, scopeKey, invKey, load])
 
   // An inventory answers for a bucket of any size, so look for one once per bucket.
   useEffect(() => {

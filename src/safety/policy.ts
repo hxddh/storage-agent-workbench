@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ChangeView } from '../change/kernel.js'
-import { getDriver, listConnections } from '../drivers/registry.js'
+import { connectionTarget, getDriver, listConnections, storeOf } from '../drivers/registry.js'
 import { goalInput } from '../goals/input.js'
 import { getGoal } from '../goals/store.js'
 import { getHomeDir } from '../state/db.js'
@@ -104,18 +104,13 @@ function spellings(input: unknown): unknown[] {
   if (real.connection || real.destConnection) {
     try {
       const conns = listConnections().filter((c) => !c.builtIn)
+      // The same key at the same store. Another account there is somebody else's, also when both are AWS.
+      const placeOf = (id: string) => `${storeOf(id)} ${connectionTarget(id).account}`
       const byStore = (id: string) => {
         const hit = conns.find((c) => c.id.toLowerCase() === id.toLowerCase())
         if (!hit) return []
-        const store = `${hit.provider}|${(hit.endpoint || '').toLowerCase().replace(/\/+$/, '')}|${hit.region || ''}`
-        return conns
-          .filter(
-            (c) =>
-              c.id !== hit.id &&
-              `${c.provider}|${(c.endpoint || '').toLowerCase().replace(/\/+$/, '')}|${c.region || ''}` ===
-                store,
-          )
-          .map((c) => c.id)
+        const place = placeOf(hit.id)
+        return conns.filter((c) => c.id !== hit.id && placeOf(c.id) === place).map((c) => c.id)
       }
       if (real.connection) {
         for (const alias of byStore(real.connection)) {

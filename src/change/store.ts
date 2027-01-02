@@ -9,8 +9,11 @@ const INSTANCE = `${process.pid}:${randomUUID()}`
 /** Another program can get the pid of one that died, so a running change also shows signs of life. */
 const BEAT_MS = 60_000
 const BEATS_MISSED = 5
+/** What this process is writing now. Its beats stop while the computer sleeps, the work does not end. */
+const working = new Set<string>()
 
-function ownerAlive(owner: string): boolean {
+function ownerAlive(id: string, owner: string): boolean {
+  if (working.has(id) && owner.startsWith(`${INSTANCE}:`)) return true
   const [pidText, instanceId, beat] = owner.split(':')
   const ts = Number(beat)
   if (!Number.isFinite(ts) || Date.now() - ts > BEATS_MISSED * BEAT_MS) return false
@@ -31,7 +34,7 @@ function read(row: Record<string, unknown>): Change {
   if (change.status === 'pending' && Date.now() - Date.parse(change.createdAt) > PENDING_TTL_MS) {
     return { ...change, status: 'expired' }
   }
-  if (change.status === 'applying' && !ownerAlive(String(row.owner ?? ''))) {
+  if (change.status === 'applying' && !ownerAlive(change.id, String(row.owner ?? ''))) {
     return { ...change, status: 'interrupted' }
   }
   return change
@@ -129,6 +132,7 @@ export function claimChange(
 
 /** Call the result when the change has ended. */
 export function keepAlive(id: string): () => void {
+  working.add(id)
   const timer = setInterval(() => {
     try {
       getDb()
@@ -139,7 +143,10 @@ export function keepAlive(id: string): () => void {
     }
   }, BEAT_MS)
   timer.unref()
-  return () => clearInterval(timer)
+  return () => {
+    clearInterval(timer)
+    working.delete(id)
+  }
 }
 
 export function releasePending(id: string): void {

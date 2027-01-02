@@ -57,6 +57,7 @@ export function LakehouseView(props: {
   const loadSeqRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const loadedScopeRef = useRef('')
+  const loadingScopeRef = useRef('')
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const onCountRef = useRef(props.onCountChange)
   onCountRef.current = props.onCountChange
@@ -85,6 +86,7 @@ export function LakehouseView(props: {
       const ac = new AbortController()
       abortRef.current = ac
       const seq = ++loadSeqRef.current
+      loadingScopeRef.current = scopeKey
       setLoading(true)
       setStopped(false)
       setError('')
@@ -120,23 +122,28 @@ export function LakehouseView(props: {
         }
         setError(messageOf(err))
       } finally {
-        if (loadSeqRef.current === seq) setLoading(false)
+        if (loadSeqRef.current === seq) {
+          loadingScopeRef.current = ''
+          setLoading(false)
+        }
       }
     },
     [props.conn, props.bucket, props.prefix, scopeKey],
   )
 
   useEffect(() => {
-    if (!shown) {
+    if (!shown || stopped || loadedScopeRef.current === scopeKey) return
+    if (loadingScopeRef.current !== scopeKey) void load(false)
+  }, [shown, stopped, scopeKey, load])
+  // A scan goes on while another page is open. It ends with the place that it is about.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the place is what ends it.
+  useEffect(
+    () => () => {
       abortRef.current?.abort()
-      setLoading(false)
-      return
-    }
-    if (loadedScopeRef.current !== scopeKey) void load(false)
-    return () => {
-      abortRef.current?.abort()
-    }
-  }, [shown, scopeKey, load])
+      loadingScopeRef.current = ''
+    },
+    [scopeKey],
+  )
 
   useEffect(() => {
     const nextNonce = props.refreshNonce ?? 0

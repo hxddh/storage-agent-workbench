@@ -548,7 +548,8 @@ function placesWritten(change: Change, drop?: Set<number>): Map<string, string> 
             op.destBucket,
             op.items.map((o) => o.destKey),
           ),
-          ...here(op.items.map((o) => o.key)),
+          // A copy only reads its originals, and notices when they change.
+          ...(op.kind === 'move' ? here(op.items.map((o) => o.key)) : []),
         ]
       case 'delete':
       case 'undelete':

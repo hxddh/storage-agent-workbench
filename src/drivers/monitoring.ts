@@ -429,24 +429,9 @@ async function tencentBatch(
     { storageClass, kind: 'objects' as const, metric: objects },
   ])
   const points = new Map<string, Point[]>(buckets.map((b) => [b, []]))
-  let first = true
+  // Without one of the classes the total would be too low, so any failure is about all of it.
   await inTurn(metrics, async (m) => {
-    const isFirst = first
-    first = false
-    let res: Array<{ bucket?: string; times: number[]; values: number[] }>
-    try {
-      res = await askTencent(keys, m.metric, buckets, opts)
-    } catch (err) {
-      if (
-        isFirst ||
-        opts.signal?.aborted ||
-        /AuthFailure|Unauthorized|InvalidParameter/i.test(String(err))
-      ) {
-        throw err
-      }
-      return
-    }
-    for (const { bucket, times, values } of res) {
+    for (const { bucket, times, values } of await askTencent(keys, m.metric, buckets, opts)) {
       const list = points.get(bucket ?? (buckets.length === 1 ? buckets[0]! : ''))
       times.forEach((seconds, i) => {
         const value = Number(values[i] ?? Number.NaN)

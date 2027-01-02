@@ -322,13 +322,10 @@ async function deleteBatch(
     }
     const versions = new Set(ready.filter((i) => i.versionId).map((i) => i.key))
     for (const e of res.errors) {
-      const explicitRefusal =
-        /precondition|access\s*denied|forbidden/i.test(e.message) ||
-        classifyStorageError(new Error(e.message)) === 'forbidden'
-      // A lost answer looks like a failure, so check. Exact versions and explicit refusals are left as reported.
+      // A lost answer looks like a failure, and its retry like a refusal, so check. Exact versions are
+      // left as reported.
       const gone =
         !versions.has(e.key) &&
-        !explicitRefusal &&
         (await statOrNull(driver, bucket, e.key).catch(() => undefined)) === null
       if (gone) {
         tally.done++
@@ -720,13 +717,8 @@ async function moveOne(
     deleteErr = describeError(err)
   }
   if (deleteErr) {
-    const explicitRefusal =
-      /precondition|access\s*denied|forbidden/i.test(deleteErr) ||
-      classifyStorageError(new Error(deleteErr)) === 'forbidden'
-    // A lost answer looks like a failure, so look unless explicitly refused.
-    const gone =
-      !explicitRefusal &&
-      (await statOrNull(driver, bucket, item.key).catch(() => undefined)) === null
+    // A lost answer looks like a failure, and its retry like a refusal, so look.
+    const gone = (await statOrNull(driver, bucket, item.key).catch(() => undefined)) === null
     if (!gone) {
       throw new Error(
         `It was copied, but the original could not be deleted, so both are there: ${deleteErr}`,

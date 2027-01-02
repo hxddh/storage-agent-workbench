@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+What 69.0.0 broke works again:
+
+- **Right numbers and results**: Tencent Cloud totals say so when one storage class cannot be read, instead of leaving it out. A move whose delete answer was lost is not reported as failed. A bucket that was fixed through one connection meets its goal also when another connection reaches it. Ordinary decimals in JSON are no longer called too long.
+- **Nothing in the way**: changes can be undone after the access key was renewed, one object can be copied to several places at once, and a deny rule for one account no longer stops another account of the same cloud.
+- **Scans go on**: an analysis, audit or search for deleted objects keeps running while you look at another page or change something else.
+- **Text**: secrets are still hidden from the agent in settings files, but code and prose that only mention a token or a password stay readable.
+- A change that runs while the computer sleeps is not shown as interrupted.
+
+Also changed in 69.0.0, and not said there: MCP servers no longer get the cloud keys of your environment, so put a key that one needs under `env` in `mcp.json`. `sagent undo` and `sagent goals remove` need a terminal, and `sagent doctor --live` fails when the model does.
+
 ## 69.0.0
 
 A full-stack reliability, security, and craft hardening release across the engine, write kernel, multi-cloud drivers, web workbench, macOS desktop app, and release pipeline.

@@ -26,6 +26,7 @@ export function DeletedObjects(props: {
   const delSeqRef = useRef(0)
   const delAbortRef = useRef<AbortController | null>(null)
   const loadedScopeRef = useRef('')
+  const loadingScopeRef = useRef('')
 
   const delPrefix = delWhole ? '' : props.prefix
   const scopeKey = `${props.conn}\0${props.bucket}\0${delPrefix}`
@@ -45,6 +46,7 @@ export function DeletedObjects(props: {
     const ac = new AbortController()
     delAbortRef.current = ac
     const seq = ++delSeqRef.current
+    loadingScopeRef.current = scopeKey
     setDelLoading(true)
     setDelError('')
     try {
@@ -62,22 +64,27 @@ export function DeletedObjects(props: {
       const msg = messageOf(err)
       setDelError(msg)
     } finally {
-      if (delSeqRef.current === seq) setDelLoading(false)
+      if (delSeqRef.current === seq) {
+        loadingScopeRef.current = ''
+        setDelLoading(false)
+      }
     }
   }, [props.conn, props.bucket, delPrefix, scopeKey])
 
   useEffect(() => {
-    if (!shown) {
-      delAbortRef.current?.abort()
-      setDelLoading(false)
-      return
-    }
-    if (loadedScopeRef.current !== scopeKey) void loadDeleted()
-    return () => {
+    if (!shown || loadedScopeRef.current === scopeKey) return
+    if (loadingScopeRef.current !== scopeKey) void loadDeleted()
+  }, [shown, scopeKey, loadDeleted])
+  // A scan goes on while another page is open. It ends with the place that it is about.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the place is what ends it.
+  useEffect(
+    () => () => {
       delAbortRef.current?.abort()
       delSeqRef.current += 1
-    }
-  }, [shown, scopeKey, loadDeleted])
+      loadingScopeRef.current = ''
+    },
+    [scopeKey],
+  )
   const read = useRef(props.refreshNonce ?? 0)
   useEffect(() => {
     if ((props.refreshNonce ?? 0) === read.current) return

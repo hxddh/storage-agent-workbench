@@ -259,6 +259,24 @@ function significantDigits(text: string): number {
     .replace(/^0+/, '').length
 }
 
+const decimal = (text: string): string => {
+  const [, sign, int, frac = '', exp = '0'] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(
+    text,
+  )!
+  const digits = `${int}${frac}`.replace(/^0+/, '')
+  const short = digits.replace(/0+$/, '')
+  return short ? `${sign}${short}e${Number(exp) - frac.length + digits.length - short.length}` : '0'
+}
+
+/** Programs write a double with up to 17 digits. Then it is that double, and nothing is lost. */
+function isDouble(text: string, num: number): boolean {
+  if (!Number.isFinite(num)) return false
+  const digits = significantDigits(text)
+  if (digits > 17) return false
+  const own = decimal(text)
+  return own === decimal(String(num)) || own === decimal(num.toPrecision(Math.max(1, digits)))
+}
+
 /** JSON.parse, except that numbers a double would round come back as ExactNumber. */
 export function parseJsonExact(text: string): unknown {
   if (!/\d(?:\.?\d){14}|[eE][+-]?\d{3}/.test(text)) return JSON.parse(text)
@@ -270,11 +288,7 @@ export function parseJsonExact(text: string): unknown {
     if (token[0] === '"') return token
     const num = Number(token)
     const isInt = /^-?\d+$/.test(token)
-    if (
-      isInt ? Number.isSafeInteger(num) : Number.isFinite(num) && significantDigits(token) <= 15
-    ) {
-      return token
-    }
+    if (isInt ? Number.isSafeInteger(num) : isDouble(token, num)) return token
     marked = true
     return `"${encodedMark}${token}"`
   })

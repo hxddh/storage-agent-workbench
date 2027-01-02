@@ -356,11 +356,9 @@ export function judge(goal: GoalSpec, facts: StoredFacts[]): GoalResult[] {
         checkedAt: goal.rule.kind === 'capacity' ? f.totalsAt : f.settingsAt,
       }
     })
-  const prefer = (next: GoalResult, prev: GoalResult) => {
-    if (next.status === 'unmet' && prev.status !== 'unmet') return true
-    if (prev.status === 'unmet' && next.status !== 'unmet') return false
-    return (next.checkedAt ?? '') > (prev.checkedAt ?? '')
-  }
+  // Connections to one bucket are read at different times, and the last look is right about it now.
+  const prefer = (next: GoalResult, prev: GoalResult) =>
+    next.status !== prev.status && (next.checkedAt ?? '') > (prev.checkedAt ?? '')
   return once(all, (r) => r.status === 'unknown', prefer).sort(
     (a, b) =>
       order.indexOf(a.status) - order.indexOf(b.status) ||

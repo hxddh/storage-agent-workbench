@@ -132,3 +132,32 @@ test('a stopped lakehouse scan does not claim there are no tables', async ({ pag
   await page.getByRole('button', { name: '停止扫描' }).click()
   await expect(page.getByText('数据湖扫描已停止')).toBeVisible()
 })
+
+test('a scan goes on while another page is open', async ({ page }) => {
+  let asked = 0
+  let dropped = 0
+  let answer = () => {}
+  const held = new Promise<void>((resolve) => {
+    answer = resolve
+  })
+  await page.route('**/api/analytics/space**', async (route) => {
+    asked += 1
+    await held
+    await route.continue()
+  })
+  page.on('requestfailed', (r) => {
+    if (r.url().includes('/analytics/space')) dropped += 1
+  })
+  await openInsights(page)
+  await expect.poll(() => asked).toBe(1)
+  await nav(page, '文件').click()
+  await nav(page, '治理').click()
+  await openInsights(page)
+  answer()
+  await expect(page.getByTestId('folder-tile').first()).toBeVisible()
+  // And what was read stays.
+  await nav(page, '文件').click()
+  await openInsights(page)
+  await expect(page.getByTestId('folder-tile').first()).toBeVisible()
+  expect([asked, dropped]).toEqual([1, 0])
+})

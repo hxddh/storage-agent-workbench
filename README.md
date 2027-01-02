@@ -123,7 +123,7 @@ Connections, their keys and your settings are in `~/.storage-agent/state.db`, re
 
 Behind a proxy, set `HTTPS_PROXY` (and `NO_PROXY`). When you run from npm or source, also set `NODE_USE_ENV_PROXY=1` for the AI model.
 
-MCP servers you add in `~/.storage-agent/mcp.json` run with your permissions. A project's own MCP configuration is ignored. External MCP tools default to requiring approval unless marked read-only (via `readOnlyTools` in `mcp.json`, or by server `readOnlyHint` unless `trustReadOnlyHints: false` is set).
+MCP servers you add in `~/.storage-agent/mcp.json` run with your permissions. A project's own MCP configuration is ignored. They do not get the cloud and model keys of your environment: put a key that a server needs under `env` in its entry. External MCP tools default to requiring approval unless marked read-only (via `readOnlyTools` in `mcp.json`, or by server `readOnlyHint` unless `trustReadOnlyHints: false` is set).
 
 ---
 
