@@ -89,6 +89,7 @@ export function Dialog(props: {
   }, [])
 
   // The answers can come after the dialog, which opens at once.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: what it holds can be new.
   useEffect(() => {
     const at = document.activeElement
     if (stack.at(-1) !== self.current || (at !== panelRef.current && at !== document.body)) return

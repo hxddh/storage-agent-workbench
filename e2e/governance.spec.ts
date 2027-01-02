@@ -6,6 +6,7 @@ import {
   command,
   expect,
   fail,
+  nav,
   openGovernance,
   patchJson,
   test,
@@ -297,4 +298,26 @@ test('the exported report opens, and its filter works', async ({ page, open }) =
   await report.getByLabel('Filter by bucket or rule').fill('no bucket has this name')
   await expect(shown).toHaveCount(0)
   expect(errors).toEqual([])
+})
+
+test('an audit goes on while another page is open', async ({ page }) => {
+  let asked = 0
+  let answer = () => {}
+  const held = new Promise<void>((resolve) => {
+    answer = resolve
+  })
+  await page.route('**/api/audit', async (route) => {
+    asked += 1
+    await held
+    await route.continue()
+  })
+  await openGovernance(page)
+  await expect.poll(() => asked).toBe(1)
+  await openGovernance(page, 'config')
+  await expect(policy(page)).toBeVisible()
+  await nav(page, '文件').click()
+  await openGovernance(page)
+  answer()
+  await expect(page.getByTestId('audit-count')).toBeVisible()
+  expect(asked).toBe(1)
 })

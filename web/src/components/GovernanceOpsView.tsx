@@ -85,6 +85,7 @@ export function GovernanceOpsView(props: {
   const auditSeqRef = useRef(0)
   const auditAbortRef = useRef<AbortController | null>(null)
   const loadedAuditScopeRef = useRef('')
+  const runningAuditScopeRef = useRef('')
 
   const auditScope = `${props.conn}\0${auditAll ? '*' : props.bucket}`
   const [shownAuditScope, setShownAuditScope] = useState(auditScope)
@@ -102,6 +103,7 @@ export function GovernanceOpsView(props: {
     const ac = new AbortController()
     auditAbortRef.current = ac
     const seq = ++auditSeqRef.current
+    runningAuditScopeRef.current = auditScope
     setAuditLoading(true)
     setAuditError('')
     try {
@@ -119,29 +121,40 @@ export function GovernanceOpsView(props: {
       setAuditError(msg)
       setAudit(null)
     } finally {
-      if (auditSeqRef.current === seq) setAuditLoading(false)
+      if (auditSeqRef.current === seq) {
+        runningAuditScopeRef.current = ''
+        setAuditLoading(false)
+      }
     }
   }, [props.conn, props.bucket, auditAll, auditScope])
 
   const auditVisible = shown && subTab === 'audit'
   useEffect(() => {
-    if (!auditVisible) {
-      auditAbortRef.current?.abort()
-      setAuditLoading(false)
-      return
-    }
-    if (loadedAuditScopeRef.current !== auditScope) void runAudit()
-    return () => {
-      auditAbortRef.current?.abort()
-    }
+    if (!auditVisible || loadedAuditScopeRef.current === auditScope) return
+    if (runningAuditScopeRef.current !== auditScope) void runAudit()
   }, [auditVisible, auditScope, runAudit])
+  // An audit goes on while another page is open. It ends with the place that it is about.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the place is what ends it.
+  useEffect(
+    () => () => {
+      auditAbortRef.current?.abort()
+      runningAuditScopeRef.current = ''
+    },
+    [auditScope],
+  )
+  /** Something was changed since it was read, also by the one that runs now. The next look starts over. */
+  const forgetAudit = useCallback(() => {
+    auditAbortRef.current?.abort()
+    loadedAuditScopeRef.current = ''
+    runningAuditScopeRef.current = ''
+  }, [])
   const read = useRef(props.refreshNonce ?? 0)
   useEffect(() => {
     if ((props.refreshNonce ?? 0) === read.current) return
     read.current = props.refreshNonce ?? 0
-    if (!auditVisible) loadedAuditScopeRef.current = ''
-    else void runAudit()
-  }, [props.refreshNonce, auditVisible, runAudit])
+    if (auditVisible) void runAudit()
+    else forgetAudit()
+  }, [props.refreshNonce, auditVisible, runAudit, forgetAudit])
 
   // The app only reports changes of the open bucket.
   useEffect(() => {
@@ -151,13 +164,13 @@ export function GovernanceOpsView(props: {
       if (!status || ['pending', 'rejected', 'applying'].includes(status)) return
       const elsewhere = places?.every((p) => p.bucket !== props.bucket)
       if (elsewhere && places?.some((p) => p.conn === props.conn)) {
-        if (!auditVisible) loadedAuditScopeRef.current = ''
-        else void runAudit()
+        if (auditVisible) void runAudit()
+        else forgetAudit()
       }
     }
     window.addEventListener(CHANGE_EVENT, onChange)
     return () => window.removeEventListener(CHANGE_EVENT, onChange)
-  }, [auditAll, auditVisible, props.conn, props.bucket, runAudit])
+  }, [auditAll, auditVisible, props.conn, props.bucket, runAudit, forgetAudit])
 
   const consume = useRef(props.onConsumeFocusTool)
   consume.current = props.onConsumeFocusTool

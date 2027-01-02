@@ -299,7 +299,7 @@ export async function assertGoalsKept(
     }
   })
   const notes = new Set<string>()
-  for (const { step, index, at, id, about } of asked) {
+  for (const { step, index, id, about } of asked) {
     const why = failed.get(id)
     if (why) {
       unread!.set(index, why)

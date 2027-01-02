@@ -587,7 +587,8 @@ export function rulesBack(
 
 /** Prepares the reverse of one applied unit. Refused if someone has changed the target since. */
 async function reverse(unit: Unit): Promise<PlanStep> {
-  assertSameTarget(unit)
+  // Keys get renewed, and what was done before must still go back.
+  assertSameTarget(unit, true)
   const driver = getDriver(unit.connectionId)
   const { bucket, receipt } = unit
   const op: SingleOp = unit.op

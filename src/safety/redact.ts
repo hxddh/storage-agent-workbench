@@ -2,7 +2,7 @@
  * Keeps credentials out of model input and saved sessions: scrubs known secrets and secret-looking
  * text, and blocks reading credential files. A guard against accidents, not a sandbox.
  */
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { getHomeDir } from '../state/db.js'
@@ -27,9 +27,21 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
     /((?:secret[\s_-]?access[\s_-]?key|access[\s_-]?key[\s_-]?secret|secret[\s_-]?key|session[\s_-]?token|x-amz-security-token)(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)[^\s"',}\\]{12,}/gi,
     '$1[REDACTED_SECRET]',
   ],
-  // .env and YAML style: DB_PASSWORD="...", api_key: ...
+  // .env style: DB_PASSWORD="..."
   [
-    /((?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|CLIENT_SECRET)\s*[:=]\s*(?:\\*["'])?)(?:[^\s"'\\]|\\\\|\\(?![nrt"'\\])){6,}/gi,
+    /((?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY)\s*[:=]\s*(?:\\*["'])?)(?:[^\s"'\\]|\\\\|\\(?![nrt"'\\])){6,}/g,
+    '$1[REDACTED]',
+  ],
+  // YAML style, or small letters: api_key: ... Code and prose look like this too, so only a whole
+  // setting whose value has letters and digits.
+  [
+    /(^[ \t]*(?:- |export )?[\w.-]*(?:password|passwd|secret|token|api[_-]?key)[ \t]*[:=][ \t]*["']?)(?=[^\s"']*[a-z])(?=[^\s"']*\d)[^\s"'()[\]{}<>,;]{8,}(?=["']?[ \t]*(?:#.*)?$)/gim,
+    '$1[REDACTED]',
+  ],
+  // In a connection string or an address: Password=...; It never looks past the next "=" in vain, so
+  // a long text takes no longer than it should.
+  [
+    /((?:password|passwd|secret|token|api[_-]?key)=)(?=[^\s"';,&=]*[a-z])(?=[^\s"';,&=]*\d)[^\s"';,&=()[\]{}<>]{8,}(?![\w([{<])(?:=[^\s"';,&]*)?/gi,
     '$1[REDACTED]',
   ],
   [/\b((?:AKIA|ASIA)[0-9A-Z]{16}\s*[,:=]\s*)([A-Za-z0-9/+=]{40})\b/g, '$1[REDACTED_AWS_SECRET]'],
