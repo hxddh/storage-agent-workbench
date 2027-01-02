@@ -432,6 +432,8 @@ export type Intent =
   | { type: 'config'; section: ConfigSection; value: unknown; baseVersion: string }
   | { type: 'fix'; fix: FixId; corsRule?: CorsRule }
   | { type: 'goal'; goal: string }
+  /** A setting as the person last saw it. */
+  | { type: 'put_back'; section: ConfigSection }
   /** Delete rules that a goal made, which it no longer asks for. */
   | { type: 'goal_leftovers'; change: string }
   | {
@@ -579,6 +581,9 @@ export interface ChangeView {
     bucket: string
     before: { date: string; bytes: number }
     now: { date: string; bytes: number }
+    /** What a new rule was to delete at once. */
+    expected?: { bytes: number; objects: number; bound: 'exact' | 'atLeast' | 'atMost' }
+    result?: 'seen' | 'unseen' | 'waiting'
   }>
   receipt?: {
     finishedAt: string
@@ -738,6 +743,9 @@ export interface BucketRow {
   asOf?: string
   source?: string
   growth?: { bytes: number; days: number }
+  monthlyUsd?: number
+  /** The price was not checked against the provider's price list. */
+  roughCost?: true
   /** Why the size is missing, or not the newest. */
   sizeError?: string
 }
@@ -762,7 +770,26 @@ export interface Unmanaged {
   never: number
 }
 
+/** What happened to a bucket since the person last looked. */
+export interface BucketNews {
+  id: string
+  connection: string
+  bucket: string
+  since?: string
+  urgent: boolean
+  publicNow?: true
+  items: Array<{
+    kind: 'setting' | 'new' | 'gone' | 'size' | 'effect'
+    text: string
+    urgent?: true
+    section?: ConfigSection
+    change?: string
+  }>
+  back: ConfigSection[]
+}
+
 export interface Overview {
+  news: BucketNews[]
   unmanaged: Unmanaged
   /** The oldest reading behind what is shown. */
   readAt?: string

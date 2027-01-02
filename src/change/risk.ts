@@ -21,7 +21,7 @@ function removesData(rule: LifecycleRuleView): boolean {
 
 const openWrites = (r: unknown) => (r as CorsRule).allowedOrigins.some((o) => o.includes('*'))
 
-function configRisks(op: Extract<SingleOp, { kind: 'config' }>): Risk[] {
+export function configRisks(op: Extract<SingleOp, { kind: 'config' }>): Risk[] {
   const risks: Risk[] = []
   if (op.section === 'policy') {
     const before = op.before as ConfigValues['policy']

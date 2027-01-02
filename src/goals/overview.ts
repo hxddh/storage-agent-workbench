@@ -6,16 +6,17 @@
 
 import { sameJson } from '../change/config.js'
 import { eachLimit } from '../change/jobs.js'
-import type { Change } from '../change/types.js'
 import { getDriver, listConnections } from '../drivers/registry.js'
 import type { BucketTotals, StorageDriver } from '../drivers/types.js'
-import { waitFor } from '../engine/space.js'
+import { totalsCost, waitFor } from '../engine/space.js'
 import { redactSecrets } from '../safety/redact.js'
 import { transact } from '../state/db.js'
 import { evaluate, growthOf, isPublic } from './evaluate.js'
 import { covers, exceptionsFor, goalText, withStores } from './scope.js'
+import { seenAfter, sizeDifference } from './seen.js'
 import {
   factsOf,
+  goneFrom,
   historyOf,
   keepFacts,
   keyOf,
@@ -34,6 +35,8 @@ import type { Goal, GoalSpec, GoalStatus, Verdict } from './types.js'
 const SETTINGS_FOR_MS = 3600_000
 /** Providers measure sizes once a day or every few hours. */
 const TOTALS_FOR_MS = 3 * 3600_000
+/** A size is compared with one of about a week ago, unless a difference waits for the person. */
+const SEEN_SIZE_FOR_MS = 7 * 86_400_000
 const TOTALS_TIMEOUT_MS = 60_000
 const CONNECTIONS = 4
 const BUCKETS = 4
@@ -64,6 +67,8 @@ export interface Progress {
 let progress: Progress = { running: false, done: 0, total: 0 }
 const failures = new Map<string, string>()
 let current: Promise<void> | undefined
+/** Whether that run reads the settings of every bucket. */
+let runsAll = false
 
 async function readSettings(driver: StorageDriver, facts: StoredFacts): Promise<StoredFacts> {
   const settingsAt = new Date().toISOString()
@@ -80,6 +85,12 @@ async function readSettings(driver: StorageDriver, facts: StoredFacts): Promise<
   }
 }
 
+/** Settings that were read before anything was compared were seen too. */
+const seenBefore = ({ seen, settings, settingsAt }: StoredFacts) =>
+  !seen?.settings && settings && !('error' in settings)
+    ? { ...seen, at: settingsAt, settings }
+    : seen
+
 /** Sizes, or newer settings, can have been stored while these settings were read. */
 function saveSettings(read: StoredFacts): StoredFacts {
   return transact(() => {
@@ -87,7 +98,14 @@ function saveSettings(read: StoredFacts): StoredFacts {
     const newer = (stored.settingsAt ?? '') > read.settingsAt!
     const facts = newer
       ? stored
-      : { ...stored, settings: read.settings, settingsAt: read.settingsAt }
+      : {
+          ...stored,
+          settings: read.settings,
+          settingsAt: read.settingsAt,
+          ...(read.settings && !('error' in read.settings)
+            ? { seen: seenAfter(seenBefore(stored), read, read.settings, read.settingsAt!) }
+            : {}),
+        }
     saveFacts(facts)
     return facts
   })
@@ -132,8 +150,13 @@ function withTotals(facts: StoredFacts, history: string, t: BucketTotals | { err
   }
   recordTotals(history, facts.bucket, t)
   const own = historyOf(history, facts.bucket)
+  const { seen } = facts
+  const known =
+    seen?.bytes !== undefined &&
+    (sizeDifference(seen, t) || Date.parse(t.asOf) - Date.parse(seen.bytesAt!) < SEEN_SIZE_FOR_MS)
   return {
     ...facts,
+    seen: known ? seen : { ...seen, bytes: t.totalBytes, bytesAt: t.asOf },
     totalsAt,
     totalsError: undefined,
     totals: { ...t, trend: own.length > t.trend.length ? own : t.trend },
@@ -153,10 +176,13 @@ export async function listConnection(connection: string): Promise<StoredFacts[] 
   const driver = getDriver(connection)
   const key = keyOf(connection)
   let listed: Array<{ name: string; region?: string }>
+  /** All buckets were listed before, so one that is not known is new. */
+  let complete = false
   try {
     listed = await driver.listBuckets()
     // A single-bucket connection only sees its own bucket, never the whole account.
     if (!driver.defaultBucket) {
+      complete = key !== 'sandbox' && goneFrom(key) !== undefined
       keepFacts(
         key,
         listed.map((b) => b.name),
@@ -177,6 +203,7 @@ export async function listConnection(connection: string): Promise<StoredFacts[] 
       bucket: b.name,
       provider: driver.provider,
       region: b.region ?? driver.region,
+      ...(complete && !known.has(b.name) ? { foundAt: new Date().toISOString() } : {}),
     }
     if (!known.has(b.name)) saveFacts(facts)
     return facts
@@ -186,7 +213,7 @@ export async function listConnection(connection: string): Promise<StoredFacts[] 
 async function refreshConnection(
   connection: string,
   goals: GoalSpec[],
-  opts: { force: boolean; signal?: AbortSignal },
+  opts: { force: boolean; everything: boolean; signal?: AbortSignal },
 ) {
   const all = await listConnection(connection)
   if (!all) return
@@ -194,7 +221,7 @@ async function refreshConnection(
   const key = keyOf(connection)
   const settings = all.filter(
     (f) =>
-      needsSettings(goals, connection, f.bucket) &&
+      (opts.everything || needsSettings(goals, connection, f.bucket)) &&
       (opts.force || older(f.settingsAt, SETTINGS_FOR_MS)),
   )
   progress.total += settings.length
@@ -219,23 +246,30 @@ async function refreshConnection(
   ])
 }
 
-/** Reads what is old, or everything with `force`. Callers share one run. `extra`: goals not saved yet. */
+/**
+ * Reads what is old, also what is not with `force`. Callers share one run. `goals`: some are not saved
+ * yet. `everything`: the settings of buckets too that no goal is about.
+ */
 export function refreshOverview(
-  opts: { force?: boolean; goals?: GoalSpec[]; signal?: AbortSignal } = {},
+  opts: { force?: boolean; everything?: boolean; goals?: GoalSpec[]; signal?: AbortSignal } = {},
 ): Promise<void> {
   if (current) {
-    if (!opts.force && !opts.goals && !opts.signal) return current
+    const enough = !opts.everything || runsAll
+    if (!opts.force && !opts.goals && !opts.signal && enough) return current
     return current.then(() => {
       if (opts.signal?.aborted) return undefined
       return refreshOverview(opts)
     })
   }
   const goals = opts.goals ?? listGoals()
+  runsAll = opts.everything ?? false
   progress = { running: true, startedAt: new Date().toISOString(), done: 0, total: 0 }
   current = eachLimit(connectionsInUse(goals), CONNECTIONS, (connection) =>
-    refreshConnection(connection, goals, { force: opts.force ?? false, signal: opts.signal }).catch(
-      (err) => void failures.set(connection, wordsOf(err)),
-    ),
+    refreshConnection(connection, goals, {
+      force: opts.force ?? false,
+      everything: runsAll,
+      signal: opts.signal,
+    }).catch((err) => void failures.set(connection, wordsOf(err))),
   )
     .then(() => undefined)
     .finally(() => {
@@ -277,6 +311,10 @@ export interface BucketRow {
   asOf?: string
   source?: string
   growth?: { bytes: number; days: number }
+  /** Storage at list price, without requests and traffic. Absent when a class has no known price. */
+  monthlyUsd?: number
+  /** That price was not checked against the provider's price list. */
+  roughCost?: true
   /** Why the size is missing, or not the newest. */
   sizeError?: string
 }
@@ -418,6 +456,7 @@ export function overview(goals = listGoals(), only?: string): Overview {
     buckets: once(facts, (f) => !f.totals || 'error' in f.totals).map((f) => {
       const t = f.totals && !('error' in f.totals) ? f.totals : undefined
       const growth = t && growthOf(t.trend)
+      const cost = t && totalsCost(f.provider, t)
       return {
         connection: f.connection,
         provider: f.provider,
@@ -427,6 +466,8 @@ export function overview(goals = listGoals(), only?: string): Overview {
           ? { bytes: t.totalBytes, objects: t.objectCount, asOf: t.asOf, source: t.source }
           : {}),
         ...(growth ? { growth } : {}),
+        ...(cost?.monthlyUsd === undefined ? {} : { monthlyUsd: cost.monthlyUsd }),
+        ...(cost?.monthlyUsd !== undefined && cost.rough ? { roughCost: true as const } : {}),
         ...(f.totalsError ? { sizeError: f.totalsError } : {}),
       }
     }),
@@ -439,27 +480,4 @@ export function overview(goals = listGoals(), only?: string): Overview {
 /** Buckets that are known by now, for the text a person confirms. */
 export function affected(goal: GoalSpec): GoalResult[] {
   return judge(goal, storedFacts([goal]))
-}
-
-/**
- * How large the buckets of an applied change were then and are now. Only two measurements: other
- * things can have changed the size too.
- */
-export function sizesSince(change: Change) {
-  const at = change.receipt?.finishedAt
-  if (!at || change.op.kind === 'goal') return []
-  const units = change.op.kind === 'plan' ? change.op.steps : [change]
-  const places = new Map(
-    units
-      .filter((u) => u.op.kind === 'config' && u.op.section === 'lifecycle')
-      .map((u) => [JSON.stringify([u.connectionId, u.bucket]), u]),
-  )
-  return [...places.values()].flatMap(({ connectionId, bucket }) => {
-    const history = historyOf(placeOf(connectionId), bucket)
-    const before = history.filter((p) => p.date <= at.slice(0, 10)).at(-1)
-    const now = history.at(-1)
-    return before && now && now.date > before.date
-      ? [{ connection: connectionId, bucket, before, now }]
-      : []
-  })
 }

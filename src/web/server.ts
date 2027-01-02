@@ -62,13 +62,8 @@ import { MAX_FOLDER_REQUESTS, readSpace } from '../engine/space.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { APP_VERSION } from '../generated/assets.js'
 import { goalInput, parseGoal } from '../goals/input.js'
-import {
-  affected,
-  noteConnections,
-  overview,
-  refreshOverview,
-  sizesSince,
-} from '../goals/overview.js'
+import { acceptNews, effectsOf, news } from '../goals/news.js'
+import { affected, noteConnections, overview, refreshOverview } from '../goals/overview.js'
 import { exceptionsFor, goalText } from '../goals/scope.js'
 import { dismiss, getGoal, listGoals, placeOf } from '../goals/store.js'
 import { dismissCode, findUnmanaged, unmanaged } from '../goals/unmanaged.js'
@@ -217,6 +212,7 @@ function overviewView() {
     ...rest,
     goals: goals.map(({ goal, ...g }) => ({ id: goal.id, input: goalInput(goal), ...g })),
     unmanaged: unmanaged(),
+    news: news(),
   }
 }
 
@@ -1075,7 +1071,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       '/api/overview/refresh',
       async (c) => {
         const { force } = await c.json()
-        void refreshOverview({ force: force === true })
+        void refreshOverview({ force: force === true, everything: true })
         return overviewView()
       },
     ],
@@ -1107,6 +1103,22 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         for (const bucket of buckets) {
           dismiss({ place, bucket: String(bucket), code: dismissCode(prefix) }, true)
         }
+        return overviewView()
+      },
+    ],
+    [
+      'POST',
+      '/api/news/accept',
+      async (c) => {
+        const { buckets } = await c.json()
+        if (!Array.isArray(buckets)) throw new HttpError(400, 'buckets must be a list')
+        acceptNews(
+          buckets.map((b) => ({
+            connection: required(b, 'connection'),
+            bucket: required(b, 'bucket'),
+            id: required(b, 'id'),
+          })),
+        )
         return overviewView()
       },
     ],
@@ -1251,7 +1263,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       ({ params: [id] }) => {
         const change = getChange(id!)
         if (!change) throw new HttpError(404, `Change "${id}" not found.`)
-        return { ...changeView(change, true), sizes: sizesSince(change) }
+        return { ...changeView(change, true), sizes: effectsOf(change) }
       },
     ],
     [

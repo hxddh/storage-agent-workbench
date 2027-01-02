@@ -14,19 +14,20 @@ import { analyzeBucketInventory, discoverBucketInventories } from '../engine/inv
 import { inspectCloudLakehouseDetailed } from '../engine/lakehouse.js'
 import { previewObject } from '../engine/preview.js'
 import { searchBucketObjects } from '../engine/search.js'
-import { readSpace, totalsCost } from '../engine/space.js'
+import { readSpace } from '../engine/space.js'
 import type { SpaceReport } from '../engine/space-types.js'
 import { queryCloudObjectSql } from '../engine/sql.js'
 import { evaluateAccess } from '../generated/eval-access.mjs'
 import { inspectLocalTable } from '../generated/inspect-table.mjs'
 import { goalInput } from '../goals/input.js'
+import { effectsOf, news } from '../goals/news.js'
 import {
   type BucketRow,
   connectionsInUse,
+  failuresOf,
   type GoalResult,
   overview,
   refreshOverview,
-  storedFacts,
 } from '../goals/overview.js'
 import { listGoals } from '../goals/store.js'
 import { findUnmanaged, unmanaged } from '../goals/unmanaged.js'
@@ -37,6 +38,8 @@ import { allowLocalPath } from './files.js'
 import { MAX_CHARS } from './output.js'
 import { changeForModel } from './propose.js'
 
+const NEWS_SHOWN = 50
+
 export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes. Operations:
 - connections: the names and providers that "connection" can be
 - list_buckets; list (bucket, prefix: one folder level, or recursive=true); search (bucket, query, prefix: a name); stat (bucket, key: metadata, tags, versions)
@@ -45,6 +48,7 @@ export const INSPECT_DESCRIPTION = `Read cloud object storage. Never writes. Ope
 - bucket_config (bucket: policy, CORS, lifecycle, public access, encryption... and the "versions" needed to change a section)
 - audit (all buckets, grouped by finding, or one bucket in detail: security, protection and cost findings)
 - goals: every goal of the person, how many buckets meet it, and the others grouped by reason. With a bucket: that one in detail. Read this before you judge or change a bucket
+- news: what happened to the buckets since the person last looked: settings changed somewhere else, such as a new rule that deletes everything or a bucket that is public now, new and missing buckets, sizes that jumped, and rules made here without effect. Use it for "what changed" and "is anything wrong"
 - unmanaged (connection, bucket: optional): folders with dates in their names, such as logs/2023-12-27/, that no lifecycle rule and no goal looks after, oldest first. Names only: no size, and a date in a name is a hint, because rules count from the time an object was written. Use it when storage grows, when a size goal is exceeded, or when the person asks what can be cleaned up
 - overview (orderBy growth, size or cost): every bucket of every connection with size, objects, growth and estimated storage cost, and the totals of all
 - space (bucket): whole-bucket size, cost and trend from the provider's monitoring, at any size. With prefix, also exact numbers for that folder within a fixed number of requests
@@ -68,6 +72,7 @@ const OPERATIONS = [
   'audit',
   'goals',
   'overview',
+  'news',
   'unmanaged',
   'space',
   'inventory_discover',
@@ -201,13 +206,7 @@ const ROWS_SHOWN = 300
 
 /** All buckets in short: the totals, then one line each, the biggest first. */
 function shortOverview(rows: BucketRow[], orderBy: 'size' | 'growth' | 'cost', limit = ROWS_SHOWN) {
-  const costs = new Map<string, number>()
-  for (const f of storedFacts(listGoals())) {
-    if (!f.totals || 'error' in f.totals) continue
-    const { monthlyUsd } = totalsCost(f.provider, f.totals)
-    if (monthlyUsd !== undefined) costs.set(`${f.connection}/${f.bucket}`, monthlyUsd)
-  }
-  const costOf = (b: BucketRow) => costs.get(`${b.connection}/${b.bucket}`)
+  const costOf = (b: BucketRow) => b.monthlyUsd
   const by = {
     size: (b: BucketRow) => b.bytes,
     growth: (b: BucketRow) => b.growth?.bytes,
@@ -394,7 +393,12 @@ export async function inspectStorage(
       if (input.changeId) {
         const change = await settled(input.changeId, input.waitSeconds ?? 0, signal)
         if (!change) throw new Error(`Change "${input.changeId}" not found.`)
-        return changeForModel(changeView(change))
+        const sizes = effectsOf(change)
+        return {
+          ...changeForModel(changeView(change)),
+          // Two measurements. `expected` is what a new rule was to delete at once.
+          ...(sizes.length > 0 ? { sizes: sizes.slice(0, NEWS_SHOWN) } : {}),
+        }
       }
       const found = listChanges({
         limit: input.limit ?? 20,
@@ -446,6 +450,35 @@ export async function inspectStorage(
               ),
             }),
       })),
+    }
+  }
+
+  if (input.operation === 'news') {
+    const only = input.connection ? getDriver(input.connection).id : undefined
+    if (only && !connectionsInUse(listGoals()).includes(only)) {
+      throw new Error(`"${only}" is not part of the overview. Leave the connection out.`)
+    }
+    await refreshOverview({ everything: true })
+    const all = news(only).filter((n) => !input.bucket || n.bucket === input.bucket)
+    const from = input.offset ?? 0
+    const shown = all.slice(from, from + (input.limit ?? NEWS_SHOWN))
+    const next = from + shown.length
+    return {
+      failures: failuresOf(only ? [only] : connectionsInUse(listGoals())),
+      total: all.length,
+      buckets: shown.map(({ id: _id, since, back, items, ...n }) => ({
+        ...n,
+        lastKnown: since,
+        changes: items.map(({ text, urgent, change }) => ({
+          text,
+          ...(urgent ? { urgent } : {}),
+          ...(change ? { changeId: change } : {}),
+        })),
+        ...(back.length > 0 ? { canPutBack: back } : {}),
+      })),
+      ...(next < all.length ? { more: `Use offset ${next} for the rest.` } : {}),
+      meaning:
+        'Settings were changed somewhere else, not through this tool. Who did it, and exactly when, is not known. An empty list means that nothing differs in what could be read.',
     }
   }
 

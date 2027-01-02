@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import {
+  acceptNews,
   dismissUnmanaged,
   fetchOverview,
   findUnmanaged,
@@ -33,6 +34,7 @@ import type {
 } from '../types'
 import { GoalDialog } from './GoalDialog'
 import { useShown } from './Kept'
+import { NewsSection } from './NewsSection'
 import { StatusBar, Toolbar, useShell } from './Shell'
 import { UnmanagedSection } from './UnmanagedSection'
 
@@ -450,8 +452,13 @@ function GoalCard(props: {
   )
 }
 
-type SortBy = 'bucket' | 'bytes' | 'objects' | 'growth'
+type SortBy = 'bucket' | 'bytes' | 'objects' | 'growth' | 'monthlyUsd'
 const rankOf = (b: BucketRow, by: SortBy) => (by === 'growth' ? b.growth?.bytes : b[by])
+
+const usd = (n: number) =>
+  n > 0 && n < 0.01
+    ? '<$0.01'
+    : `$${n.toLocaleString('en-US', { maximumFractionDigits: n < 100 ? 2 : 0 })}`
 
 const signed = (bytes: number) =>
   bytes === 0 ? '0' : `${bytes > 0 ? '+' : '−'}${formatBytes(Math.abs(bytes))}`
@@ -488,6 +495,11 @@ function Buckets(props: {
   const shown = all ? sorted : sorted.slice(0, ROWS)
   const known = rows.filter((b) => b.bytes !== undefined)
   const total = known.reduce((n, b) => n + b.bytes!, 0)
+  const priced = rows.filter((b) => b.monthlyUsd !== undefined)
+  const cost = priced.reduce((n, b) => n + b.monthlyUsd!, 0)
+  const costNote = zh
+    ? '按公开价估算的存储费，不含请求和流量。带 ~ 的单价没有核实过。'
+    : 'Storage at list price, without requests and traffic. Prices with ~ were not checked.'
 
   // A phone has room for the name and two numbers.
   const wide = 'hidden sm:table-cell'
@@ -559,6 +571,15 @@ function Buckets(props: {
               (zh
                 ? `（不含容量未知的 ${rows.length - known.length} 个）`
                 : ` (without ${rows.length - known.length} of unknown size)`)}
+            {cost > 0 && (
+              <span data-testid="buckets-cost" title={costNote}>
+                {zh ? `，存储费约 ${usd(cost)}/月` : `, about ${usd(cost)} a month for storage`}
+                {priced.length < known.length &&
+                  (zh
+                    ? `（${known.length - priced.length} 个没有单价）`
+                    : ` (${known.length - priced.length} without a price)`)}
+              </span>
+            )}
           </div>
           {[...reasons].map(
             ([id, { connection, error, n }]) =>
@@ -594,6 +615,7 @@ function Buckets(props: {
               {head('bytes', zh ? '容量' : 'Size')}
               {head('objects', zh ? '对象数' : 'Objects', `text-right ${wide}`)}
               {head('growth', zh ? '近 30 天增长' : 'Growth, 30 days')}
+              {head('monthlyUsd', zh ? '每月存储费' : 'Storage a month', `text-right ${wide}`)}
               <th
                 scope="col"
                 className={`h-7 whitespace-nowrap px-3 pr-1 text-right font-normal ${wide}`}
@@ -639,6 +661,18 @@ function Buckets(props: {
                       {zh ? `（${b.growth.days} 天）` : ` (${b.growth.days} d)`}
                     </span>
                   )}
+                </td>
+                <td
+                  className={`whitespace-nowrap px-3 text-right font-mono-num ${wide}`}
+                  title={costNote}
+                >
+                  {b.monthlyUsd !== undefined
+                    ? `${b.roughCost ? '~' : ''}${usd(b.monthlyUsd)}`
+                    : b.bytes === undefined
+                      ? unknown(b)
+                      : zh
+                        ? '未知'
+                        : 'unknown'}
                 </td>
                 <td
                   className={`whitespace-nowrap px-3 text-right pr-1 ${wide}`}
@@ -793,6 +827,17 @@ export function HomeView(props: {
           </div>
         ))}
 
+        <NewsSection
+          lang={lang}
+          news={data?.news ?? []}
+          many={many}
+          canAsk={canAsk}
+          onAccept={(list) => void act(() => acceptNews(list))}
+          onGoal={(goal) => setForm({ goal })}
+          onOpenBucket={props.onOpenBucket}
+          onAskCopilot={props.onAskCopilot}
+        />
+
         <section>
           <div className="mb-1 flex min-h-7 items-center justify-between gap-2">
             <h2 className="text-base font-semibold">{zh ? '目标' : 'Goals'}</h2>
@@ -899,6 +944,13 @@ export function HomeView(props: {
         />
       </div>
       <StatusBar>
+        {data && !data.demo && !checking && data.news.length === 0 && data.buckets.length > 0 && (
+          <span data-testid="no-news">
+            {zh
+              ? '能读到的设置和你上次看到的一样。'
+              : 'The settings that could be read are as you last saw them.'}
+          </span>
+        )}
         {data?.demo && (
           <>
             <span>{zh ? '现在是演示数据，可以随便试。' : 'This is demo data. Try anything.'}</span>

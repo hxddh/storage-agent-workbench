@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { assertGoalsKept, exceptionsAt } from '../goals/guard.js'
 import { goalInput, MAX_EXCEPTIONS, newGoal } from '../goals/input.js'
+import { rememberOwn } from '../goals/news.js'
 import { affected, rereadBuckets } from '../goals/overview.js'
 import { adjustedRules } from '../goals/remedy.js'
 import {
@@ -484,6 +485,7 @@ export async function applyChange(
       )
     }
     try {
+      rememberOwn(unitsOf(done))
       await forgetSettings(ran)
     } catch {
       // Best-effort cache invalidation; never fail an already-published change.

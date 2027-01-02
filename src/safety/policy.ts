@@ -77,6 +77,33 @@ function pathSpellings(input: unknown, cwd: string): unknown[] {
   return [...new Set([full, realPath(full)])].map((p) => ({ ...(input as object), path: p }))
 }
 
+/** Numbers of AWS accounts by access key, and when AWS last did not say. */
+const awsAccounts = new Map<string, { number?: string; at: number }>()
+const ASK_AGAIN_MS = 5 * 60_000
+
+/** Asks AWS whose keys these are, so that a rule about one connection holds for another key too. */
+export async function learnAccounts(rules: RegExp[]): Promise<void> {
+  if (rules.length === 0) return
+  const unknown = listConnections().flatMap(({ id, provider }) => {
+    if (provider !== 'aws') return []
+    try {
+      const key = connectionTarget(id).account
+      const had = awsAccounts.get(key)
+      return had?.number || (had && Date.now() - had.at < ASK_AGAIN_MS) ? [] : [{ id, key }]
+    } catch {
+      return []
+    }
+  })
+  await Promise.all(
+    unknown.map(async ({ id, key }) => {
+      const number = await Promise.resolve()
+        .then(() => getDriver(id).accountId?.())
+        .catch(() => undefined)
+      awsAccounts.set(key, { number, at: Date.now() })
+    }),
+  )
+}
+
 /** The input as sent, and with the connection it really resolves to, so leaving it out changes nothing. */
 function spellings(input: unknown): unknown[] {
   if (!input || typeof input !== 'object' || !('bucket' in input || 'operation' in input)) {
@@ -104,8 +131,11 @@ function spellings(input: unknown): unknown[] {
   if (real.connection || real.destConnection) {
     try {
       const conns = listConnections().filter((c) => !c.builtIn)
-      // The same key at the same store. Another account there is somebody else's, also when both are AWS.
-      const placeOf = (id: string) => `${storeOf(id)} ${connectionTarget(id).account}`
+      // The same account at the same store. Another one there is somebody else's, also when both are AWS.
+      const placeOf = (id: string) => {
+        const key = connectionTarget(id).account
+        return `${storeOf(id)} ${awsAccounts.get(key)?.number ?? key}`
+      }
       const byStore = (id: string) => {
         const hit = conns.find((c) => c.id.toLowerCase() === id.toLowerCase())
         if (!hit) return []
@@ -187,6 +217,8 @@ export class PermissionGate {
     /** External tools and local folders the person allowed for this session. */
     private readonly granted = new Set<string>(),
   ) {}
+
+  learnAccounts = (): Promise<void> => learnAccounts(this.deny)
 
   assertAllowed(tool: string, input: unknown, cwd?: string): void {
     assertAllowed(this.deny, tool, input, cwd)

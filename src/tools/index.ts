@@ -75,8 +75,9 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       inputSchema: inspectArgs,
       execute: async (input, { abortSignal }) => {
         // These are about every connection when they name none.
-        const wide = ['goals', 'overview', 'unmanaged', 'changes'].includes(input.operation)
+        const wide = ['goals', 'overview', 'news', 'unmanaged', 'changes'].includes(input.operation)
         const asked = wide || !ctx.connection ? {} : { connection: ctx.connection }
+        await ctx.gate.learnAccounts()
         ctx.gate.assertAllowed(
           'inspect_storage',
           input.connection ? input : { ...input, ...asked },
@@ -172,6 +173,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     description: PROPOSE_DESCRIPTION,
     inputSchema: proposeArgs,
     execute: async (input, { abortSignal }) => {
+      await ctx.gate.learnAccounts()
       const { change, leftOut } = await propose(input, 'agent', {
         signal: abortSignal ?? ctx.signal,
         current: ctx.connection,

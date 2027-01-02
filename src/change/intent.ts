@@ -35,6 +35,7 @@ const intentSchema = z.discriminatedUnion('type', [
     goal: z.string().min(1),
     section: z.enum(CONFIG_SECTIONS).optional(),
   }),
+  z.strictObject({ type: z.literal('put_back'), section: z.enum(CONFIG_SECTIONS) }),
   z.strictObject({ type: z.literal('goal_leftovers'), change: z.string().min(1) }),
   z.strictObject({
     type: z.literal('delete'),

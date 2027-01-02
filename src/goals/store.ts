@@ -6,6 +6,7 @@ import type { BucketTotals } from '../drivers/types.js'
 import type { DatedReport } from '../engine/dated-folders.js'
 import { getDb, transact } from '../state/db.js'
 import type { BucketFacts } from './evaluate.js'
+import type { Seen } from './seen.js'
 import type { Goal } from './types.js'
 
 /** Settings and history of a bucket belong to its provider and endpoint, not to a connection name. */
@@ -61,6 +62,10 @@ export interface StoredFacts extends BucketFacts {
   totalsAt?: string
   /** What a look for folders with dates in their names found. Only made when somebody asks. */
   dated?: { at: string } & (DatedReport | { error: string })
+  /** What a person last saw of it. */
+  seen?: Seen
+  /** It was not there when the buckets were listed before. */
+  foundAt?: string
 }
 
 /** The demo lives in the memory of one program, and so does what is known about it. */
@@ -98,17 +103,43 @@ const listed = new Map<string, number>()
 export const wasListed = (place: string) => listed.has(place) || loadFacts(place).size > 0
 export const listedAt = (place: string) => listed.get(place) ?? 0
 
-/** Forgets the buckets that a complete listing no longer has. */
+/** A bucket that a later listing no longer had. */
+export interface GoneBucket {
+  bucket: string
+  at: string
+  bytes?: number
+}
+/** Undefined when the buckets of this account were never listed as a whole. */
+export function goneFrom(place: string): GoneBucket[] | undefined {
+  const row = getDb().prepare('SELECT body FROM listing WHERE place = ?').get(place)
+  return row ? parse(row).gone : undefined
+}
+export function saveGone(place: string, gone: GoneBucket[]): void {
+  getDb()
+    .prepare(
+      'INSERT INTO listing (place, body) VALUES (?, ?) ON CONFLICT (place) DO UPDATE SET body = excluded.body',
+    )
+    .run(place, JSON.stringify({ gone }))
+}
+
+/** Forgets the buckets that a complete listing no longer has, except that they were there. */
 export function keepFacts(place: string, buckets: string[]): void {
   listed.set(place, Date.now())
   const now = new Set(buckets)
-  for (const b of demo.keys()) if (place === 'sandbox' && !now.has(b)) demo.delete(b)
+  if (place === 'sandbox') {
+    for (const b of demo.keys()) if (!now.has(b)) demo.delete(b)
+    return
+  }
   transact((db) => {
-    for (const bucket of loadFacts(place).keys()) {
-      if (!now.has(bucket)) {
-        db.prepare('DELETE FROM bucket_fact WHERE place = ? AND bucket = ?').run(place, bucket)
-      }
+    const before = goneFrom(place)
+    const gone = (before ?? []).filter((g) => !now.has(g.bucket))
+    for (const [bucket, f] of loadFacts(place)) {
+      if (now.has(bucket)) continue
+      db.prepare('DELETE FROM bucket_fact WHERE place = ? AND bucket = ?').run(place, bucket)
+      const bytes = f.totals && !('error' in f.totals) ? f.totals.totalBytes : undefined
+      gone.push({ bucket, at: new Date().toISOString(), ...(bytes === undefined ? {} : { bytes }) })
     }
+    saveGone(place, before ? gone : [])
   })
 }
 

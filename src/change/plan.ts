@@ -177,7 +177,9 @@ export async function freezeSteps(
 ): Promise<{ steps: PlanStep[]; notes: string[]; independent: boolean }> {
   if (asked.length === 0) throw new ChangeError('invalid', 'A plan needs at least one step.')
   // Each of them is right by itself, whatever becomes of the others.
-  const independent = asked.every((r) => ['goal', 'goal_leftovers', 'fix'].includes(r.intent.type))
+  const independent = asked.every((r) =>
+    ['goal', 'goal_leftovers', 'fix', 'put_back'].includes(r.intent.type),
+  )
   const max = independent ? MAX_GOAL_BUCKETS : MAX_STEPS
   if (asked.length > max) {
     throw new ChangeError(
@@ -248,7 +250,11 @@ export async function freezeSteps(
         : resolved,
       { driver, bucket, solves: [...(old?.step.solves ?? []), ...(req.solves ?? [])] },
     )
-    if (independent) notes.push(...(await assertGoalsKept([step])))
+    if (independent) {
+      // What is harmless alone can break a goal together with an earlier step for the same bucket.
+      const earlier = frozen.filter((f) => f !== old && storePlaceOf(f.step) === targetPlace)
+      notes.push(...(await assertGoalsKept([...earlier.map((f) => f.step), step])))
+    }
     if (old) old.step = step
     else frozen.push({ at: i, step })
   }

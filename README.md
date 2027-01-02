@@ -75,11 +75,17 @@ A goal is a lasting requirement. Say it in one sentence to the agent, or fill in
 | Clean up | Unfinished uploads are removed after 7 days, old versions after 30 |
 | Size | One bucket holds at most 5 TiB, or grows by at most 500 GiB in 30 days |
 
-- **The first page** counts for every goal how many buckets meet it, do not, or cannot be judged, and lists all buckets with size, object count and growth. It reads settings and monitoring and never lists objects, so the size of a bucket makes no difference.
+- **The first page** counts for every goal how many buckets meet it, do not, or cannot be judged, and lists all buckets with size, object count, growth and what their storage costs a month at list price. It reads settings and monitoring and never lists objects, so the size of a bucket makes no difference.
 - **Fix** puts what is needed in all those buckets into one plan. You approve once, and the buckets are checked again.
 - **A change that breaks a goal is refused**, whether you, the agent or an MCP client proposes it. Change the goal first, or add an exception with a reason. Only what goes through this tool can be stopped: "keep for at least" does not replace an object lock. A size goal only warns: it is compared with the last size the provider measured and stops nothing.
 - **"Met" is about the settings.** The provider runs lifecycle rules on its own schedule, and old objects can stay for some days.
 - **In CI:** `sagent goals export > goals.json`, then `sagent check --goals goals.json` exits 2 when a goal is not met and 3 when something could not be checked.
+
+### What changed since you last looked
+
+The first page starts with what is different from the last time: settings that were changed somewhere else, such as a bucket that is public now or a new rule that deletes everything, buckets that are new or missing, sizes that jumped, and rules made here that did not bring the size down after a week. It covers every bucket, also without a goal. Put a setting back, make it a goal, or say that it is fine.
+
+It compares when the app is open, and the first look only remembers how things are. Who changed something, and exactly when, is not known.
 
 ### Data without a rule
 

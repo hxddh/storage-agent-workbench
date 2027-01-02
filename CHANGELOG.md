@@ -1,8 +1,28 @@
 # Changelog
 
-## Unreleased
+## 70.0.0
 
-What 69.0.0 broke works again:
+The first page starts with what happened to your buckets since you last looked.
+
+### What changed
+
+- **Settings that were changed somewhere else**: a bucket that is public now, a new or tighter deletion rule, a rule that is gone, encryption or versioning that is off. For every bucket, also without a goal. Put it back after the usual confirmation, make it a goal, or say that it is fine.
+- **Buckets that are new or missing, and sizes that jumped** by half or fell by half, from 10 GiB on.
+- **Whether a rule worked**: a change that added a deletion rule compares what it was to delete with how the size went. If it has not fallen after a week, the first page says so.
+- What you change here is not listed: it is under Changes. Who changed something elsewhere, and exactly when, is not known. The app only compares when it is open, and the first look only remembers how things are.
+- It reads settings and monitoring, and never lists objects.
+
+### Agent
+
+- The agent and MCP read the same with `inspect_storage news`, say what matters first, and propose one plan that puts settings back. The result of older rules is in `changes`.
+
+### Also
+
+- **Storage cost a month** for every bucket on the first page. A price that was not checked has a `~`, and one that is not known, as for Baidu Cloud, is unknown.
+- A deny rule about one AWS connection also holds for another key of the same account, when AWS says whose key it is.
+- A plan that undoes several settings at once is checked against your goals as a whole.
+
+### What 69.0.0 broke works again
 
 - **Right numbers and results**: Tencent Cloud totals say so when one storage class cannot be read, instead of leaving it out. A move whose delete answer was lost is not reported as failed. A bucket that was fixed through one connection meets its goal also when another connection reaches it. Ordinary decimals in JSON are no longer called too long.
 - **Nothing in the way**: changes can be undone after the access key was renewed, one object can be copied to several places at once, and a deny rule for one account no longer stops another account of the same cloud.

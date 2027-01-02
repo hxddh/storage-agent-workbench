@@ -7,7 +7,7 @@ import { type APIRequestContext, test as base, expect, type Page } from '@playwr
 
 export { expect }
 
-const TOKEN = 'sagent_e2e_token'
+export const TOKEN = 'sagent_e2e_token'
 export const ENTRY = fileURLToPath(new URL('../dist/index.js', import.meta.url))
 
 export interface Server {

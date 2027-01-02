@@ -47,7 +47,9 @@ const FILES = [
     'sandbox',
     'shared',
   ].map((f) => `drivers/${f}`),
-  ...['evaluate', 'guard', 'input', 'overview', 'remedy', 'unmanaged'].map((f) => `goals/${f}`),
+  ...['evaluate', 'guard', 'input', 'news', 'overview', 'remedy', 'seen', 'unmanaged'].map(
+    (f) => `goals/${f}`,
+  ),
   'state/ambient',
   'agent/loop',
   'agent/model',

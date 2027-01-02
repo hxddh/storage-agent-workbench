@@ -260,6 +260,8 @@ export interface StorageDriver {
   readonly region: string
   readonly endpoint?: string
   readonly defaultBucket?: string
+  /** The account behind the keys, where the cloud says so. */
+  readonly accountId?: () => Promise<string | undefined>
 
   testConnection(): Promise<ConnectionTestResult>
   listBuckets(): Promise<BucketInfo[]>

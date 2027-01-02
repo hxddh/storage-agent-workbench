@@ -272,18 +272,21 @@ export async function waitFor<T>(work: Promise<T>, ms: number, signal?: AbortSig
 export function totalsCost(
   provider: CloudProvider,
   totals: Pick<BucketTotals, 'classes' | 'totalBytes'>,
-): { classes: ClassCost[]; monthlyUsd?: number } {
+): { classes: ClassCost[]; monthlyUsd?: number; rough?: true } {
   const cost = new Money()
+  let rough = false
   const classes = totals.classes
     .map((c): ClassCost => {
-      const price = classPricing(provider, c.storageClass)?.gbMonthUsd
+      const tier = classPricing(provider, c.storageClass)
+      const price = tier?.gbMonthUsd
+      if (c.bytes > 0 && tier?.basis === 'estimate') rough = true
       const usd = c.bytes === 0 ? 0 : price === undefined ? undefined : (c.bytes / GIB) * price
       cost.add(usd)
       return { ...c, ...(usd === undefined ? {} : { monthlyUsd: roundUsd(usd) }) }
     })
     .sort((a, b) => b.bytes - a.bytes)
   if (classes.length === 0 && totals.totalBytes > 0) cost.add(undefined)
-  return { classes, ...cost.field }
+  return { classes, ...cost.field, ...(rough ? { rough } : {}) }
 }
 
 /** Whole-bucket totals from the provider, or why there are none. Never throws, except on abort. */

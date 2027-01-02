@@ -405,6 +405,7 @@ export class S3StorageDriver implements StorageDriver {
   private readonly bosByRegion = new Map<string, BosSettings>()
   private readonly officialBos: boolean
   private readonly account?: AwsAccount
+  readonly accountId?: () => Promise<string | undefined>
   /** The one of the region of this connection: for what is about no bucket, or about a new one. */
   private readonly client: S3Client
   private readonly clientIn: (region: string) => S3Client
@@ -434,7 +435,9 @@ export class S3StorageDriver implements StorageDriver {
     this.officialBos = officialBos
     this.manyRegions = (this.cloud && !host) || officialBos
     if (this.cloud) {
-      this.account = new AwsAccount(profile, this.region)
+      const account = new AwsAccount(profile, this.region)
+      this.account = account
+      this.accountId = () => account.id()
       this.getBucketTotals = async (bucket, signal) =>
         cloudWatchBucketTotals(profile, (await this.regionOf(bucket))!, bucket, { signal })
     } else if (isBos) {

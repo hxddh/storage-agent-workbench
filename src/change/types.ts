@@ -69,6 +69,8 @@ export type Intent =
   | { type: 'fix'; fix: FixId; corsRule?: CorsRule; days?: number }
   /** Change this bucket so that it meets a goal. Without a section: everything that is needed. */
   | { type: 'goal'; goal: string; section?: ConfigSection }
+  /** One setting as the person last saw it, before somebody changed it elsewhere. */
+  | { type: 'put_back'; section: ConfigSection }
   /** The rules that a goal left behind when this change loosened or removed it. */
   | { type: 'goal_leftovers'; change: string }
   | {
