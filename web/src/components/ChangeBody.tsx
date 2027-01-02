@@ -830,6 +830,28 @@ function Sizes(props: { lang: Lang; change: ChangeView }) {
         <div key={`${s.connection}/${s.bucket}`} className="break-words font-mono-num">
           {s.bucket}: {formatBytes(s.before.bytes)} ({s.before.date.slice(0, 10)}) →{' '}
           {formatBytes(s.now.bytes)} ({s.now.date.slice(0, 10)})
+          {s.expected && (
+            <div data-testid="change-effect" className="font-sans">
+              {zh ? '预计删除' : 'To be deleted'}
+              {s.expected.bound === 'atMost'
+                ? zh
+                  ? '最多 '
+                  : ' at most '
+                : s.expected.bound === 'atLeast'
+                  ? zh
+                    ? '至少 '
+                    : ' at least '
+                  : ' '}
+              {formatBytes(s.expected.bytes)}
+              {s.result === 'seen' && (zh ? '，容量已经降下来。' : '. The size has fallen.')}
+              {s.result === 'waiting' &&
+                (zh
+                  ? '，还没到能看出效果的时候，一般要几天。'
+                  : '. It is too early to see it. This takes some days.')}
+              {s.result === 'unseen' &&
+                (zh ? '，容量没有相应下降。' : '. The size did not fall accordingly.')}
+            </div>
+          )}
         </div>
       ))}
       <div style={{ color: 'var(--text-muted)' }}>

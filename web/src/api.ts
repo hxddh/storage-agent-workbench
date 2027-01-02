@@ -1,5 +1,13 @@
 import type { Lang } from './i18n'
-import type { ChangeView, GoalBucket, GoalInput, Intent, ObjectEntry, Overview } from './types'
+import type {
+  BucketNews,
+  ChangeView,
+  GoalBucket,
+  GoalInput,
+  Intent,
+  ObjectEntry,
+  Overview,
+} from './types'
 import { toChinese } from './zh'
 
 export class ApiError extends Error {
@@ -259,6 +267,10 @@ export const findUnmanaged = (buckets?: Array<{ connection: string; bucket: stri
   post<Overview>('/api/unmanaged/find', { buckets })
 export const dismissUnmanaged = (conn: string, prefix: string, buckets: string[]) =>
   post<Overview>('/api/unmanaged/dismiss', { conn, prefix, buckets })
+export const acceptNews = (news: BucketNews[]) =>
+  post<Overview>('/api/news/accept', {
+    buckets: news.map(({ connection, bucket, id }) => ({ connection, bucket, id })),
+  })
 export const refreshOverview = (force = false) => post<Overview>('/api/overview/refresh', { force })
 
 export const dismissSuggestion = (conn: string, bucket: string, code: string, on: boolean) =>

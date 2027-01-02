@@ -79,6 +79,17 @@ export function changesSince(time: string): Change[] {
     .map(read)
 }
 
+/** Changes since then that added a rule which was to delete something that was counted. */
+export function changesRemoving(time: string): Change[] {
+  return getDb()
+    .prepare(
+      `SELECT * FROM change WHERE created_at > ? AND status IN ('applied', 'partial')
+         AND body LIKE '%"removes":{%' ORDER BY created_at`,
+    )
+    .all(time)
+    .map(read)
+}
+
 /** How many changes this process is writing now. They end half done if it stops. */
 export function runningHere(): number {
   const row = getDb()

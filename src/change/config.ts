@@ -92,7 +92,7 @@ function canonicalPolicy(policy: Record<string, unknown> | null): Json {
 }
 
 /** The fields we understand, without provider-specific `raw`. */
-function lifecycleFields(r: LifecycleRuleView): Json {
+export function lifecycleFields(r: LifecycleRuleView): Json {
   return stable({
     ...r,
     raw: undefined,

@@ -5,7 +5,8 @@ import { lifecycleImpact } from '../engine/rule-impact.js'
 import { judgeLifecycle, publicNow } from '../goals/evaluate.js'
 import { remedy, withoutLeftovers } from '../goals/remedy.js'
 import { bytesText, exceptionsFor, goalText, ruleText, versionsClash } from '../goals/scope.js'
-import { getGoal, listGoals, storeOf } from '../goals/store.js'
+import { keptValue } from '../goals/seen.js'
+import { factsOf, getGoal, keyOf, listGoals, storeOf } from '../goals/store.js'
 import { resolveStorageProfile } from '../state/files.js'
 import { needsRestore } from '../storage/cost.js'
 import { publicStatements } from '../storage/policy-eval.js'
@@ -509,6 +510,7 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
     case 'config':
     case 'goal':
     case 'goal_leftovers':
+    case 'put_back':
     case 'fix': {
       const gov = await driver.getBucketGovernance(bucket)
       const goal = intent.type === 'goal' ? getGoal(intent.goal) : null
@@ -607,14 +609,33 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
           value: { ...cur, rules },
         }
       }
+      const putBack = () => {
+        if (planned) {
+          throw new ChangeError(
+            'invalid',
+            `An earlier step already changes the ${section} of "${bucket}". Put it back first.`,
+          )
+        }
+        const seen = factsOf(keyOf(driver.id), bucket)?.seen
+        const value = seen?.settings && keptValue(seen.settings, section)
+        if (value === undefined) {
+          throw new ChangeError('not_found', `It is not known how the ${section} was before.`)
+        }
+        notes.push(
+          `This is how it was on ${seen!.at!.slice(0, 10)}, before it was changed elsewhere.`,
+        )
+        return { title: `Put back ${section}`, value: value as ConfigValues[ConfigSection] }
+      }
       const { title, value } =
         intent.type === 'goal_leftovers'
           ? tidy()
-          : intent.type === 'fix'
-            ? fixValue(intent, read)
-            : intent.type === 'goal'
-              ? meet()
-              : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
+          : intent.type === 'put_back'
+            ? putBack()
+            : intent.type === 'fix'
+              ? fixValue(intent, read)
+              : intent.type === 'goal'
+                ? meet()
+                : { title: `Change ${section}`, value: parseSection(section, intent.value, before) }
       if (section === 'lifecycle') {
         try {
           driver.checkLifecycle?.(bucket, (value as ConfigValues['lifecycle']).rules)

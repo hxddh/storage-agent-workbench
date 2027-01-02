@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 
-const SCHEMA_VERSION = 63
+const SCHEMA_VERSION = 70
 const BUSY_MS = 8000
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS bucket_total (
   bytes INTEGER NOT NULL, objects INTEGER,
   PRIMARY KEY (place, bucket, day)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS listing (place TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS dismissal (
   place TEXT NOT NULL, bucket TEXT NOT NULL, code TEXT NOT NULL,
   PRIMARY KEY (place, bucket, code)

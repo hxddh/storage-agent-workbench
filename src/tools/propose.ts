@@ -24,6 +24,7 @@ Each step has a type:
 - fix (fix, optional days, corsRule): enable_bpa, remove_public_policy, enable_encryption, add_abort_multipart_rule, add_noncurrent_expiration_rule, add_cors_rule
 - config (section, value, baseVersion): replace one whole section. Read it first with bucket_config and pass versions[section] as baseVersion.
   policy: policy JSON or null | cors: rule[] | lifecycle: {rules:[{id,status,prefix,transitions,expirationDays,...}]}, always the complete list | publicAccessBlock: 4 booleans or null | encryption: {algorithm,kmsKeyId} or null | referer: {allowEmpty,referers} or null | acl: private, public-read, public-read-write or authenticated-read
+- put_back (section): one setting as the person last saw it, for what "news" lists under canPutBack. What was changed through this tool since stays
 - delete (keys, or items with versionId, and/or prefixes); undelete (keys); abort_multiparts (olderThanHours)
 - copy and move (keys and/or prefixes, destBucket, destPrefix, destConnection). move checks each copy before it deletes the original and replaces nothing. base: start of the old keys that the new ones leave out. destKey instead of destPrefix: the new name of one object. To rename the folder a/old/: move, prefixes [a/old/], base a/old/, destPrefix a/new/
 - prefixes: whole folders, each ending in "/", at most 20,000 objects in one change. For more, propose a lifecycle rule

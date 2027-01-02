@@ -242,7 +242,7 @@ describe('data without a rule', () => {
     expect(found()).toEqual([])
     // The rule is gone again: known without another look.
     const driver = getDriver('sandbox')
-    await driver.putBucketLifecycle!('prod-datalake', { rules: [] })
+    await driver.putBucketLifecycle!('prod-datalake', [])
     await rereadBuckets([lake])
     expect(found()).toEqual(['prod-datalake/logs/'])
   })

@@ -8,7 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { APP_VERSION } from './generated/assets.js'
-import { assertAllowed, loadDenyRules } from './safety/policy.js'
+import { assertAllowed, learnAccounts, loadDenyRules } from './safety/policy.js'
 import { redactSecrets } from './safety/redact.js'
 import { getHomeDir } from './state/db.js'
 import { toolArgs } from './tools/args.js'
@@ -72,7 +72,9 @@ export function createMcpServer(cwd: string): McpServer {
     },
     (input, { signal }) =>
       reply(async () => {
-        assertAllowed(currentDeny(), 'inspect_storage', input, cwd)
+        const deny = currentDeny()
+        await learnAccounts(deny)
+        assertAllowed(deny, 'inspect_storage', input, cwd)
         return toolText(await inspectStorage(input, { cwd, signal }), input.offset)
       }),
   )
@@ -88,6 +90,7 @@ export function createMcpServer(cwd: string): McpServer {
     (input, { signal }) =>
       reply(async () => {
         const deny = currentDeny()
+        await learnAccounts(deny)
         const { change, leftOut } = await propose(input, 'mcp', {
           signal,
           allow: (steps) => assertAllowed(deny, 'propose_change', steps),

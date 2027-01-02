@@ -29,6 +29,50 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['expired', '已过期'],
   ['interrupted', '已中断'],
 
+  // What happened since the person last looked.
+  ['Anyone can read something in this bucket now.', '现在任何人都能读到这个桶里的部分内容。'],
+  ['The lifecycle rule "{}" is gone or turned off.', '生命周期规则 "$1" 被删除或停用了。'],
+  ['The lifecycle rules were changed.', '生命周期规则被改过。'],
+  ['The bucket policy was changed.', '桶策略被改过。'],
+  ['The bucket ACL was changed.', '桶 ACL 被改过。'],
+  ['Block Public Access was changed.', '公共访问阻止的设置被改过。'],
+  ['The default encryption was changed.', '默认加密被改过。'],
+  ['The referer restriction was changed.', '防盗链设置被改过。'],
+  [
+    'The new policy would let anyone in, but Block Public Access stops it.',
+    '新的桶策略允许任何人访问，但被公共访问阻止拦下了。',
+  ],
+  [
+    'Versioning is off now, so what is overwritten or deleted cannot be restored.',
+    '版本控制已关闭，之后被覆盖或删除的内容无法恢复。',
+  ],
+  ['This bucket is new.', '这是新出现的桶。'],
+  ['This bucket is not in the list of buckets any more.', '桶列表里已经没有这个桶。'],
+  ['It held {}.', '它原来有 $1。'],
+  ['It grew from {} to {} since {}.', '自 $3 以来，容量从 $1 涨到 $2。'],
+  ['It shrank from {} to {} since {}.', '自 $3 以来，容量从 $1 降到 $2。'],
+  [
+    'The rule made here on {} was to delete {}, but the size went from {} to {}.',
+    '$1 在这里加的规则预计删除 $2，但容量从 $3 变为 $4。',
+  ],
+  [
+    'The bucket keeps old versions, so what is deleted still takes space until those go too.',
+    '这个桶保留历史版本，删除后的内容仍占空间，要等历史版本也清理掉。',
+  ],
+  ['A change made here on {} can be why.', '可能是 $1 在这里做的修改造成的。'],
+  ['ACLs count in this bucket again.', '这个桶的 ACL 重新生效了。'],
+  [
+    'An earlier step already changes the {*} of "{}". Put it back first.',
+    '前面的步骤已经在改 "$2" 的$1。请把“改回去”放在最前面。',
+  ],
+  ['New data can hide it.', '也可能是新写入的数据抵消了。'],
+  ['It is not known how the {*} was before.', '不知道$1以前是什么样的。'],
+  [
+    'This is how it was on {}, before it was changed elsewhere.',
+    '这是 $1 时的设置，之后在别处被改过。',
+  ],
+  ['Put back {*} in {}', '把 $2 的$1改回去'],
+
   [
     'This connection has no server address. Enter it in the connection settings.',
     '这个连接没有填服务器地址。请在连接设置里填写。',

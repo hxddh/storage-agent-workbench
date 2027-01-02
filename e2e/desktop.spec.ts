@@ -86,6 +86,8 @@ test('the menu of the app acts on what is chosen', async ({ page, open }) => {
   await fromShell(page, 'sagent:menu', 'delete')
   await expect(page.getByTestId('change-dialog')).toBeVisible()
   await page.keyboard.press('Escape')
+  // While the deletion is still being prepared the item is grey, and nobody can choose it.
+  await expect.poll(offered).toContain('new-folder')
   await fromShell(page, 'sagent:menu', 'new-folder')
   await expect(page.getByLabel('新目录名')).toBeFocused()
   // In a text field the same keys edit the text.

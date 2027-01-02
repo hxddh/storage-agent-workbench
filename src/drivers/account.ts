@@ -64,7 +64,12 @@ export class AwsAccount {
     }
   }
 
-  private async read(): Promise<Told> {
+  /** Undefined when AWS does not say. */
+  async id(): Promise<string | undefined> {
+    return this.ownId().catch(() => undefined)
+  }
+
+  private async ownId(): Promise<string> {
     // https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html
     const who = await this.ask('sts', 'POST', `${this.hosts.sts}/`, {
       body: 'Action=GetCallerIdentity&Version=2011-06-15',
@@ -72,6 +77,11 @@ export class AwsAccount {
     })
     const account = /<Account>(\d{12})<\/Account>/.exec(who.text)?.[1]
     if (!account) throw new Error('STS did not say which account this is.')
+    return account
+  }
+
+  private async read(): Promise<Told> {
+    const account = await this.ownId()
     // https://docs.aws.amazon.com/AmazonS3/latest/API/API_control_GetPublicAccessBlock.html
     const { status, text } = await this.ask(
       's3',
