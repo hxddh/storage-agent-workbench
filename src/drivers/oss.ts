@@ -737,6 +737,7 @@ export class OssStorageDriver implements StorageDriver {
         maxAgeSeconds: toFiniteNumber(r.maxAgeSeconds),
       })),
       loggingEnabled: log?.enable,
+      ...(info ? { publicBlocked: String(info.BlockPublicAccess) === 'true' } : {}),
       incompleteMultiparts: mpu?.uploads || [],
       incompleteMultipartsTruncated: mpu?.truncated,
       ...report(),

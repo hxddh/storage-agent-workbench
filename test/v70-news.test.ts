@@ -547,13 +547,20 @@ it('the agent reads it, also for buckets without a goal', async () => {
   add('a')
   await look()
   buckets.get('a')!.lifecycleRules = [rule({ id: 'wipe', expirationDays: 1 })]
-  const ask = () => inspectStorage({ operation: 'news' } as never, { cwd: '/' })
+  const ask = () =>
+    inspectStorage(
+      {
+        operation: 'query',
+        sql: 'SELECT bucket, urgent, setting, can_put_back FROM news',
+      } as never,
+      { cwd: '/' },
+    )
   // What was read within the hour is not read again.
-  expect(await ask()).toMatchObject({ total: 0 })
+  expect(await ask()).toMatchObject({ total: 0, rows: [] })
   await look()
   expect(await ask()).toMatchObject({
     total: 1,
-    buckets: [{ bucket: 'a', urgent: true, canPutBack: ['lifecycle'] }],
+    rows: [['a', 1, 'lifecycle', 1]],
   })
 })
 

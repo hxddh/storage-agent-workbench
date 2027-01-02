@@ -118,9 +118,7 @@ const TASKS: Task[] = [
 async function readDemo(input: InspectInput, signal: AbortSignal) {
   const { operation } = input
   if (operation === 'connections') return { connections: [{ name: 'sandbox', demo: true }] }
-  if (operation === 'goals') return { goals: [] }
-  if (operation === 'changes') return { changes: [] }
-  if (operation === 'overview' || operation === 'inspect_local_table') {
+  if (['query', 'changes', 'inspect_local_table'].includes(operation)) {
     throw new Error('Not available here. Read the bucket itself.')
   }
   if (input.key === NOTE) {

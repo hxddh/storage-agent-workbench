@@ -301,3 +301,15 @@ test('switching buckets clears the filter, the selection and the open object', a
   await expect(inspector(page)).not.toContainText('storage-cost-summary.csv')
   await expect(chosen(page)).toHaveCount(0)
 })
+
+test('the Delete key works again after its dialog was closed', async ({ page, open }) => {
+  await open()
+  const files = page.locator('main [data-row]')
+  for (const n of [0, 1]) {
+    await files.nth(n).click()
+    await page.keyboard.press('Delete')
+    await expect(changeDialog(page)).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(changeDialog(page)).toHaveCount(0)
+  }
+})

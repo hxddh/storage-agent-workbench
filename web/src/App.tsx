@@ -1486,6 +1486,11 @@ export function App() {
               onFix={handleFixCard}
               onOpenSqlStudio={handleOpenSqlStudioCard}
               onOpenInsight={handleOpenInsightCard}
+              onOpenPlace={(conn, bucket, key) =>
+                guard(() =>
+                  openUri(conn, bucket, key.slice(0, key.lastIndexOf('/') + 1), key, true),
+                )
+              }
               onOpen={() => setCopilotOpen(true)}
               onClose={() => setCopilotOpen(false)}
             />

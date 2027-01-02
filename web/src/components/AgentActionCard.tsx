@@ -4,6 +4,7 @@ import { fetchChange, messageOf, serverText } from '../api'
 import { CHANGE_EVENT, type ChangeEventDetail, useChanges } from '../changes'
 import type { Lang } from '../i18n'
 import type { AgentActionCard, ChangeView, FixCard, InsightCard, SqlCard } from '../types'
+import { AgentTable, type ChosenRows } from './AgentTable'
 import { ChangeBadge, ChangeBody, changeTitle, placeText } from './ChangeBody'
 
 function formatCell(v: unknown): string {
@@ -114,11 +115,24 @@ export function AgentActionCardView(props: {
   onFix: (card: FixCard) => void
   onOpenSqlStudio: (card: SqlCard) => void
   onOpenInsight: (card: InsightCard) => void
+  onOpenPlace?: (connection: string, bucket: string, key: string) => void
+  onChoose: (chosen: ChosenRows) => void
 }) {
   const { card } = props
   const zh = props.lang === 'zh'
 
   if (card.kind === 'change') return <ChangeCardView lang={props.lang} changeId={card.changeId} />
+
+  if (card.kind === 'table') {
+    return (
+      <AgentTable
+        lang={props.lang}
+        card={card}
+        onOpen={props.onOpenPlace}
+        onChoose={props.onChoose}
+      />
+    )
+  }
 
   if (card.kind === 'fix') {
     const sevCls =

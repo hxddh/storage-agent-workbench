@@ -11,6 +11,8 @@ import {
   probeEnvironment,
   rewriteSession,
   type SessionData,
+  setSessionTask,
+  setSessionWaiting,
 } from '../state/files.js'
 import { listSkillSummaries } from '../state/skills.js'
 import { buildCoreTools } from '../tools/index.js'
@@ -24,6 +26,7 @@ import {
   resolveLanguageModel,
 } from './model.js'
 import { buildSystemPrompt } from './prompt.js'
+import { type AgentTask, resumeOf, taskText } from './task.js'
 
 /** Why the turn ended. Anything but `complete` means the answer is unfinished. */
 export type StopReason =
@@ -36,6 +39,7 @@ export type AgentEvent =
   | { type: 'tool_end'; callId: string; name: string; ok: boolean; summary: string }
   | { type: 'action_card'; callId: string; card: AgentActionCard }
   | { type: 'change'; change: ChangeView }
+  | { type: 'task'; task: AgentTask }
   | { type: 'subagent_start'; role: string; prompt: string }
   | { type: 'subagent_end'; role: string; summary: string }
   | { type: 'notice'; message: string }
@@ -145,7 +149,19 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     isSubagent,
   })
 
-  const system = systemMessages(resolved.provider, fixed, opts.workbenchContext)
+  const system = systemMessages(
+    resolved.provider,
+    fixed,
+    opts.workbenchContext,
+    [
+      `Today is ${new Date().toISOString().slice(0, 10)} (UTC).`,
+      isSubagent ? '' : taskText(session),
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+  )
+  // It was told now. What is proposed from here on is waited for again.
+  if (!isSubagent && resumeOf(session)?.ready) setSessionWaiting(session, undefined)
 
   const totals = { inputTokens: 0, outputTokens: 0 }
 
@@ -156,6 +172,12 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
     connection: opts.connection,
     extraTools: opts.extraTools,
     onChange: (change) => onEvent?.({ type: 'change', change }),
+    onTask: (task) => {
+      setSessionTask(session, task)
+      onEvent?.({ type: 'task', task })
+    },
+    onWaiting: (changeId) => setSessionWaiting(session, changeId),
+    hasSteer: () => Boolean(steerQueue?.length),
     onSpawnSubagent: isSubagent
       ? undefined
       : async ({ role, prompt: task }) => {

@@ -20,6 +20,7 @@ import {
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { ModelMessage } from 'ai'
+import type { AgentTask } from '../agent/task.js'
 import { readProjectMarkdown, redactSecrets, registerRuntimeSecret } from '../safety/redact.js'
 import { readAmbientAwsProfile, readReferredKeys } from './ambient.js'
 import { getDb, getHomeDir, transact } from './db.js'
@@ -41,6 +42,10 @@ export interface SessionData {
   messages: ModelMessage[]
   /** What the model gets in place of `messages[0..upTo)`. */
   summary?: { text: string; upTo: number }
+  /** What the agent is working on. */
+  task?: AgentTask
+  /** A change proposed here whose end the agent has not seen. */
+  waiting?: string
 }
 
 export interface AmbientEnv {
@@ -104,6 +109,17 @@ export function setSessionSummary(data: SessionData, summary: { text: string; up
   appendLine(data.meta.id, { type: 'summary', ...summary })
 }
 
+export function setSessionTask(data: SessionData, task: AgentTask): void {
+  data.task = task
+  appendLine(data.meta.id, { type: 'task', task })
+}
+
+export function setSessionWaiting(data: SessionData, changeId: string | undefined): void {
+  if (data.waiting === changeId) return
+  data.waiting = changeId
+  appendLine(data.meta.id, { type: 'waiting', changeId: changeId ?? null })
+}
+
 /** Replace the whole transcript atomically: a crash leaves either the old file or the new one. */
 export function rewriteSession(data: SessionData): void {
   data.meta.updatedAt = new Date().toISOString()
@@ -113,6 +129,8 @@ export function rewriteSession(data: SessionData): void {
       JSON.stringify({ type: 'msg', ts: data.meta.updatedAt, message }),
     ),
     ...(data.summary ? [JSON.stringify({ type: 'summary', ...data.summary })] : []),
+    ...(data.task ? [JSON.stringify({ type: 'task', task: data.task })] : []),
+    ...(data.waiting ? [JSON.stringify({ type: 'waiting', changeId: data.waiting })] : []),
   ]
   const file = sessionPath(data.meta.id)
   const tmp = `${file}.${process.pid}.tmp`
@@ -130,6 +148,8 @@ export function loadSession(id: string): SessionData | null {
   let meta: SessionMeta | null = null
   const messages: ModelMessage[] = []
   let summary: SessionData['summary']
+  let task: AgentTask | undefined
+  let waiting: string | undefined
   for (const line of lines) {
     try {
       const parsed = JSON.parse(line) as {
@@ -137,6 +157,8 @@ export function loadSession(id: string): SessionData | null {
         message?: ModelMessage
         text?: string
         upTo?: number
+        task?: AgentTask
+        changeId?: string | null
       } & Partial<SessionMeta>
       if (parsed.type === 'meta' && parsed.id) {
         meta = {
@@ -151,6 +173,10 @@ export function loadSession(id: string): SessionData | null {
         messages.push(parsed.message)
       } else if (parsed.type === 'summary' && parsed.text && parsed.upTo) {
         summary = { text: parsed.text, upTo: parsed.upTo }
+      } else if (parsed.type === 'task' && Array.isArray(parsed.task?.steps)) {
+        task = parsed.task
+      } else if (parsed.type === 'waiting') {
+        waiting = parsed.changeId ?? undefined
       }
     } catch {
       // skip corrupt tail line gracefully
@@ -162,7 +188,13 @@ export function loadSession(id: string): SessionData | null {
   } catch {
     // ignore
   }
-  return { meta, messages: answerCalls(messages), ...(summary ? { summary } : {}) }
+  return {
+    meta,
+    messages: answerCalls(messages),
+    ...(summary ? { summary } : {}),
+    ...(task ? { task } : {}),
+    ...(waiting ? { waiting } : {}),
+  }
 }
 
 /**

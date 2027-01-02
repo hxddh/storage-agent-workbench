@@ -167,6 +167,8 @@ export interface BucketGovernance {
   lifecycleTransitionMinSize?: string
   corsRules: CorsRule[]
   loggingEnabled?: boolean
+  /** OSS: nothing in the bucket is public, whatever its ACL and policy say. */
+  publicBlocked?: boolean
   incompleteMultiparts: MultipartUploadInfo[]
   incompleteMultipartsTruncated?: boolean
   /**

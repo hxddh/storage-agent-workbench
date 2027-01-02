@@ -187,25 +187,50 @@ const sameBucket = (connection: string, bucket: string): string[] => {
   )
 }
 
-/** Something that deletes was done here not long before, so it is the likely reason. */
+/** How many bytes this step can have removed from its bucket. Infinity: a new rule that nobody counted. */
+function removedBy({ op, impact }: Ran): number {
+  if (op.kind === 'delete' || op.kind === 'move') {
+    return op.items.reduce((n, i) => n + (i.size ?? 0), 0)
+  }
+  if (op.kind !== 'config' || op.section !== 'lifecycle') return 0
+  const deleting = (v: unknown) =>
+    ((v as ConfigValues['lifecycle'] | null)?.rules ?? []).filter(
+      (r) => r.status === 'Enabled' && (r.expirationDays || r.noncurrentExpirationDays),
+    )
+  const before = deleting(op.before).map(lifecycleFields)
+  const added = deleting(op.after).filter(
+    (r) => !before.some((b) => sameJson(b, lifecycleFields(r))),
+  )
+  if (added.length === 0) return 0
+  // A rule goes on deleting, and what it was to delete at once is only its first day.
+  return impact?.removes && !added.some((r) => r.noncurrentExpirationDays)
+    ? impact.removes.bytes * 2
+    : Infinity
+}
+
+/** What was done here not long before removed most of what is gone, so it is the likely reason. */
 function ownCleanup(f: StoredFacts): Partial<NewsItem> {
   const size = f.totals && !('error' in f.totals) ? sizeDifference(f.seen, f.totals) : undefined
   const since = Date.parse(f.seen?.bytesAt ?? '')
   if (!size || Number.isNaN(since)) return {}
   const store = storeOf(f.connection)
-  const own = changesSince(new Date(since - OWN_CLEANUP_DAYS * DAY).toISOString()).find((c) =>
-    unitsOf(c).some((u) => {
-      if (u.bucket !== f.bucket || !['delete', 'move', 'config'].includes(u.op.kind)) return false
-      if (u.op.kind === 'config' && u.op.section !== 'lifecycle') return false
-      if (c.op.kind === 'plan' && u.status !== 'applied') return false
+  const lost = (f.seen?.bytes ?? 0) - (f.totals as { totalBytes: number }).totalBytes
+  let explained = 0
+  let own: Change | undefined
+  for (const c of changesSince(new Date(since - OWN_CLEANUP_DAYS * DAY).toISOString())) {
+    for (const u of unitsOf(c)) {
+      if (u.bucket !== f.bucket || (c.op.kind === 'plan' && u.status !== 'applied')) continue
       try {
-        return storeOf(u.connectionId) === store
+        if (storeOf(u.connectionId) !== store) continue
       } catch {
-        return false
+        continue
       }
-    }),
-  )
-  if (!own) return {}
+      const bytes = removedBy(u)
+      if (bytes > 0) own ??= c
+      explained += bytes
+    }
+  }
+  if (!own || explained < lost / 2) return {}
   return {
     urgent: undefined,
     change: own.id,

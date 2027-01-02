@@ -225,6 +225,13 @@ export function ObjectExplorer(props: {
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null)
   /** The list has the keys, so its selection is in the accent colour. */
   const [hasKeys, setHasKeys] = useState(true)
+  useEffect(() => {
+    // Not onFocus: React drops the events of a dialog that gives the focus back while it goes away.
+    const onFocus = (e: FocusEvent) =>
+      setHasKeys(Boolean(scrollRef.current?.contains(e.target as Node)))
+    document.addEventListener('focusin', onFocus)
+    return () => document.removeEventListener('focusin', onFocus)
+  }, [])
 
   /** The last row that was chosen: the preview shows it, and arrow keys start from it. */
   const [lead, setLead] = useState<string | null>(null)
@@ -1380,12 +1387,6 @@ export function ObjectExplorer(props: {
               aria-label={zh ? '文件列表' : 'Files'}
               tabIndex={0}
               data-autofocus-list
-              onFocus={() => setHasKeys(true)}
-              onBlur={(e) => {
-                if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node)) {
-                  setHasKeys(false)
-                }
-              }}
               onScroll={(e) => {
                 if (shown && !search) rememberScroll(place, e.currentTarget.scrollTop)
               }}

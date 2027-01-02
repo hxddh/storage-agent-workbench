@@ -6,11 +6,12 @@
  * sources and inside the Bun-compiled binary without a file to locate. It must not contain
  * backticks or template placeholders.
  *
- * stdin: a JSON header line, then one JSON array per row. stdout: one JSON result.
+ * stdin: a JSON header line, then one JSON array per row. A line with only a number says which table
+ * the rows after it belong to. stdout: one JSON result.
  */
 export const SQL_CHILD_SOURCE = String.raw`
 const { Worker } = process.getBuiltinModule('node:worker_threads');
-let header = null, insert = null, db = null, pending = '';
+let header = null, inserts = null, at = 0, db = null, pending = '';
 
 function fail(message) {
   process.stdout.write(JSON.stringify({ error: message }), () => process.exit(0));
@@ -51,20 +52,28 @@ function open(line) {
   }
   db = new sqlite.DatabaseSync(':memory:', { enableDoubleQuotedStringLiterals: false });
   db.exec('PRAGMA temp_store = MEMORY; PRAGMA trusted_schema = OFF');
-  const cols = header.columns;
-  db.exec('CREATE TABLE data (' + cols.map((c) => quote(c.name) + ' ' + c.type).join(', ') + ')');
+  for (const t of header.tables) {
+    db.exec('CREATE TABLE ' + quote(t.name) + ' (' + t.columns.map((c) => quote(c.name) + ' ' + c.type).join(', ') + ')');
+  }
   db.exec('BEGIN');
   if (header.blankRows) {
     db.prepare(
       'INSERT INTO data WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) SELECT NULL FROM n'
     ).run(header.blankRows);
   }
-  insert = db.prepare('INSERT INTO data VALUES (' + cols.map(() => '?').join(',') + ')');
+  inserts = header.tables.map((t) =>
+    db.prepare('INSERT INTO ' + quote(t.name) + ' VALUES (' + t.columns.map(() => '?').join(',') + ')')
+  );
 }
 function onLine(line) {
   if (!header) return open(line);
   const row = JSON.parse(line);
-  insert.run(...row.map((v, i) => decode(v, header.columns[i].type)));
+  if (typeof row === 'number') {
+    at = row;
+    return;
+  }
+  const types = header.tables[at].columns;
+  inserts[at].run(...row.map((v, i) => decode(v, types[i].type)));
 }
 function run() {
   db.exec('COMMIT');

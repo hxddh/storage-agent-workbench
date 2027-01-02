@@ -16,6 +16,7 @@ import {
   verifyModelConnection,
   WORKBENCH_MODEL_PRESETS,
 } from '../agent/model.js'
+import { resumeOf, resumePrompt } from '../agent/task.js'
 import { readBucket } from '../change/config.js'
 import { parseIntent } from '../change/intent.js'
 import { jobs, type TransferJob } from '../change/jobs.js'
@@ -70,6 +71,8 @@ import { dismissCode, findUnmanaged, unmanaged } from '../goals/unmanaged.js'
 import {
   type ApprovalAnswer,
   type ApprovalRequest,
+  bucketFilter,
+  loadDenyRules,
   PermissionGate,
   SAFETY_MODES,
   type SafetyMode,
@@ -102,6 +105,7 @@ import { listSkillSummaries } from '../state/skills.js'
 import { explainPresignedUrl } from '../storage/presigned.js'
 import { writeZip } from '../storage/zip.js'
 import { type ConnectedMcp, connectMcpServers } from '../tools/mcp.js'
+import { queryKnown } from '../tools/query.js'
 import {
   errorResponse,
   HttpError,
@@ -134,6 +138,8 @@ export interface WebServerOptions {
 
 /** An upload that receives nothing for this long is given up. A slow one may take as long as it needs. */
 const UPLOAD_IDLE_MS = 120_000
+/** As many rows as a table in the conversation shows. */
+const TABLE_ROWS = 5_000
 const MODEL_PROVIDERS = ['anthropic', 'openai', 'gemini', 'compatible'] as const
 const STORAGE_PROVIDERS = ['aws', 'r2', 'oss', 'cos', 'bos', 'minio', 's3-compatible'] as const
 const DEFAULT_REGION: Record<StorageProfile['provider'], string> = {
@@ -309,6 +315,10 @@ function describeWorkbench(raw: unknown): { connection?: string; view?: string }
   return { connection, view }
 }
 
+/** Rows chosen in a table come before what the person wrote. */
+const titleOf = (prompt: string) =>
+  prompt.split('[End of the chosen rows]').at(-1)!.trim().slice(0, 60)
+
 /** Rebuilds the cards of past tool calls so a reopened session looks like it did live. */
 function sessionCards(data: SessionData): Record<string, AgentActionCard[]> {
   const inputs = new Map<string, unknown>()
@@ -447,10 +457,16 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
 
   const chat: Handler = async (c) => {
     const body = await c.json()
-    const prompt = text(body.prompt)
-    if (!prompt) throw new HttpError(400, 'prompt is required')
     const wantedId = text(body.sessionId)
     const running = turns.get(wantedId)
+    if (body.resume === true && running) throw new HttpError(409, 'The task is already going on.')
+    const loaded = wantedId ? loadSession(wantedId) : null
+    if (wantedId && !loaded) throw new HttpError(404, 'Session not found')
+    if (body.resume === true && !(loaded && resumeOf(loaded)?.ready)) {
+      throw new HttpError(409, 'There is nothing to go on with.')
+    }
+    const prompt = body.resume === true ? resumePrompt(loaded!) : text(body.prompt)
+    if (!prompt) throw new HttpError(400, 'prompt is required')
     if (running) {
       // The person may have moved to another bucket since the turn began.
       const { view, connection } = describeWorkbench(body.workbenchContext)
@@ -467,11 +483,9 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
       return DONE
     }
     if (body.steerOnly) throw new HttpError(409, 'No active turn to steer', { steered: false })
-    const loaded = wantedId ? loadSession(wantedId) : null
-    if (wantedId && !loaded) throw new HttpError(404, 'Session not found')
     // What Settings show, even if the session was started with another model.
     const spec = modelState().model ?? undefined
-    const session = loaded ?? createSession(opts.cwd, prompt.slice(0, 60), spec)
+    const session = loaded ?? createSession(opts.cwd, titleOf(prompt), spec)
     const { id } = session.meta
 
     const abort = new AbortController()
@@ -525,7 +539,12 @@ export async function startWebServer(opts: WebServerOptions): Promise<{
         }),
       )
       // The page resends these with the context each was typed in.
-      send('done', { sessionId: id, ...result, unconsumedSteers: steerQueue.splice(0).length })
+      send('done', {
+        sessionId: id,
+        ...result,
+        resume: resumeOf(session),
+        unconsumedSteers: steerQueue.splice(0).length,
+      })
     } catch (err) {
       const why = new Error(await explainModelError(err, spec))
       send('error', { message: errorResponse(why).body.error })
@@ -1447,6 +1466,16 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
         return { ok: true, ...modelState() }
       },
     ],
+    [
+      'POST',
+      '/api/query',
+      async (c) => {
+        // The rules for the agent hold here too: what is chosen in the table goes to it.
+        const filter = bucketFilter(loadDenyRules(), 'query')
+        const sql = required(await c.json(), 'sql')
+        return queryKnown(sql, { maxRows: TABLE_ROWS, filter })
+      },
+    ],
     ['GET', '/api/sessions', () => ({ sessions: listSessions(30) })],
     [
       'GET',
@@ -1454,7 +1483,7 @@ ${lastError ? `It failed with: ${lastError}\n` : ''}Request: ${instruction || 'F
       ({ params: [id] }) => {
         const data = loadSession(id!)
         if (!data) throw new HttpError(404, 'Session not found')
-        return { ...data, cardsByCallId: sessionCards(data) }
+        return { ...data, cardsByCallId: sessionCards(data), resume: resumeOf(data) }
       },
     ],
     [

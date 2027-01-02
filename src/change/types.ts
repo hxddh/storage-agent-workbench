@@ -253,6 +253,8 @@ export interface PlanStep {
   reverses?: number
   /** The change that took this step back. */
   undoneBy?: string
+  /** 0-based steps that save a copy of what this one removes. Without them it must not run. */
+  needs?: number[]
 }
 
 /** What a fresh audit said after the plan ran. `unknown`: it could not be checked. */

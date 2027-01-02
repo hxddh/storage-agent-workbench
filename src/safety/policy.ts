@@ -191,6 +191,35 @@ function goalSpellings(input: unknown): unknown[] {
   ]
 }
 
+/**
+ * For reads about every connection: which buckets a rule keeps out of the answer. Undefined when there
+ * is no rule.
+ */
+export function bucketFilter(rules: RegExp[], operation: string): BucketFilter | undefined {
+  if (rules.length === 0) return undefined
+  const known = new Map<string, boolean>()
+  return (connection, bucket) => {
+    const id = JSON.stringify([connection, bucket])
+    if (!known.has(id)) {
+      try {
+        assertAllowed(rules, 'inspect_storage', { operation, connection, bucket })
+        known.set(id, true)
+      } catch {
+        known.set(id, false)
+      }
+    }
+    return known.get(id)!
+  }
+}
+export type BucketFilter = (connection: string, bucket: string) => boolean
+
+/** Reads that are about every connection when they name none. Their answers are filtered instead. */
+export const WIDE = ['query', 'unmanaged', 'changes']
+const isWide = (tool: string, input: unknown) => {
+  const { operation, connection } = (input ?? {}) as Record<string, unknown>
+  return tool === 'inspect_storage' && WIDE.includes(String(operation)) && !connection
+}
+
 export function assertAllowed(
   rules: RegExp[],
   tool: string,
@@ -201,7 +230,11 @@ export function assertAllowed(
   // Each step of a plan is judged alone, as if it had been proposed alone. The goal is only prose.
   const steps = tool === 'propose_change' && (input as { steps?: unknown } | null)?.steps
   const parts = Array.isArray(steps) ? steps : [input]
-  const spelled = tool === 'propose_goal' ? goalSpellings : spellings
+  const spelled = isWide(tool, input)
+    ? (x: unknown) => [x]
+    : tool === 'propose_goal'
+      ? goalSpellings
+      : spellings
   const all = parts.flatMap((p) => [p, ...pathSpellings(p, cwd)])
   const texts = all.flatMap(spelled).map((x) => `${tool} ${JSON.stringify(x)}`)
   const rule = rules.find((r) => texts.some((text) => r.test(text)))
@@ -223,6 +256,8 @@ export class PermissionGate {
   assertAllowed(tool: string, input: unknown, cwd?: string): void {
     assertAllowed(this.deny, tool, input, cwd)
   }
+
+  bucketFilter = (operation: string) => bucketFilter(this.deny, operation)
 
   /** Ask a person about one cloud change. `later`: nobody can answer now, so it stays pending. */
   async askChange(

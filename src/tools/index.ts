@@ -1,9 +1,10 @@
 /** The agent's tools. Reads run at once; the only cloud write is a proposal a person approves. */
 import { type ToolSet, tool } from 'ai'
 import { z } from 'zod'
+import { type AgentTask, TASK_DESCRIPTION, taskArgs } from '../agent/task.js'
 import { applyChange, type ChangeView, changeView, rejectChange } from '../change/kernel.js'
 import { getChange } from '../change/store.js'
-import type { PermissionGate } from '../safety/policy.js'
+import { type PermissionGate, WIDE } from '../safety/policy.js'
 import { redactSecrets } from '../safety/redact.js'
 import { listSkillSummaries, loadSkill } from '../state/skills.js'
 import { toolArgs } from './args.js'
@@ -12,6 +13,7 @@ import { INSPECT_DESCRIPTION, inspectArgs, inspectStorage } from './inspect.js'
 import { toolText } from './output.js'
 import {
   changeForModel,
+  draftForModel,
   PROPOSE_DESCRIPTION,
   PROPOSE_GOAL_DESCRIPTION,
   propose,
@@ -20,8 +22,8 @@ import {
   proposeGoalFrom,
 } from './propose.js'
 
-/** Long copies keep running; the model gets their progress instead of waiting for the end. */
-const WAIT_FOR_RESULT_MS = 60_000
+/** How often it is checked whether the person wrote something while a change runs. */
+const LOOK_EVERY_MS = 500
 
 export interface ToolRuntimeContext {
   cwd: string
@@ -31,6 +33,12 @@ export interface ToolRuntimeContext {
   connection?: string
   /** The change as the person sees it, with a new share link if there is one. */
   onChange?: (change: ChangeView) => void
+  /** The steps of the task, whenever the model changes them. */
+  onTask?: (task: AgentTask) => void
+  /** Names a change whose end this conversation waits for, and takes that back once it is known. */
+  onWaiting?: (changeId: string | undefined) => void
+  /** Whether the person wrote something that the model has not seen. */
+  hasSteer?: () => boolean
   /** Absent for subagents: they only read. */
   onSpawnSubagent?: (task: { role: string; prompt: string }) => Promise<string>
   extraTools?: ToolSet
@@ -75,8 +83,8 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       inputSchema: inspectArgs,
       execute: async (input, { abortSignal }) => {
         // These are about every connection when they name none.
-        const wide = ['goals', 'overview', 'news', 'unmanaged', 'changes'].includes(input.operation)
-        const asked = wide || !ctx.connection ? {} : { connection: ctx.connection }
+        const asked =
+          WIDE.includes(input.operation) || !ctx.connection ? {} : { connection: ctx.connection }
         await ctx.gate.learnAccounts()
         ctx.gate.assertAllowed(
           'inspect_storage',
@@ -89,6 +97,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
             connection: ctx.connection,
             signal: abortSignal ?? ctx.signal,
             askRead,
+            filter: ctx.gate.bucketFilter,
           }),
           input.offset,
         )
@@ -118,15 +127,21 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
   /** Shows the proposal to the person and carries out what they decide. */
   const decide = async (proposed: ChangeView, leftOut = {}): Promise<string> => {
     ctx.onChange?.(proposed)
+    ctx.onWaiting?.(proposed.id)
     const { answer, drop } = await ctx.gate.askChange(proposed)
+    // Nobody reads an answer that comes after the turn was stopped.
+    const known = () => {
+      if (!ctx.signal?.aborted) ctx.onWaiting?.(undefined)
+    }
     if (answer === 'later') {
       return toolText({
         ...leftOut,
         ...changeForModel(proposed),
-        next: 'Not applied. It waits in Changes for a person to review.',
+        next: 'Not applied. It waits in Changes for a person to review. Say so and stop here: you are called again when it is decided.',
       })
     }
     if (answer === 'no') {
+      known()
       // It may have been decided elsewhere (another window, the CLI) while the question was open.
       if (getChange(proposed.id)?.status === 'pending') rejectChange(proposed.id)
       const now = changeView(getChange(proposed.id)!)
@@ -142,6 +157,7 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     }
     const current = getChange(proposed.id)!
     if (current.status !== 'pending') {
+      known()
       return toolText({
         ...leftOut,
         ...changeForModel(changeView(current)),
@@ -149,21 +165,25 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
       })
     }
     const work = applyChange(proposed.id, { confirmed: true, drop })
+    ctx.onChange?.(changeView(getChange(proposed.id)!))
     let timer: NodeJS.Timeout | undefined
     const done = await Promise.race([
       work,
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), WAIT_FOR_RESULT_MS)
+        timer = setInterval(() => {
+          if (ctx.hasSteer?.() || ctx.signal?.aborted) resolve(null)
+        }, LOOK_EVERY_MS)
       }),
-    ]).finally(() => clearTimeout(timer))
+    ]).finally(() => clearInterval(timer))
     if (!done) {
       void work.then((c) => ctx.onChange?.(changeView(c))).catch(() => {})
       return toolText({
         ...leftOut,
         ...changeForModel(changeView(getChange(proposed.id)!)),
-        next: 'Still running. Check later with inspect_storage changes.',
+        next: 'Still running. The person wrote something meanwhile: answer that. You are called again when the change is done.',
       })
     }
+    known()
     const view = changeView(done)
     ctx.onChange?.(view)
     return toolText({ ...leftOut, ...changeForModel(view) })
@@ -178,7 +198,9 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
         signal: abortSignal ?? ctx.signal,
         current: ctx.connection,
         allow: (steps) => ctx.gate.assertAllowed('propose_change', steps),
+        filter: ctx.gate.bucketFilter('query'),
       })
+      if (input.draft) return toolText({ ...leftOut, ...draftForModel(change) })
       return decide(change, leftOut)
     },
   })
@@ -187,9 +209,20 @@ export function buildCoreTools(ctx: ToolRuntimeContext): ToolSet {
     inputSchema: proposeGoalArgs,
     execute: async (input) => {
       ctx.gate.assertAllowed('propose_goal', input)
-      return decide(proposeGoalFrom(input, 'agent'))
+      const change = proposeGoalFrom(input, 'agent')
+      return input.draft ? toolText(draftForModel(change)) : decide(change)
     },
   })
+  if (ctx.onTask) {
+    tools.task = tool({
+      description: TASK_DESCRIPTION,
+      inputSchema: taskArgs,
+      execute: async (task) => {
+        ctx.onTask!(task)
+        return toolText({ saved: true })
+      },
+    })
+  }
   const spawn = ctx.onSpawnSubagent!
   tools.spawn_agent = tool({
     description:

@@ -156,7 +156,7 @@ export function judgeAccess(
         restrictPublicBuckets: Boolean(own?.restrictPublicBuckets || account.restrictPublicBuckets),
       }
     : own
-  if (isAws(f.provider) && allBlocked(block)) return out
+  if ((isAws(f.provider) && allBlocked(block)) || s.publicBlocked) return out
   const seen: AccessSettings = {
     acl: readable('acl') ? s.acl : undefined,
     policy: readable('policy') ? s.policy : undefined,

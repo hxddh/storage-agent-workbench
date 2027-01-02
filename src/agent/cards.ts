@@ -40,7 +40,17 @@ export interface InsightCard {
   inventoryBucket?: string
 }
 
-export type AgentActionCard = ChangeCard | FixCard | SqlCard | InsightCard
+/** An answer about the storage that the person can sort, open and choose from. */
+export interface TableCard {
+  kind: 'table'
+  title: string
+  sql: string
+  columns: string[]
+  rows: unknown[][]
+  total?: number
+}
+
+export type AgentActionCard = ChangeCard | FixCard | SqlCard | InsightCard | TableCard
 
 const SEVERITIES = ['critical', 'high', 'medium', 'info']
 const severityRank = (s: string) => {
@@ -66,6 +76,11 @@ export function cardsFromToolResult(
   const inp = (input ?? {}) as Record<string, unknown>
   const str = (v: unknown) => (typeof v === 'string' ? v : '')
   const at = { connectionId: str(out.connectionId), bucket: str(inp.bucket) }
+  if (inp.operation === 'query') {
+    if (!str(inp.show) || !Array.isArray(out.columns) || !Array.isArray(out.rows)) return []
+    const { columns, rows, total } = out as { columns: string[]; rows: unknown[][]; total?: number }
+    return [{ kind: 'table', title: str(inp.show), sql: str(inp.sql), columns, rows, total }]
+  }
   if (inp.operation === 'sql' && Array.isArray(out.columns) && Array.isArray(out.rows)) {
     return [
       {

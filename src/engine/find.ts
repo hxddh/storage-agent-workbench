@@ -273,6 +273,10 @@ function keep(found: Kept): string {
   return id
 }
 
+/** All results that can still be used. */
+export const allFound = (): Array<[id: string, found: Kept]> =>
+  [...kept].filter(([, k]) => Date.now() - k.at <= KEPT_FOR_MS)
+
 /** What was found under this id. */
 export function foundBefore(id: string): Kept {
   const found = kept.get(id.trim())

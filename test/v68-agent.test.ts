@@ -825,8 +825,10 @@ describe('a proposal for what was found', () => {
 // ── 3. Overview ──────────────────────────────────────────────────────────────────────────
 describe('the overview for the agent', () => {
   it('has totals with cost, a chosen order, and says what it leaves out', async () => {
-    const ask = async (c: object) =>
-      (await inspectStorage({ operation: 'overview', ...c } as never, { cwd: env.home })) as Json
+    const ask = async (sql: string) =>
+      (await inspectStorage({ operation: 'query', sql, limit: 2 } as never, {
+        cwd: env.home,
+      })) as Json
     const driver = getSandboxDriver()
     const real = driver.getBucketTotals.bind(driver)
     driver.getBucketTotals = async (bucket: string) => {
@@ -834,17 +836,17 @@ describe('the overview for the agent', () => {
       const bytes = (totals.totalBytes + 1) * 1024 ** 3
       return { ...totals, totalBytes: bytes, classes: [{ storageClass: 'STANDARD', bytes }] }
     }
-    const all = await ask({ orderBy: 'size' })
-    const { totals } = all
-    expect(totals.buckets).toBe(all.buckets.length)
-    expect(totals.bytes).toBeGreaterThan(0)
-    expect(totals.monthlyUsd).toBeGreaterThan(0)
-    const sizes = all.buckets.map((b: string) => Number(b.split(' | ')[1]))
-    expect(sizes).toEqual([...sizes].sort((a, b) => b - a))
-    const one = await ask({ orderBy: 'cost', limit: 1 })
-    expect(one.totals).toEqual(totals)
-    expect(one.bucketsNotShown.count).toBe(totals.buckets - 1)
-    await expect(ask({ orderBy: 'age' })).rejects.toThrow(/growth, size or cost/)
+    const sums = await ask('SELECT count(*), sum(bytes), sum(usd_per_month) FROM buckets')
+    const [count, bytes, usd] = sums.rows[0]
+    expect(count).toBeGreaterThan(2)
+    expect(Number(bytes)).toBeGreaterThan(0)
+    expect(usd).toBeGreaterThan(0)
+    const first = await ask('SELECT bucket, bytes FROM buckets ORDER BY bytes DESC')
+    expect(Number(first.rows[0][1])).toBeGreaterThanOrEqual(Number(first.rows[1][1]))
+    expect(first).toMatchObject({ more: true, total: count })
+    await expect(ask('SELECT size FROM buckets')).rejects.toThrow(/Columns: buckets\(connection,/)
+    await expect(ask('SELECT * FROM secrets')).rejects.toThrow(/Tables: buckets, rules/)
+    await expect(ask('DELETE FROM buckets')).rejects.toThrow(/SELECT/)
   })
 })
 

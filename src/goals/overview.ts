@@ -16,6 +16,7 @@ import { evaluate, growthOf, isPublic } from './evaluate.js'
 import { covers, exceptionsFor, goalText, withStores } from './scope.js'
 import { differences, type Seen, seenAfter, seenWithOwn, sizeDifference } from './seen.js'
 import {
+  adoptFacts,
   factsOf,
   goneFrom,
   historyOf,
@@ -212,6 +213,10 @@ export async function listConnection(connection: string): Promise<StoredFacts[] 
   try {
     listed = await driver.listBuckets()
     // A single-bucket connection only sees its own bucket, never the whole account.
+    adoptFacts(
+      connection,
+      listed.map((b) => b.name),
+    )
     if (!driver.defaultBucket) {
       complete = key !== 'sandbox' && goneFrom(key) !== undefined
       keepFacts(

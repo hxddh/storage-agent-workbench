@@ -9,14 +9,18 @@ type Node = Record<string, unknown> | unknown[]
 function arraysIn(node: unknown, path: string, out: Array<{ path: string; list: unknown[] }>) {
   if (!node || typeof node !== 'object') return
   if (Array.isArray(node)) out.push({ path, list: node })
-  for (const [k, v] of Object.entries(node as Node)) arraysIn(v, path ? `${path}.${k}` : k, out)
+  for (const [k, v] of Object.entries(node as Node)) {
+    // The rows of a table are cut as rows, never inside one.
+    if (Array.isArray(node) && Array.isArray(v)) continue
+    arraysIn(v, path ? `${path}.${k}` : k, out)
+  }
 }
 
 /** What a list itself takes, without the lists inside it, which can be cut on their own. */
 function ownSize(list: unknown[]): number {
-  return JSON.stringify(list, (_k, v) =>
-    Array.isArray(v) && v !== list && v.length > 1 ? undefined : v,
-  ).length
+  return JSON.stringify(list, function (this: unknown, _k, v) {
+    return Array.isArray(v) && v !== list && v.length > 1 && !Array.isArray(this) ? undefined : v
+  }).length
 }
 
 /** The beginning, and the end, where a log or an error says how it went. */
@@ -51,12 +55,12 @@ export function toolText(value: unknown, offset = 0): string {
   const plain = redactValue(JSON.parse(JSON.stringify(value ?? null)))
   const longest = biggestList(plain)
   if (offset > 0) longest?.list.splice(0, offset)
-  let text = JSON.stringify(plain, null, 1)
+  let text = JSON.stringify(plain)
   if (text.length > MAX_CHARS && plain && typeof plain === 'object') {
     clipStrings({ result: plain })
     const cut = new Map<unknown[], { path: string; count: number; tail: number }>()
     for (;;) {
-      text = JSON.stringify(plain, null, 1)
+      text = JSON.stringify(plain)
       if (text.length <= MAX_CHARS) break
       const biggest = biggestList(plain)
       if (!biggest) break
@@ -76,15 +80,11 @@ export function toolText(value: unknown, offset = 0): string {
         at &&
         `${at.path}: the last ${at.tail} entries here are the end of the list. For those before them, make the same call with "offset": ${offset + longest.list.length - at.tail}.`
       const wrapped = Array.isArray(plain) ? { items: plain } : (plain as Record<string, unknown>)
-      text = JSON.stringify(
-        {
-          outputCut: shown.map(([l, t]) => `${t.path}: showing ${l.length} of ${t.count}`),
-          ...(readOn ? { readOn } : {}),
-          ...wrapped,
-        },
-        null,
-        1,
-      )
+      text = JSON.stringify({
+        outputCut: shown.map(([l, t]) => `${t.path}: showing ${l.length} of ${t.count}`),
+        ...(readOn ? { readOn } : {}),
+        ...wrapped,
+      })
     }
   }
   if (text.length > MAX_CHARS * 1.2) text = `${ends(text, MAX_CHARS)}\n[Cut. Ask for less.]`

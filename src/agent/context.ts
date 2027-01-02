@@ -115,7 +115,7 @@ ${summary || '(none yet)'}
 </notes>
 
 <history>
-${chunk}
+${chunk.replaceAll('</history>', '<\\/history>')}
 </history>`,
     })
     if (!res.text.trim()) throw new Error('The model returned an empty summary.')

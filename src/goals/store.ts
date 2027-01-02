@@ -1,7 +1,7 @@
 /** Goals, what was last read about each bucket, and one size per bucket and day. All in state.db. */
 import { sameJson } from '../change/config.js'
 import { ChangeError } from '../change/errors.js'
-import { connectionTarget, storeOf } from '../drivers/registry.js'
+import { connectionTarget, listConnections, storeOf } from '../drivers/registry.js'
 import type { BucketTotals } from '../drivers/types.js'
 import type { DatedReport } from '../engine/dated-folders.js'
 import { getDb, transact } from '../state/db.js'
@@ -57,6 +57,8 @@ export function replaceGoal(before: Goal | null, after: Goal | null): void {
 /** Facts belong to an endpoint and account, so an edited connection does not inherit them. */
 export interface StoredFacts extends BucketFacts {
   place: string
+  /** Where a bucket name means the same bucket. */
+  store?: string
   region?: string
   settingsAt?: string
   totalsAt?: string
@@ -81,7 +83,7 @@ export function saveFacts(f: StoredFacts): void {
       `INSERT INTO bucket_fact (place, bucket, body) VALUES (?, ?, ?)
        ON CONFLICT (place, bucket) DO UPDATE SET body = excluded.body`,
     )
-    .run(f.place, f.bucket, JSON.stringify(f))
+    .run(f.place, f.bucket, JSON.stringify({ ...f, store: storeOf(f.connection) }))
 }
 
 export function factsOf(place: string, bucket: string): StoredFacts | undefined {
@@ -96,6 +98,36 @@ export function loadFacts(place: string): Map<string, StoredFacts> {
   if (place === 'sandbox') return new Map(demo)
   const rows = getDb().prepare('SELECT bucket, body FROM bucket_fact WHERE place = ?').all(place)
   return new Map(rows.map((r) => [String(r.bucket), parse(r) as StoredFacts]))
+}
+
+/**
+ * A renewed key looks like another account. When the same connection shows the same buckets of the
+ * same store, it is the same one, and what the person saw of them and what waits for them stays.
+ */
+export function adoptFacts(connection: string, buckets: string[]): void {
+  const key = keyOf(connection)
+  if (key === 'sandbox' || goneFrom(key) !== undefined || loadFacts(key).size > 0) return
+  const inUse = new Set(listConnections().map((c) => keyOf(c.id)))
+  const now = new Set(buckets)
+  const store = storeOf(connection)
+  const rows = getDb()
+    .prepare("SELECT place, bucket, body FROM bucket_fact WHERE lower(body->>'$.connection') = ?")
+    .all(connection.toLowerCase())
+  const old = [...Map.groupBy(rows, (r) => String(r.place))]
+    .filter(([place, list]) => {
+      const same = list.filter((r) => now.has(String(r.bucket))).length
+      return (
+        !inUse.has(place) && list.every((r) => parse(r).store === store) && same * 2 >= list.length
+      )
+    })
+    .sort((a, b) => b[1].length - a[1].length)[0]?.[0]
+  if (!old) return
+  transact((db) => {
+    db.prepare(
+      "UPDATE bucket_fact SET place = ?1, body = json_set(body, '$.place', ?1) WHERE place = ?2",
+    ).run(key, old)
+    db.prepare('UPDATE listing SET place = ? WHERE place = ?').run(key, old)
+  })
 }
 
 /** When this program listed the buckets of an account. One without a bucket leaves no record. */

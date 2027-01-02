@@ -447,9 +447,15 @@ function PlanSteps(props: {
   )
 
   const toggle = (which: number[]) => {
-    const out = which.every(isOut)
-    const rest = dropped.filter((d) => !which.includes(d))
-    onDrop?.(out ? rest : [...rest, ...which])
+    const next = new Set(dropped)
+    if (which.every(isOut)) {
+      for (const i of which) for (const n of [i, ...(steps[i]!.needs ?? [])]) next.delete(n)
+    } else {
+      for (const i of which) next.add(i)
+      // What removes the originals does not run without the copy.
+      for (const [i, s] of steps.entries()) if (s.needs?.some((n) => next.has(n))) next.add(i)
+    }
+    onDrop?.([...next])
   }
   const box = (which: number[], label: string) =>
     onDrop && (
