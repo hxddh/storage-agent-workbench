@@ -276,7 +276,10 @@ export async function freezeSteps(
     // Steps for one bucket build on each other, different buckets do not.
     const groups = new Map<string, number[]>()
     for (const [i, r] of requests.entries()) {
-      const key = storePlaceOf({ connectionId: getDriver(r.connectionId).id, bucket: r.bucket.trim() })
+      const key = storePlaceOf({
+        connectionId: getDriver(r.connectionId).id,
+        bucket: r.bucket.trim(),
+      })
       groups.set(key, [...(groups.get(key) ?? []), i])
     }
     await eachLimit([...groups.values()], 4, async (group) => {

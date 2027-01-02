@@ -271,9 +271,7 @@ export function parseJsonExact(text: string): unknown {
     const num = Number(token)
     const isInt = /^-?\d+$/.test(token)
     if (
-      isInt
-        ? Number.isSafeInteger(num)
-        : Number.isFinite(num) && significantDigits(token) <= 15
+      isInt ? Number.isSafeInteger(num) : Number.isFinite(num) && significantDigits(token) <= 15
     ) {
       return token
     }

@@ -9,19 +9,29 @@ export function QuitDialog() {
   const [open, setOpen] = useState(false)
   const [drafts, setDrafts] = useState(false)
   useEffect(() => {
+    let ctrl: AbortController | null = null
     const ask = () => {
+      ctrl?.abort()
+      ctrl = null
       setOpen(true)
       // A change that runs matters more. The shell asks the engine, so look again here.
       setDrafts(false)
       if (heldBy() === 'drafts') {
-        void apiJson<{ changes: number }>('/api/running')
-          .then((r) => setDrafts(r.changes === 0))
+        const next = new AbortController()
+        ctrl = next
+        void apiJson<{ changes: number }>('/api/running', { signal: next.signal })
+          .then((r) => {
+            if (!next.signal.aborted) setDrafts(r.changes === 0)
+          })
           .catch(() => {})
       }
       void quitAsked()
     }
     window.addEventListener('sagent:quit', ask)
-    return () => window.removeEventListener('sagent:quit', ask)
+    return () => {
+      ctrl?.abort()
+      window.removeEventListener('sagent:quit', ask)
+    }
   }, [])
   if (!open) return null
 

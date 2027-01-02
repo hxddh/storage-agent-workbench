@@ -311,7 +311,9 @@ export async function runAgentTurn(opts: RunTurnOptions): Promise<RunTurnResult>
         if (recentCalls.length > 4) recentCalls.shift()
         const n = recentCalls.length
         const triple =
-          n >= 3 && recentCalls[n - 1] === recentCalls[n - 2] && recentCalls[n - 2] === recentCalls[n - 3]
+          n >= 3 &&
+          recentCalls[n - 1] === recentCalls[n - 2] &&
+          recentCalls[n - 2] === recentCalls[n - 3]
         const alternating =
           n === 4 &&
           recentCalls[0] === recentCalls[2] &&

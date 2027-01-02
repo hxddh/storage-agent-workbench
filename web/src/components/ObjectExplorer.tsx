@@ -256,6 +256,7 @@ export function ObjectExplorer(props: {
   const anchor = useRef<string | null>(null)
   const settle = useRef(0)
   const listSeq = useRef(0)
+  const listAbort = useRef<AbortController | null>(null)
   const searchAbort = useRef<AbortController | null>(null)
   const typed = useRef({ text: '', at: 0 })
   /** The folder that was left with "up": it is chosen when its parent is shown. */
@@ -274,17 +275,20 @@ export function ObjectExplorer(props: {
 
   /** Whether this was the last request, so that its answer is what is shown. */
   const load = useCallback(async (at: Place, rows = 0): Promise<boolean> => {
+    listAbort.current?.abort()
+    const ac = new AbortController()
+    listAbort.current = ac
     const seq = ++listSeq.current
     setChecking(true)
     setLoadingMore(false)
     try {
-      const next = await readAgain(at, rows)
-      if (seq !== listSeq.current) return false
+      const next = await readAgain(at, rows, ac.signal)
+      if (seq !== listSeq.current || ac.signal.aborted) return false
       remember(at, next)
       setPage(next)
       setError('')
     } catch (err) {
-      if (seq !== listSeq.current) return false
+      if (seq !== listSeq.current || ac.signal.aborted) return false
       // An old list under a new error would look as if it were true.
       setPage(null)
       setError(messageOf(err))
@@ -323,6 +327,10 @@ export function ObjectExplorer(props: {
     const before = recall(place)
     if (scrollRef.current) scrollRef.current.scrollTop = before?.scroll ?? 0
     void load(place, before ? size(before.page) : 0)
+    return () => {
+      listAbort.current?.abort()
+      searchAbort.current?.abort()
+    }
   }, [place, load])
 
   /** Reads the same view again: what was loaded and searched stays on screen. */
@@ -429,17 +437,24 @@ export function ObjectExplorer(props: {
   const chosenBytes = chosen.reduce((n, e) => n + e.size, 0)
 
   // What cannot be seen is not selected, so no action can touch it. An edit that is not saved
-  // keeps its preview.
+  // or a local filter keeps its preview open.
   useEffect(() => {
     if (!page || chosen.length === selectedKeys.length) return
     const keys = chosen.map((e) => e.key)
     onSelectedKeysChange(keys)
     const open = inspectedRef.current
     if (!open) setLead((cur) => (cur !== null && indexOf.has(cur) ? cur : null))
-    if (!open || !selectedKeys.includes(open) || keys.includes(open) || hasDrafts()) return
+    if (
+      !open ||
+      !selectedKeys.includes(open) ||
+      keys.includes(open) ||
+      filter.trim() ||
+      hasDrafts('object-edit')
+    )
+      return
     setLead(null)
     setInspected(null)
-  }, [page, chosen, selectedKeys, indexOf, onSelectedKeysChange])
+  }, [page, chosen, selectedKeys, indexOf, filter, onSelectedKeysChange])
   useEffect(() => setListedNonce(loadedNonce), [loadedNonce])
 
   const virtual = useVirtualizer({
@@ -496,7 +511,7 @@ export function ObjectExplorer(props: {
       opts.then?.()
     }
     if (next === inspectedRef.current || inspectedRef.current === null) go()
-    else guard(go)
+    else guard(go, undefined, 'object-edit')
   }
   const only = (key: string, wait?: number, then?: () => void) => {
     anchor.current = key
@@ -535,7 +550,7 @@ export function ObjectExplorer(props: {
     anchor.current = key
     setLead(key)
     onSelectedKeysChange([key])
-    if (!hasDrafts()) inspect(key.endsWith('/') ? null : key)
+    if (!hasDrafts('object-edit')) inspect(key.endsWith('/') ? null : key)
     virtual.scrollToIndex(indexOf.get(key)!, { align: 'auto' })
   }, [page, indexOf, onSelectedKeysChange, virtual])
 
@@ -548,9 +563,9 @@ export function ObjectExplorer(props: {
       } catch {}
     }
     if (open) go()
-    else guard(go)
+    else guard(go, undefined, 'object-edit')
   }
-  const goTo = (next: string) => guard(() => props.onPrefixChange(next))
+  const goTo = (next: string) => guard(() => props.onPrefixChange(next), undefined, 'object-edit')
   const goUp = () => {
     if (!prefix) return
     const here = prefix.replace(/\/$/, '')
@@ -596,7 +611,7 @@ export function ObjectExplorer(props: {
 
   const onInspected = useRef(props.onInspectedKeyChange)
   onInspected.current = props.onInspectedKeyChange
-  const visible = inspectorOpen ? inspected : null
+  const visible = shown && inspectorOpen ? inspected : null
   useEffect(() => onInspected.current?.(visible), [visible])
 
   // ── Actions, always about the selection ──────────────────────────────────────────────────
@@ -617,7 +632,11 @@ export function ObjectExplorer(props: {
   const remove = (entries: ObjectEntry[]) => {
     if (entries.length === 0) return
     const { keys, prefixes } = split(entries)
-    guard(() => void run({ type: 'delete', items: keys.map((key) => ({ key })), prefixes }))
+    guard(
+      () => void run({ type: 'delete', items: keys.map((key) => ({ key })), prefixes }),
+      undefined,
+      'object-edit',
+    )
   }
   const createFolder = async () => {
     const clean = (newFolder ?? '').trim().replace(/^\/+|\/+$/g, '')
@@ -979,18 +998,30 @@ export function ObjectExplorer(props: {
     }
     if (button) return
     if (e.key === 'Enter' && focused) return stop(() => open(focused))
-    if (e.key === ' ' && Date.now() - typed.current.at > 800) {
+    if (e.key === ' ' && (Date.now() - typed.current.at > 800 || !typed.current.text)) {
       return stop(() => setInspector(!inspectorOpen))
     }
     if (e.key === 'Backspace' && prefix) return stop(goUp)
     if (e.key === '/') return stop(focusSearch)
     if (e.key.length === 1) {
-      // Typing goes to the first name that starts like this.
+      // Typing goes to the first name that starts like this; repeating one letter cycles matches.
       const now = Date.now()
-      const text = (now - typed.current.at < 800 ? typed.current.text : '') + letter
+      const char = letter.normalize('NFC')
+      const fresh = now - typed.current.at >= 800
+      const cycle = !fresh && typed.current.text === char
+      const text = fresh || cycle ? char : typed.current.text + char
       typed.current = { text, at: now }
-      const i = rows.findIndex((r) => r.name.toLowerCase().startsWith(text))
-      if (i >= 0) stop(() => moveTo(i, false))
+      const matches = (r: ObjectEntry) => r.name.normalize('NFC').toLowerCase().startsWith(text)
+      const start = cycle && at >= 0 ? (at + 1) % Math.max(1, rows.length) : 0
+      let found = -1
+      for (let off = 0; off < rows.length; off++) {
+        const idx = (start + off) % rows.length
+        if (matches(rows[idx]!)) {
+          found = idx
+          break
+        }
+      }
+      if (found >= 0) stop(() => moveTo(found, false))
     }
   }
   const commands: FileCommands = {
@@ -1250,14 +1281,15 @@ export function ObjectExplorer(props: {
         </button>
         <button
           type="button"
-          onClick={(e) =>
-            below(
-              e,
-              chosen.length > 0
-                ? [...itemsFor(chosen), ...placeItems.map((m, i) => ({ ...m, sep: i === 0 }))]
-                : placeItems,
-            )
-          }
+          onClick={(e) => {
+            if (chosen.length === 0) return below(e, placeItems)
+            const chosenItems = itemsFor(chosen)
+            const seen = new Set(chosenItems.map((m) => m.label))
+            const extra = placeItems
+              .filter((m) => !seen.has(m.label))
+              .map((m, i) => ({ ...m, sep: i === 0 }))
+            below(e, [...chosenItems, ...extra])
+          }}
           title={zh ? '更多操作' : 'More actions'}
           aria-label={zh ? '更多操作' : 'More actions'}
           aria-haspopup="menu"
@@ -1346,10 +1378,14 @@ export function ObjectExplorer(props: {
               role="grid"
               aria-multiselectable="true"
               aria-label={zh ? '文件列表' : 'Files'}
-              tabIndex={-1}
+              tabIndex={0}
               data-autofocus-list
               onFocus={() => setHasKeys(true)}
-              onBlur={(e) => setHasKeys(!e.relatedTarget)}
+              onBlur={(e) => {
+                if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node)) {
+                  setHasKeys(false)
+                }
+              }}
               onScroll={(e) => {
                 if (shown && !search) rememberScroll(place, e.currentTarget.scrollTop)
               }}
@@ -1588,9 +1624,25 @@ export function ObjectExplorer(props: {
                     canAsk={shell.canAsk}
                     onToggleExpanded={() => setExpanded((v) => !v)}
                     onClose={() =>
-                      window.innerWidth < 640 ? setExpanded(false) : setInspector(false)
+                      window.innerWidth < 640
+                        ? guard(() => setExpanded(false), undefined, 'object-edit')
+                        : setInspector(false)
                     }
-                    onDownload={() => download(chosen.length > 0 ? chosen : [])}
+                    onDownload={() => {
+                      const hit = rows[indexOf.get(inspected) ?? -1]
+                      download(
+                        hit
+                          ? [hit]
+                          : [
+                              {
+                                key: inspected,
+                                name: inspected.split('/').pop() || inspected,
+                                isFolder: false,
+                                size: 0,
+                              },
+                            ],
+                      )
+                    }}
                     onNotify={props.onNotify}
                     refreshNonce={listedNonce}
                   />

@@ -85,7 +85,9 @@ function saveSettings(read: StoredFacts): StoredFacts {
   return transact(() => {
     const stored = factsOf(read.place, read.bucket) ?? read
     const newer = (stored.settingsAt ?? '') > read.settingsAt!
-    const facts = newer ? stored : { ...stored, settings: read.settings, settingsAt: read.settingsAt }
+    const facts = newer
+      ? stored
+      : { ...stored, settings: read.settings, settingsAt: read.settingsAt }
     saveFacts(facts)
     return facts
   })

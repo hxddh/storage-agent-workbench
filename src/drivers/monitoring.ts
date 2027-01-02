@@ -437,7 +437,11 @@ async function tencentBatch(
     try {
       res = await askTencent(keys, m.metric, buckets, opts)
     } catch (err) {
-      if (isFirst || opts.signal?.aborted || /AuthFailure|Unauthorized|InvalidParameter/i.test(String(err))) {
+      if (
+        isFirst ||
+        opts.signal?.aborted ||
+        /AuthFailure|Unauthorized|InvalidParameter/i.test(String(err))
+      ) {
         throw err
       }
       return

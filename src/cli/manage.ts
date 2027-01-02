@@ -698,8 +698,7 @@ export function openBrowserUrl(url: string): boolean {
         : process.platform === 'win32'
           ? 'rundll32'
           : 'xdg-open'
-    const args =
-      process.platform === 'win32' ? ['url.dll,FileProtocolHandler', safeUrl] : [safeUrl]
+    const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', safeUrl] : [safeUrl]
     const child = spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true })
     // A machine without a browser is fine: the address has been printed. Unhandled, this would exit.
     child.on('error', () => {})

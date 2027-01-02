@@ -528,9 +528,10 @@ export function useChangeFlow(
       open,
       undo,
       undoLast: () => {
-        const id = done.current.pop()
+        const id = done.current.at(-1)
         if (id) void undo(id)
         else if (id === null) {
+          done.current.pop()
           latest.current.notify(
             say(
               '上一步修改不能用快捷键撤销，可以到变更记录里查看',
@@ -848,8 +849,7 @@ function UndoDialog(props: UndoChoice & { lang: Lang; onClose: () => void }) {
             onChange={(e) => setReason(e.target.value)}
             placeholder={zh ? '为什么是例外，例如：官网要公开' : 'Why, e.g. a public website'}
             aria-label={zh ? '例外的理由' : 'Reason for the exception'}
-            className="ml-6 w-[calc(100%-1.5rem)] rounded-lg border bg-transparent px-3 py-2 outline-none"
-            style={{ borderColor: 'var(--border-strong)' }}
+            className="field ml-6 w-[calc(100%-1.5rem)]"
           />
         )}
         {option(
@@ -875,22 +875,43 @@ export function ChangesModal(props: { lang: Lang; onClose: () => void; notify: N
   const changes = useChanges()
   const [list, setList] = useState<ChangeView[] | null>(null)
   const [error, setError] = useState('')
+  const seqRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
   const zh = props.lang === 'zh'
 
   const load = useCallback(async () => {
+    abortRef.current?.abort()
+    const ac = new AbortController()
+    abortRef.current = ac
+    const seq = ++seqRef.current
     try {
-      const res = await apiJson<{ changes: ChangeView[] }>(`/api/changes${qs({ limit: LISTED })}`)
+      const res = await apiJson<{ changes: ChangeView[] }>(`/api/changes${qs({ limit: LISTED })}`, {
+        signal: ac.signal,
+      })
+      if (seqRef.current !== seq || ac.signal.aborted) return
       setList(res.changes)
       setError('')
     } catch (err) {
+      if (seqRef.current !== seq || ac.signal.aborted) return
       setError(messageOf(err))
     }
   }, [])
   useEffect(() => {
     void load()
-    const onChange = () => void load()
+    let timer = 0
+    const onChange = () => {
+      if (timer) return
+      timer = window.setTimeout(() => {
+        timer = 0
+        void load()
+      }, 250)
+    }
     window.addEventListener(CHANGE_EVENT, onChange)
-    return () => window.removeEventListener(CHANGE_EVENT, onChange)
+    return () => {
+      window.clearTimeout(timer)
+      abortRef.current?.abort()
+      window.removeEventListener(CHANGE_EVENT, onChange)
+    }
   }, [load])
 
   const pending = list?.filter((c) => c.status === 'pending') ?? []

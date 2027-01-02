@@ -224,7 +224,9 @@ function actionsOf({ rule }: GoalSpec): Partial<Record<(typeof ACTION_FIELDS)[nu
     }
   }
   if (rule.kind === 'tiering') {
-    return rule.to === 'archive' ? { archiveDays: rule.afterDays } : { infrequentDays: rule.afterDays }
+    return rule.to === 'archive'
+      ? { archiveDays: rule.afterDays }
+      : { infrequentDays: rule.afterDays }
   }
   return {}
 }

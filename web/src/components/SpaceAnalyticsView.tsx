@@ -16,7 +16,7 @@ import type {
   SpaceReport,
   UnmanagedFolder,
 } from '../types'
-import { Kept } from './Kept'
+import { Kept, useShown } from './Kept'
 import { LakehouseView } from './LakehouseView'
 import { StatusBar, Toolbar, useShell } from './Shell'
 import { TrendLine } from './TrendLine'
@@ -131,7 +131,7 @@ function BucketCard(props: {
         <h3 className="text-base font-semibold">{zh ? '整个桶' : 'Whole bucket'}</h3>
         <span className="text-[11px]" style={muted}>
           {zh
-            ? `来自 ${totals.source}，统计时间 ${formatDateTime(totals.asOf)}`
+            ? `来自 ${serverText(totals.source)}，统计时间 ${formatDateTime(totals.asOf)}`
             : `From ${totals.source}, measured ${formatDateTime(totals.asOf)}`}
         </span>
       </div>
@@ -330,6 +330,7 @@ export function SpaceAnalyticsView(props: {
   onAskCopilot?: (prompt: string) => void
   onNotify?: (msg: string, tone?: 'ok' | 'err') => void
 }) {
+  const shown = useShown()
   const [mode, setMode] = useState<'space' | 'lakehouse'>(props.initialMode?.mode || 'space')
   const [activeInventory, setActiveInventory] = useState<{
     bucket: string
@@ -358,6 +359,8 @@ export function SpaceAnalyticsView(props: {
   const loadSeqRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const loadedScopeRef = useRef('')
+  const foundScopeRef = useRef('')
+  const growingScopeRef = useRef('')
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const handledInventoryNonceRef = useRef(0)
   const pendingInvKeyRef = useRef<string | null>(null)
@@ -378,6 +381,31 @@ export function SpaceAnalyticsView(props: {
   const scopeKey = `${folderKey}\0${full}\0${invKey}`
   const zh = props.lang === 'zh'
 
+  // Reset synchronously on bucket or scope change so stale numbers never flash for 1 frame.
+  const [shownBucketScope, setShownBucketScope] = useState(bucketScopeKey)
+  if (shownBucketScope !== bucketScopeKey) {
+    setShownBucketScope(bucketScopeKey)
+    foundScopeRef.current = ''
+    growingScopeRef.current = ''
+    setActiveInventory(null)
+    setCustomInvOpen(false)
+    setCustomInvKey('')
+    setLakehouseCount(null)
+    setFound(null)
+    setFullFor('')
+  }
+  const [shownScopeKey, setShownScopeKey] = useState(scopeKey)
+  if (shownScopeKey !== scopeKey) {
+    setShownScopeKey(scopeKey)
+    loadedScopeRef.current = ''
+    setLoading(false)
+    setStopped(false)
+    setOutdated(false)
+    setSpace(null)
+    setInventory(null)
+    setError('')
+  }
+
   useEffect(() => {
     if (!props.initialMode) return
     setMode(props.initialMode.mode)
@@ -389,25 +417,28 @@ export function SpaceAnalyticsView(props: {
   const [growing, setGrowing] = useState<UnmanagedFolder[]>([])
   useEffect(() => {
     let gone = false
+    if (!props.bucket) {
+      setGrowing([])
+      return
+    }
+    if (!shown || mode !== 'space' || growingScopeRef.current === bucketScopeKey) return
     setGrowing([])
-    if (props.bucket && mode === 'space')
-      fetchOverview().then(
-        ({ unmanaged }) => {
-          if (gone) return
-          setGrowing(
-            unmanaged.folders.filter(
-              (f) => f.connection === props.conn && f.bucket === props.bucket,
-            ),
-          )
-        },
-        () => {
-          // Only a hint. The numbers below do not need it.
-        },
-      )
+    fetchOverview().then(
+      ({ unmanaged }) => {
+        if (gone) return
+        growingScopeRef.current = bucketScopeKey
+        setGrowing(
+          unmanaged.folders.filter((f) => f.connection === props.conn && f.bucket === props.bucket),
+        )
+      },
+      () => {
+        // Only a hint. The numbers below do not need it.
+      },
+    )
     return () => {
       gone = true
     }
-  }, [props.conn, props.bucket, mode])
+  }, [shown, props.conn, props.bucket, bucketScopeKey, mode])
 
   const load = useCallback(
     async (force = false) => {
@@ -458,19 +489,6 @@ export function SpaceAnalyticsView(props: {
     [props.conn, props.bucket, props.prefix, full, effectiveInventory, scopeKey],
   )
 
-  // Reset inventory selection when switching connection/bucket (MUST run before applying external initialInventory)
-  const prevBucketScopeRef = useRef(bucketScopeKey)
-  useEffect(() => {
-    if (prevBucketScopeRef.current === bucketScopeKey) return
-    prevBucketScopeRef.current = bucketScopeKey
-    setActiveInventory(null)
-    setCustomInvOpen(false)
-    setCustomInvKey('')
-    setLakehouseCount(null)
-    setFound(null)
-    setFullFor('')
-  }, [bucketScopeKey])
-
   // Apply external 0-LIST inventory selection (or explicit live-scan reset when manifestKey is null)
   useEffect(() => {
     const req = props.initialInventory
@@ -502,25 +520,19 @@ export function SpaceAnalyticsView(props: {
     onConsumeInventoryRef.current?.()
   }, [props.initialInventory, effectiveInventory])
 
-  // Clear stale numbers immediately when the place or the source changes.
+  // Abort any in-flight scan immediately when scope changes.
   const prevScopeRef = useRef(scopeKey)
   useEffect(() => {
     if (prevScopeRef.current === scopeKey) return
     prevScopeRef.current = scopeKey
     abortRef.current?.abort()
     loadSeqRef.current += 1
-    loadedScopeRef.current = ''
-    setLoading(false)
-    setStopped(false)
-    setOutdated(false)
-    setSpace(null)
-    setInventory(null)
-    setError('')
   }, [scopeKey])
 
   // Only while it is looked at; a scan nobody waits for is stopped.
+  const spaceVisible = shown && mode === 'space'
   useEffect(() => {
-    if (mode !== 'space') {
+    if (!spaceVisible) {
       pendingInvKeyRef.current = null
       abortRef.current?.abort()
       setLoading(false)
@@ -532,29 +544,36 @@ export function SpaceAnalyticsView(props: {
     }
     if (loadedScopeRef.current !== scopeKey) void load()
     return () => abortRef.current?.abort()
-  }, [mode, scopeKey, invKey, load])
+  }, [spaceVisible, scopeKey, invKey, load])
 
   // An inventory answers for a bucket of any size, so look for one once per bucket.
   useEffect(() => {
-    if (mode !== 'space' || !props.bucket) return
+    if (!spaceVisible || !props.bucket || foundScopeRef.current === bucketScopeKey) return
     const ac = new AbortController()
     void apiJson<{ inventories: DiscoveredInventoryRef[]; problems: string[] }>(
       `/api/analytics/inventories${qs({ conn: props.conn, bucket: props.bucket })}`,
       { signal: ac.signal },
-    ).then(setFound, (err) => {
-      if (!ac.signal.aborted) setFound({ inventories: [], problems: [messageOf(err)] })
-    })
+    ).then(
+      (res) => {
+        if (ac.signal.aborted) return
+        foundScopeRef.current = bucketScopeKey
+        setFound(res)
+      },
+      (err) => {
+        if (!ac.signal.aborted) setFound({ inventories: [], problems: [messageOf(err)] })
+      },
+    )
     return () => ac.abort()
-  }, [mode, props.conn, props.bucket])
+  }, [spaceVisible, props.conn, props.bucket, bucketScopeKey])
 
   useEffect(() => {
     const nextNonce = props.refreshNonce ?? 0
     if (nextNonce === 0 || nextNonce === lastRefreshNonceRef.current) return
     lastRefreshNonceRef.current = nextNonce
-    if (mode !== 'space') loadedScopeRef.current = ''
+    if (!spaceVisible) loadedScopeRef.current = ''
     else if (full || effectiveInventory) setOutdated(true)
     else void load(true)
-  }, [props.refreshNonce, mode, full, effectiveInventory, load])
+  }, [props.refreshNonce, spaceVisible, full, effectiveInventory, load])
 
   const stopScan = () => {
     abortRef.current?.abort()

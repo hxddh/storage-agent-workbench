@@ -257,7 +257,7 @@ export async function previewObject(
       ? stat.contentType
       : IMAGE_TYPES[imageExt ?? 'jpg']!
     let bytes = rawBytes
-    let truncated = rawBytes.byteLength < stat.size
+    const truncated = rawBytes.byteLength < stat.size
     const warnings: string[] = []
     if (
       contentType.includes('svg') &&

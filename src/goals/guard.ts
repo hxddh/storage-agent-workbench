@@ -227,9 +227,7 @@ function breaks(
             key.startsWith(r.prefix ?? ''),
         )
     return tooYoung(
-      touched
-        .filter((i) => gone(i.key))
-        .map((i) => ({ key: i.key, lastModified: i.destModified })),
+      touched.filter((i) => gone(i.key)).map((i) => ({ key: i.key, lastModified: i.destModified })),
       keep,
     )
   }

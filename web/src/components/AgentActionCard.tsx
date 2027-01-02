@@ -19,11 +19,21 @@ function ChangeCardView(props: { lang: Lang; changeId: string }) {
   const [error, setError] = useState('')
   useEffect(() => {
     let gone = false
-    const load = () =>
-      fetchChange(props.changeId).then(
-        (c) => !gone && setChange(c),
-        (err) => !gone && setError(messageOf(err)),
+    let seq = 0
+    const load = () => {
+      const own = ++seq
+      return fetchChange(props.changeId).then(
+        (c) => {
+          if (gone || own !== seq) return
+          setError('')
+          setChange(c)
+        },
+        (err) => {
+          if (gone || own !== seq) return
+          setError(messageOf(err))
+        },
       )
+    }
     void load()
     const onChange = (ev: Event) => {
       const { id } = (ev as CustomEvent<ChangeEventDetail>).detail

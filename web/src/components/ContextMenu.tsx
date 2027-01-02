@@ -22,6 +22,32 @@ export function menuPoint(e: React.MouseEvent<HTMLElement>): { x: number; y: num
   return { x: box.left + 24, y: box.bottom }
 }
 
+function Submenu(props: { label: string; flipLeft: boolean; children: React.ReactNode }) {
+  const subRef = useRef<HTMLDivElement | null>(null)
+  const [offsetY, setOffsetY] = useState(-5)
+  useLayoutEffect(() => {
+    const el = subRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const overflow = rect.bottom - (window.innerHeight - 8)
+    if (overflow > 0) setOffsetY((cur) => cur - overflow)
+  }, [])
+  return (
+    <div
+      ref={subRef}
+      role="menu"
+      data-submenu
+      aria-label={props.label}
+      style={{ top: offsetY }}
+      className={`surface-float absolute z-10 max-h-[calc(100vh-16px)] min-w-40 overflow-y-auto rounded-lg p-[5px] ${
+        props.flipLeft ? 'right-full' : 'left-full'
+      }`}
+    >
+      {props.children}
+    </div>
+  )
+}
+
 export function ContextMenu(props: {
   x: number
   y: number
@@ -132,16 +158,9 @@ export function ContextMenu(props: {
         )}
       </button>
       {item.items && open === item.label && (
-        <div
-          role="menu"
-          data-submenu
-          aria-label={item.label}
-          className={`surface-float absolute -top-[5px] z-10 min-w-40 rounded-lg p-[5px] ${
-            at.left + 480 > window.innerWidth ? 'right-full' : 'left-full'
-          }`}
-        >
+        <Submenu label={item.label} flipLeft={at.left + 480 > window.innerWidth}>
           {item.items.map(entry)}
-        </div>
+        </Submenu>
       )}
     </div>
   )

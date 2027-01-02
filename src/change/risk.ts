@@ -121,7 +121,10 @@ function configRisks(op: Extract<SingleOp, { kind: 'config' }>): Risk[] {
     const before = op.before as ConfigValues['encryption']
     const after = op.after as ConfigValues['encryption']
     if (before && !after) {
-      risks.push({ code: 'public_access', message: 'Default encryption is removed for new objects.' })
+      risks.push({
+        code: 'public_access',
+        message: 'Default encryption is removed for new objects.',
+      })
     } else if (
       before &&
       after &&

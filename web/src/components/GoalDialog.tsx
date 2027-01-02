@@ -18,7 +18,9 @@ const KINDS: Array<{ id: Kind; zh: string; en: string }> = [
 const GIB = 1024 ** 3
 const TIB = 1024 ** 4
 
+let nextExceptionUid = 0
 interface Exception {
+  uid: number
   connection?: string
   bucket: string
   prefix: string
@@ -75,8 +77,12 @@ function draftOf(g: GoalInput, except?: { connection: string; bucket: string }):
     buckets: (g.buckets ?? []).join(', '),
     prefixes: listText(g.prefixes),
     exceptions: [
-      ...(g.exceptions ?? []).map((e) => ({ ...e, prefix: e.prefix ?? '' })),
-      ...(except ? [{ ...except, prefix: '', reason: '' }] : []),
+      ...(g.exceptions ?? []).map((e) => ({
+        ...e,
+        uid: ++nextExceptionUid,
+        prefix: e.prefix ?? '',
+      })),
+      ...(except ? [{ ...except, uid: ++nextExceptionUid, prefix: '', reason: '' }] : []),
     ],
   }
 }
@@ -142,7 +148,8 @@ function goalOf(d: Draft, was: GoalInput): GoalInput | null {
 
 const muted = { color: 'var(--text-muted)' }
 const edge = { borderColor: 'var(--border-subtle)' }
-const input = 'rounded-lg border bg-transparent px-2.5 py-1.5 text-[13px] outline-none'
+const input =
+  'rounded-lg border border-[var(--border-subtle)] bg-transparent px-2.5 py-1.5 text-[13px] outline-none focus:border-[var(--accent)]'
 
 export function GoalDialog(props: {
   lang: Lang
@@ -201,10 +208,13 @@ export function GoalDialog(props: {
   const save = async () => {
     if (!goal || saving) return
     setSaving(true)
-    // Its own dialog asks when a goal is changed, on top of this one.
-    const done = await changes.goal(goal, props.id, props.id ? props.initial : undefined)
-    setSaving(false)
-    if (done) props.onClose()
+    try {
+      // Its own dialog asks when a goal is changed, on top of this one.
+      const done = await changes.goal(goal, props.id, props.id ? props.initial : undefined)
+      if (done && done.status !== 'failed' && done.status !== 'conflict') props.onClose()
+    } finally {
+      setSaving(false)
+    }
   }
 
   const days = (label: string, field: keyof Draft, hint?: string) => (
@@ -217,7 +227,6 @@ export function GoalDialog(props: {
         value={String(d[field])}
         onChange={(e) => set({ [field]: e.target.value })}
         className={`${input} w-24`}
-        style={edge}
       />
       <span>{zh ? '天' : 'days'}</span>
       {hint && <span style={muted}>{hint}</span>}
@@ -233,14 +242,12 @@ export function GoalDialog(props: {
         value={d[field]}
         onChange={(e) => set({ [field]: e.target.value })}
         className={`${input} w-24`}
-        style={edge}
       />
       <select
         aria-label={zh ? '单位' : 'Unit'}
         value={d[`${field}Unit`]}
         onChange={(e) => set({ [`${field}Unit`]: Number(e.target.value) })}
         className={input}
-        style={edge}
       >
         <option value={GIB}>GiB</option>
         <option value={TIB}>TiB</option>
@@ -249,8 +256,8 @@ export function GoalDialog(props: {
   )
 
   const count = (s: GoalStatus) => preview?.buckets.filter((b) => b.status === s).length ?? 0
-  const patchException = (i: number, next: Partial<Exception>) =>
-    set({ exceptions: d.exceptions.map((e, n) => (n === i ? { ...e, ...next } : e)) })
+  const patchException = (uid: number, next: Partial<Exception>) =>
+    set({ exceptions: d.exceptions.map((e) => (e.uid === uid ? { ...e, ...next } : e)) })
   const folderExceptions =
     d.kind === 'private' || (d.kind === 'retention' && !d.deleteAfterDays.trim())
 
@@ -263,11 +270,13 @@ export function GoalDialog(props: {
         zh ? '目标本身不会改动云上的任何东西。' : 'A goal changes nothing in the cloud by itself.'
       }
       width="max-w-2xl"
+      closable={!saving}
       onClose={props.onClose}
       footer={
         <>
           <button
             type="button"
+            disabled={saving}
             onClick={props.onClose}
             className="btn-ghost rounded-lg border px-3.5 py-1.5 text-xs font-medium"
             style={edge}
@@ -326,7 +335,6 @@ export function GoalDialog(props: {
                 value={d.to}
                 onChange={(e) => set({ to: e.target.value as Draft['to'] })}
                 className={input}
-                style={edge}
               >
                 <option value="infrequent">{zh ? '转为低频' : 'to infrequent access'}</option>
                 <option value="archive">{zh ? '转为归档' : 'to archive'}</option>
@@ -398,7 +406,6 @@ export function GoalDialog(props: {
               onChange={(e) => set({ buckets: e.target.value })}
               placeholder={zh ? '不填表示全部。可以写 app-*，用逗号分开' : 'Empty: all. app-*, web'}
               className={`${input} min-w-0 flex-1 font-mono-num`}
-              style={edge}
             />
           </label>
           {d.kind !== 'capacity' && (
@@ -409,7 +416,6 @@ export function GoalDialog(props: {
                 onChange={(e) => set({ prefixes: e.target.value })}
                 placeholder={zh ? '不填表示整个桶。例如 logs/' : 'Empty: the whole bucket. logs/'}
                 className={`${input} min-w-0 flex-1 font-mono-num`}
-                style={edge}
               />
             </label>
           )}
@@ -418,37 +424,40 @@ export function GoalDialog(props: {
         <fieldset className="space-y-2">
           <legend className="mb-2 font-semibold">{zh ? '例外' : 'Exceptions'}</legend>
           {d.exceptions.map((e, i) => (
-            <div key={i} data-testid="goal-exception" className="flex flex-wrap items-center gap-2">
+            <div
+              key={e.uid}
+              data-testid="goal-exception"
+              className="flex flex-wrap items-center gap-2"
+            >
               <input
                 value={e.bucket}
-                onChange={(ev) => patchException(i, { bucket: ev.target.value })}
+                onChange={(ev) => patchException(e.uid, { bucket: ev.target.value })}
                 placeholder={zh ? '桶名' : 'Bucket'}
                 aria-label={zh ? '例外的桶' : 'Bucket to leave out'}
                 className={`${input} w-44 font-mono-num`}
-                style={edge}
               />
               {(folderExceptions || e.prefix) && (
                 <input
                   value={e.prefix}
-                  onChange={(ev) => patchException(i, { prefix: ev.target.value })}
+                  onChange={(ev) => patchException(e.uid, { prefix: ev.target.value })}
                   placeholder={zh ? '目录（可不填）' : 'Folder (optional)'}
                   aria-label={zh ? '例外的目录' : 'Folder to leave out'}
                   className={`${input} w-32 font-mono-num`}
-                  style={edge}
                 />
               )}
               <input
                 value={e.reason}
                 data-autofocus={props.except && i === d.exceptions.length - 1 ? true : undefined}
-                onChange={(ev) => patchException(i, { reason: ev.target.value })}
+                onChange={(ev) => patchException(e.uid, { reason: ev.target.value })}
                 placeholder={zh ? '原因（必填）' : 'Reason (required)'}
                 aria-label={zh ? '例外的原因' : 'Reason'}
                 className={`${input} min-w-0 flex-1`}
-                style={edge}
               />
               <button
                 type="button"
-                onClick={() => set({ exceptions: d.exceptions.filter((_, n) => n !== i) })}
+                onClick={() =>
+                  set({ exceptions: d.exceptions.filter((item) => item.uid !== e.uid) })
+                }
                 className="btn-ghost rounded-lg p-1.5"
                 aria-label={zh ? '去掉这个例外' : 'Remove this exception'}
               >
@@ -459,7 +468,12 @@ export function GoalDialog(props: {
           <button
             type="button"
             onClick={() =>
-              set({ exceptions: [...d.exceptions, { bucket: '', prefix: '', reason: '' }] })
+              set({
+                exceptions: [
+                  ...d.exceptions,
+                  { uid: ++nextExceptionUid, bucket: '', prefix: '', reason: '' },
+                ],
+              })
             }
             className="flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline"
           >

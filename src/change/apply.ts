@@ -725,7 +725,8 @@ async function moveOne(
       classifyStorageError(new Error(deleteErr)) === 'forbidden'
     // A lost answer looks like a failure, so look unless explicitly refused.
     const gone =
-      !explicitRefusal && (await statOrNull(driver, bucket, item.key).catch(() => undefined)) === null
+      !explicitRefusal &&
+      (await statOrNull(driver, bucket, item.key).catch(() => undefined)) === null
     if (!gone) {
       throw new Error(
         `It was copied, but the original could not be deleted, so both are there: ${deleteErr}`,

@@ -5,6 +5,7 @@ import { apiJson, messageOf, qs } from '../api'
 import { useChanges } from '../changes'
 import { formatBytes, formatDateTime, type Lang, t } from '../i18n'
 import type { DeletedObject } from '../types'
+import { useShown } from './Kept'
 
 export function DeletedObjects(props: {
   lang: Lang
@@ -13,6 +14,7 @@ export function DeletedObjects(props: {
   prefix: string
   refreshNonce?: number
 }) {
+  const shown = useShown()
   const changes = useChanges()
   const [deleted, setDeleted] = useState<DeletedObject[]>([])
   const [delWhole, setDelWhole] = useState(false)
@@ -22,45 +24,67 @@ export function DeletedObjects(props: {
   const [delSelected, setDelSelected] = useState<Set<string>>(new Set())
   const [restoring, setRestoring] = useState(false)
   const delSeqRef = useRef(0)
+  const delAbortRef = useRef<AbortController | null>(null)
+  const loadedScopeRef = useRef('')
 
   const delPrefix = delWhole ? '' : props.prefix
+  const scopeKey = `${props.conn}\0${props.bucket}\0${delPrefix}`
+  const [shownScope, setShownScope] = useState(scopeKey)
+  if (shownScope !== scopeKey) {
+    setShownScope(scopeKey)
+    setDeleted([])
+    setDelTruncated(false)
+    setDelError('')
+    setDelSelected(new Set())
+    loadedScopeRef.current = ''
+  }
+
   const loadDeleted = useCallback(async () => {
     if (!props.bucket) return
+    delAbortRef.current?.abort()
+    const ac = new AbortController()
+    delAbortRef.current = ac
     const seq = ++delSeqRef.current
     setDelLoading(true)
     setDelError('')
     try {
       const res = await apiJson<{ deleted: DeletedObject[]; truncated: boolean }>(
         `/api/deleted${qs({ conn: props.conn, bucket: props.bucket, prefix: delPrefix })}`,
+        { signal: ac.signal },
       )
-      if (delSeqRef.current !== seq) return
+      if (delSeqRef.current !== seq || ac.signal.aborted) return
       setDeleted(res.deleted)
       setDelTruncated(res.truncated)
       setDelSelected(new Set())
+      loadedScopeRef.current = scopeKey
     } catch (err) {
-      if (delSeqRef.current !== seq) return
+      if (delSeqRef.current !== seq || ac.signal.aborted) return
       const msg = messageOf(err)
       setDelError(msg)
     } finally {
       if (delSeqRef.current === seq) setDelLoading(false)
     }
-  }, [props.conn, props.bucket, delPrefix])
+  }, [props.conn, props.bucket, delPrefix, scopeKey])
 
   useEffect(() => {
-    setDeleted([])
-    setDelError('')
-    setDelSelected(new Set())
-    void loadDeleted()
+    if (!shown) {
+      delAbortRef.current?.abort()
+      setDelLoading(false)
+      return
+    }
+    if (loadedScopeRef.current !== scopeKey) void loadDeleted()
     return () => {
+      delAbortRef.current?.abort()
       delSeqRef.current += 1
     }
-  }, [loadDeleted])
+  }, [shown, scopeKey, loadDeleted])
   const read = useRef(props.refreshNonce ?? 0)
   useEffect(() => {
     if ((props.refreshNonce ?? 0) === read.current) return
     read.current = props.refreshNonce ?? 0
-    void loadDeleted()
-  }, [props.refreshNonce, loadDeleted])
+    if (!shown) loadedScopeRef.current = ''
+    else void loadDeleted()
+  }, [props.refreshNonce, shown, loadDeleted])
 
   const restore = async (keys: string[]) => {
     if (keys.length === 0 || restoring) return

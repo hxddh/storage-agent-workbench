@@ -916,10 +916,10 @@ export function renderAuditHtml(report: AuditReport): string {
         ]
       }
       return visible.map((f) => {
-          const unread = f.code === 'AUDIT_COVERAGE_INCOMPLETE'
-          const sev = unread ? 'unread' : f.severity
-          return `<tr data-sev="${sev}">${name}<td class="sev ${sev}">${unread ? 'NOT READ' : f.severity.toUpperCase()}</td><td><strong>${esc(f.title)}</strong><div class="sub">${esc(f.detail)}</div><div class="sub">${esc(f.code)}</div></td><td>${esc(f.remediation)}</td></tr>`
-        })
+        const unread = f.code === 'AUDIT_COVERAGE_INCOMPLETE'
+        const sev = unread ? 'unread' : f.severity
+        return `<tr data-sev="${sev}">${name}<td class="sev ${sev}">${unread ? 'NOT READ' : f.severity.toUpperCase()}</td><td><strong>${esc(f.title)}</strong><div class="sub">${esc(f.detail)}</div><div class="sub">${esc(f.code)}</div></td><td>${esc(f.remediation)}</td></tr>`
+      })
     })
     .join('\n')
 

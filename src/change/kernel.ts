@@ -560,7 +560,9 @@ function placesWritten(change: Change, drop?: Set<number>): Map<string, string> 
       case 'folder':
         return here([op.prefix])
       case 'create_bucket':
-        return [[JSON.stringify([store(u.connectionId), u.bucket, 'bucket']), `bucket "${u.bucket}"`]]
+        return [
+          [JSON.stringify([store(u.connectionId), u.bucket, 'bucket']), `bucket "${u.bucket}"`],
+        ]
       case 'abort_multiparts':
         return [
           [

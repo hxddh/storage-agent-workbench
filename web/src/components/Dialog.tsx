@@ -1,7 +1,7 @@
 /** Modal shell: backdrop, title, focus trap, focus return, and Esc for the topmost dialog only. */
 
 import { X } from 'lucide-react'
-import { type ReactNode, useEffect, useRef } from 'react'
+import { type ReactNode, useEffect, useLayoutEffect, useRef } from 'react'
 import { serverText } from '../api'
 import { isComposing } from '../platform'
 
@@ -34,7 +34,7 @@ export function Dialog(props: {
   const self = useRef<symbol | null>(null)
   live.current = { close: props.onClose, closable }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const me = Symbol('dialog')
     self.current = me
     stack.push(me)
@@ -93,7 +93,7 @@ export function Dialog(props: {
     const at = document.activeElement
     if (stack.at(-1) !== self.current || (at !== panelRef.current && at !== document.body)) return
     panelRef.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus()
-  })
+  }, [props.children, props.footer])
 
   return (
     <div

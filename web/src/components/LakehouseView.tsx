@@ -4,6 +4,7 @@ import { apiJson, copyToClipboard, messageOf, qs, serverText } from '../api'
 import { formatBytes, formatCount, formatDateTime, type Lang, t } from '../i18n'
 import { uriSchemeOf } from '../platform'
 import type { LakehouseTableReport } from '../types'
+import { useShown } from './Kept'
 import { useShell } from './Shell'
 
 interface ApiCost {
@@ -41,6 +42,7 @@ export function LakehouseView(props: {
   onAskCopilot?: (prompt: string) => void
   onNotify?: (msg: string, tone?: 'ok' | 'err') => void
 }) {
+  const shown = useShown()
   const [tables, setTables] = useState<LakehouseTableReport[]>([])
   const [meta, setMeta] = useState<{
     apiCost?: ApiCost
@@ -54,11 +56,23 @@ export function LakehouseView(props: {
   const [copiedSql, setCopiedSql] = useState<string | null>(null)
   const loadSeqRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
+  const loadedScopeRef = useRef('')
   const lastRefreshNonceRef = useRef(props.refreshNonce ?? 0)
   const onCountRef = useRef(props.onCountChange)
   onCountRef.current = props.onCountChange
   const onNotifyRef = useRef(props.onNotify)
   onNotifyRef.current = props.onNotify
+
+  const scopeKey = `${props.conn}\0${props.bucket}\0${props.prefix}`
+  const [shownScope, setShownScope] = useState(scopeKey)
+  if (shownScope !== scopeKey) {
+    setShownScope(scopeKey)
+    setTables([])
+    setMeta(null)
+    setError('')
+    setStopped(false)
+    loadedScopeRef.current = ''
+  }
 
   const uriScheme = uriSchemeOf(props.provider)
   const zh = props.lang === 'zh'
@@ -93,6 +107,7 @@ export function LakehouseView(props: {
           scanTruncated: res.scanTruncated,
           readAt: res.readAt,
         })
+        loadedScopeRef.current = scopeKey
         onCountRef.current?.(list.length)
       } catch (err) {
         if (loadSeqRef.current !== seq) return
@@ -108,27 +123,29 @@ export function LakehouseView(props: {
         if (loadSeqRef.current === seq) setLoading(false)
       }
     },
-    [props.conn, props.bucket, props.prefix],
+    [props.conn, props.bucket, props.prefix, scopeKey],
   )
 
   useEffect(() => {
-    setTables([])
-    setMeta(null)
-    setError('')
-    setStopped(false)
-    void load(false)
+    if (!shown) {
+      abortRef.current?.abort()
+      setLoading(false)
+      return
+    }
+    if (loadedScopeRef.current !== scopeKey) void load(false)
     return () => {
       abortRef.current?.abort()
     }
-  }, [load])
+  }, [shown, scopeKey, load])
 
   useEffect(() => {
     const nextNonce = props.refreshNonce ?? 0
     if (nextNonce > 0 && nextNonce !== lastRefreshNonceRef.current) {
       lastRefreshNonceRef.current = nextNonce
-      void load(true)
+      if (!shown) loadedScopeRef.current = ''
+      else void load(true)
     }
-  }, [props.refreshNonce, load])
+  }, [props.refreshNonce, shown, load])
 
   const stopScan = () => {
     abortRef.current?.abort()
@@ -463,7 +480,7 @@ export function LakehouseView(props: {
                   <div className="space-y-1.5">
                     {tbl.recommendations.map((rec, i) => (
                       <div key={i} className="text-amber-800 dark:text-amber-300">
-                        {rec}
+                        {serverText(rec)}
                       </div>
                     ))}
                   </div>
@@ -492,7 +509,13 @@ export function LakehouseView(props: {
                                 className="px-2 py-1 text-right text-[11px]"
                                 style={{ color: 'var(--text-muted)' }}
                               >
-                                {col.nullable ? 'nullable' : 'NOT NULL'}
+                                {col.nullable
+                                  ? zh
+                                    ? '可空'
+                                    : 'nullable'
+                                  : zh
+                                    ? '非空'
+                                    : 'NOT NULL'}
                               </td>
                             </tr>
                           ))}

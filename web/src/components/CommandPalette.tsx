@@ -38,11 +38,17 @@ export function CommandPaletteModal(props: {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const restoreFocusRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (props.open) {
+      restoreFocusRef.current = document.activeElement as HTMLElement | null
       setQuery('')
       setActiveIndex(0)
+    } else if (restoreFocusRef.current) {
+      const prev = restoreFocusRef.current
+      restoreFocusRef.current = null
+      if (document.body.contains(prev)) prev.focus()
     }
   }, [props.open])
 
@@ -125,7 +131,7 @@ export function CommandPaletteModal(props: {
 
   // Smart intent items when the user pastes a storage URI, presigned URL, or types natural language
   const smartItems: Item[] = []
-  if (/^(s3|oss|cos):\/\/.+/i.test(raw) && props.onJumpUri) {
+  if (/^(s3|oss|cos|bos):\/\/.+/i.test(raw) && props.onJumpUri) {
     smartItems.push({
       label: `${t(props.lang, 'openUriAction')}：${raw}`,
       run: () => props.onJumpUri?.(raw),
@@ -187,6 +193,9 @@ export function CommandPaletteModal(props: {
         onKeyDown={(e) => {
           // The arrow keys move through the list, so focus stays in the input.
           if (e.key === 'Tab') e.preventDefault()
+          if (e.key === 'Escape' && isComposing(e.nativeEvent)) {
+            e.stopPropagation()
+          }
         }}
       >
         <div

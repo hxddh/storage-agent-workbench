@@ -23,6 +23,7 @@ const TEXT: Array<[en: string, zh: string]> = [
   ['applying', '执行中'],
   ['partial', '部分完成'],
   ['failed', '失败'],
+  ['Failed', '失败'],
   ['conflict', '有冲突'],
   ['rejected', '已拒绝'],
   ['expired', '已过期'],
@@ -1764,9 +1765,18 @@ const BROAD: Array<[string, string]> = [
   ['{*}, and {*}', '$1；$2'],
 ]
 
+let exact: Map<string, string> | undefined
 let rules: Array<{ match: RegExp; kinds: string[]; zh: string; broad: boolean }> | undefined
-const compile = () =>
-  [...TEXT, ...BROAD].map(([en, zh], i) => {
+const compile = () => {
+  exact = new Map()
+  const out: Array<{ match: RegExp; kinds: string[]; zh: string; broad: boolean }> = []
+  const all = [...TEXT, ...BROAD]
+  for (let i = 0; i < all.length; i++) {
+    const [en, zh] = all[i]!
+    if (!en.includes('{')) {
+      if (!exact.has(en)) exact.set(en, zh)
+      continue
+    }
     const kinds: string[] = []
     const source = en.replace(/\{([*,;]?)\}|[\\^$.*+?()[\]{}|]/g, (part, kind, at) => {
       if (kind === undefined) return `\\${part}`
@@ -1774,8 +1784,10 @@ const compile = () =>
       if (kind === '' && en[at - 1] === '"' && en[at + 2] === '"') return '([^"]*)'
       return '([\\s\\S]*?)'
     })
-    return { match: new RegExp(`^${source}$`), kinds, zh, broad: i >= TEXT.length }
-  })
+    out.push({ match: new RegExp(`^${source}$`), kinds, zh, broad: i >= TEXT.length })
+  }
+  return out
+}
 
 const RULE = '(?:Not public|(?:Kept|Deleted|Moved|Unfinished uploads|Old versions|At most) [^;:"]+)'
 const GOAL = new RegExp(
@@ -1804,6 +1816,8 @@ function goalInChinese(text: string): string | undefined {
 /** The Chinese for a sentence from the server, or the sentence itself when there is none. */
 export function toChinese(text: string): string {
   rules ??= compile()
+  const direct = exact!.get(text)
+  if (direct !== undefined) return direct
   if (text.includes('\n')) return text.split('\n').map(toChinese).join('\n')
   const goal = goalInChinese(text)
   if (goal) return goal
@@ -1821,5 +1835,18 @@ export function toChinese(text: string): string {
       return kind === ';' ? value.split('; ').map(toChinese).join('；') : value
     })
   }
-  return sentences.length > 1 ? sentences.map(toChinese).join('') : text
+  if (sentences.length <= 1) return text
+  const parts = sentences.map(toChinese)
+  let joined = parts[0] ?? ''
+  for (let i = 1; i < parts.length; i++) {
+    const prev = joined
+    const cur = parts[i]!
+    const needSpace =
+      prev.length > 0 &&
+      cur.length > 0 &&
+      !/[\u3000-\u9fff\uff00-\uffef]$/.test(prev) &&
+      !/^[\u3000-\u9fff\uff00-\uffef]/.test(cur)
+    joined += (needSpace ? ' ' : '') + cur
+  }
+  return joined
 }

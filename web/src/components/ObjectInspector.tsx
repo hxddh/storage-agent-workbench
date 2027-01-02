@@ -1,5 +1,6 @@
 import {
   Copy,
+  Download,
   Link2,
   Maximize2,
   Minimize2,
@@ -251,6 +252,8 @@ export function ObjectInspector(props: {
   const [copiedUrl, setCopiedUrl] = useState(false)
 
   const [editing, setEditing] = useState(false)
+  const editingRef = useRef(editing)
+  editingRef.current = editing
   const [editDraft, setEditDraft] = useState('')
   const [editSaving, setEditSaving] = useState(false)
   const [editStart, setEditStart] = useState('')
@@ -584,18 +587,18 @@ export function ObjectInspector(props: {
       showStat(res)
       setLoadError('')
       // Restoring an archived object does not change its content.
-      if ((!changed && !archived) || editing) return
+      if ((!changed && !archived) || editingRef.current) return
       const next = await fetchPreview(key).catch((err) => {
         if (!isArchived(err)) throw err
         return null
       })
-      if (seq !== loadSeqRef.current) return
+      if (seq !== loadSeqRef.current || editingRef.current) return
       setArchived(!next)
       setPreview(next)
       setPreviewError(next ? '' : serverText(ARCHIVED))
     } catch (err) {
       // An unsaved edit is worth more than this message; saving will report the problem.
-      if (seq === loadSeqRef.current && !editing) setLoadError(messageOf(err))
+      if (seq === loadSeqRef.current && !editingRef.current) setLoadError(messageOf(err))
     }
   }
   const refreshRef = useRef(refresh)
@@ -667,27 +670,37 @@ export function ObjectInspector(props: {
     }
   }
 
-  const handleRestoreDeleteMarker = async (v: ObjectVersion) => {
+  const handleRestoreDeleteMarker = (v: ObjectVersion) => {
     if (restoringVersionId) return
-    const target = { ...activeObjRef.current }
-    setRestoringVersionId(v.versionId)
-    try {
-      const done = await changes.run({
-        conn: target.conn,
-        bucket: target.bucket,
-        intent: { type: 'undelete', keys: [v.key] },
-      })
-      if (done?.status === 'applied' && isOpen(target)) void loadObject(target.key, 'versions')
-    } finally {
-      if (isOpen(target)) setRestoringVersionId(null)
-    }
+    guard(
+      async () => {
+        const target = { ...activeObjRef.current }
+        setRestoringVersionId(v.versionId)
+        try {
+          const done = await changes.run({
+            conn: target.conn,
+            bucket: target.bucket,
+            intent: { type: 'undelete', keys: [v.key] },
+          })
+          if (done?.status === 'applied' && isOpen(target)) void loadObject(target.key, 'versions')
+        } finally {
+          if (isOpen(target)) setRestoringVersionId(null)
+        }
+      },
+      undefined,
+      'object-edit',
+    )
   }
 
   const stopEditing = () => {
-    guard(() => {
-      setEditing(false)
-      setEditDraft('')
-    })
+    guard(
+      () => {
+        setEditing(false)
+        setEditDraft('')
+      },
+      undefined,
+      'object-edit',
+    )
   }
 
   const copyCell = (val: unknown) => {
@@ -779,6 +792,15 @@ export function ObjectInspector(props: {
             </span>
           </div>
         </div>
+        <button
+          type="button"
+          onClick={props.onDownload}
+          className="icon-btn"
+          title={t(props.lang, 'download')}
+          aria-label={t(props.lang, 'download')}
+        >
+          <Download className="h-4 w-4" />
+        </button>
         <button
           type="button"
           onClick={() => void handlePresign()}

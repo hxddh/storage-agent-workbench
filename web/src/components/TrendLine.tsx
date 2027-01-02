@@ -19,7 +19,9 @@ function niceStep(range: number): number {
 }
 
 export function TrendLine(props: { lang: Lang; points: Point[] }) {
-  const { points } = props
+  const points = props.points.filter(
+    (p) => Number.isFinite(Date.parse(p.date)) && Number.isFinite(p.bytes) && p.bytes >= 0,
+  )
   const [at, setAt] = useState<number | null>(null)
   if (points.length < 2) return null
   const zh = props.lang === 'zh'
@@ -38,18 +40,20 @@ export function TrendLine(props: { lang: Lang; points: Point[] }) {
 
   const start = Date.parse(points[0]!.date)
   const span = Math.max(DAY, Date.parse(points.at(-1)!.date) - start)
-  const x = (p: Point) => ((Date.parse(p.date) - start) / span) * 100
-  const y = (bytes: number) => 100 - ((bytes - low) / (high - low)) * 100
+  const finite = (n: number) => (Number.isFinite(n) ? n : 0)
+  const x = (p: Point) => finite(((Date.parse(p.date) - start) / span) * 100)
+  const y = (bytes: number) => finite(100 - ((bytes - low) / (high - low)) * 100)
   const path = points.map((p, i) => `${i ? 'L' : 'M'}${x(p)} ${y(p.bytes)}`).join('')
 
   const change = points.at(-1)!.bytes - points[0]!.bytes
   const days = Math.round(span / DAY)
   const summary = `${zh ? `${days} 天` : `${days} days`} ${change < 0 ? '−' : '+'}${formatBytes(Math.abs(change))}`
-  const shown = at === null ? null : points[at]!
+  const shown = at === null || at >= points.length ? null : points[at]!
   const last = points.at(-1)!
   const dot = shown ?? last
 
   const find = (clientX: number, box: DOMRect) => {
+    if (box.width <= 0) return
     const pct = ((clientX - box.left) / box.width) * 100
     let best = 0
     for (const [i, p] of points.entries()) {

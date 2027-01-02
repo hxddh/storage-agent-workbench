@@ -80,7 +80,7 @@ function teller(cmd: string) {
 
 const sendMenu = teller('set_menu_state')
 /** In a text field these keys edit the text. */
-const NOT_WHILE_TYPING: MenuAction[] = ['delete', 'up']
+const NOT_WHILE_TYPING: MenuAction[] = ['delete', 'up', 'back', 'forward']
 let wanted: MenuState | null = null
 function showMenu() {
   if (!wanted) return
@@ -231,12 +231,14 @@ export function startDesktop(): void {
     if (!isTyping(e.target) && !onSelection) e.preventDefault()
   })
 
-  // Before any other listener, so that Select All in a text field never selects files.
+  // Before any other listener, so that Select All in a text field or side panel never selects files.
   window.addEventListener('sagent:menu', (e) => {
     if ((e as CustomEvent<MenuAction>).detail !== 'select-all') return
-    if (!isTyping(document.activeElement)) return
+    const active = document.activeElement
+    const beside = active?.closest('[data-inspector-panel], [data-agent-panel], aside')
+    if (!isTyping(active) && !beside) return
     e.stopImmediatePropagation()
-    document.execCommand('selectAll')
+    if (isTyping(active)) document.execCommand('selectAll')
   })
   window.addEventListener('focusin', showMenu)
   window.addEventListener('focusout', () => setTimeout(showMenu))

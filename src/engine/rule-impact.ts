@@ -85,13 +85,15 @@ export async function lifecycleImpact(
   signal?: AbortSignal,
 ): Promise<{ notes: string[]; risks: Risk[]; impact: StepImpact }> {
   const deadline = Date.now() + TIME_LIMIT_MS
-  const active = rules.flatMap(perPrefix).filter(
-    (r) =>
-      r.status === 'Enabled' &&
-      (r.transitions?.length ||
-        r.expirationDays !== undefined ||
-        r.noncurrentExpirationDays !== undefined),
-  )
+  const active = rules
+    .flatMap(perPrefix)
+    .filter(
+      (r) =>
+        r.status === 'Enabled' &&
+        (r.transitions?.length ||
+          r.expirationDays !== undefined ||
+          r.noncurrentExpirationDays !== undefined),
+    )
   const list = (prefix: string, delimiter: string, cursor?: string) =>
     waitFor(
       driver.listObjects(bucket, { prefix, delimiter, cursor, maxKeys: 1000 }),
