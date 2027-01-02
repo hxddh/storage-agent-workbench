@@ -395,11 +395,13 @@ export function upsertStorageProfile(profile: StorageProfile): UserConfig {
 
 /** Returns the name as it was saved, or undefined when there is no such connection. */
 export function setDefaultStorageProfile(name: string): string | undefined {
-  const saved = readUserConfig().storageProfiles?.find(
-    (p) => p.name.toLowerCase() === name.trim().toLowerCase(),
-  )
-  if (saved) writeSettings({ defaultStorageProfile: saved.name })
-  return saved?.name
+  return transact(() => {
+    const saved = readUserConfig().storageProfiles?.find(
+      (p) => p.name.toLowerCase() === name.trim().toLowerCase(),
+    )
+    if (saved) writeSettings({ defaultStorageProfile: saved.name })
+    return saved?.name
+  })
 }
 
 export function removeStorageProfile(name: string): boolean {
@@ -549,7 +551,9 @@ export const serverLacksKms = (address: string): boolean =>
   Date.now() - (readUserConfig().serversWithoutKms?.[address] ?? 0) < KMS_KNOWN_MS
 
 export function rememberKms(address: string, lacks: boolean): void {
-  const { [address]: known, ...rest } = readUserConfig().serversWithoutKms ?? {}
-  if (!lacks && known === undefined) return
-  writeSettings({ serversWithoutKms: lacks ? { ...rest, [address]: Date.now() } : rest })
+  transact(() => {
+    const { [address]: known, ...rest } = readUserConfig().serversWithoutKms ?? {}
+    if (!lacks && known === undefined) return
+    writeSettings({ serversWithoutKms: lacks ? { ...rest, [address]: Date.now() } : rest })
+  })
 }

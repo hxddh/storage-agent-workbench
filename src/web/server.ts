@@ -233,7 +233,9 @@ function placesOf(
         ? []
         : [
             { conn, bucket },
-            ...(op.kind === 'copy' ? [{ conn: op.destConnectionId, bucket: op.destBucket }] : []),
+            ...(op.kind === 'copy' || op.kind === 'move'
+              ? [{ conn: op.destConnectionId, bucket: op.destBucket }]
+              : []),
           ]
   return [...new Map(all.map((p) => [JSON.stringify(p), p])).values()]
 }

@@ -117,6 +117,22 @@ function configRisks(op: Extract<SingleOp, { kind: 'config' }>): Risk[] {
     if (open(op.after) > open(op.before)) {
       risks.push({ code: 'public_access', message: `The bucket ACL becomes ${String(op.after)}.` })
     }
+  } else if (op.section === 'encryption') {
+    const before = op.before as ConfigValues['encryption']
+    const after = op.after as ConfigValues['encryption']
+    if (before && !after) {
+      risks.push({ code: 'public_access', message: 'Default encryption is removed for new objects.' })
+    } else if (
+      before &&
+      after &&
+      /^aws:kms/i.test(before.algorithm) &&
+      !/^aws:kms/i.test(after.algorithm)
+    ) {
+      risks.push({
+        code: 'public_access',
+        message: `Default encryption changes from ${before.algorithm} to ${after.algorithm}.`,
+      })
+    }
   } else if (op.before && !op.after) {
     risks.push({ code: 'public_access', message: 'Default encryption is removed for new objects.' })
   }
@@ -162,8 +178,18 @@ export function assessRisks(
       ]
     }
   }
-  if (op.kind === 'share' && op.method === 'PUT') {
-    return [{ code: 'public_access', message: 'Anyone with this link can upload to this key.' }]
+  if (op.kind === 'share') {
+    if (op.method === 'PUT') {
+      return [{ code: 'public_access', message: 'Anyone with this link can upload to this key.' }]
+    }
+    if (op.expiresInSec > 86_400) {
+      return [
+        {
+          code: 'public_access',
+          message: `Anyone with this link can download "${op.key}" for more than 24 hours (${Math.round(op.expiresInSec / 3600)} hours).`,
+        },
+      ]
+    }
   }
   return []
 }

@@ -19,7 +19,7 @@ export class ScanCache {
   clear(): void {
     this.epoch++
     this.done.clear()
-    // Scans already running keep serving their callers, but nobody new joins them.
+    for (const r of this.running.values()) r.abort.abort(new Error('Storage changed; scan cleared'))
     this.running.clear()
   }
 
@@ -33,11 +33,14 @@ export class ScanCache {
     opts: { force: boolean; res: ServerResponse },
     scan: (signal: AbortSignal) => Promise<T>,
   ): Promise<{ value: T; readAt: string }> {
+    if (opts.res.writableEnded || opts.res.destroyed) {
+      throw new Error('Client disconnected before scan started')
+    }
     const hit = this.done.get(key)
     if (!opts.force && hit && hit.at + TTL_MS > Date.now()) {
       return { value: hit.value as T, readAt: new Date(hit.at).toISOString() }
     }
-    const existing = this.running.get(key)
+    const existing = opts.force ? undefined : this.running.get(key)
     const entry = existing ?? this.start(key, scan)
     entry.waiters++
     const leave = () => {

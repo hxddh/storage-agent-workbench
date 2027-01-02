@@ -211,13 +211,11 @@ export async function freezeSteps(
       throw new ChangeError('invalid', `"${intent.type}" cannot be part of a plan.`)
     }
     const driver = getDriver(req.connectionId)
+    const targetPlace = storePlaceOf({ connectionId: driver.id, bucket })
     const sameSection = (section: string) =>
       frozen.find(
         ({ step: s }) =>
-          s.connectionId === driver.id &&
-          s.bucket === bucket &&
-          s.op.kind === 'config' &&
-          s.op.section === section,
+          storePlaceOf(s) === targetPlace && s.op.kind === 'config' && s.op.section === section,
       )
     const resolved = await resolveIntent(intent, {
       driver,
@@ -278,7 +276,7 @@ export async function freezeSteps(
     // Steps for one bucket build on each other, different buckets do not.
     const groups = new Map<string, number[]>()
     for (const [i, r] of requests.entries()) {
-      const key = JSON.stringify([getDriver(r.connectionId).id, r.bucket.trim()])
+      const key = storePlaceOf({ connectionId: getDriver(r.connectionId).id, bucket: r.bucket.trim() })
       groups.set(key, [...(groups.get(key) ?? []), i])
     }
     await eachLimit([...groups.values()], 4, async (group) => {
@@ -304,6 +302,14 @@ export async function freezeSteps(
 
 const placeOf = (u: { connectionId: string; bucket: string }) =>
   JSON.stringify([u.connectionId, u.bucket])
+
+const storePlaceOf = (u: { connectionId: string; bucket: string }) => {
+  try {
+    return JSON.stringify([storeOf(u.connectionId), u.bucket])
+  } catch {
+    return placeOf(u)
+  }
+}
 
 /** `solves` holds audit finding codes and IDs of goals. */
 const isGoal = (code: string) => code.startsWith('goal_')
@@ -470,7 +476,7 @@ export async function runSteps(
     publish(now)
   }
   const active = steps.flatMap((s, i) => (s.status === 'dropped' ? [] : [i]))
-  const failed: Array<{ i: number; why: string }> = []
+  const failed: Array<{ i: number; why: string; status: Outcome['status'] }> = []
   let stopped: { index: number; why: string; status: Outcome['status'] } | undefined
   const runStep = async (i: number, n: number) => {
     if (stopped) return set(i, { status: 'skipped' })
@@ -485,7 +491,7 @@ export async function runSteps(
       (receipt.verified && receipt.verified !== 'verified') ||
       (now[i]!.op.kind === 'copy' && receipt.warnings?.length)
     if (independent) {
-      if (status !== 'applied') failed.push({ i, why: receipt.error ?? status })
+      if (status !== 'applied') failed.push({ i, why: receipt.error ?? status, status })
     } else if (status !== 'applied') stopped = { index: i, why: receipt.error ?? status, status }
     else if (n < active.length - 1 && (cancelled || unproven)) {
       const why = cancelled ? 'Cancelled by user.' : (receipt.warnings?.[0] ?? 'Not confirmed.')
@@ -493,7 +499,7 @@ export async function runSteps(
     }
   }
   if (independent) {
-    const byBucket = Map.groupBy(active, (i) => placeOf(steps[i]!))
+    const byBucket = Map.groupBy(active, (i) => storePlaceOf(steps[i]!))
     await eachLimit([...byBucket.values()], AT_ONCE, async (own) => {
       for (const i of own) await runStep(i, 0)
     })
@@ -515,12 +521,16 @@ export async function runSteps(
         ? { error: failuresText(failed) }
         : {}),
   }
+  const allConflict =
+    independent && failed.length > 0 && failed.every((f) => f.status === 'conflict')
   const status =
     done === active.length
       ? 'applied'
       : done > 0 || stopped?.status === 'partial'
         ? 'partial'
-        : (stopped?.status ?? 'failed')
+        : allConflict
+          ? 'conflict'
+          : (stopped?.status ?? 'failed')
   return { status, receipt }
 }
 
@@ -574,7 +584,7 @@ export function rulesBack(
 
 /** Prepares the reverse of one applied unit. Refused if someone has changed the target since. */
 async function reverse(unit: Unit): Promise<PlanStep> {
-  assertSameTarget(unit, true)
+  assertSameTarget(unit)
   const driver = getDriver(unit.connectionId)
   const { bucket, receipt } = unit
   const op: SingleOp = unit.op

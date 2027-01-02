@@ -322,9 +322,13 @@ async function deleteBatch(
     }
     const versions = new Set(ready.filter((i) => i.versionId).map((i) => i.key))
     for (const e of res.errors) {
-      // A lost answer looks like a failure, so check. Exact versions are left as reported.
+      const explicitRefusal =
+        /precondition|access\s*denied|forbidden/i.test(e.message) ||
+        classifyStorageError(new Error(e.message)) === 'forbidden'
+      // A lost answer looks like a failure, so check. Exact versions and explicit refusals are left as reported.
       const gone =
         !versions.has(e.key) &&
+        !explicitRefusal &&
         (await statOrNull(driver, bucket, e.key).catch(() => undefined)) === null
       if (gone) {
         tally.done++
@@ -528,13 +532,16 @@ async function warnOfLoss(
   from: ObjectAt,
   to: ObjectAt,
   tally: Tally,
+  skipAclCheck = false,
 ): Promise<void> {
   // The proposal says that this cannot always be seen.
-  const acl = await from.driver.getObjectAcl(from.bucket, from.key).catch(() => null)
-  if (acl) {
-    tally.warn(
-      'Some objects have access settings (ACL) of their own. The copies do not have them and follow their new bucket.',
-    )
+  if (!skipAclCheck) {
+    const acl = await from.driver.getObjectAcl(from.bucket, from.key).catch(() => null)
+    if (acl) {
+      tally.warn(
+        'Some objects have access settings (ACL) of their own. The copies do not have them and follow their new bucket.',
+      )
+    }
   }
   const keyOf = (o: ObjectStat | null) => (o?.native as { SSEKMSKeyId?: string })?.SSEKMSKeyId
   if (keyOf(source)) {
@@ -553,9 +560,11 @@ async function copyOne(
   signal: AbortSignal,
   /** Of the original, when it is to be kept. */
   acl?: string,
+  /** Pre-read source stat and ACL check flag when called from moveOne. */
+  known?: { source: ObjectStat; skipAclCheck?: boolean },
 ): Promise<string | undefined> {
   const dest = connect(op.destConnectionId)
-  const source = await statOrNull(driver, bucket, item.key)
+  const source = known?.source ?? (await statOrNull(driver, bucket, item.key))
   if (!source || (item.etag && source.etag !== item.etag)) {
     throw new ChangeError('conflict', SOURCE_CHANGED)
   }
@@ -582,7 +591,7 @@ async function copyOne(
         ...(acl ? { acl } : {}),
       })
     const written = await writeObject(at, copy, ours)
-    await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
+    await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally, known?.skipAclCheck)
     return written
   }
   if (source.tagsUnreadable) tally.warn(`${item.key}: tags could not be read and were not copied.`)
@@ -616,7 +625,7 @@ async function copyOne(
         storageClass,
       })
     const written = await writeObject(at, put, ours)
-    await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally)
+    await warnOfLoss(source, { driver, bucket, key: item.key }, at, tally, known?.skipAclCheck)
     return written
   } finally {
     signal.removeEventListener('abort', stop)
@@ -672,6 +681,7 @@ async function moveOne(
     own,
     signal,
     sameBucket ? (acl ?? undefined) : undefined,
+    { source, skipAclCheck: true },
   )
   const copy = await statOrNull(dest, op.destBucket, item.destKey)
   const kms = (o: ObjectStat) => (o.native as { SSEKMSKeyId?: string } | undefined)?.SSEKMSKeyId
@@ -688,21 +698,37 @@ async function moveOne(
         : undefined
   if (why) throw new Error(`${why} The original was not deleted, so both are there.`)
   const now = await statOrNull(driver, bucket, item.key)
-  if (now && now.etag !== source.etag) {
+  if (!now) {
+    throw new ChangeError(
+      'conflict',
+      'The original disappeared while it was copied. The copy was left at the destination.',
+    )
+  }
+  if (now.etag !== source.etag) {
     throw new ChangeError(
       'conflict',
       'It was changed while it was copied. The original was not deleted, so both are there.',
     )
   }
-  if (now) {
+  let deleteErr: string | undefined
+  try {
     const res = await driver.deleteObjects(bucket, [
       { key: item.key, ...(source.etag ? { ifMatch: source.etag } : {}) },
     ])
-    const left = res.errors[0]
-    // A lost answer looks like a failure, so look.
-    if (left && (await statOrNull(driver, bucket, item.key)) !== null) {
+    deleteErr = res.errors[0]?.message
+  } catch (err) {
+    deleteErr = describeError(err)
+  }
+  if (deleteErr) {
+    const explicitRefusal =
+      /precondition|access\s*denied|forbidden/i.test(deleteErr) ||
+      classifyStorageError(new Error(deleteErr)) === 'forbidden'
+    // A lost answer looks like a failure, so look unless explicitly refused.
+    const gone =
+      !explicitRefusal && (await statOrNull(driver, bucket, item.key).catch(() => undefined)) === null
+    if (!gone) {
       throw new Error(
-        `It was copied, but the original could not be deleted, so both are there: ${left.message}`,
+        `It was copied, but the original could not be deleted, so both are there: ${deleteErr}`,
       )
     }
   }
@@ -715,8 +741,8 @@ async function applyBatch<T extends { key: string; size: number }>(
   signal: AbortSignal,
   one: (item: T, tally: Tally) => Promise<void>,
   parallel = PARALLEL_WRITES,
+  tally = new Tally(items.length),
 ): Promise<Outcome> {
-  const tally = new Tally(items.length)
   await eachLimit(items, parallel, async (item) => {
     if (signal.aborted) return
     const before = tally.done
@@ -735,8 +761,8 @@ async function asJob(
   work: (job: TransferJob, signal: AbortSignal) => Promise<Outcome>,
 ): Promise<Outcome> {
   const { job, signal } = jobs.start(init)
-  ctx.onJob?.(job)
   try {
+    ctx.onJob?.(job)
     const out = await work(job, signal)
     const status =
       out.status === 'applied'
@@ -841,15 +867,33 @@ export async function executeOp(
     case 'move': {
       const init = job('move', `${op.destConnectionId}/${op.destBucket}`, op.items)
       const moved: NonNullable<ChangeReceipt['moved']> = []
+      const parallel = op.destConnectionId === driver.id ? PARALLEL_REQUESTS : PARALLEL_WRITES
+      const files = op.items.filter((i) => !i.key.endsWith('/'))
+      const folders = op.items.filter((i) => i.key.endsWith('/'))
       return asJob(ctx, init, async (j, signal) => {
-        const out = await applyBatch(
-          // The marker of a folder goes last, so that a folder is there as long as something is in it.
-          [...op.items].sort((a, b) => Number(a.key.endsWith('/')) - Number(b.key.endsWith('/'))),
-          j,
-          signal,
-          (item, tally) => moveOne(item, op, ctx, tally, signal, moved),
-          op.destConnectionId === driver.id ? PARALLEL_REQUESTS : PARALLEL_WRITES,
-        )
+        const tally = new Tally(op.items.length)
+        if (files.length > 0) {
+          await applyBatch(
+            files,
+            j,
+            signal,
+            (item, t) => moveOne(item, op, ctx, t, signal, moved),
+            parallel,
+            tally,
+          )
+        }
+        // Folder markers move only after all child objects finish, never in parallel with children.
+        if (folders.length > 0 && !signal.aborted) {
+          await applyBatch(
+            folders,
+            j,
+            signal,
+            (item, t) => moveOne(item, op, ctx, t, signal, moved),
+            parallel,
+            tally,
+          )
+        }
+        const out = stopped(tally.outcome(), tally, signal)
         return { ...out, receipt: { ...out.receipt, moved } }
       })
     }

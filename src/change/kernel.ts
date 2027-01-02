@@ -43,6 +43,7 @@ import {
   insertChange,
   keepAlive,
   rejectPending,
+  releasePending,
   saveChange,
 } from './store.js'
 import { groupsOf, rangesText } from './summary.js'
@@ -372,7 +373,11 @@ export async function applyChange(
   if (proposed.op.kind === 'put' && !opts.body) {
     throw new ChangeError('invalid', 'This change needs the object content.')
   }
-  if (proposed.op.kind === 'goal') return applyGoal(claimChange(id))
+  if (proposed.op.kind === 'goal') {
+    return applyGoal(
+      claimChange(id, { mine: placesWritten(proposed), of: (c) => placesWritten(c) }),
+    )
+  }
   const drop = new Set(opts.drop)
   const total = proposed.op.kind === 'plan' ? proposed.op.steps.length : 0
   if (drop.size > 0 && proposed.op.kind === 'plan' && proposed.op.goals) {
@@ -388,24 +393,36 @@ export async function applyChange(
     body && (body.length ?? (Buffer.isBuffer(body.data) ? body.data.length : body.maxBytes))
   const edits = proposed.op.kind === 'plan' ? proposed.op.goals : undefined
   const unread = new Map<number, string>()
-  if (proposed.op.kind === 'plan') {
-    const { steps, independent } = proposed.op
-    const active = steps.flatMap((step, i) => (drop.has(i) ? [] : [{ step, i }]))
-    const seen = independent ? new Map<number, string>() : undefined
-    await assertGoalsKept(
-      active.map((a) => a.step),
-      withEdits(edits),
-      seen,
-    )
-    for (const [n, why] of seen ?? []) unread.set(active[n]!.i, why)
-  } else {
-    const op = proposed.op.kind === 'put' ? { ...proposed.op, size } : proposed.op
-    await assertGoalsKept([{ ...proposed, op }])
-  }
   let change = claimChange(id, {
     mine: placesWritten(proposed, drop),
     of: (c) => placesWritten(c),
   })
+  const checkGoalsOnce = async () => {
+    unread.clear()
+    if (proposed.op.kind === 'goal') return
+    if (proposed.op.kind === 'plan') {
+      const { steps, independent } = proposed.op
+      const active = steps.flatMap((step, i) => (drop.has(i) ? [] : [{ step, i }]))
+      const seen = independent ? new Map<number, string>() : undefined
+      await assertGoalsKept(
+        active.map((a) => a.step),
+        withEdits(edits),
+        seen,
+      )
+      for (const [n, why] of seen ?? []) unread.set(active[n]!.i, why)
+    } else {
+      const op = proposed.op.kind === 'put' ? { ...proposed.op, size } : proposed.op
+      await assertGoalsKept([{ ...proposed, op }])
+    }
+  }
+  try {
+    const goalsBefore = JSON.stringify(listGoals())
+    await checkGoalsOnce()
+    if (JSON.stringify(listGoals()) !== goalsBefore) await checkGoalsOnce()
+  } catch (err) {
+    releasePending(id)
+    throw err
+  }
   if (edits?.some(({ before }) => !sameJson(getGoal(before.id), before))) {
     change = saveChange({
       ...change,
@@ -446,14 +463,14 @@ export async function applyChange(
   const run = async (onJob?: (job: TransferJob) => void): Promise<Change> => {
     const stop = keepAlive(id)
     let result: Awaited<ReturnType<typeof execute>>
+    let ran: Unit[] = []
     try {
       result = await execute(onJob)
-      const ran = unitsOf(change).filter((u) => u.status !== 'dropped')
+      ran = unitsOf(change).filter((u) => u.status !== 'dropped')
       if (result.receipt.itemsDone > 0 && ran.some((u) => u.solves)) {
         result.receipt.checks = await checkGoals(ran)
       }
       if (edits) change = keepGoals(change, edits, ran, result.receipt)
-      await forgetSettings(ran)
     } finally {
       stop()
     }
@@ -465,6 +482,11 @@ export async function applyChange(
       throw new Error(
         `The result (${status}, ${receipt.itemsDone} of ${receipt.itemsTotal} written) could not be saved: ${describeError(err)}`,
       )
+    }
+    try {
+      await forgetSettings(ran)
+    } catch {
+      // Best-effort cache invalidation; never fail an already-published change.
     }
     const original = done.undoOf ? getChange(done.undoOf) : null
     if (original) markUndone(original, done)
@@ -487,55 +509,73 @@ export async function applyChange(
  * it free, and then delete both originals.
  */
 function placesWritten(change: Change, drop?: Set<number>): Map<string, string> {
-  return new Map(
-    unitsOf(change).flatMap((u, i) => {
-      const { op, status } = u
-      if (drop?.has(i)) return []
-      if (change.op.kind === 'plan' && status !== 'pending' && status !== 'applying') return []
-      const store = (connection: string) => {
-        try {
-          return storeOf(connection)
-        } catch {
-          // The connection is gone, and with it every way to write there.
-          return connection
-        }
+  if (change.op.kind === 'goal') {
+    return new Map([[JSON.stringify(['__goals__']), 'goals']])
+  }
+  const entries = unitsOf(change).flatMap((u, i): Array<[string, string]> => {
+    const { op, status } = u
+    if (drop?.has(i)) return []
+    if (change.op.kind === 'plan' && status !== 'pending' && status !== 'applying') return []
+    const store = (connection: string) => {
+      try {
+        return storeOf(connection)
+      } catch {
+        // The connection is gone, and with it every way to write there.
+        return connection
       }
-      const objects = (connection: string, bucket: string, keys: string[]) => {
-        const at = store(connection)
-        return keys.map((key): [string, string] => [
-          JSON.stringify([at, bucket, 'object', key]),
-          `object "${key}" in "${bucket}"`,
-        ])
-      }
-      const here = (keys: string[]) => objects(u.connectionId, u.bucket, keys)
-      switch (op.kind) {
-        case 'config':
-          return [
-            [
-              JSON.stringify([store(u.connectionId), u.bucket, op.section]),
-              `${op.section} of "${u.bucket}"`,
-            ],
-          ]
-        case 'copy':
-        case 'move':
-          return [
-            ...objects(
-              op.destConnectionId,
-              op.destBucket,
-              op.items.map((o) => o.destKey),
-            ),
-            ...(op.kind === 'move' ? here(op.items.map((o) => o.key)) : []),
-          ]
-        case 'delete':
-        case 'storage_class':
-          return here(op.items.map((o) => o.key))
-        case 'put':
-          return here([op.key])
-        default:
-          return []
-      }
-    }),
-  )
+    }
+    const objects = (connection: string, bucket: string, keys: string[]) => {
+      const at = store(connection)
+      return keys.map((key): [string, string] => [
+        JSON.stringify([at, bucket, 'object', key]),
+        `object "${key}" in "${bucket}"`,
+      ])
+    }
+    const here = (keys: string[]) => objects(u.connectionId, u.bucket, keys)
+    switch (op.kind) {
+      case 'config':
+        return [
+          [
+            JSON.stringify([store(u.connectionId), u.bucket, op.section]),
+            `${op.section} of "${u.bucket}"`,
+          ],
+        ]
+      case 'copy':
+      case 'move':
+        return [
+          ...objects(
+            op.destConnectionId,
+            op.destBucket,
+            op.items.map((o) => o.destKey),
+          ),
+          ...here(op.items.map((o) => o.key)),
+        ]
+      case 'delete':
+      case 'undelete':
+      case 'storage_class':
+        return here(op.items.map((o) => o.key))
+      case 'put':
+      case 'tags':
+        return here([op.key])
+      case 'folder':
+        return here([op.prefix])
+      case 'create_bucket':
+        return [[JSON.stringify([store(u.connectionId), u.bucket, 'bucket']), `bucket "${u.bucket}"`]]
+      case 'abort_multiparts':
+        return [
+          [
+            JSON.stringify([store(u.connectionId), u.bucket, 'multiparts']),
+            `uploads in "${u.bucket}"`,
+          ],
+        ]
+      default:
+        return []
+    }
+  })
+  if (change.op.kind === 'plan' && change.op.goals?.length) {
+    entries.push([JSON.stringify(['__goals__']), 'goals'])
+  }
+  return new Map(entries)
 }
 
 const nothingDone = (error: string) => ({
