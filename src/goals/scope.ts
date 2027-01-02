@@ -190,13 +190,22 @@ export function goalText(goal: GoalSpec): string {
   return `${ruleText(goal.rule)}: ${where}${except ? `, except ${except}` : ''}`
 }
 
+function samePlace(a: string, b: string): boolean {
+  if (same(a, b)) return true
+  try {
+    return storeNow(a) === storeNow(b)
+  } catch {
+    return false
+  }
+}
+
 /** The exceptions at each place that both goals are about. Places left out as a whole are not listed. */
 function sharedPlaces(a: GoalSpec, b: GoalSpec): GoalException[][] {
   const [x, y] = [a.scope.connections, b.scope.connections]
   const demo = (c: string) => same(c, 'sandbox')
   const connections =
     x.length > 0 && y.length > 0
-      ? x.filter((c) => y.some((d) => same(c, d)))
+      ? x.filter((c) => y.some((d) => samePlace(c, d)))
       : [...x, ...y].filter((c) => !demo(c))
   if (x.length + y.length > 0 && connections.length === 0) return []
   const all = (g: GoalSpec) => (g.scope.buckets.length > 0 ? g.scope.buckets : ['*'])
@@ -210,7 +219,7 @@ function sharedPlaces(a: GoalSpec, b: GoalSpec): GoalException[][] {
       [...a.exceptions, ...b.exceptions].filter(
         (e) =>
           matches(e.bucket, name) &&
-          (!e.connection || (connection !== undefined && same(connection, e.connection))),
+          (!e.connection || (connection !== undefined && samePlace(connection, e.connection))),
       ),
     ),
   )

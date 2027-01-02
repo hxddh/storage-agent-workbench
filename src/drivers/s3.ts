@@ -400,7 +400,10 @@ export class S3StorageDriver implements StorageDriver {
   readonly probes?: StorageDriver['probes']
   readonly getManyTotals?: StorageDriver['getManyTotals']
   readonly checkLifecycle?: StorageDriver['checkLifecycle']
+  private readonly profile: StorageProfile
   private readonly bos?: BosSettings
+  private readonly bosByRegion = new Map<string, BosSettings>()
+  private readonly officialBos: boolean
   private readonly account?: AwsAccount
   /** The one of the region of this connection: for what is about no bucket, or about a new one. */
   private readonly client: S3Client
@@ -416,6 +419,7 @@ export class S3StorageDriver implements StorageDriver {
   private readonly asking = new Map<string, Promise<string | undefined>>()
 
   constructor(profile: StorageProfile) {
+    this.profile = profile
     this.id = profile.name
     this.provider = profile.provider
     const isBos = profile.provider === 'bos'
@@ -426,8 +430,9 @@ export class S3StorageDriver implements StorageDriver {
     const host = this.endpoint?.replace(/^https?:\/\//i, '').split(/[/:]/)[0] ?? ''
     // Only the real clouds have monitoring: an AWS profile can also point at something else.
     this.cloud = profile.provider === 'aws' && (!host || /\.amazonaws\.com(\.cn)?$/i.test(host))
-    this.manyRegions = this.cloud && !host
     const officialBos = isBos && /\.bcebos\.com$/i.test(host)
+    this.officialBos = officialBos
+    this.manyRegions = (this.cloud && !host) || officialBos
     if (this.cloud) {
       this.account = new AwsAccount(profile, this.region)
       this.getBucketTotals = async (bucket, signal) =>
@@ -443,7 +448,8 @@ export class S3StorageDriver implements StorageDriver {
           // Cloud Monitor wants the account id, which is what BOS gives as the owner. A key may be
           // allowed to list buckets but not to read their ACL.
           const send = { abortSignal: signal }
-          const { Owner } = await this.client
+          const region = (await this.regionOf(bucket)) ?? this.region
+          const { Owner } = await this.clientFor(region)
             .send(new GetBucketAclCommand({ Bucket: bucket }), send)
             .catch(async (err) => {
               if (signal?.aborted) throw err
@@ -454,7 +460,7 @@ export class S3StorageDriver implements StorageDriver {
               return list
             })
           if (!Owner?.ID) throw new Error('BOS did not say which account owns this bucket.')
-          return bosBucketTotals(profile, this.region, Owner.ID, bucket, { signal })
+          return bosBucketTotals(profile, region, Owner.ID, bucket, { signal })
         }
         this.probes = (bucket) => {
           const owner = async () => {
@@ -474,7 +480,8 @@ export class S3StorageDriver implements StorageDriver {
             {
               what: 'Cloud Monitor, one request for many buckets',
               run: async () => {
-                const all = await bosBatch(profile, this.region, await owner(), [bucket], {})
+                const region = (await this.regionOf(bucket)) ?? this.region
+                const all = await bosBatch(profile, region, await owner(), [bucket], {})
                 if (!all.has(bucket)) throw new Error(told())
                 return told(all.get(bucket))
               },
@@ -482,7 +489,15 @@ export class S3StorageDriver implements StorageDriver {
             {
               what: 'Cloud Monitor, one request for each number',
               run: async () =>
-                told(await bosOneByOne(profile, this.region, await owner(), bucket, {})),
+                told(
+                  await bosOneByOne(
+                    profile,
+                    (await this.regionOf(bucket)) ?? this.region,
+                    await owner(),
+                    bucket,
+                    {},
+                  ),
+                ),
             },
           ]
         }
@@ -491,7 +506,17 @@ export class S3StorageDriver implements StorageDriver {
             abortSignal: signal,
           })
           if (!Owner?.ID) throw new Error('BOS did not say which account owns these buckets.')
-          return bosTotals(profile, this.region, Owner.ID, buckets, { signal })
+          const byRegion = new Map<string, string[]>()
+          for (const bucket of buckets) {
+            const region = (await this.regionOf(bucket)) ?? this.region
+            byRegion.set(region, [...(byRegion.get(region) ?? []), bucket])
+          }
+          const out = new Map<string, BucketTotals | Error>()
+          for (const [region, group] of byRegion) {
+            const part = await bosTotals(profile, region, Owner.ID, group, { signal })
+            for (const [b, v] of part) out.set(b, v)
+          }
+          return out
         }
       }
     }
@@ -535,7 +560,8 @@ export class S3StorageDriver implements StorageDriver {
           }),
     }
     this.clientIn = (region) => {
-      const client = new S3Client({ ...config, region })
+      const endpoint = officialBos ? bosEndpoint(region) : this.endpoint
+      const client = new S3Client({ ...config, region, endpoint })
       client.middlewareStack.add(checkAnswer(isBos), {
         step: 'deserialize',
         name: 'checkAnswer',
@@ -563,7 +589,12 @@ export class S3StorageDriver implements StorageDriver {
     this.client = this.clientFor(this.region)
     // By default a presigned PUT is signed with the checksum of an empty body, which no upload matches.
     this.presignIn = (region) =>
-      new S3Client({ ...config, region, requestChecksumCalculation: 'WHEN_REQUIRED' })
+      new S3Client({
+        ...config,
+        region,
+        endpoint: officialBos ? bosEndpoint(region) : this.endpoint,
+        requestChecksumCalculation: 'WHEN_REQUIRED',
+      })
   }
 
   destroy(): void {
@@ -582,6 +613,19 @@ export class S3StorageDriver implements StorageDriver {
     const client = this.clients.get(region) ?? this.clientIn(region)
     this.clients.set(region, client)
     return client
+  }
+
+  private async bosFor(bucket: string): Promise<BosSettings | undefined> {
+    if (!this.bos) return undefined
+    if (!this.officialBos) return this.bos
+    const region = (await this.regionOf(bucket)) ?? this.region
+    if (region === this.region) return this.bos
+    let settings = this.bosByRegion.get(region)
+    if (!settings) {
+      settings = new BosSettings(this.profile, bosEndpoint(region))
+      this.bosByRegion.set(region, settings)
+    }
+    return settings
   }
 
   /** Where a bucket is. Undefined when the store has more regions and does not tell. */
@@ -615,7 +659,7 @@ export class S3StorageDriver implements StorageDriver {
     this.assertAddress()
     const bucket = cmd.input.Bucket
     if (!this.manyRegions || !bucket) return this.client.send(cmd, options)
-    const region = (await this.regionOf(bucket))!
+    const region = (await this.regionOf(bucket)) ?? this.region
     try {
       return await this.clientFor(region).send(cmd, options)
     } catch (err) {
@@ -630,7 +674,7 @@ export class S3StorageDriver implements StorageDriver {
   /** A signature names the region and nothing follows a redirect for it. */
   private async presignClientFor(bucket: string): Promise<S3Client> {
     this.assertAddress()
-    const region = this.manyRegions ? (await this.regionOf(bucket))! : this.region
+    const region = this.manyRegions ? ((await this.regionOf(bucket)) ?? this.region) : this.region
     const client = this.presignClients.get(region) ?? this.presignIn(region)
     this.presignClients.set(region, client)
     return client
@@ -1012,7 +1056,7 @@ export class S3StorageDriver implements StorageDriver {
       return { etag: cleanEtag(res.CopyObjectResult?.ETag) }
     }
 
-    const tags = await this.readTags(sourceBucket, sourceKey)
+    const tags = await this.readTags(sourceBucket, sourceKey).catch(() => ({}))
     const { UploadId } = await this.send(
       new CreateMultipartUploadCommand({
         ...target,
@@ -1236,9 +1280,10 @@ export class S3StorageDriver implements StorageDriver {
           'lifecycle',
           async () => {
             let refused: unknown
-            if (this.bos) {
+            const bos = await this.bosFor(bucket)
+            if (bos) {
               try {
-                return { rules: await this.bos.getLifecycle(bucket), minSize: undefined }
+                return { rules: await bos.getLifecycle(bucket), minSize: undefined }
               } catch (err) {
                 if (classifyStorageError(err) !== 'forbidden') throw err
                 // BOS has been seen to refuse this and still answer the same question over S3.
@@ -1261,7 +1306,8 @@ export class S3StorageDriver implements StorageDriver {
         read(
           'cors',
           async (): Promise<CorsRule[]> => {
-            if (this.bos) return this.bos.getCors(bucket)
+            const bos = await this.bosFor(bucket)
+            if (bos) return bos.getCors(bucket)
             const res = await this.send(new GetBucketCorsCommand({ Bucket }))
             return (res.CORSRules || []).map((c) => ({
               id: c.ID,
@@ -1276,9 +1322,10 @@ export class S3StorageDriver implements StorageDriver {
         ),
         read('logging', () => this.send(new GetBucketLoggingCommand({ Bucket }))),
         read('acl', async () => {
+          const bos = await this.bosFor(bucket)
           const [res, own] = await Promise.all([
             this.send(new GetBucketAclCommand({ Bucket })),
-            this.bos?.getAcl(bucket),
+            bos?.getAcl(bucket),
           ])
           const grants = res.Grants ?? []
           const acl = describeAcl(grants, res.Owner)
@@ -1372,7 +1419,8 @@ export class S3StorageDriver implements StorageDriver {
   }
 
   async putBucketCors(bucket: string, rules: CorsRule[]): Promise<void> {
-    if (this.bos) return this.bos.putCors(bucket, rules)
+    const bos = await this.bosFor(bucket)
+    if (bos) return bos.putCors(bucket, rules)
     if (rules.length === 0) {
       await this.send(new DeleteBucketCorsCommand({ Bucket: bucket }))
       return
@@ -1399,7 +1447,8 @@ export class S3StorageDriver implements StorageDriver {
     rules: LifecycleRuleView[],
     opts?: { transitionMinSize?: string },
   ): Promise<void> {
-    if (this.bos) return this.bos.putLifecycle(bucket, rules)
+    const bos = await this.bosFor(bucket)
+    if (bos) return bos.putLifecycle(bucket, rules)
     if (rules.length === 0) {
       await this.send(new DeleteBucketLifecycleCommand({ Bucket: bucket }))
       return

@@ -82,9 +82,13 @@ async function look(facts: StoredFacts, goals: GoalSpec[], signal?: AbortSignal)
   const { connection, bucket } = facts
   const at = new Date().toISOString()
   const keep = (dated: NonNullable<StoredFacts['dated']>) => {
-    // Sizes or settings can have been stored in the meantime.
-    const stored = factsOf(keyOf(connection), bucket)
-    if (stored) saveFacts({ ...stored, dated })
+    // Sizes or settings can have been stored in the meantime, or the connection may have been removed.
+    try {
+      const stored = factsOf(keyOf(connection), bucket)
+      if (stored) saveFacts({ ...stored, dated })
+    } catch {
+      // Connection was removed mid-scan; ignore safely.
+    }
   }
   try {
     const [now] = await waitFor(

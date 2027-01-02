@@ -55,7 +55,8 @@ export function statementReach(statement: Record<string, unknown>, bucket: strin
     return at < 0 ? '*' : text.slice(text.indexOf(`${bucket}/`, at) + bucket.length + 1)
   })
 }
-const nameIn = (bucket: string) => new RegExp(`[:/]${bucket.replace(/[.\\]/g, '\\$&')}/`)
+const nameIn = (bucket: string) =>
+  new RegExp(`[:/]${bucket.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`)
 export const startOf = (pattern: string) => pattern.replace(/[*?$].*$/s, '')
 
 export interface AccessSettings {
@@ -319,9 +320,10 @@ export function lifecycleProblems(
         prefixesOf(goal).some((p) => overlap(r.prefix ?? '', p)) &&
         !exceptions.some((e) => e.prefix && (r.prefix ?? '').startsWith(e.prefix))
       for (const r of rules.filter(reached)) {
+        const filtered = !certain(r)
         if (r.status === 'Enabled' && r.expirationDays && r.expirationDays < keep) {
           out.problems.push({
-            key: 'early',
+            key: filtered ? 'early-filtered' : 'early',
             reach: [`${r.prefix ?? ''}*`],
             size: keep - r.expirationDays,
             message: `Rule "${r.id}" deletes objects${under(r.prefix ?? '')} after ${days(r.expirationDays)}.`,
@@ -334,7 +336,12 @@ export function lifecycleProblems(
           out.notes.push(message)
           const size = keep - r.noncurrentExpirationDays!
           out.early ??= []
-          out.early.push({ key: 'early-versions', reach: [`${r.prefix ?? ''}*`], size, message })
+          out.early.push({
+            key: filtered ? 'early-versions-filtered' : 'early-versions',
+            reach: [`${r.prefix ?? ''}*`],
+            size,
+            message,
+          })
         }
       }
     }
@@ -427,8 +434,15 @@ export function judgeLifecycle(
     lifecycleProblems(goal, exceptions, s.lifecycleRules, versioned, s.provider)
   // Suspended buckets still hold the versions they had.
   const out = judge(!unclear && s.versioning !== 'Disabled')
-  if (unclear && judge(true).problems.length > out.problems.length) {
-    out.unknown.push('It could not be read whether the bucket keeps old versions.')
+  if (unclear) {
+    const ifVersioned = judge(true)
+    if (
+      ifVersioned.problems.length > out.problems.length ||
+      ifVersioned.unknown.length > out.unknown.length ||
+      (ifVersioned.early?.length ?? 0) > (out.early?.length ?? 0)
+    ) {
+      out.unknown.push('It could not be read whether the bucket keeps old versions.')
+    }
   }
   return out
 }
@@ -446,7 +460,12 @@ export function growthOf(
   const last = trend.at(-1)
   if (!last) return undefined
   const end = Date.parse(last.date)
-  const first = trend.find((p) => end - Date.parse(p.date) <= 30.5 * DAY)!
+  if (!Number.isFinite(end)) return undefined
+  const first = trend.find((p) => {
+    const t = Date.parse(p.date)
+    return Number.isFinite(t) && end - t <= 30.5 * DAY
+  })
+  if (!first) return undefined
   const span = Math.round((end - Date.parse(first.date)) / DAY)
   return span > 0 ? { bytes: last.bytes - first.bytes, days: span } : undefined
 }

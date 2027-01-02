@@ -110,7 +110,7 @@ function identified(profile: StorageProfile): StorageProfile {
   if (cloud === 'oss' || cloud === 'cos') {
     // `bucket.oss-cn-beijing.aliyuncs.com` or `bucket-125.cos.ap-guangzhou.myqcloud.com`.
     const [, bucket, service] =
-      /^(?:(.+)\.)??((?:s3\.)?oss-[a-z0-9-]+\.aliyuncs\.com|cos[a-z-]*\.[a-z0-9-]+\.(?:myqcloud\.com|tencentcos\.cn))$/i.exec(
+      /^(?:(.+)\.)??((?:s3\.)?oss-[a-z0-9-]+\.aliyuncs\.com|cos[a-z-]*\.[a-z0-9-]+\.(?:myqcloud\.com|tencentcos\.(?:cn|com)))$/i.exec(
         url.hostname,
       ) ?? []
     // Signing needs the region, and an address without one, e.g. for acceleration, does not tell it.
@@ -163,7 +163,11 @@ export function placeOfProfile(profile: StorageProfile): string {
 export function storeOfProfile(profile: StorageProfile): string {
   const { provider, endpoint, region } = asKnownCloud(profile)
   const host = urlOf(endpoint)?.hostname
-  const cloud = host && !(provider === 'oss' && isOssDomain(host)) ? cloudOf(host) : provider
+  const customCloudDomain =
+    (provider === 'oss' && Boolean(host && isOssDomain(host))) ||
+    provider === 'cos' ||
+    provider === 'bos'
+  const cloud = host && !customCloudDomain ? cloudOf(host) : provider
   if (cloud && /^(aws|oss|cos|bos)$/.test(cloud)) {
     return `${cloud}${cloud === 'aws' ? partitionOf(region) : ''}`
   }
