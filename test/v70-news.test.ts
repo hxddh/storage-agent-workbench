@@ -11,8 +11,9 @@ import type { BucketGovernance, LifecycleRuleView } from '../src/drivers/types.j
 import { parseGoal } from '../src/goals/input.js'
 import { acceptNews, effectsOf, news } from '../src/goals/news.js'
 import { overview, refreshOverview } from '../src/goals/overview.js'
-import { placeOf, recordTotals } from '../src/goals/store.js'
+import { factsOf, keyOf, placeOf, recordTotals, saveFacts } from '../src/goals/store.js'
 import { PermissionGate } from '../src/safety/policy.js'
+import { getDb } from '../src/state/db.js'
 import { removeStorageProfile, upsertStorageProfile } from '../src/state/files.js'
 import { inspectStorage } from '../src/tools/inspect.js'
 import { freshHome } from './helpers/home.js'
@@ -243,7 +244,159 @@ describe('settings that were changed somewhere else', () => {
   })
 })
 
+describe('what must not get lost', () => {
+  it('another connection to the bucket does not take a warning away', async () => {
+    add('a')
+    await look()
+    Object.assign(buckets.get('a')!, { policy: openTo('a'), publicAccessBlock: null })
+    add('fresh')
+    expect(await look()).toHaveLength(2)
+    connect('two', 'AKIAFFFFFFFFFFFFFFFF')
+    const found = await look()
+    expect(found.map((n) => [n.bucket, n.urgent])).toEqual([
+      ['a', true],
+      ['fresh', false],
+    ])
+    acceptNews(found)
+    expect(await look()).toEqual([])
+  })
+
+  it('accepting holds for a connection that was read before the change', async () => {
+    add('a')
+    connect('two', 'AKIAGGGGGGGGGGGGGGGG')
+    await look()
+    buckets.get('a')!.publicAccessBlock = null
+    const place = keyOf('two')
+    const before = factsOf(place, 'a')!
+    await look()
+    // As if this connection had not been read again yet.
+    saveFacts(before)
+    acceptNews(news())
+    expect(news()).toEqual([])
+    expect(await look()).toEqual([])
+  })
+
+  it('what got better is the new state, so that losing it is news', async () => {
+    add('v', { versioning: 'Disabled' })
+    add('p', { policy: openTo('p'), publicAccessBlock: null })
+    await look()
+    buckets.get('v')!.versioning = 'Enabled'
+    buckets.get('p')!.accountPublicAccessBlock = closed
+    expect(await look()).toEqual([])
+    buckets.get('v')!.versioning = 'Suspended'
+    buckets.get('p')!.accountPublicAccessBlock = null
+    expect((await look()).map((n) => [n.bucket, n.urgent])).toEqual([
+      ['p', true],
+      ['v', true],
+    ])
+  })
+
+  it('the same words about another policy are not accepted', async () => {
+    const shared = (account: string) => ({
+      Version: '2012-10-17',
+      Statement: [
+        {
+          Effect: 'Allow',
+          Principal: { AWS: `arn:aws:iam::${account}:root` },
+          Action: 's3:GetObject',
+          Resource: 'arn:aws:s3:::a/*',
+        },
+      ],
+    })
+    add('a')
+    await look()
+    buckets.get('a')!.policy = shared('111111111111')
+    const first = await look()
+    buckets.get('a')!.policy = shared('999999999999')
+    const second = await look()
+    expect(texts(second)).toEqual(texts(first))
+    acceptNews(first)
+    expect(news()).toHaveLength(1)
+  })
+
+  it('grants to others and ACLs that count again are told', async () => {
+    add('a', { ownership: 'ObjectWriter' })
+    add('b')
+    await look()
+    buckets.get('a')!.aclHasMore = true
+    buckets.get('b')!.ownership = 'ObjectWriter'
+    const found = await look()
+    expect(texts(found)).toEqual([
+      'a: The bucket ACL was changed.',
+      'b: ACLs count in this bucket again.',
+    ])
+    expect(found.flatMap((n) => n.back)).toEqual([])
+  })
+})
+
 describe('what is done here', () => {
+  it('puts back first, and then adds what else was asked', async () => {
+    add('a')
+    await look()
+    buckets.get('a')!.lifecycleRules = [rule({ id: 'wipe', expirationDays: 1 })]
+    await look()
+    const at = { connectionId: 'prod', bucket: 'a' }
+    const c = await proposePlan({
+      goal: 'x',
+      actor: 'agent',
+      steps: [
+        { ...at, intent: { type: 'fix', fix: 'add_noncurrent_expiration_rule', days: 9 } as never },
+        { ...at, intent: { type: 'put_back', section: 'lifecycle' } },
+      ],
+    })
+    await yes(c)
+    const rules = buckets.get('a')!.lifecycleRules
+    expect(rules).toHaveLength(1)
+    expect(rules[0]!.noncurrentExpirationDays).toBeGreaterThan(0)
+    expect(await look()).toEqual([])
+  })
+
+  it('opens the block before the policy it would refuse', async () => {
+    add('site', { policy: openTo('site'), publicAccessBlock: null })
+    await look()
+    Object.assign(buckets.get('site')!, { policy: null, publicAccessBlock: closed })
+    vi.mocked(proto.putBucketPolicy).mockImplementation(async (b, v) => {
+      if (v && buckets.get(b)!.publicAccessBlock) throw new Error('AccessDenied')
+      buckets.get(b)!.policy = v
+    })
+    const [n] = await look()
+    expect((await yes(await putBack('site', ...n!.back))).status).toBe('applied')
+    expect(buckets.get('site')).toMatchObject({ policy: openTo('site'), publicAccessBlock: null })
+  })
+
+  it('is no news after the first change that follows an upgrade', async () => {
+    add('a')
+    await look()
+    const place = keyOf('prod')
+    const { seen: _none, ...old } = factsOf(place, 'a')!
+    saveFacts(old)
+    await yes(await addRule('a', { noncurrentExpirationDays: 9 }))
+    expect(await look()).toEqual([])
+  })
+
+  it('is no news when the change was interrupted after it wrote', async () => {
+    add('a')
+    await look()
+    const c = await addRule('a', { noncurrentExpirationDays: 9 })
+    if (c.op.kind !== 'config') throw new Error('not a single change')
+    buckets.get('a')!.lifecycleRules = (c.op.after as { rules: LifecycleRuleView[] }).rules.map(
+      (r) => rule({ ...r, raw: undefined }),
+    )
+    getDb().prepare("UPDATE change SET status = 'applying', owner = '1:x' WHERE id = ?").run(c.id)
+    expect(await look()).toEqual([])
+  })
+
+  it('a cleanup that worked is not an alarm', async () => {
+    add('a')
+    sizes.set('a', { bytes: 100 * GIB, asOf: new Date(Date.now() - 2 * DAY).toISOString() })
+    await look()
+    const c = await yes(await addRule('a', { noncurrentExpirationDays: 9 }))
+    sizes.set('a', { bytes: 40 * GIB, asOf: new Date().toISOString() })
+    const [n] = await look()
+    expect(n).toMatchObject({ urgent: false, items: [{ kind: 'size', change: c.id }] })
+    expect(n!.items[0]!.text).toContain('can be why')
+  })
+
   it('is no news, and putting back something else keeps it', async () => {
     add('a')
     await look()
@@ -265,10 +418,11 @@ describe('what is done here', () => {
     await look()
     await yes(proposeGoal({ spec: parseGoal({ kind: 'private' }), actor: 'human' }))
     const back = await putBack('a', 'policy', 'publicAccessBlock')
-    expect(back.op).toMatchObject({ kind: 'config', section: 'policy' })
+    expect(back.op).toMatchObject({ kind: 'config', section: 'publicAccessBlock' })
     expect(back.notes.join()).toMatch(/Left out for "a": This breaks the goal/)
     await yes(back)
-    expect(buckets.get('a')!.publicAccessBlock).toEqual(closed)
+    // Either of them alone keeps the bucket private, so only the second is left out.
+    expect(buckets.get('a')).toMatchObject({ policy: null, publicAccessBlock: null })
   })
 })
 
@@ -332,7 +486,8 @@ describe('whether a rule worked', () => {
     if (c.op.kind !== 'config') throw new Error('not a single change')
     const before = { rules: [] }
     const after = { rules: [rule({ id: 'mine', expirationDays: 5 })] }
-    buckets.get('a')!.lifecycleRules = after.rules
+    // S3 is read back with this field, which was not written.
+    buckets.get('a')!.lifecycleRules = after.rules.map((r) => ({ ...r, transitions: [] }))
     const done = saveChange({
       ...c,
       op: { ...c.op, before, after },

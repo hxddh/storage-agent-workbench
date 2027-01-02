@@ -59,6 +59,12 @@ const TEXT: Array<[en: string, zh: string]> = [
     'The bucket keeps old versions, so what is deleted still takes space until those go too.',
     '这个桶保留历史版本，删除后的内容仍占空间，要等历史版本也清理掉。',
   ],
+  ['A change made here on {} can be why.', '可能是 $1 在这里做的修改造成的。'],
+  ['ACLs count in this bucket again.', '这个桶的 ACL 重新生效了。'],
+  [
+    'An earlier step already changes the {*} of "{}". Put it back first.',
+    '前面的步骤已经在改 "$2" 的$1。请把“改回去”放在最前面。',
+  ],
   ['New data can hide it.', '也可能是新写入的数据抵消了。'],
   ['It is not known how the {*} was before.', '不知道$1以前是什么样的。'],
   [

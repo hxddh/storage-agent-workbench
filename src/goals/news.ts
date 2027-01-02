@@ -4,15 +4,15 @@
  * Nothing is read here. Something stays until it is put back or the person says that it is fine.
  */
 import { createHash } from 'node:crypto'
-import { canWriteSection, sameJson } from '../change/config.js'
-import { changesRemoving } from '../change/store.js'
+import { canWriteSection, lifecycleFields, sameJson } from '../change/config.js'
+import { changesRemoving, changesSince } from '../change/store.js'
 import type { Change, ConfigSection, ConfigValues, SingleOp, StepImpact } from '../change/types.js'
 import { getDriver, listConnections } from '../drivers/registry.js'
-import type { LifecycleRuleView } from '../drivers/types.js'
+import type { BucketGovernance } from '../drivers/types.js'
 import { transact } from '../state/db.js'
-import { connectionsInUse, once, storedFacts } from './overview.js'
+import { connectionsInUse, once, seenBefore, storedFacts } from './overview.js'
 import { bytesText } from './scope.js'
-import { differences, isOpen, seenWithOwn, sizeDifference } from './seen.js'
+import { differences, isOpen, seenWithOwn, sizeDifference, stateOf, takeOver } from './seen.js'
 import {
   dismiss,
   dismissals,
@@ -33,6 +33,8 @@ const DAY = 86_400_000
 const WAIT_DAYS = 7
 /** After that, so much else happened that two sizes say nothing. */
 const LOOK_BACK_DAYS = 60
+/** Rules that were made here delete more for some time. */
+const OWN_CLEANUP_DAYS = 30
 
 export interface NewsItem {
   kind: 'setting' | 'new' | 'gone' | 'size' | 'effect'
@@ -131,7 +133,7 @@ export function effectsOf(change: Change): Effect[] {
 /** The rules that the change added are still there, so they should have worked. */
 function stillThere(u: Ran, f: StoredFacts | undefined): boolean {
   if (u.op.kind !== 'config' || !f?.settings || 'error' in f.settings) return false
-  const plain = (r: LifecycleRuleView) => ({ ...r, raw: undefined })
+  const plain = lifecycleFields
   const rules = (v: unknown) => (v as ConfigValues['lifecycle']).rules
   const before = rules(u.op.before)
   const now = f.settings.lifecycleRules
@@ -185,6 +187,32 @@ const sameBucket = (connection: string, bucket: string): string[] => {
   )
 }
 
+/** Something that deletes was done here not long before, so it is the likely reason. */
+function ownCleanup(f: StoredFacts): Partial<NewsItem> {
+  const size = f.totals && !('error' in f.totals) ? sizeDifference(f.seen, f.totals) : undefined
+  const since = Date.parse(f.seen?.bytesAt ?? '')
+  if (!size || Number.isNaN(since)) return {}
+  const store = storeOf(f.connection)
+  const own = changesSince(new Date(since - OWN_CLEANUP_DAYS * DAY).toISOString()).find((c) =>
+    unitsOf(c).some((u) => {
+      if (u.bucket !== f.bucket || !['delete', 'move', 'config'].includes(u.op.kind)) return false
+      if (u.op.kind === 'config' && u.op.section !== 'lifecycle') return false
+      if (c.op.kind === 'plan' && u.status !== 'applied') return false
+      try {
+        return storeOf(u.connectionId) === store
+      } catch {
+        return false
+      }
+    }),
+  )
+  if (!own) return {}
+  return {
+    urgent: undefined,
+    change: own.id,
+    text: `${size.text} A change made here on ${(own.receipt?.finishedAt ?? own.createdAt).slice(0, 10)} can be why.`,
+  }
+}
+
 function itemsOf(f: StoredFacts, isNew: boolean): NewsItem[] {
   const items: NewsItem[] = []
   const now = f.settings && !('error' in f.settings) ? f.settings : undefined
@@ -204,7 +232,7 @@ function itemsOf(f: StoredFacts, isNew: boolean): NewsItem[] {
     )
   }
   const size = f.totals && !('error' in f.totals) ? sizeDifference(f.seen, f.totals) : undefined
-  if (size) items.push({ kind: 'size', ...size })
+  if (size) items.push({ kind: 'size', ...size, ...(size.urgent ? ownCleanup(f) : {}) })
   return items
 }
 
@@ -216,6 +244,7 @@ export function news(only?: string): BucketNews[] {
   const idOf = (connection: string, bucket: string) => `${stores.get(connection)}\0${bucket}`
   /** Somebody who reaches it in another way knew it before. */
   const known = new Set(all.filter((f) => !f.foundAt).map((f) => idOf(f.connection, f.bucket)))
+  const states = new Map<string, unknown>()
   const found = new Map<string, Omit<BucketNews, 'id' | 'urgent' | 'back'>>()
   const put = (at: { connection: string; bucket: string; since?: string }, items: NewsItem[]) => {
     if (items.length === 0) return
@@ -236,6 +265,9 @@ export function news(only?: string): BucketNews[] {
       itemsOf(f, Boolean(f.foundAt) && !known.has(idOf(connection, bucket))),
     )
     const entry = found.get(idOf(connection, bucket))
+    if (entry?.items.some((i) => i.kind === 'setting')) {
+      states.set(idOf(connection, bucket), stateOf(f.settings as BucketGovernance))
+    }
     if (entry && f.settings && !('error' in f.settings) && isOpen(f, f.settings)) {
       entry.publicNow = true
     }
@@ -258,7 +290,10 @@ export function news(only?: string): BucketNews[] {
       const driver = getDriver(n.connection)
       return {
         ...n,
-        id: createHash('sha256').update(JSON.stringify(n.items)).digest('hex').slice(0, 16),
+        id: createHash('sha256')
+          .update(JSON.stringify([n.items, states.get(idOf(n.connection, n.bucket))]))
+          .digest('hex')
+          .slice(0, 16),
         urgent: n.items.some((i) => i.urgent),
         back: [...sections].filter((s) => canWriteSection(driver, s)),
       }
@@ -284,16 +319,20 @@ export function acceptNews(asked: Array<{ connection: string; bucket: string; id
         }
       }
       if (n.items.every((i) => i.kind === 'effect')) continue
+      const shown = factsOf(keyOf(connection), bucket)
+      const known = shown?.settings && !('error' in shown.settings) ? shown.settings : undefined
       for (const c of sameBucket(connection, bucket)) {
         const key = keyOf(c)
         const { foundAt: _new, ...f } = factsOf(key, bucket)!
-        const read = f.settings && !('error' in f.settings)
+        const was = seenBefore(f)?.settings
         const size = f.totals && !('error' in f.totals) ? f.totals : undefined
         saveFacts({
           ...f,
           seen: {
             ...f.seen,
-            ...(read ? { at: f.settingsAt, settings: f.settings as never } : {}),
+            ...(known
+              ? { at: shown!.settingsAt, settings: was ? takeOver(was, known) : known }
+              : {}),
             ...(size ? { bytes: size.totalBytes, bytesAt: size.asOf } : {}),
           },
         })
@@ -326,10 +365,11 @@ export function rememberOwn(units: Ran[]): void {
       }
       for (const c of sameBucket(connectionId, bucket)) {
         const f = factsOf(keyOf(c), bucket)!
-        if (!f.seen) continue
+        const seen = seenBefore(f)
+        if (!seen?.settings) continue
         const after =
           receipt?.verified === 'unreadable' ? op.after : (receipt?.observed ?? op.after)
-        saveFacts({ ...f, seen: seenWithOwn(f.seen, op.section, op.before, after) })
+        saveFacts({ ...f, seen: seenWithOwn(seen, op.section, op.before, after) })
       }
     }
   })

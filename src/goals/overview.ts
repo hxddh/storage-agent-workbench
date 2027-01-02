@@ -4,16 +4,17 @@
  * size. What was read is stored, so the page has something to show before anything is read again.
  */
 
-import { sameJson } from '../change/config.js'
+import { matchesWritten, sameJson, sectionFrom } from '../change/config.js'
 import { eachLimit } from '../change/jobs.js'
+import { changesSince } from '../change/store.js'
 import { getDriver, listConnections } from '../drivers/registry.js'
-import type { BucketTotals, StorageDriver } from '../drivers/types.js'
+import type { BucketGovernance, BucketTotals, StorageDriver } from '../drivers/types.js'
 import { totalsCost, waitFor } from '../engine/space.js'
 import { redactSecrets } from '../safety/redact.js'
 import { transact } from '../state/db.js'
 import { evaluate, growthOf, isPublic } from './evaluate.js'
 import { covers, exceptionsFor, goalText, withStores } from './scope.js'
-import { seenAfter, sizeDifference } from './seen.js'
+import { differences, type Seen, seenAfter, seenWithOwn, sizeDifference } from './seen.js'
 import {
   factsOf,
   goneFrom,
@@ -86,10 +87,33 @@ async function readSettings(driver: StorageDriver, facts: StoredFacts): Promise<
 }
 
 /** Settings that were read before anything was compared were seen too. */
-const seenBefore = ({ seen, settings, settingsAt }: StoredFacts) =>
+export const seenBefore = ({ seen, settings, settingsAt }: StoredFacts) =>
   !seen?.settings && settings && !('error' in settings)
     ? { ...seen, at: settingsAt, settings }
     : seen
+
+/** What a change that is running, or that was interrupted, wrote here is not somebody else's. */
+function withOwnWrites(f: StoredFacts, seen: Seen | undefined, now: BucketGovernance) {
+  if (!seen?.settings || differences(f, seen.settings, now).length === 0) return seen
+  const store = storeOf(f.connection)
+  let out = seen
+  for (const { op, ...change } of changesSince('9999')) {
+    const units = op.kind === 'goal' ? [] : op.kind === 'plan' ? op.steps : [{ ...change, op }]
+    for (const u of units) {
+      if (u.op.kind !== 'config' || u.bucket !== f.bucket) continue
+      try {
+        if (storeOf(u.connectionId) !== store) continue
+        const { section, before, after } = u.op
+        const current = sectionFrom(now, section)
+        if (!matchesWritten(section, after as never, current as never)) continue
+        out = seenWithOwn(out, section, before, current)
+      } catch {
+        // The connection is gone, or the setting could not be read.
+      }
+    }
+  }
+  return out
+}
 
 /** Sizes, or newer settings, can have been stored while these settings were read. */
 function saveSettings(read: StoredFacts): StoredFacts {
@@ -103,7 +127,14 @@ function saveSettings(read: StoredFacts): StoredFacts {
           settings: read.settings,
           settingsAt: read.settingsAt,
           ...(read.settings && !('error' in read.settings)
-            ? { seen: seenAfter(seenBefore(stored), read, read.settings, read.settingsAt!) }
+            ? {
+                seen: seenAfter(
+                  withOwnWrites(read, seenBefore(stored), read.settings),
+                  read,
+                  read.settings,
+                  read.settingsAt!,
+                ),
+              }
             : {}),
         }
     saveFacts(facts)
@@ -195,9 +226,22 @@ export async function listConnection(connection: string): Promise<StoredFacts[] 
     listed = [{ name: driver.defaultBucket }]
   }
   const known = loadFacts(key)
+  // Other connections can have shown a bucket before: what the person has not seen yet still waits.
+  const others =
+    key === 'sandbox' || listed.every((b) => known.has(b.name))
+      ? []
+      : connectionsInUse(listGoals())
+          .filter((c) => c !== connection && storeOf(c) === storeOf(connection))
+          .map((c) => loadFacts(keyOf(c)))
+  const shownBefore = (bucket: string): Partial<StoredFacts> => {
+    const same = others.flatMap((o) => o.get(bucket) ?? [])
+    const seen = same.map(seenBefore).find((s) => s?.settings)
+    const foundAt = same.every((f) => f.foundAt) ? same[0]?.foundAt : undefined
+    return { ...(seen ? { seen } : {}), ...(foundAt ? { foundAt } : {}) }
+  }
   return listed.map((b): StoredFacts => {
     const facts: StoredFacts = {
-      ...known.get(b.name),
+      ...(known.get(b.name) ?? shownBefore(b.name)),
       place: key,
       connection,
       bucket: b.name,

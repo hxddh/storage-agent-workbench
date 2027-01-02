@@ -14,7 +14,7 @@ import {
 } from '../goals/overview.js'
 import { leftoverRules, sectionsToChange } from '../goals/remedy.js'
 import { asksOf, covers, ruleText } from '../goals/scope.js'
-import { getGoal, listGoals, storeOf } from '../goals/store.js'
+import { factsOf, getGoal, keyOf, listGoals, storeOf } from '../goals/store.js'
 import type { Goal } from '../goals/types.js'
 import { executeOp, type Outcome } from './apply.js'
 import { sameJson, sectionFrom, sectionVersion } from './config.js'
@@ -168,6 +168,28 @@ async function expandGoals(
 }
 
 /**
+ * Steps that put a setting back come first, and others build on them. A provider refuses a public
+ * policy or ACL while public access is blocked, so a looser block goes before those, a tighter after.
+ */
+function backFirst(requests: StepRequest[]): StepRequest[] {
+  const rank = ({ intent, connectionId, bucket }: StepRequest) => {
+    if (intent.type !== 'put_back') return 3
+    if (intent.section !== 'publicAccessBlock') return 1
+    const facts = factsOf(keyOf(getDriver(connectionId).id), bucket.trim())
+    const now = facts?.settings && !('error' in facts.settings) ? facts.settings : undefined
+    const was = facts?.seen?.settings?.publicAccessBlock
+    const looser = Object.entries(now?.publicAccessBlock ?? {}).some(
+      ([k, on]) => on && !was?.[k as keyof typeof was],
+    )
+    return looser ? 0 : 2
+  }
+  return requests
+    .map((r) => ({ r, rank: rank(r) }))
+    .sort((a, b) => a.rank - b.rank)
+    .map(({ r }) => r)
+}
+
+/**
  * Freezes each step against the current state. Fixes of one bucket section are merged into one step:
  * each is a full replacement of that section, so separate writes would conflict with each other.
  */
@@ -200,7 +222,8 @@ export async function freezeSteps(
     ])
     return !seen.has(id) && Boolean(seen.add(id))
   })
-  const requests = await expandGoals(distinct, notes, signal)
+  const expanded = await expandGoals(distinct, notes, signal)
+  const requests = independent ? backFirst(expanded) : expanded
   if (requests.length === 0) throw nothingLeft(notes)
   const many = named.length > 1 || requests.length > 1
   const frozen: Array<{ at: number; step: PlanStep }> = []

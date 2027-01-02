@@ -610,6 +610,12 @@ export async function resolveIntent(intent: Intent, ctx: ResolveContext): Promis
         }
       }
       const putBack = () => {
+        if (planned) {
+          throw new ChangeError(
+            'invalid',
+            `An earlier step already changes the ${section} of "${bucket}". Put it back first.`,
+          )
+        }
         const seen = factsOf(keyOf(driver.id), bucket)?.seen
         const value = seen?.settings && keptValue(seen.settings, section)
         if (value === undefined) {

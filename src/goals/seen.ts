@@ -71,6 +71,27 @@ function withSection(to: BucketGovernance, from: BucketGovernance, section: Kept
   } as BucketGovernance
 }
 
+/** What of `now` could be read replaces what was kept, and the rest stays. */
+export function takeOver(kept: BucketGovernance, now: BucketGovernance): BucketGovernance {
+  let out = kept
+  for (const section of KEPT) if (isKnown(now, section)) out = withSection(out, now, section)
+  return now.accountPublicAccessBlock === undefined
+    ? out
+    : { ...out, accountPublicAccessBlock: now.accountPublicAccessBlock }
+}
+
+/** All that is compared, so that two readings with the same words can be told apart. */
+export const stateOf = (s: BucketGovernance) => [
+  s.accountPublicAccessBlock,
+  ...KEPT.map((section) => {
+    if (!isKnown(s, section)) return null
+    const value = keptValue(s, section as ConfigSection)
+    return value === undefined
+      ? FIELDS[section].map((f) => s[f])
+      : sectionVersion(section as ConfigSection, value as never)
+  }),
+]
+
 /** The setting as it was kept. Undefined when it was not known, or cannot be written as a whole. */
 export function keptValue(s: BucketGovernance, section: ConfigSection): unknown {
   if (!isKnown(s, section) || (section === 'acl' && (s.aclHasMore || !s.acl))) return undefined
@@ -161,6 +182,24 @@ export function differences(at: Place, was: BucketGovernance, is: BucketGovernan
   const open = isOpen(at, after)
   const opened = readable && open && !isOpen(at, before)
   const out: Difference[] = []
+  const known = (s: GovernanceSection) => isKnown(before, s) && isKnown(after, s)
+  // Grants to single accounts are only known to be there, so they cannot be put back.
+  const grants = Boolean(before.aclHasMore) !== Boolean(after.aclHasMore)
+  if (
+    known('acl') &&
+    (before.aclHasMore || after.aclHasMore) &&
+    (grants || before.acl !== after.acl)
+  ) {
+    out.push({ text: CHANGED.acl, ...(opened ? { urgent: true as const } : {}) })
+  }
+  if (
+    known('ownership') &&
+    before.ownership === 'BucketOwnerEnforced' &&
+    after.ownership &&
+    after.ownership !== before.ownership
+  ) {
+    out.push({ text: 'ACLs count in this bucket again.' })
+  }
   for (const section of WRITABLE) {
     const [a, b] = [keptValue(before, section), keptValue(after, section)]
     if (a === undefined || b === undefined) continue
@@ -216,8 +255,12 @@ export function seenAfter(
   if (settings.accountPublicAccessBlock === undefined) {
     settings = { ...settings, accountPublicAccessBlock: now.accountPublicAccessBlock }
   }
-  const same = differences(at, settings, now).length === 0
-  return { ...seen, settings, ...(same ? { at: readAt } : {}) }
+  // Also what is no news, such as versioning that is on now: turning it off again is.
+  if (differences(at, settings, now).length === 0) {
+    return { ...seen, at: readAt, settings: takeOver(settings, now) }
+  }
+  if (now.versioning === 'Enabled') settings = withSection(settings, now, 'versioning')
+  return { ...seen, settings }
 }
 
 type Lifecycle = ConfigValues['lifecycle']
