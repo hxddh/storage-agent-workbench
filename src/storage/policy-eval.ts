@@ -78,7 +78,14 @@ function isNarrowIpRange(value: string): boolean {
   const [ip = '', mask, ...rest] = value.split('/')
   if (rest.length > 0 || (mask !== undefined && !/^\d{1,3}$/.test(mask))) return false
   if (isIPv4(ip)) return mask === undefined || (Number(mask) >= 8 && Number(mask) <= 32)
-  if (isIPv6(ip)) return mask === undefined || (Number(mask) >= 32 && Number(mask) <= 128)
+  if (isIPv6(ip)) {
+    const lower = ip.toLowerCase()
+    const isV4Mapped =
+      /^::ffff:(?:\d+\.\d+\.\d+\.\d+|[0-9a-f]{1,4}:[0-9a-f]{1,4})$/.test(lower) ||
+      /^(?:0+:){5}ffff:(?:\d+\.\d+\.\d+\.\d+|[0-9a-f]{1,4}:[0-9a-f]{1,4})$/.test(lower)
+    const minPrefix = isV4Mapped ? 104 : 32
+    return mask === undefined || (Number(mask) >= minPrefix && Number(mask) <= 128)
+  }
   return false
 }
 
@@ -131,13 +138,23 @@ export function publicStatements(policy: unknown): Json[] {
   })
 }
 
+const STORAGE_SERVICES = ['s3', 'oss', 'cos', 'bos']
+
+function wildcardMatches(pattern: string, target: string): boolean {
+  const regex = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*')
+  return new RegExp(`^${regex.replaceAll('?', '.')}$`).test(target)
+}
+
 function matchesAction(pattern: unknown, action: string): boolean {
   if (typeof pattern !== 'string') return true
   // COS actions are `name/cos:PutObject`; the other two are `s3:PutObject` and `oss:PutObject`.
   const p = pattern.trim().toLowerCase()
-  const name = p === '*' ? '*' : p.replace(/^(name\/)?[a-z0-9*?-]+:/, '')
-  const regex = name.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*')
-  return new RegExp(`^${regex.replaceAll('?', '.')}$`).test(action)
+  if (p === '*') return true
+  const colon = p.indexOf(':')
+  if (colon < 0) return wildcardMatches(p, action)
+  const svc = p.slice(0, colon).replace(/^name\//, '')
+  if (!STORAGE_SERVICES.some((s) => wildcardMatches(svc, s))) return false
+  return wildcardMatches(p.slice(colon + 1), action)
 }
 
 /** The bucket policy is a bucket-level resource, so `arn:aws:s3:::name/*` alone does not reach it. */
@@ -157,16 +174,22 @@ function onlyHitsInsecureTransport(condition: unknown): boolean {
     const op = rawOp.trim().toLowerCase().replaceAll('_', '')
     return Object.entries(clauses).some(([rawKey, value]) => {
       const key = rawKey.trim().toLowerCase()
+      const values = asList(value)
+      if (values.length === 0) return false
       if (
         /^bool(equal)?$/.test(op) &&
         /^(aws|acs):securetransport$|^cos:secure-transport$/.test(key)
       )
-        return asList(value).every((v) => String(v).toLowerCase() === 'false')
+        return values.every((v) => String(v).toLowerCase() === 'false')
       return (
         op === 'numericlessthan' &&
         /^(s3:tlsversion|cos:tls-version)$/.test(key) &&
         // Requiring more than TLS 1.2 shuts out normal clients too.
-        asList(value).every((v) => Number(v) <= 1.2)
+        values.every((v) => {
+          const text = String(v ?? '').trim()
+          const n = Number(text)
+          return text !== '' && Number.isFinite(n) && n <= 1.2
+        })
       )
     })
   })
@@ -180,8 +203,9 @@ export function lockoutStatements(policy: unknown): Json[] {
   return normalizePolicyStatements(policy).filter((st) => {
     if (effectOf(st) !== 'deny') return false
     const principal = element(st, 'principal')
+    const principalKeys = isObject(principal) ? Object.keys(principal) : []
     const onlyServices =
-      isObject(principal) && Object.keys(principal).every((k) => k.toLowerCase() === 'service')
+      principalKeys.length > 0 && principalKeys.every((k) => k.toLowerCase() === 'service')
     if (onlyServices || !reachesBucket(st) || onlyHitsInsecureTransport(element(st, 'condition'))) {
       return false
     }

@@ -42,8 +42,24 @@ function dosTime(iso?: string): { time: number; date: number } {
   }
 }
 
-/** Looks at the start of a stream without taking it away. */
-async function firstBytes(stream: Readable, count: number): Promise<Buffer> {
+function prependBytes(prefix: Buffer, rest: Readable): Readable {
+  if (prefix.length === 0) return rest
+  async function* combined() {
+    yield prefix
+    if (!rest.readableEnded && !rest.destroyed) {
+      for await (const chunk of rest) yield chunk
+    }
+  }
+  const out = Readable.from(combined())
+  out.on('close', () => rest.destroy())
+  return out
+}
+
+/** Looks at the start of a stream without losing bytes even on 1-byte streams that reach EOF. */
+async function firstBytes(
+  stream: Readable,
+  count: number,
+): Promise<{ first: Buffer; stream: Readable }> {
   const parts: Buffer[] = []
   let size = 0
   while (size < count) {
@@ -69,27 +85,60 @@ async function firstBytes(stream: Readable, count: number): Promise<Buffer> {
       stream.on('readable', next).on('end', next).on('close', next).on('error', failed)
     })
   }
-  const all = Buffer.concat(parts)
-  if (all.length > 0 && !stream.readableEnded) stream.unshift(all)
-  return all
+  const first = Buffer.concat(parts)
+  return { first, stream: prependBytes(first, stream) }
 }
 
-const plain = async (stream: Readable, name: string, encoding?: string): Promise<Readable> => {
+const plain = async (
+  stream: Readable,
+  name: string,
+  encoding?: string,
+): Promise<{ stream: Readable; gunzipped: boolean }> => {
   const packed = encoding?.trim().toLowerCase() === 'gzip' && !/\.(gz|gzip|tgz)$/i.test(name)
-  if (!packed) return stream
+  if (!packed) return { stream, gunzipped: false }
   // Some objects only say that they are.
-  const first = await firstBytes(stream, 2)
-  if (!(first[0] === 0x1f && first[1] === 0x8b)) return stream
+  const peeked = await firstBytes(stream, 2)
+  if (!(peeked.first[0] === 0x1f && peeked.first[1] === 0x8b)) {
+    return { stream: peeked.stream, gunzipped: false }
+  }
   const out = createGunzip()
-  stream.on('error', (err) => out.destroy(err))
-  out.on('close', () => stream.destroy())
-  return stream.pipe(out)
+  peeked.stream.on('error', (err) => out.destroy(err))
+  out.on('close', () => peeked.stream.destroy())
+  return { stream: peeked.stream.pipe(out), gunzipped: true }
 }
 
-async function readAll(stream: Readable): Promise<Buffer> {
+async function readBounded(stream: Readable, maxBytes: number): Promise<Readable> {
   const parts: Buffer[] = []
-  for await (const part of stream) parts.push(part as Buffer)
-  return Buffer.concat(parts)
+  let total = 0
+  while (true) {
+    let raw = stream.read() as Buffer | string | null
+    while (raw !== null) {
+      const part = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+      parts.push(part)
+      total += part.length
+      if (total > maxBytes) {
+        return prependBytes(Buffer.concat(parts), stream)
+      }
+      raw = stream.read() as Buffer | string | null
+    }
+    if (stream.readableEnded || stream.destroyed) break
+    await new Promise<void>((done, fail) => {
+      const stop = () => {
+        stream.off('readable', next).off('end', next).off('close', next).off('error', failed)
+      }
+      const next = () => {
+        stop()
+        done()
+      }
+      const failed = (err: unknown) => {
+        stop()
+        fail(err)
+      }
+      stream.on('readable', next).on('end', next).on('close', next).on('error', failed)
+    })
+  }
+  const data = Buffer.concat(parts)
+  return Readable.from(data.length > 0 ? [data] : [])
 }
 
 /**
@@ -219,30 +268,39 @@ export async function writeZip(
     try {
       if (e.name.endsWith('/') && e.size === 0) return { source: Readable.from([]) }
       const got = await e.open()
-      const stream = await plain(got.stream, e.name, got.contentEncoding)
-      if (e.size > SMALL) return { source: stream }
-      const data = await readAll(stream)
-      return { source: Readable.from(data.length > 0 ? [data] : []) }
+      const { stream, gunzipped } = await plain(got.stream, e.name, got.contentEncoding)
+      // Never buffer gunzipped output unboundedly into RAM (gzip-bomb protection).
+      if (e.size > SMALL || gunzipped) return { source: stream }
+      return { source: await readBounded(stream, SMALL * 2) }
     } catch (error) {
       return { error }
     }
   }
   const ahead: Array<Promise<Opened>> = []
   let next = 0
-  for (const entry of entries) {
-    // A large one is opened only when it is its turn, or its connection would stand idle.
-    while (
-      next < entries.length &&
-      ahead.length < AHEAD &&
-      (ahead.length === 0 || entries[next]!.size <= SMALL)
-    ) {
-      ahead.push(open(entries[next++]!))
+  try {
+    for (const entry of entries) {
+      // A large one is opened only when it is its turn, or its connection would stand idle.
+      while (
+        next < entries.length &&
+        ahead.length < AHEAD &&
+        (ahead.length === 0 || entries[next]!.size <= SMALL)
+      ) {
+        ahead.push(open(entries[next++]!))
+      }
+      const { source, error } = await ahead.shift()!
+      if (signal.aborted) {
+        source?.destroy()
+        signal.throwIfAborted()
+      }
+      if (source) await add(entry, source)
+      else {
+        skipped.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
-    const { source, error } = await ahead.shift()!
-    signal.throwIfAborted()
-    if (source) await add(entry, source)
-    else {
-      skipped.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    for (const pending of ahead) {
+      void pending.then((item) => item.source?.destroy()).catch(() => {})
     }
   }
   if (skipped.length > 0) {

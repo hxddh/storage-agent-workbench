@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { assertSafeCosEndpoint, assertSafeExternalUrl } from '../safety/url.js'
 import { awsOrCompatible, listAmbientAws, mainAmbientAws } from '../state/ambient.js'
 import {
   NoConnectionError,
@@ -328,8 +329,19 @@ export function discoverAmbientConnections(): DiscoveredConnection[] {
 }
 
 export function importDiscoveredConnection(conn: DiscoveredConnection): StorageProfile {
+  const name = (conn.suggestedName ?? '').trim()
+  if (!name || name.includes('/') || name.includes('\\') || name.toLowerCase() === 'sandbox') {
+    throw new Error(`Invalid imported connection name "${conn.suggestedName}".`)
+  }
+  if (conn.endpoint) {
+    if (conn.provider === 'cos') {
+      assertSafeCosEndpoint(conn.endpoint, conn.region, conn.defaultBucket)
+    } else {
+      assertSafeExternalUrl(conn.endpoint, 'storage endpoint')
+    }
+  }
   const profile: StorageProfile = {
-    name: conn.suggestedName,
+    name,
     provider: conn.provider,
     region: conn.region,
     endpoint: conn.endpoint,

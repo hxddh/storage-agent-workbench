@@ -5,6 +5,7 @@
  * A bucket or section that could not be read is reported as such: "we did not look" must never read
  * as "healthy".
  */
+import { createHash } from 'node:crypto'
 import type { FixId } from '../change/types.js'
 import { SandboxStorageDriver } from '../drivers/sandbox.js'
 import type {
@@ -889,6 +890,9 @@ const REPORT_JS = `
   };
   query.oninput = apply;
   document.getElementById('print').onclick = () => window.print();`
+
+/** Static CSP hash for the single inline script emitted by renderAuditHtml. */
+export const AUDIT_REPORT_SCRIPT_HASH = `'sha256-${createHash('sha256').update(`${REPORT_JS}\n`).digest('base64')}'`
 
 /** One self-contained HTML file: no external assets. */
 export function renderAuditHtml(report: AuditReport): string {

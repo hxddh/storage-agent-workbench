@@ -636,18 +636,27 @@ export function removeBinary(target: string, isWindows = process.platform === 'w
     unlinkSync(target)
     return
   }
-  const old = `${target}.old`
-  rmSync(old, { force: true })
+  const old = `${target}.${process.pid}.${Date.now()}.old`
+  try {
+    rmSync(old, { force: true })
+  } catch {
+    // Ignore locked stale leftovers
+  }
   renameSync(target, old)
-  // Delete it once we have exited.
+  // Delete it once we have exited without interpolating the path into cmd.exe.
   const child = spawn(
-    'cmd',
-    ['/d', '/s', '/c', `"ping -n 3 127.0.0.1 >nul & del /f /q "${old}""`],
+    'powershell',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      'Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:SAGENT_REMOVE_OLD -Force -ErrorAction SilentlyContinue',
+    ],
     {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
-      windowsVerbatimArguments: true,
+      env: { ...process.env, SAGENT_REMOVE_OLD: old },
     },
   )
   child.on('error', () => {})
@@ -671,10 +680,18 @@ export function runUninstall(): void {
 
 export function openBrowserUrl(url: string): boolean {
   try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    const safeUrl = parsed.toString()
     const cmd =
-      process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open'
-    const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
-    const child = spawn(cmd, args, { stdio: 'ignore', detached: true })
+      process.platform === 'darwin'
+        ? 'open'
+        : process.platform === 'win32'
+          ? 'rundll32'
+          : 'xdg-open'
+    const args =
+      process.platform === 'win32' ? ['url.dll,FileProtocolHandler', safeUrl] : [safeUrl]
+    const child = spawn(cmd, args, { stdio: 'ignore', detached: true, windowsHide: true })
     // A machine without a browser is fine: the address has been printed. Unhandled, this would exit.
     child.on('error', () => {})
     child.unref()

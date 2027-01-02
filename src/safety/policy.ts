@@ -84,17 +84,57 @@ function spellings(input: unknown): unknown[] {
   }
   const rest: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(input)) rest[k] = typeof v === 'string' ? v.trim() : v
+  const rawConn = String(rest.connection || '')
+  const rawDestConn = String(rest.destConnection || '')
   const real: Record<string, string> = {}
-  for (const field of ['connection', 'destConnection']) {
+  for (const [field, raw] of [
+    ['connection', rawConn],
+    ['destConnection', rawDestConn || rawConn],
+  ] as const) {
     if (field === 'destConnection' && !rest.destBucket) continue
     try {
-      real[field] = getDriver(String(rest[field] || rest.connection || '')).id
+      real[field] = getDriver(raw).id
     } catch {
       // No such connection: the call itself will fail.
     }
     delete rest[field]
   }
-  return [input, { ...real, ...rest }, { ...rest, ...real }]
+  const out: unknown[] = [input, { ...real, ...rest }, { ...rest, ...real }]
+  // Expand sibling connections pointing to the same canonical store so connection-alias bypasses are caught.
+  if (real.connection || real.destConnection) {
+    try {
+      const conns = listConnections().filter((c) => !c.builtIn)
+      const byStore = (id: string) => {
+        const hit = conns.find((c) => c.id.toLowerCase() === id.toLowerCase())
+        if (!hit) return []
+        const store = `${hit.provider}|${(hit.endpoint || '').toLowerCase().replace(/\/+$/, '')}|${hit.region || ''}`
+        return conns
+          .filter(
+            (c) =>
+              c.id !== hit.id &&
+              `${c.provider}|${(c.endpoint || '').toLowerCase().replace(/\/+$/, '')}|${c.region || ''}` ===
+                store,
+          )
+          .map((c) => c.id)
+      }
+      if (real.connection) {
+        for (const alias of byStore(real.connection)) {
+          out.push({ ...real, connection: alias, ...rest }, { ...rest, ...real, connection: alias })
+        }
+      }
+      if (real.destConnection) {
+        for (const alias of byStore(real.destConnection)) {
+          out.push(
+            { ...real, destConnection: alias, ...rest },
+            { ...rest, ...real, destConnection: alias },
+          )
+        }
+      }
+    } catch {
+      // Ignore connection listing errors during deny spelling expansion
+    }
+  }
+  return out
 }
 
 /** A goal is also judged by the one it replaces, and by every connection it is about. */

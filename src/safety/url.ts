@@ -26,13 +26,11 @@ export function isMetadataOrLinkLocalHost(rawHost: string): boolean {
   if (host.startsWith('169.254.')) return true
   // Full IPv6 link-local range fe80::/10 (fe80..febf)
   if (/^fe[89ab][0-9a-f]:/i.test(host)) return true
-  // IPv4-mapped IPv6 forms (dotted-quad & hex pairs)
+  // IPv4-mapped, IPv4-compatible, and NAT64 IPv6 forms (dotted-quad & hex pairs)
   if (
-    host.startsWith('::ffff:169.254.') ||
-    host === '::ffff:100.100.100.200' ||
-    /^::ffff:a9fe:/i.test(host) ||
-    /^::ffff:6464:64c8$/i.test(host) ||
-    /^0:0:0:0:0:ffff:(?:169\.254\.|100\.100\.100\.200|a9fe:|6464:64c8)/i.test(host)
+    /^(?:::ffff:|0:0:0:0:0:ffff:|::|64:ff9b:(?:1:)?(?::|0:)*)(?:169\.254\.|100\.100\.100\.200$|a9fe:|6464:64c8$)/i.test(
+      host,
+    )
   ) {
     return true
   }

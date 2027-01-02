@@ -610,7 +610,7 @@ async function runWorkbench(
   }
   console.log(`Storage Agent v${APP_VERSION} listening on ${running.url}`)
   if (!desktop) {
-    const url = `${running.url}/?token=${running.token}`
+    const url = `${running.url}/?token=${encodeURIComponent(running.token)}`
     console.log(`Open: ${url}`)
     if (!values['no-open'] && process.stdout.isTTY && !process.env.CI) openBrowserUrl(url)
   }

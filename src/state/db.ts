@@ -113,6 +113,11 @@ export function getDb(): DatabaseSync {
   }
   // Create it private first: SQLite gives the -wal and -shm files the same mode as the main file.
   closeSync(openSync(path, 'a', 0o600))
+  try {
+    chmodSync(path, 0o600)
+  } catch {
+    // Best-effort on filesystems that ignore POSIX modes.
+  }
   const { DatabaseSync } = loadSqlite()
   const db = new DatabaseSync(path)
   try {
